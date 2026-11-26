@@ -298,10 +298,10 @@ class TestPrepareLabels:
 class TestPrepareAnswerWithMarkers:
     def _obj_with_user_description(self, user_description: str, data: dict) -> PRDescription:
         obj = _make_instance()
-        obj.vars = {"title": "Original title"}
         obj.user_description = user_description
         obj.data = data
         obj.git_provider = MagicMock()
+        obj.git_provider.pr.title = "Original title"
         obj.git_provider.get_pr_head_sha.return_value = "deadbeef"
         return obj
 
@@ -474,10 +474,10 @@ class TestPrepareAnswerWithMarkers:
 class TestPrepareAnswer:
     def _obj(self, data: dict, *, gfm: bool = True) -> PRDescription:
         obj = _make_instance()
-        obj.vars = {"title": "Original title"}
         obj.data = data
         obj.file_label_dict = {}
         obj.git_provider = MagicMock()
+        obj.git_provider.pr.title = "Original title"
         obj.git_provider.is_supported.side_effect = lambda cap: {
             "gfm_markdown": gfm,
             "get_labels": False,
