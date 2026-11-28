@@ -65,6 +65,18 @@ def test_strip_a_dangling_longer_backtick_closing_fence():
     assert load_yaml("key: value\n````") == {"key": "value"}
 
 
+def test_strip_a_tilde_wrapper_around_fenced_content():
+    wrapped = "~~~~yaml\nresponse: |\n  ```python\n  print(1)\n  ```\n~~~~"
+
+    assert load_yaml(wrapped)["response"].strip() == "```python\nprint(1)\n```"
+
+
+def test_drop_a_sign_off_after_a_tilde_wrapper():
+    wrapped = "~~~yaml\nkey: value\n~~~\nHope this helps!"
+
+    assert load_yaml(wrapped) == {"key": "value"}
+
+
 def test_an_unfenced_response_parses_unchanged():
     """Keep the ordinary unfenced case working."""
     assert load_yaml("response: |\n  hello\n")["response"].strip() == "hello"
