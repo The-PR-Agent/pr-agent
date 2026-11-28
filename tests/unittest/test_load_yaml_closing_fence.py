@@ -56,6 +56,15 @@ def test_a_wrapped_block_scalar_keeps_its_trailing_newline():
     assert load_yaml(wrapped)["response"] == "hello\n"
 
 
+def test_strip_a_dangling_tilde_closing_fence():
+    assert load_yaml("key: value\n~~~") == {"key": "value"}
+    assert load_yaml("response: |\n  hello\n~~~")["response"] == "hello\n"
+
+
+def test_strip_a_dangling_longer_backtick_closing_fence():
+    assert load_yaml("key: value\n````") == {"key": "value"}
+
+
 def test_strip_a_tilde_wrapper_around_fenced_content():
     wrapped = "~~~~yaml\nresponse: |\n  ```python\n  print(1)\n  ```\n~~~~"
 
