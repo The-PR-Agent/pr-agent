@@ -14,6 +14,8 @@ It can be invoked manually by commenting on any PR:
 
 A top-level PR comment can include a fenced code block. `/ask` preserves its line breaks and indentation in
 the question sent to the model and in the posted answer. Place command options outside the block.
+The full `/ask` or `/ask_question` request, including the command and options, can be up to 64 KiB in UTF-8
+when it contains three consecutive backticks or tildes.
 
 ````text
 /ask When does finish() run?

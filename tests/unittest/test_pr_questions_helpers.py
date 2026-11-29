@@ -180,6 +180,45 @@ async def test_raw_ask_preserves_fenced_code_in_prompt_and_answer(raw_question_c
 
 
 @pytest.mark.asyncio
+async def test_raw_ask_accepts_fenced_request_at_length_limit(raw_question_commands):
+    prefix = "/ask Explain this:\n```text\n    "
+    suffix = "\n```\n--comment_id=discussion-42"
+    character = "例"
+    remaining_bytes = pr_agent_module._MAX_FENCED_ASK_REQUEST_BYTES - len(prefix) - len(suffix)
+    code = "x" * (remaining_bytes - len(character.encode("utf-8"))) + character
+
+    handled = await pr_agent_module.PRAgent(ai_handler=SimpleNamespace).handle_request(
+        "https://example.com/org/repo/pull/1", prefix + code + suffix
+    )
+
+    assert handled is True
+    command, = raw_question_commands
+    assert command.question_str == f"Explain this:\n```text\n    {code}\n```"
+    assert get_settings().get("comment_id") == "discussion-42"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("action", "fence", "character"), [("/ask", "```", "x"), ("/ask_question", "~~~", "例")])
+async def test_raw_ask_rejects_oversized_fenced_request_before_parsing(
+    raw_question_commands, monkeypatch, action, fence, character
+):
+    parse_options = MagicMock()
+    monkeypatch.setattr(pr_agent_module, "_leading_options_end", parse_options)
+    prefix = f"{action} Explain this:\n{fence}text\n"
+    suffix = f"\n{fence}"
+    remaining_bytes = pr_agent_module._MAX_FENCED_ASK_REQUEST_BYTES - len(prefix) - len(suffix)
+    code = "x" * (remaining_bytes - len(character.encode("utf-8")) + 1) + character
+
+    handled = await pr_agent_module.PRAgent(ai_handler=SimpleNamespace).handle_request(
+        "https://example.com/org/repo/pull/1", prefix + code + suffix
+    )
+
+    assert handled is False
+    parse_options.assert_not_called()
+    assert raw_question_commands == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("extra_instructions", ["Style: concise", "Use this format:\n```text\nResult\n```"])
 @pytest.mark.parametrize(
     ("heading", "expected_heading", "code"),

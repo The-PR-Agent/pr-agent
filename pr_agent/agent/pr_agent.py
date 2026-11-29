@@ -193,6 +193,7 @@ def _request_lexer(request: str) -> shlex.shlex:
 
 _QuestionPart = str | tuple[str, list[str], str]
 _SHELL_DELIMITERS = re.compile(r'\\.|"|[ \t\r\n]+', re.DOTALL)
+_MAX_FENCED_ASK_REQUEST_BYTES = 65_536
 
 
 def _option_suffix_starts(body: str) -> list[int]:
@@ -575,6 +576,17 @@ class PRAgent:
             action = next(lexer)
             fenced = None
             if action.lstrip("/").lower() in {"ask", "ask_question"} and ("```" in request or "~~~" in request):
+                if (
+                    len(request) > _MAX_FENCED_ASK_REQUEST_BYTES
+                    or len(request.encode("utf-8")) > _MAX_FENCED_ASK_REQUEST_BYTES
+                ):
+                    get_logger().warning(
+                        "Fenced /ask request exceeds the {}-byte limit. Shorten the question and try again.",
+                        _MAX_FENCED_ASK_REQUEST_BYTES,
+                    )
+                    span.set_status(StatusCode.ERROR)
+                    span.set_attribute("error.type", "request_too_long")
+                    return False
                 question = request[lexer.instream.tell():]
                 options_end = _leading_options_end(question)
                 leading_options, question = question[:options_end], question[options_end:]
@@ -586,6 +598,7 @@ class PRAgent:
                 fenced = _fenced_question_parts(question, leading_options)
             if fenced is not None:
                 raw_args, question_parts = fenced
+                args = raw_args
             else:
                 raw_args = list(lexer)
                 args = _reencode_quoted_setting_args(request, raw_args)
