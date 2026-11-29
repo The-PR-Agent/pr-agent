@@ -1360,6 +1360,18 @@ def try_fix_yaml(response_text: str,
                 failed_original_parse = True
             raise
 
+    def _try_recovery(candidate: str, action: str) -> tuple[bool, Any]:
+        """Treat YAML null as a failed repair, while retaining other falsy values."""
+        try:
+            data = _parse_yaml(candidate)
+            if data is not None:
+                get_logger().info(f"Successfully parsed AI prediction after {action}")
+                return True, data
+        except Exception:
+            # A failed recovery attempt must not prevent later fallbacks.
+            pass
+        return False, None
+
     keys_yaml = ['relevant line:', 'suggestion content:', 'relevant file:', 'existing code:',
                  'improved code:', 'label:', 'why:', 'suggestion_summary:']
     keys_yaml = keys_yaml + keys_fix_yaml
@@ -1371,24 +1383,16 @@ def try_fix_yaml(response_text: str,
             if key in response_text_lines_copy[i] and "|" not in response_text_lines_copy[i]:
                 response_text_lines_copy[i] = response_text_lines_copy[i].replace(f'{key}',
                                                                                   f'{key} |\n        ')
-    try:
-        data = _parse_yaml('\n'.join(response_text_lines_copy))
-        if data is not None:
-            get_logger().info("Successfully parsed AI prediction after adding |-\n")
-            return data
-    except Exception:
-        pass
+    recovered, data = _try_recovery('\n'.join(response_text_lines_copy), 'adding |-\n')
+    if recovered:
+        return data
 
     # 1.5 fallback - try to convert '|' to '|2'. Will solve cases of indent decreasing during the code
     response_text_copy = copy.deepcopy(response_text)
     response_text_copy = response_text_copy.replace('|\n', '|2\n')
-    try:
-        data = _parse_yaml(response_text_copy)
-        if data is not None:
-            get_logger().info("Successfully parsed AI prediction after replacing | with |2")
-            return data
-    except Exception:
-        pass
+    recovered, data = _try_recovery(response_text_copy, 'replacing | with |2')
+    if recovered:
+        return data
     # try to add spaces to lines that are not indented properly, and contain '}'.
     # Moved out of the except block so it also runs when safe_load returned None (e.g. empty input).
     response_text_lines_copy = response_text_copy.split('\n')
@@ -1467,13 +1471,9 @@ def try_fix_yaml(response_text: str,
 
     # third fallback - try to remove leading and trailing curly brackets
     response_text_copy = response_text.strip().rstrip().removeprefix('{').removesuffix('}').rstrip(':\n')
-    try:
-        data = _parse_yaml(response_text_copy)
-        if data is not None:
-            get_logger().info("Successfully parsed AI prediction after removing curly brackets")
-            return data
-    except Exception:
-        pass
+    recovered, data = _try_recovery(response_text_copy, 'removing curly brackets')
+    if recovered:
+        return data
 
 
     # forth fallback - try to extract yaml snippet by 'first_key' and 'last_key'
@@ -1494,26 +1494,18 @@ def try_fix_yaml(response_text: str,
                 break
         response_text_copy = response_text_copy.strip("`").strip()
         if response_text_copy:
-            try:
-                data = _parse_yaml(response_text_copy)
-                if data is not None:
-                    get_logger().info("Successfully parsed AI prediction after extracting yaml snippet")
-                    return data
-            except Exception:
-                pass
+            recovered, data = _try_recovery(response_text_copy, 'extracting yaml snippet')
+            if recovered:
+                return data
 
     # fifth fallback - try to remove leading '+' (sometimes added by AI for 'existing code' and 'improved code')
     response_text_lines_copy = response_text_lines.copy()
     for i in range(0, len(response_text_lines_copy)):
         if response_text_lines_copy[i].startswith('+'):
             response_text_lines_copy[i] = ' ' + response_text_lines_copy[i][1:]
-    try:
-        data = _parse_yaml('\n'.join(response_text_lines_copy))
-        if data is not None:
-            get_logger().info("Successfully parsed AI prediction after removing leading '+'")
-            return data
-    except Exception:
-        pass
+    recovered, data = _try_recovery('\n'.join(response_text_lines_copy), "removing leading '+'")
+    if recovered:
+        return data
 
     # 5.5 fallback - try to normalize diff-style removal markers ('-') within list items
     response_text_lines_copy = response_text_lines.copy()
@@ -1545,26 +1537,18 @@ def try_fix_yaml(response_text: str,
             response_text_lines_copy[i] = cleaned
             modified = True
     if modified:
-        try:
-            data = _parse_yaml('\n'.join(response_text_lines_copy))
-            if data is not None:
-                get_logger().info("Successfully parsed AI prediction after normalizing diff removal markers")
-                return data
-        except Exception:
-            pass
+        recovered, data = _try_recovery('\n'.join(response_text_lines_copy), 'normalizing diff removal markers')
+        if recovered:
+            return data
 
 
     # sixth fallback - replace tabs with spaces
     if '\t' in response_text:
         response_text_copy = copy.deepcopy(response_text)
         response_text_copy = response_text_copy.replace('\t', '    ')
-        try:
-            data = _parse_yaml(response_text_copy)
-            if data is not None:
-                get_logger().info("Successfully parsed AI prediction after replacing tabs with spaces")
-                return data
-        except Exception:
-            pass
+        recovered, data = _try_recovery(response_text_copy, 'replacing tabs with spaces')
+        if recovered:
+            return data
 
     # seventh fallback - add indent for sections of code blocks
     response_text_copy = copy.deepcopy(response_text)
@@ -1585,24 +1569,16 @@ def try_fix_yaml(response_text: str,
             response_text_copy_lines[i] = '    ' + line
     response_text_copy = '\n'.join(response_text_copy_lines)
     response_text_copy = response_text_copy.replace(' |\n', ' |2\n')
-    try:
-        data = _parse_yaml(response_text_copy)
-        if data is not None:
-            get_logger().info("Successfully parsed AI prediction after adding indent for sections of code blocks")
-            return data
-    except Exception:
-        pass
+    recovered, data = _try_recovery(response_text_copy, 'adding indent for sections of code blocks')
+    if recovered:
+        return data
 
     # eighth fallback - try to remove pipe chars at the root-level dicts
     response_text_copy = copy.deepcopy(response_text)
     response_text_copy = response_text_copy.lstrip('|\n')
-    try:
-        data = _parse_yaml(response_text_copy)
-        if data is not None:
-            get_logger().info("Successfully parsed AI prediction after removing pipe chars")
-            return data
-    except Exception:
-        pass
+    recovered, data = _try_recovery(response_text_copy, 'removing pipe chars')
+    if recovered:
+        return data
 
     # ninth fallback - try to decode the response text with different encodings.
     # GPT-5 can return text that is not utf-8 encoded.
