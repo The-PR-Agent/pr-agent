@@ -436,7 +436,7 @@ def _config_example_errors(examples, path: Path) -> list[str]:
     return errors
 
 
-@pytest.mark.parametrize("page", ["configuration_options.md", "additional_configurations.md"])
+@pytest.mark.parametrize("page", ["configuration_options.md", "additional_configurations.md", "changing_a_model.md"])
 def test_config_examples_are_valid(page):
     # Start with the configuration guides whose labeled snippets are parseable.
     # Use a text fence for deliberately incomplete syntax illustrations.
