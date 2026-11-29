@@ -1423,7 +1423,7 @@ def try_fix_yaml(response_text: str,
         get_logger().debug("YAML spacing fallback failed; trying the next recovery method")
 
     # second fallback - try to extract only range from first ```yaml to the last ```
-    snippet_pattern = (r'(?P<fence>`{3,}|~{3,})[ \t]*(?:(?i:yaml|yml)[ \t]*)?\r?\n'
+    snippet_pattern = (r'(?P<fence>`{3,16}|~{3,16})[ \t]*(?:(?i:yaml|yml)[ \t]*)?\r?\n'
                        r'(?P<snippet>[\s\S]*?)(?P=fence)(?=\s*$|")')
     snippet = re.search(snippet_pattern, '\n'.join(response_text_lines_copy))
     if not snippet:

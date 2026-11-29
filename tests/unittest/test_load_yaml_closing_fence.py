@@ -1,4 +1,6 @@
 """Strip a closing code fence only when it closes a fence the response opened."""
+import time
+
 from pr_agent.algo.utils import load_yaml
 
 ANSWER_ENDING_IN_A_FENCE = (
@@ -95,3 +97,12 @@ def test_ignore_a_shorter_fence_inside_a_four_backtick_prose_block():
                "Hope this helps!")
 
     assert load_yaml(wrapped)["response"].strip() == "```python\nprint(1)\n```"
+
+
+def test_long_fence_run_stays_linear():
+    for marker in ("~", "`"):
+        t0 = time.perf_counter()
+        result = load_yaml(marker * 8000 + "\nnot: [valid")
+        elapsed = time.perf_counter() - t0
+        assert result == {}
+        assert elapsed < 0.5
