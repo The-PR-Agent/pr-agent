@@ -1385,12 +1385,6 @@ async def extract_tickets(git_provider):
                         'sub_issues': sub_issues_content  # Store sub-issues content
                     })
 
-            tickets_content.extend(asana_tickets_content)
-            # Provider-agnostic Jira lookup (see add_jira_tickets); no-op when Jira is unconfigured.
-            await _run_ticket_io(add_jira_tickets, git_provider, tickets_content)
-            tickets_content.extend(linear_tickets_content)
-            return tickets_content
-
         elif _provider_supports(git_provider, "supports_issue_reference_tickets"):
             own_project = str(getattr(git_provider, "id_project", "") or "")
             description_references = extract_gitlab_ticket_references(
@@ -1525,12 +1519,6 @@ async def extract_tickets(git_provider):
                 if len(tickets_content) >= MAX_GITLAB_TICKETS:
                     break
 
-            tickets_content.extend(asana_tickets_content)
-            # Provider-agnostic Jira lookup (see add_jira_tickets); no-op when Jira is unconfigured.
-            await _run_ticket_io(add_jira_tickets, git_provider, tickets_content)
-            tickets_content.extend(linear_tickets_content)
-            return tickets_content
-
         elif _provider_supports(git_provider, "supports_linked_work_item_tickets"):
             try:
                 tickets_info = await _run_ticket_io(git_provider.get_linked_work_items)
@@ -1569,30 +1557,29 @@ async def extract_tickets(git_provider):
                         f"Error processing Azure DevOps ticket: {e}",
                         artifact={"traceback": traceback.format_exc()},
                     )
-            # Preserve the existing Azure work-item result set. The independently bounded
-            # Asana results add context without imposing a new cap on Azure's established behaviour.
-            tickets_content.extend(asana_tickets_content)
-            # Provider-agnostic Jira lookup (see add_jira_tickets); no-op when Jira is unconfigured.
-            await _run_ticket_io(add_jira_tickets, git_provider, tickets_content)
+        else:
+            # Providers with no ticket integration of their own still reach Jira: keys are
+            # usually referenced in the PR title, description or branch name rather than by a
+            # provider-native link. The Asana results seed the list so they count against
+            # MAX_TICKETS, as on the provider-specific paths. Returning None when nothing at
+            # all was found keeps the "provider unsupported" contract intact.
+            tickets_content = await _run_ticket_io(add_jira_tickets, git_provider, list(asana_tickets_content))
             tickets_content.extend(linear_tickets_content)
-            return tickets_content
+            if asana_ticket_urls or linear_ticket_urls or tickets_content:
+                return tickets_content
+            return None
 
-        # Providers with no ticket integration of their own still reach Jira: keys are
-        # usually referenced in the PR title, description or branch name rather than by a
-        # provider-native link. The Asana results seed the list so they count against
-        # MAX_TICKETS, as on the provider-specific paths. Returning None when nothing at
-        # all was found keeps the "provider unsupported" contract intact.
-        tickets_content = await _run_ticket_io(add_jira_tickets, git_provider, list(asana_tickets_content))
+        # Preserve each provider's native tickets, then add the independently bounded Asana results
+        # before Jira calculates its remaining budget. Linear remains last.
+        tickets_content.extend(asana_tickets_content)
+        await _run_ticket_io(add_jira_tickets, git_provider, tickets_content)
         tickets_content.extend(linear_tickets_content)
-        if asana_ticket_urls or linear_ticket_urls or tickets_content:
-            return tickets_content
+        return tickets_content
 
     except Exception as e:
         get_logger().error(f"Error extracting tickets error= {e}",
                            artifact={"traceback": traceback.format_exc()})
         return []
-
-    return None
 
 
 async def extract_and_cache_pr_tickets(git_provider, vars, *, enabled: bool | None = None, use_cache: bool = True):
