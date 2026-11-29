@@ -13,7 +13,7 @@ from starlette_context import context
 from pr_agent.agent.request_policy import policy_metadata, policy_value
 
 from ..algo.file_filter import filter_ignored
-from ..algo.git_patch_processing import count_patch_lines, decode_if_bytes
+from ..algo.git_patch_processing import count_patch_lines, decode_if_bytes, split_diff_lines
 from ..algo.language_handler import is_valid_file
 from ..algo.types import EDIT_TYPE, FilePatchInfo
 from ..algo.utils import find_line_number_of_relevant_line_in_file, replace_suggestion_blocks
@@ -342,7 +342,7 @@ class BitbucketProvider(GitProvider):
                 improved_code = original_suggestion['improved_code'].rstrip() + "\n"
                 diff = difflib.unified_diff(existing_code.split('\n'), improved_code.split('\n'), n=999)
                 patch_orig = "\n".join(diff)
-                patch = "\n".join(patch_orig.splitlines()[5:]).strip('\n')
+                patch = "\n".join(split_diff_lines(patch_orig)[5:]).strip('\n')
                 diff_code = f"\n\n```diff\n{patch.rstrip()}\n```"
                 body = replace_suggestion_blocks(body, diff_code)
             except Exception as e:

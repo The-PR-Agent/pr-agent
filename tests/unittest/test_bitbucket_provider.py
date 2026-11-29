@@ -1557,14 +1557,17 @@ index 1111111..2222222 100644
         for response in responses:
             response.raise_for_status.assert_called_once_with()
 
-    def test_publish_code_suggestions_preserves_backslashes_in_diff(self):
+    @pytest.mark.parametrize("separator", ["", "\f", "\u2028"], ids=["backslashes", "form-feed", "unicode-separator"])
+    def test_publish_code_suggestions_preserves_source_characters_in_diff(self, separator):
         provider = self._provider_for_code_suggestions()
         provider.publish_inline_comments = MagicMock(return_value=True)
         suggestion = self._code_suggestion(2)
-        suggestion["body"] = '```suggestion\npattern = r"\\d+"\n```'
+        existing_code = f'pattern = r"\\w+{separator}"'
+        improved_code = f'pattern = r"\\d+{separator}"'
+        suggestion["body"] = f"```suggestion\n{improved_code}\n```"
         suggestion["original_suggestion"] = {
-            "existing_code": 'pattern = r"\\w+"',
-            "improved_code": 'pattern = r"\\d+"',
+            "existing_code": existing_code,
+            "improved_code": improved_code,
         }
 
         result = provider.publish_code_suggestions([suggestion])
@@ -1572,8 +1575,8 @@ index 1111111..2222222 100644
         assert result is True
         post_parameters = provider.publish_inline_comments.call_args.args[0]
         assert len(post_parameters) == 1
-        assert r"\w+" in post_parameters[0]["body"]
-        assert r"\d+" in post_parameters[0]["body"]
+        assert f"-{existing_code}" in post_parameters[0]["body"]
+        assert f"+{improved_code}" in post_parameters[0]["body"]
 
     def test_publish_code_suggestions_reports_http_failures(self):
         provider = self._provider_for_code_suggestions()
@@ -2334,14 +2337,17 @@ class TestBitbucketServerProvider:
         assert result is True
         assert provider.bitbucket_client.post.call_count == 2
 
-    def test_publish_code_suggestions_preserves_backslashes_in_diff(self):
+    @pytest.mark.parametrize("separator", ["", "\f", "\u2028"], ids=["backslashes", "form-feed", "unicode-separator"])
+    def test_publish_code_suggestions_preserves_source_characters_in_diff(self, separator):
         provider = self._provider_for_code_suggestions()
         provider.publish_inline_comments = MagicMock(return_value=True)
         suggestion = self._code_suggestion(2)
-        suggestion["body"] = '```suggestion\npattern = r"\\d+"\n```'
+        existing_code = f'pattern = r"\\w+{separator}"'
+        improved_code = f'pattern = r"\\d+{separator}"'
+        suggestion["body"] = f"```suggestion\n{improved_code}\n```"
         suggestion["original_suggestion"] = {
-            "existing_code": 'pattern = r"\\w+"',
-            "improved_code": 'pattern = r"\\d+"',
+            "existing_code": existing_code,
+            "improved_code": improved_code,
         }
 
         result = provider.publish_code_suggestions([suggestion])
@@ -2349,8 +2355,8 @@ class TestBitbucketServerProvider:
         assert result is True
         post_parameters = provider.publish_inline_comments.call_args.args[0]
         assert len(post_parameters) == 1
-        assert r"\w+" in post_parameters[0]["body"]
-        assert r"\d+" in post_parameters[0]["body"]
+        assert f"-{existing_code}" in post_parameters[0]["body"]
+        assert f"+{improved_code}" in post_parameters[0]["body"]
 
     def test_publish_code_suggestions_reports_failures_and_continues(self):
         provider = self._provider_for_code_suggestions()

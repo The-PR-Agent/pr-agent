@@ -1248,7 +1248,8 @@ def test_user_comment_authorship_resolves_authenticated_user():
     assert provider.is_comment_authored_by_pr_agent(comment) is True
 
 
-def test_validate_comments_inside_hunks_preserves_backslashes_in_fallback_diff():
+@pytest.mark.parametrize("separator", ["", "\f", "\u2028"], ids=["backslashes", "form-feed", "unicode-separator"])
+def test_publish_code_suggestions_preserves_source_characters_in_fallback_diff(monkeypatch, separator):
     provider = _make_provider()
     provider.get_diff_files = lambda: [
         SimpleNamespace(
@@ -1257,26 +1258,32 @@ def test_validate_comments_inside_hunks_preserves_backslashes_in_fallback_diff()
             language="python",
         )
     ]
+    existing_code = f'pattern = r"\\1{separator}"'
+    improved_code = f'pattern = r"\\1\\n\\\\x{separator}"'
     suggestion = {
-        "body": '**Suggestion:** preserve escapes\n```suggestion\npattern = r"\\1\\n\\\\x"\n```',
+        "body": f"**Suggestion:** preserve escapes\n```suggestion\n{improved_code}\n```",
         "relevant_file": "src/example.py",
         "relevant_lines_start": 9,
         "relevant_lines_end": 11,
         "original_suggestion": {
-            "existing_code": 'pattern = r"\\1"',
-            "improved_code": 'pattern = r"\\1\\n\\\\x"',
+            "existing_code": existing_code,
+            "improved_code": improved_code,
         },
     }
 
-    validated = provider.validate_comments_inside_hunks([suggestion])
-    result = validated[0]
+    published = []
+    monkeypatch.setattr(provider, "publish_inline_comments", lambda comments: published.extend(comments) or True)
 
-    assert result["relevant_lines_start"] == 10
-    assert result["relevant_lines_end"] == 11
+    assert provider.publish_code_suggestions([suggestion]) is True
+    assert len(published) == 1
+    result = published[0]
+
+    assert result["start_line"] == 10
+    assert result["line"] == 11
     assert "```suggestion" not in result["body"]
     assert "```diff" in result["body"]
-    assert r'-pattern = r"\1"' in result["body"]
-    assert r'+pattern = r"\1\n\\x"' in result["body"]
+    assert f"-{existing_code}" in result["body"]
+    assert f"+{improved_code}" in result["body"]
 
 
 @pytest.mark.parametrize(

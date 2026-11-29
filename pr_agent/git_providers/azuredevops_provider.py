@@ -310,7 +310,7 @@ class AzureDevopsProvider(GitProvider):
             diff = difflib.unified_diff(existing_code.split('\n'),
                                         improved_code.split('\n'), n=999)
             patch_orig = "\n".join(diff)
-            patch = "\n".join(patch_orig.splitlines()[5:]).strip('\n')
+            patch = "\n".join(split_diff_lines(patch_orig)[5:]).strip('\n')
             if not patch.strip():
                 return body
             diff_code = f"\n\n```diff\n{patch.rstrip()}\n```"

@@ -33,7 +33,7 @@ from ..algo.comment_identity import (
     render_hidden_marker,
 )
 from ..algo.file_filter import filter_ignored
-from ..algo.git_patch_processing import count_patch_lines, extract_hunk_headers
+from ..algo.git_patch_processing import count_patch_lines, extract_hunk_headers, split_diff_lines
 from ..algo.inline_comment_dedup import (
     KEY_ISSUE_LOCATION_MARKER_RE,
     TEXT_FIX_INFO,
@@ -3322,7 +3322,7 @@ class GithubProvider(GitProvider):
                                     diff = difflib.unified_diff(existing_code.split('\n'),
                                                                 improved_code.split('\n'), n=999)
                                     patch_orig = "\n".join(diff)
-                                    patch = "\n".join(patch_orig.splitlines()[5:]).strip('\n')
+                                    patch = "\n".join(split_diff_lines(patch_orig)[5:]).strip('\n')
                                     fence = get_suggestion_fence(patch)
                                     diff_code = (
                                         f"\n\n<details><summary>New proposed code:</summary>\n\n"
