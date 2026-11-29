@@ -86,6 +86,7 @@ SNAPSHOT_SECTIONS = (
     "GITEA",
     "GERRIT",
     "JIRA",
+    "ASANA",
     "LINEAR",
     "PLAIN_DIFF",
     "LANGUAGE_EXTENSION_MAP_ORG",
@@ -830,6 +831,23 @@ jira_requirements_field = "customfield_10127"
     assert jira.get("jira_requirements_field") == "customfield_10127"
     assert CliArgs.validate_user_args(["--jira.jira_requirements_field=customfield_1"])[0] is True
     assert CliArgs.validate_user_args(['--jira={project_keys: ["HR"]}'])[0] is False
+
+
+@pytest.mark.parametrize(("section", "key", "allowed"), [
+    ("linear", "team_keys", ["ENG"]), ("asana", "project_gids", ["42"]),
+])
+def test_external_ticket_scope_is_host_only(monkeypatch, settings_snapshot, section, key, allowed):
+    provider = FakeGitProvider(repo_settings_bytes=f'[{section}]\n{key} = ["*"]\n'.encode())
+    _install_provider(monkeypatch, provider)
+    settings = get_settings()
+    settings.set("config.use_repo_settings_file", True)
+    settings.set(f"{section}.{key}", allowed)
+
+    apply_repo_settings("https://example.com/owner/repo/pull/1")
+
+    assert settings.get(f"{section}.{key}") == allowed
+    assert CliArgs.validate_user_args([f'--{section}.{key}=["*"]'])[0] is False
+    assert CliArgs.validate_user_args([f'--{section}={{{key}: ["*"]}}'])[0] is False
 
 
 def test_litellm_extra_headers_is_host_only_key():

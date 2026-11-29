@@ -68,6 +68,9 @@ REPO_HOST_ONLY_KEYS_BY_SECTION = {
     # Jira lookups use the host's Atlassian credentials, so the reviewed repository must not
     # choose the site or account they authenticate as, or widen the project allowlist they may read.
     "jira": frozenset({"cloud_id", "jira_api_email", "jira_site", "project_keys"}),
+    # External ticket lookups must stay within the scope chosen by the token operator.
+    "asana": frozenset({"project_gids"}),
+    "linear": frozenset({"team_keys"}),
     # extra_headers is attached to every model request, so on a shared gateway that routes or
     # authenticates by header the reviewed repository must not choose the headers the operator sends.
     # suppress_debug_info sets a LiteLLM process global, so one repository must not change it for the others.
