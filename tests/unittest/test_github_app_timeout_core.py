@@ -763,10 +763,11 @@ class TestPushTriggerDedupe:
                 )
             )
             state = servers_utils._get_push_trigger_state(api_url, 300)
-            for _ in range(10):
+            # The handler loads the repo settings in a worker thread before it reserves a slot.
+            for _ in range(100):
                 if state.active_tasks == 2:
                     break
-                await asyncio.sleep(0)
+                await asyncio.sleep(0.01)
             assert state.active_tasks == 2
 
             second.cancel()
