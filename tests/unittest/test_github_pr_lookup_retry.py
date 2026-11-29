@@ -2,6 +2,7 @@
 is dropped with one warning rather than an unhandled traceback."""
 
 import asyncio
+import threading
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock, call
@@ -142,3 +143,22 @@ def test_push_handler_logs_one_warning_and_reports_failure(unreadable_pr):
     assert result is False
     unreadable_pr.perform.assert_not_called()
     assert unreadable_pr.logger.warning.call_count == 1
+
+
+def test_repo_settings_load_runs_off_the_event_loop(monkeypatch):
+    # The first PR read may back off between attempts, so the load must not block the loop's thread.
+    loaded_on = []
+
+    def load(api_url):
+        loaded_on.append(threading.get_ident())
+        return "provider"
+
+    monkeypatch.setattr(github_app, "apply_repo_settings", load)
+
+    async def run():
+        return threading.get_ident(), await github_app._apply_repo_settings_or_skip(API_URL, "pull_request", "opened")
+
+    loop_thread, result = asyncio.run(run())
+
+    assert result == (True, "provider")
+    assert loaded_on and loaded_on[0] != loop_thread

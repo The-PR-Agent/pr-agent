@@ -429,7 +429,8 @@ class PRAgent:
         self, pr_url, request, notify, span, propagate_command_errors: bool | None = None
     ) -> bool | RequestOutcome:
         # Evaluate repository policy before command overrides, notifications or commands.
-        apply_repo_settings(pr_url)
+        # Off the event loop: the first PR read may back off on a transient error.
+        await asyncio.to_thread(apply_repo_settings, pr_url)
         # Repository settings may carry quoted "false" strings; coerce them
         # before any policy or command reads a boolean setting (#5047).
         _normalize_boolean_settings()

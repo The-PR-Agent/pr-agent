@@ -179,7 +179,8 @@ async def handle_comments_on_pr(body: dict[str, Any],
         return {}
     log_context["api_url"] = api_url
     comment_id = body.get("comment", {}).get("id")
-    provider = get_git_provider_with_context(pr_url=api_url)
+    # Off the event loop: the first PR read may back off on a transient error.
+    provider = await asyncio.to_thread(get_git_provider_with_context, pr_url=api_url)
     if isinstance(sender, str) and sender and hasattr(provider, "set_command_actor"):
         provider.set_command_actor(sender)
     if review_comment and hasattr(provider, "mark_review_comment"):
@@ -203,13 +204,15 @@ async def handle_comments_on_pr(body: dict[str, Any],
             get_logger().info(f"User {sender=} is not eligible to process comment on PR {api_url=}")
 
 
-def _apply_repo_settings_or_skip(api_url: str, event: str, action: str) -> tuple[bool, Any]:
+async def _apply_repo_settings_or_skip(api_url: str, event: str, action: str) -> tuple[bool, Any]:
     """Apply the repository settings, or log one warning when the PR cannot be read.
 
     The handlers then return False, so the delivery is not recorded as completed and a manual redelivery runs it.
+    The settings load runs in a worker thread: its first PR read may back off on a transient error, and that wait
+    must not block the event loop.
     """
     try:
-        return True, apply_repo_settings(api_url)
+        return True, await asyncio.to_thread(apply_repo_settings, api_url)
     except ValueError as e:
         cause = f": {e.__cause__}" if e.__cause__ is not None else ""
         get_logger().warning(f"Skipping {event} {action=} for {api_url=}: {e}{cause}")
@@ -230,7 +233,7 @@ async def handle_new_pr_opened(body: dict[str, Any],
         return {}
     if action in normalize_setting_list(get_settings().github_app.handle_pr_actions, split_commas=True):
         # logic to ignore PRs with specific titles (e.g. "[Auto] ...")
-        applied, _ = _apply_repo_settings_or_skip(api_url, event, action)
+        applied, _ = await _apply_repo_settings_or_skip(api_url, event, action)
         if not applied:
             return False
         if get_identity_provider().verify_eligibility("github", sender_id, api_url) is not Eligibility.NOT_ELIGIBLE:
@@ -309,7 +312,7 @@ async def handle_pull_request_review_submitted(body: dict[str, Any],
         get_logger().info(f"Skipping pull_request_review from bot sender: {sender=}")
         return {}
 
-    applied, _ = _apply_repo_settings_or_skip(api_url, event, action)
+    applied, _ = await _apply_repo_settings_or_skip(api_url, event, action)
     if not applied:
         return False
     review = body.get("review", {})
@@ -356,7 +359,7 @@ async def handle_push_trigger_for_new_commits(body: dict[str, Any],
 
     # we need to apply the repo settings to get the correct settings for the PR.
     # This is quite expensive - a call to the git provider is made for each PR event.
-    applied, git_provider = _apply_repo_settings_or_skip(api_url, event, action)
+    applied, git_provider = await _apply_repo_settings_or_skip(api_url, event, action)
     if not applied:
         return False
     if not _as_bool_setting(get_settings().github_app.handle_push_trigger):
