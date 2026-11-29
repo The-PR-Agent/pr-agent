@@ -663,8 +663,6 @@ class PRSimilarIssue:
         return corpus
 
     def _update_index_with_issues(self, issues_list, repo_name_for_index, pinecone_namespace, upsert=False):
-        import pandas as pd
-
         get_logger().info('Processing issues...')
         example_issue_record = Record(
             id=f"example_issue_{repo_name_for_index}",
@@ -678,18 +676,16 @@ class PRSimilarIssue:
         # a run interrupted partway will leave no sentinel and the next run re-indexes instead
         # of trusting a partial newest-first prefix
         corpus.append(example_issue_record)
-        df = pd.DataFrame(corpus.model_dump()["documents"])
         get_logger().info('Done')
 
         get_logger().info('Embedding...')
-        list_to_encode = df["text"].to_list()
+        list_to_encode = [record.text for record in corpus.documents]
         embeds = _embed_with_fallback(list_to_encode)
-        df["values"] = embeds
         get_logger().info('Done')
 
         vectors = [
-            (row["id"], row["values"], row["metadata"])
-            for row in df.to_dict(orient="records")
+            (record.id, vector, record.metadata.model_dump())
+            for record, vector in zip(corpus.documents, embeds, strict=True)
         ]
         sentinel_vector = next(
             vector for vector in vectors
@@ -797,11 +793,7 @@ class PRSimilarIssue:
 
 
     def _update_qdrant_with_issues(self, issues_list, repo_name_for_index, ingest=False):
-        try:
-            import pandas as pd
-            from qdrant_client.models import FieldCondition, Filter, MatchValue, PointStruct
-        except Exception:
-            raise
+        from qdrant_client.models import FieldCondition, Filter, MatchValue, PointStruct
 
         get_logger().info('Processing issues...')
         example_issue_record = Record(
@@ -817,31 +809,25 @@ class PRSimilarIssue:
         # of trusting a partial newest-first prefix
         corpus.append(example_issue_record)
 
-        df = pd.DataFrame(corpus.model_dump()["documents"])
         get_logger().info('Done')
 
         get_logger().info('Embedding...')
-        list_to_encode = df["text"].to_list()
+        list_to_encode = [record.text for record in corpus.documents]
         embeds = _embed_with_fallback(list_to_encode)
-        df["vector"] = embeds
         get_logger().info('Done')
 
         get_logger().info('Upserting into Qdrant...')
         points = []
-        for row in df.to_dict(orient="records"):
+        for record, vector in zip(corpus.documents, embeds, strict=True):
             point_uuid = uuid.uuid5(
                 uuid.NAMESPACE_DNS,
-                f"{repo_name_for_index}:{row['id']}",
+                f"{repo_name_for_index}:{record.id}",
             ).hex
             points.append(
                 PointStruct(
                     id=point_uuid,
-                    vector=row["vector"],
-                    payload={
-                        "id": row["id"],
-                        "text": row["text"],
-                        "metadata": row["metadata"],
-                    },
+                    vector=vector,
+                    payload=record.model_dump(),
                 )
             )
         sentinel_point = next(
