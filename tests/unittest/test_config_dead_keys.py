@@ -20,6 +20,8 @@ import re
 import tomllib
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG_TOML = ROOT / "pr_agent/settings/configuration.toml"
 PR_AGENT_SOURCE = ROOT / "pr_agent"
@@ -168,13 +170,20 @@ _ALLOWLIST = {
 }
 
 
-def _read_sources() -> str:
-    return "\n".join(
-        p.read_text(encoding="utf-8") for p in sorted(PR_AGENT_SOURCE.rglob("*.py"))
-    ).lower()
+def _read_sources() -> list[str]:
+    return [
+        p.read_text(encoding="utf-8").lower() for p in sorted(PR_AGENT_SOURCE.rglob("*.py"))
+    ]
 
 
-def _key_is_read(section: str, key: str, sources: str) -> bool:
+def _key_is_read(section: str, key: str, sources: list[str]) -> bool:
+    # Every recognized read includes the literal key. Restrict regex searches
+    # to candidate files and never match a reader across two file boundaries.
+    needle = key.lower()
+    return any(_key_is_read_in_source(section, key, source) for source in sources if needle in source)
+
+
+def _key_is_read_in_source(section: str, key: str, sources: str) -> bool:
     section_name = re.escape(section)
     key_name = re.escape(key)
     settings_prefix = (
@@ -217,6 +226,28 @@ def _key_is_read(section: str, key: str, sources: str) -> bool:
             ):
                 return True
     return False
+
+
+@pytest.mark.parametrize(("section", "sources", "expected"), [
+    ("config", ["get_settings().config.target"], True),
+    ("config", ["global_settings.config.target"], True),
+    ("config", ["self.settings.config.target"], True),
+    ("config", ["settings.config.\n    target"], True),
+    ("config", ['get_settings().get("config.target")'], True),
+    ("config", ["settings.config.get('target')"], True),
+    ("config", ['getattr(settings.config,\n "target", None)'], True),
+    ("config", ["_read_bool_setting('target')"], True),
+    ("config", ["get_reaction_setting('target')"], True),
+    ("config", ["_validated_model_name_list('target')"], True),
+    ("other", ["_read_bool_setting('target')"], False),
+    ("config", ["settings.config.target_suffix"], False),
+    ("config", ["settings.other.target"], False),
+    ("config", ["settings.get('config')", "target"], False),
+    ("config", ["settings.config.", "target"], False),
+    ("config", ["unrelated", "settings.config.target"], True),
+])
+def test_reader_detection_across_candidate_files(section, sources, expected):
+    assert _key_is_read(section, "target", sources) is expected
 
 
 def test_every_config_key_has_a_reader_or_is_allowlisted():
