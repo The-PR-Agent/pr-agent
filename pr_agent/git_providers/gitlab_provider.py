@@ -61,7 +61,7 @@ from ..algo.language_handler import is_valid_file
 from ..algo.mentions import neutralize_gitlab_mentions as _neutralize_gitlab_mentions
 from ..algo.review_finding_state import split_review_state_marker
 from ..algo.token_budget import clip_tokens
-from ..algo.utils import load_large_diff
+from ..algo.utils import get_suggestion_fence, load_large_diff
 from ..config_loader import get_settings
 from ..log import get_logger
 from .git_provider import (
@@ -2755,8 +2755,9 @@ class GitLabProvider(GitProvider):
                 diff_patch = difflib.unified_diff(old_code_snippet.split('\n'),
                                             new_code_snippet.split('\n'), n=999)
                 patch_orig = "\n".join(diff_patch)
-                patch = "\n".join(patch_orig.splitlines()[5:]).strip('\n')
-                diff_code = f"\n\n```diff\n{patch.rstrip()}\n```"
+                patch = "\n".join(split_diff_lines(patch_orig)[5:]).strip('\n')
+                fence = get_suggestion_fence(patch)
+                diff_code = f"\n\n{fence}diff\n{patch.rstrip()}\n{fence}"
                 body_fallback += diff_code
                 body_fallback = _neutralize_gitlab_mentions(body_fallback)
 
