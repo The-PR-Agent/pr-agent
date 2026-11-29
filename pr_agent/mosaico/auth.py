@@ -1,4 +1,5 @@
 """Configured bearer principals for the MOSAICO HTTP and A2A boundaries."""
+import json
 import re
 import secrets
 from collections.abc import Mapping
@@ -10,8 +11,30 @@ from starlette.responses import JSONResponse
 _BEARER_TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/-]+=*")
 
 
+def _reject_duplicate_keys(pairs):
+    tokens = {}
+    for principal, secret in pairs:
+        if principal in tokens:
+            raise ValueError("mosaico.bearer_tokens contains a duplicate key")
+        tokens[principal] = secret
+    return tokens
+
+
+def _parse_bearer_tokens(tokens):
+    # AUTO_CAST_FOR_DYNACONF is off before settings load, so handle the documented @json form here.
+    if isinstance(tokens, str) and tokens.startswith("@json"):
+        try:
+            return json.loads(tokens[len("@json"):], object_pairs_hook=_reject_duplicate_keys)
+        except json.JSONDecodeError:
+            # JSONDecodeError.doc keeps the raw value, so raise outside the handler to avoid chaining it.
+            pass
+        raise ValueError("mosaico.bearer_tokens is not valid @json")
+    return tokens
+
+
 class MosaicoAuthenticationBackend(AuthenticationBackend):
     def __init__(self, tokens):
+        tokens = _parse_bearer_tokens(tokens)
         if not isinstance(tokens, Mapping):
             raise ValueError("mosaico.bearer_tokens must map principal names to distinct bearer secrets")
         credentials = []
