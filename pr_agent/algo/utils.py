@@ -1327,7 +1327,7 @@ def load_yaml(response_text: str, keys_fix_yaml: list[str] | None = None, first_
         data = try_fix_yaml(response_text, keys_fix_yaml=keys_fix_yaml, first_key=first_key, last_key=last_key,
                             response_text_original=response_text_original_sanitized,
                             suppress_diagnostics=suppress_diagnostics)
-        if not data:
+        if data is None:
             get_logger().error("Failed to parse AI prediction after fallbacks",
                                artifact={} if suppress_diagnostics else {'response_text': response_text})
         else:

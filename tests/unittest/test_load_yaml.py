@@ -414,6 +414,25 @@ class TestLoadYaml:
         finally:
             get_logger().remove(sink_id)
 
+    @pytest.mark.parametrize("response, expected", [('{false', False), ('{[]', []), ('[', None)])
+    @pytest.mark.parametrize("suppress_diagnostics", [False, True])
+    def test_fallback_diagnostics_distinguish_failure_from_falsy_values(self, response, expected, suppress_diagnostics):
+        captured = []
+        sink_id = get_logger().add(lambda msg: captured.append(msg.record), level="INFO")
+        try:
+            result = load_yaml(response, preserve_null=True, suppress_diagnostics=suppress_diagnostics)
+        finally:
+            get_logger().remove(sink_id)
+
+        assert type(result) is type(expected)
+        assert result == expected
+        records = [record for record in captured if record["message"].endswith("AI prediction after fallbacks")]
+        assert len(records) == 1
+        expected_message = "Failed to parse" if expected is None else "Successfully parsed"
+        assert records[0]["message"] == f"{expected_message} AI prediction after fallbacks"
+        assert records[0]["level"].name == ("ERROR" if expected is None else "INFO")
+        assert records[0]["extra"]["artifact"] == ({} if suppress_diagnostics else {"response_text": response})
+
     def test_load_yaml_genuinely_empty_input_unaffected(self):
         # Genuinely empty/whitespace input should not trigger the new pre-sanitization emptiness
         # check — it must behave exactly as before, producing no extra warnings.
