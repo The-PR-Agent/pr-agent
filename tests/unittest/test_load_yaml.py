@@ -400,6 +400,22 @@ class TestLoadYaml:
         mojibake = yaml.safe_dump(original, allow_unicode=True).encode('utf-8').decode('latin-1')
         assert load_yaml(mojibake) == original
 
+    @pytest.mark.parametrize("response, expected", [("[]", []), ("false", False), ("{}", {}), ("null", None)])
+    def test_load_yaml_preserves_falsy_mojibake_recovery(self, response, expected):
+        mojibake = f"{response} # €".encode().decode("latin-1")
+        with pytest.raises(yaml.reader.ReaderError):
+            yaml.safe_load(mojibake)
+        captured = []
+        sink_id = get_logger().add(lambda msg: captured.append(msg.record["message"]), level="INFO")
+        try:
+            result = load_yaml(mojibake, preserve_null=True)
+        finally:
+            get_logger().remove(sink_id)
+        assert type(result) is type(expected)
+        assert result == expected
+        success_message = "Successfully parsed AI prediction after decoding with latin-1 encoding"
+        assert (success_message in captured) == (expected is not None)
+
     def test_load_yaml_sanitized_to_empty_does_not_return_none_silently(self):
         # When the input consists entirely of illegal control characters, sanitize_yaml_control_chars()
         # strips them all and yaml.safe_load('') returns None without raising — which would skip all
