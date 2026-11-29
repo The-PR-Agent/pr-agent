@@ -2,7 +2,7 @@
 
 import copy
 import json
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from starlette_context import request_cycle_context
@@ -13,6 +13,14 @@ from pr_agent.config_loader import get_settings
 from pr_agent.git_providers.github_provider import GithubProvider
 from pr_agent.servers import github_action_runner
 from tests.unittest._settings_helpers import restore_settings, snapshot_settings
+
+
+@pytest.fixture(autouse=True)
+def comment_authorization(monkeypatch):
+    """Keep model-key tests focused on events that pass authorization."""
+    authorize = AsyncMock(return_value=True)
+    monkeypatch.setattr(github_action_runner, "_commenter_has_write_access", authorize)
+    return authorize
 
 
 @pytest.fixture
@@ -274,7 +282,7 @@ async def test_events_without_a_pr_skip_the_gate(
     ],
 )
 async def test_ignored_pr_comments_skip_repository_settings_and_key_gate(
-    monkeypatch, action_env_factory, event_name, action, sender_type, body
+    monkeypatch, action_env_factory, comment_authorization, event_name, action, sender_type, body
 ):
     calls = []
 
@@ -297,6 +305,7 @@ async def test_ignored_pr_comments_skip_repository_settings_and_key_gate(
 
     await github_action_runner.run_action()
 
+    comment_authorization.assert_not_awaited()
     assert calls == []
 
 

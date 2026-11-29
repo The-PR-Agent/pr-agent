@@ -341,6 +341,7 @@ publish_as_check_run = false # when true, publish review/description output as G
 # review_author_types = ['User']  # review.user.type values allowed to trigger review_commands
 # review_commands = []  # empty by default; falls back to github_app.review_commands when unset
 # fail_on_command_errors = true  # a recorded command failure (propagate_command_errors=false) fails the Action; set false to keep the old green behavior
+allow_comment_commands_without_write_access = false # Set true in the workflow env to let commenters without write access run commands; see GitHub installation docs.
 
 [github_app]
 # these toggles allows running the github app from custom deployments
