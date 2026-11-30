@@ -1,6 +1,16 @@
 from abc import ABC, abstractmethod
+from datetime import date
 
 from pr_agent.algo.instruction_context import append_protected_system_instructions
+
+
+def api_version_text(api_version):
+    """Return an API version setting as text.
+
+    Dynaconf parses environment values as TOML, so an unquoted date-shaped Azure version such as
+    OPENAI__API_VERSION=2024-06-01 arrives as a date, which the Azure clients reject.
+    """
+    return api_version.isoformat() if isinstance(api_version, date) else api_version
 
 
 class BaseAiHandler(ABC):

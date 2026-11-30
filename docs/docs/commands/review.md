@@ -163,7 +163,8 @@ for the authoritative default values.
   </tr>
   <tr>
     <td><b>enable_review_coverage_footer</b></td>
-    <td>If set to true, the command will display a review coverage footer when source changes were not reviewed or were only partially reviewed, including deleted files represented by filename notices.</td>
+    <td>If set to true, the command will display a review coverage footer when source changes were not reviewed or were only partially reviewed, including deleted files represented by filename notices.
+    A review with this footer is published even when <code>publish_output_no_suggestions</code> is false.</td>
   </tr>
   <tr>
     <td><b>enable_large_pr_chunking</b></td>
@@ -461,8 +462,8 @@ On GitLab, a commit with a collapsed, too large or rename only file is reviewed 
 fingerprint includes its SHA.
 
 Set `publish_output_no_suggestions = false` in the `[pr_reviewer]` section
-(`--pr_reviewer.publish_output_no_suggestions=false` on the command line) to skip the comment of a commit where
-nothing was found.
+(`--pr_reviewer.publish_output_no_suggestions=false` on the command line) to skip the comment of a commit with
+no findings and no coverage warning.
 With `inline_key_issues = true`, each finding is published as an inline comment on the commit it was found in,
 anchored to that commit's own diff, so GitHub and GitLab show it as outdated once a later commit changes those lines.
 A finding that cannot be anchored there, for example because its line is outside that commit's diff or the provider
@@ -514,6 +515,13 @@ If a chunk fails or returns malformed output, successful chunks are retained and
 models retry only the pending work. Pending chunks can be split for a smaller model, within
 the call limit; a larger model can also include previously omitted files. Chunks that still
 exceed the model's budget are not sent to it.
+
+When only one chunk is unfinished and all source files are already in the plan, a smaller
+fallback model can review fitting files beside oversized files. This requires a separate
+chunk for every file within the existing limit, including completed chunks. Oversized files
+remain pending for later models. If none of the recovered chunks succeeds, the original
+grouping is restored for the next model. Non-retryable errors stop fallback even when another
+chunk exceeds the budget; this includes guardrail rejections only when reported as non-retryable.
 
 If every fallback is exhausted, successful chunks are published as a partial review with a
 failed-chunk coverage warning, even when `publish_output_no_suggestions = false`. Incomplete

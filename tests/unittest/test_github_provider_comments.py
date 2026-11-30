@@ -1248,8 +1248,12 @@ def test_user_comment_authorship_resolves_authenticated_user():
     assert provider.is_comment_authored_by_pr_agent(comment) is True
 
 
-@pytest.mark.parametrize("separator", ["", "\f", "\u2028"], ids=["backslashes", "form-feed", "unicode-separator"])
-def test_publish_code_suggestions_preserves_source_characters_in_fallback_diff(monkeypatch, separator):
+@pytest.mark.parametrize(
+    ("separator", "suffix"),
+    [("", ""), ("\f", ""), ("\u2028", ""), ("", "\f"), ("", "\u2028")],
+    ids=["backslashes", "form-feed", "unicode-separator", "trailing-form-feed", "trailing-unicode-separator"],
+)
+def test_publish_code_suggestions_preserves_source_characters_in_fallback_diff(monkeypatch, separator, suffix):
     provider = _make_provider()
     provider.get_diff_files = lambda: [
         SimpleNamespace(
@@ -1258,8 +1262,8 @@ def test_publish_code_suggestions_preserves_source_characters_in_fallback_diff(m
             language="python",
         )
     ]
-    existing_code = f'pattern = r"\\1{separator}"'
-    improved_code = f'pattern = r"\\1\\n\\\\x{separator}"'
+    existing_code = f'pattern = r"\\1{separator}"{suffix}'
+    improved_code = f'pattern = r"\\1\\n\\\\x{separator}"{suffix}'
     suggestion = {
         "body": f"**Suggestion:** preserve escapes\n```suggestion\n{improved_code}\n```",
         "relevant_file": "src/example.py",

@@ -1240,6 +1240,180 @@ async def test_a_smaller_fallback_splits_an_oversized_pending_chunk(chunking_ena
 
 
 @pytest.mark.asyncio
+async def test_smaller_fallback_recovers_fitting_files_beside_an_oversized_file(chunking_enabled):
+    reviewer = _make_reviewer()
+    a_part = "## File: 'a.py'\n+" + "a" * 800 + "\n"
+    b_part = "## File: 'b.py'\n+change b\n"
+    chunk_c = "## File: 'c.py'\n+change c\n"
+    combined_chunk = "\n\n" + a_part + b_part
+    result_b = CHUNK_A.replace("a.py", "b.py")
+    result_c = CHUNK_A.replace("a.py", "c.py")
+    reviewer._get_prediction = AsyncMock(side_effect=[FallbackEligibleError("primary refused"), result_c])
+
+    with (
+        patch("pr_agent.commands.pr_reviewer.get_pr_diff", return_value=(combined_chunk, ["c.py"])),
+        patch("pr_agent.commands.pr_reviewer.get_pr_multi_diffs",
+              return_value=PackedPRDiffs([combined_chunk, chunk_c], [], [])),
+        patch("pr_agent.algo.token_budget.get_max_tokens",
+              side_effect=lambda model, **_kwargs: 1540 if model == "fallback" else 10000),
+    ):
+        with pytest.raises(FallbackEligibleError, match="primary refused"):
+            await reviewer._prepare_prediction("primary")
+        reviewer._get_prediction.side_effect = [FallbackEligibleError("file exceeds budget"), result_b]
+        with pytest.raises(FallbackEligibleError, match="file exceeds budget"):
+            await reviewer._prepare_prediction("fallback")
+
+        assert reviewer._merge_cached_review_chunks()
+        assert reviewer._chunked_patches_diff_list == [a_part, b_part, chunk_c]
+        assert reviewer.review_chunk_count == 3
+        assert reviewer.review_failed_chunk_count == 1
+        assert reviewer.remaining_files_list == reviewer.partial_files_list == []
+        issues = reviewer.prediction_data["review"]["key_issues_to_review"]
+        assert [issue["relevant_file"].strip() for issue in issues] == ["b.py", "c.py"]
+
+        reviewer._get_prediction.side_effect = [CHUNK_A]
+        await reviewer._prepare_prediction("larger")
+
+    assert reviewer.review_failed_chunk_count == 0
+    issues = reviewer.prediction_data["review"]["key_issues_to_review"]
+    assert [issue["relevant_file"].strip() for issue in issues] == ["a.py", "b.py", "c.py"]
+    assert [call.args for call in reviewer._get_prediction.await_args_list] == [
+        ("primary", combined_chunk), ("primary", chunk_c),
+        ("fallback", a_part), ("fallback", b_part), ("larger", a_part),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_failed_partial_recovery_restores_the_original_plan_for_a_larger_model(chunking_enabled):
+    reviewer = _make_reviewer()
+    a = "## File: 'a.py'\n+" + "a" * 800 + "\n"
+    b = "## File: 'b.py'\n+change\n"
+    completed = "## File: 'done.py'\n+reviewed\n"
+    chunks = [a + b, completed]
+    cached = {1: (CHUNK_B, reviewer._load_valid_review_yaml(CHUNK_B), "primary")}
+    reviewer._chunked_patches_diff_list = chunks
+    reviewer._chunked_results = cached
+    reviewer._chunked_remaining_files_list = reviewer._chunked_partial_files_list = []
+    reviewer._chunked_primary_model = "primary"
+    reviewer._get_prediction = AsyncMock(side_effect=[FallbackEligibleError("oversized"), "review: {}"])
+
+    def check_progress(_failed):
+        assert reviewer._chunked_patches_diff_list == chunks
+        assert reviewer._chunked_results == cached
+
+    reporter = AsyncMock()
+    reporter.set_failed.side_effect = check_progress
+    reviewer._chunk_progress_reporter = MagicMock(side_effect=[reporter, None])
+
+    with patch("pr_agent.algo.token_budget.get_max_tokens",
+               side_effect=lambda model, **_kwargs: 1540 if model == "fallback" else 10000):
+        with pytest.raises(FallbackEligibleError, match="oversized"):
+            await reviewer._prepare_chunked_prediction("fallback")
+        reporter.set_failed.assert_awaited_once_with(2)
+        assert reviewer._merge_cached_review_chunks()
+        assert reviewer.review_chunk_count == 2
+        assert reviewer.review_failed_chunk_count == 1
+
+        reviewer._get_prediction.side_effect = None
+        reviewer._get_prediction.return_value = CHUNK_A
+        await reviewer._prepare_chunked_prediction("larger")
+
+    assert [call.args for call in reviewer._get_prediction.await_args_list] == [
+        ("fallback", a), ("fallback", b), ("larger", a + b),
+    ]
+    assert reviewer.review_failed_chunk_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fatal_first", [False, True])
+async def test_chunk_errors_preserve_fatal_errors_in_either_order(chunking_enabled, fatal_first):
+    reviewer = _make_reviewer()
+    reviewer._chunked_patches_diff_list = ["pending-a", "pending-b"]
+    reviewer._chunked_results = {}
+    reviewer._chunked_remaining_files_list = []
+    fatal, retryable = ValueError("guardrail rejected request"), FallbackEligibleError("request failed")
+    reviewer._get_prediction = AsyncMock(side_effect=[fatal, retryable] if fatal_first else [retryable, fatal])
+
+    with pytest.raises(ValueError, match="guardrail rejected request") as raised:
+        await reviewer._prepare_chunked_prediction("fallback")
+
+    assert raised.value is fatal
+
+
+def test_fallback_keeps_slots_for_fully_reviewable_chunks(chunking_enabled):
+    reviewer = _make_reviewer()
+    a, b, c, d = [f"## File: '{name}.py'\n+".ljust(size - 1, "x") + "\n"
+                  for name, size in zip("abcd", (2000, 900, 850, 850), strict=True)]
+    reviewer._chunked_patches_diff_list = [a + b, c + d]
+    reviewer._chunked_results = {}
+
+    with patch("pr_agent.algo.token_budget.get_max_tokens", return_value=2500):
+        reviewer._resize_pending_review_chunks("fallback")
+
+    assert reviewer._chunked_patches_diff_list == [a + b, c, d]
+
+
+def test_partial_recovery_ignores_deleted_file_notices(chunking_enabled):
+    reviewer = _make_reviewer()
+    a = "## File: 'a.py'\n+" + "a" * 800 + "\n"
+    b = "## File: 'b.py'\n+change\n"
+    completed = "## File: 'done.py'\n+reviewed\n"
+    reviewer._chunked_patches_diff_list = ["\n\n" + a + b, completed]
+    reviewer._chunked_results = {1: CHUNK_B}
+    reviewer._chunked_remaining_files_list = reviewer._review_deleted_files = ["gone.py"]
+
+    with patch("pr_agent.algo.token_budget.get_max_tokens", return_value=1540):
+        reviewer._resize_pending_review_chunks("fallback")
+
+    assert reviewer._chunked_patches_diff_list == [a, b, completed]
+    assert reviewer._chunked_results == {2: CHUNK_B}
+
+
+def test_partial_recovery_preserves_omitted_source_across_multiple_fallbacks(chunking_enabled):
+    reviewer = _make_reviewer()
+    get_settings().set("pr_reviewer.max_number_of_calls", 4)
+    a, b, c, d = [f"## File: '{name}.py'\n+".ljust(size - 1, "x") + "\n"
+                  for name, size in zip("abcd", (1800, 450, 450, 3200), strict=True)]
+    combined = a + b + c
+    completed = "## File: 'done.py'\n+reviewed\n"
+    result = (CHUNK_B, {}, "primary")
+    reviewer._chunked_patches_diff_list = [combined, completed]
+    reviewer._chunked_results = {1: result}
+    reviewer._chunked_remaining_files_list = ["d.py"]
+    reviewer.patches_diff = d
+    limits = {"middle": 2500, "smaller": 2100, "larger": 5000}
+
+    with patch("pr_agent.algo.token_budget.get_max_tokens", side_effect=lambda model, **_kwargs: limits[model]):
+        # Failed attempts leave every pending part uncached for the next model.
+        for model in ("middle", "smaller", "larger"):
+            reviewer._resize_pending_review_chunks(model)
+        reviewer._include_newly_reviewable_files("larger")
+
+    assert reviewer._chunked_remaining_files_list == []
+    assert reviewer._chunked_patches_diff_list == [combined, completed, d]
+    assert reviewer._chunked_results == {1: result}
+
+
+@pytest.mark.parametrize("sizes,model_limit", [
+    ((800, 30, 30), 1600), ((800, 800), 1600), ((800, 30), 2100),
+], ids=["no-spare-file-slot", "no-fitting-file", "fits-hard-budget"])
+def test_partial_recovery_respects_chunk_and_token_limits(chunking_enabled, sizes, model_limit):
+    reviewer = _make_reviewer()
+    parts = [f"## File: '{name}.py'\n+".ljust(size - 1, "x") + "\n"
+             for name, size in zip("abc"[:len(sizes)], sizes, strict=True)]
+    chunks = ["".join(parts), "## File: 'done.py'\n+reviewed\n"]
+    results = {1: (CHUNK_B, {}, "primary")}
+    reviewer._chunked_patches_diff_list = list(chunks)
+    reviewer._chunked_results = dict(results)
+
+    with patch("pr_agent.algo.token_budget.get_max_tokens", return_value=model_limit):
+        reviewer._resize_pending_review_chunks("fallback")
+
+    assert reviewer._chunked_patches_diff_list == chunks
+    assert reviewer._chunked_results == results
+
+
+@pytest.mark.asyncio
 async def test_a_review_where_every_chunk_failed_raises_so_a_fallback_model_is_tried(chunking_enabled):
     reviewer = _make_reviewer()
     reviewer._get_prediction = AsyncMock(side_effect=[RuntimeError("model refused"),

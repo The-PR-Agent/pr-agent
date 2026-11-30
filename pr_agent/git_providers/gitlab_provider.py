@@ -2755,9 +2755,9 @@ class GitLabProvider(GitProvider):
                 diff_patch = difflib.unified_diff(old_code_snippet.split('\n'),
                                             new_code_snippet.split('\n'), n=999)
                 patch_orig = "\n".join(diff_patch)
-                patch = "\n".join(split_diff_lines(patch_orig)[5:]).strip('\n')
+                patch = "\n".join(split_diff_lines(patch_orig)[5:]).strip('\n').rstrip(" \t\r\n")
                 fence = get_suggestion_fence(patch)
-                diff_code = f"\n\n{fence}diff\n{patch.rstrip()}\n{fence}"
+                diff_code = f"\n\n{fence}diff\n{patch}\n{fence}"
                 body_fallback += diff_code
                 body_fallback = _neutralize_gitlab_mentions(body_fallback)
 

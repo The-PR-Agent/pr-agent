@@ -65,8 +65,9 @@ See detailed usage instructions in the [USAGE GUIDE](../usage-guide/automations_
 ### Comment command permissions
 
 For `issue_comment` and `pull_request_review_comment` events, PR-Agent uses `GITHUB_TOKEN`
-to check the comment author's role in the repository. It runs commands only for `admin`,
-`maintain`, or `write` roles. If GitHub cannot verify the role, PR-Agent skips the command.
+to check the comment author's effective repository permissions. It runs commands only when
+the author has write access or higher, including maintainers and custom roles that grant
+write access. If GitHub cannot verify the permissions, PR-Agent skips the command.
 Automatic commands on `pull_request` and `pull_request_target` are unaffected.
 
 If you intentionally want commenters without write access to run commands, add this to the

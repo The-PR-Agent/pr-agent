@@ -232,7 +232,7 @@ it cannot verify the status-changing actor or historical defaults. Dismissed fin
 | `minimal_minutes_for_incremental_review` | 0 |  |
 | `enable_intro_text` | true |  |
 | `enable_help_text` | false | Determines whether to include help text in the PR review. |
-| `enable_review_coverage_footer` | true |  |
+| `enable_review_coverage_footer` | true | Publish warnings about skipped or clipped files even when publish_output_no_suggestions=false. |
 | `enable_large_pr_chunking` | false | large-diff chunking (opt-in). When the token budget leaves files out of the review, split the diff into chunks, review each chunk, and merge the per-chunk results into one review. |
 | `max_number_of_calls` | 3 | maximum number of chunk review calls, used only when enable_large_pr_chunking is true |
 
@@ -655,6 +655,7 @@ See [Asana](../core-abilities/fetching_ticket_context.md#asana-integration).
 | Key | Default | Description |
 | --- | --- | --- |
 | `request_timeout` | 10 | seconds allowed for each Asana task API request |
+| `project_gids` | ["*"] | Host-only Asana project GIDs; ["*"] allows all, [] disables lookup. See core-abilities/fetching_ticket_context.md |
 
 
 ## `[linear]` {#linear}
@@ -664,6 +665,7 @@ See [Linear](../core-abilities/fetching_ticket_context.md#linear-integration).
 | Key | Default | Description |
 | --- | --- | --- |
 | `request_timeout` | 10 | seconds allowed for each Linear issue API request |
+| `team_keys` | ["*"] | Host-only Linear team keys; ["*"] allows all, [] disables lookup. See core-abilities/fetching_ticket_context.md |
 
 
 ## `[azure_devops]` {#azure_devops}

@@ -486,12 +486,20 @@ def _patch_issue_comment_deps(monkeypatch, handled):
 
 
 @pytest.mark.parametrize("event_name", ["issue_comment", "pull_request_review_comment"])
-@pytest.mark.parametrize("role,status,allowed", [
-    ("admin", 200, True), ("maintain", 200, True), ("write", 200, True),
-    ("triage", 200, False), ("read", 200, False), ("none", 200, False),
-    (None, 200, False), ("write", 403, False),
+@pytest.mark.parametrize("role_data,status,allowed", [
+    pytest.param({"permission": "admin", "role_name": "admin"}, 200, True, id="admin"),
+    pytest.param({"permission": "write", "role_name": "maintain"}, 200, True, id="maintainer"),
+    pytest.param({"permission": "write", "role_name": "write"}, 200, True, id="writer"),
+    pytest.param({"permission": "write", "role_name": "release-engineer"}, 200, True, id="custom-writer"),
+    pytest.param({"permission": "read", "role_name": "triage"}, 200, False, id="triage"),
+    pytest.param({"permission": "read", "role_name": "read"}, 200, False, id="reader"),
+    pytest.param({"permission": "read", "role_name": "issue-coordinator"}, 200, False, id="custom-reader"),
+    pytest.param({"permission": "none", "role_name": "none"}, 200, False, id="no-access"),
+    pytest.param({"role_name": "write"}, 200, False, id="missing-permission"),
+    pytest.param(None, 200, False, id="invalid-response"),
+    pytest.param({"permission": "write", "role_name": "write"}, 403, False, id="lookup-forbidden"),
 ])
-async def test_comment_command_permissions(monkeypatch, tmp_path, event_name, role, status, allowed):
+async def test_comment_command_permissions(monkeypatch, tmp_path, event_name, role_data, status, allowed):
     handled = []
     _patch_issue_comment_deps(monkeypatch, handled)
     monkeypatch.setattr(github_action_runner, "litellm_callbacks_registered", lambda: False)
@@ -507,7 +515,7 @@ async def test_comment_command_permissions(monkeypatch, tmp_path, event_name, ro
     monkeypatch.setenv("GITHUB_API_URL", "https://github.example/api/v3")
 
     session = MagicMock()
-    response = Mock(status=status, json=AsyncMock(return_value={"role_name": role}))
+    response = Mock(status=status, json=AsyncMock(return_value=role_data))
     session.get.return_value.__aenter__.return_value = response
     client_session = MagicMock()
     client_session.return_value.__aenter__.return_value = session

@@ -444,6 +444,66 @@ def test_publish_description_writes_utf8_regardless_of_locale(local_output_provi
     assert provider.description_path.read_text(encoding="utf-8") == "my-branch\n✨ Describe command usage guide"
 
 
+@pytest.mark.parametrize(("coverage", "overrides", "expected_warning"), [
+    pytest.param("complete", {}, None, id="complete"),
+    pytest.param("omitted", {}, "had no source changes analyzed", id="omitted"),
+    pytest.param("clipped", {}, "had patches clipped", id="clipped"),
+    pytest.param("omitted", {"pr_reviewer.enable_review_coverage_footer": False}, None, id="footer-off"),
+    pytest.param("omitted", {"config.publish_output": False}, None, id="publishing-off"),
+    pytest.param("omitted", {"pr_reviewer.publish_output_no_suggestions": True},
+                 "had no source changes analyzed", id="same-diff-quiet-off"),
+])
+def test_quiet_review_publishes_file_coverage(tmp_path, monkeypatch, coverage, overrides, expected_warning):
+    from pr_agent.config_loader import safe_request_cycle_context
+
+    repo = _make_repo(tmp_path, ["src/README.md"])
+    repo.create_head("base")
+    routes = "src/routes.py"
+    entries = "".join(f'    "/items/{i}": "item_{i}",\n' for i in range(1024))
+    (tmp_path / routes).write_text("ROUTES = {\n" + entries + "}\n")
+    (tmp_path / "src/router.py").write_text('DEFAULT_ROUTE = "/items/0"\n')
+    repo.index.add([routes, "src/router.py"])
+    repo.index.commit("Register item routes")
+    monkeypatch.chdir(tmp_path)
+
+    response = "review:\n  key_issues_to_review: []\n  security_concerns: 'No'\n"
+    chat = AsyncMock(return_value=(response, "stop"))
+    monkeypatch.setattr("pr_agent.algo.ai_handlers.litellm_ai_handler.LiteLLMAIHandler.chat_completion", chat)
+    monkeypatch.delenv("PR_AGENT_EXTRA_CONFIG_URL", raising=False)
+    with safe_request_cycle_context({"settings": deepcopy(get_settings())}):
+        settings = get_settings()
+        settings.set("config.git_provider", "local")
+        settings.set("config.extra_config_url", "")
+        settings.set("config.model", "gpt-4o-mini")
+        settings.set("config.fallback_models", [])
+        settings.set("config.max_model_tokens", 64_000 if coverage == "complete" else 8192)
+        settings.set("config.publish_output", True)
+        settings.set("config.large_patch_policy", "clip")
+        settings.set("push_outputs.enable", False)
+        settings.set("pr_reviewer.enable_large_pr_chunking", coverage == "clipped")
+        settings.set("pr_reviewer.enable_review_coverage_footer", True)
+        settings.set("pr_reviewer.publish_output_no_suggestions", False)
+        for key, value in overrides.items():
+            settings.set(key, value)
+        assert cli.run(["--pr_url", "base", "--json-output", "review.json", "review"]) is None
+
+    prompts = "\n".join(call.kwargs["user"] for call in chat.await_args_list)
+    assert 'DEFAULT_ROUTE = "/items/0"' in prompts
+    assert ('"/items/0": "item_0"' in prompts) == (coverage != "omitted")
+    assert ('"/items/1023": "item_1023"' in prompts) == (coverage == "complete")
+    result = json.loads((tmp_path / "review.json").read_text(encoding="utf-8"))
+    assert result["review"]["key_issues_to_review"] == []
+    assert result["coverage"]["failed_chunks"] == 0
+    assert result["coverage"]["files_not_reviewed"] == ([routes] if coverage == "omitted" else [])
+    assert result["coverage"]["files_partially_reviewed"] == ([routes] if coverage == "clipped" else [])
+    review = tmp_path / "review.md"
+    assert review.is_file() == bool(expected_warning)
+    if expected_warning:
+        body = review.read_text(encoding="utf-8")
+        assert expected_warning in body
+        assert f"- `{routes}`" in body
+
+
 @pytest.fixture
 def local_describe_cli(tmp_path, monkeypatch):
     from pr_agent.config_loader import safe_request_cycle_context

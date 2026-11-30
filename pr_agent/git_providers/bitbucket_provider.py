@@ -338,12 +338,12 @@ class BitbucketProvider(GitProvider):
         original_suggestion = suggestion.get('original_suggestion', None)  # needed for diff code
         if original_suggestion:
             try:
-                existing_code = original_suggestion['existing_code'].rstrip() + "\n"
-                improved_code = original_suggestion['improved_code'].rstrip() + "\n"
+                existing_code = original_suggestion['existing_code'].rstrip(" \t\r\n") + "\n"
+                improved_code = original_suggestion['improved_code'].rstrip(" \t\r\n") + "\n"
                 diff = difflib.unified_diff(existing_code.split('\n'), improved_code.split('\n'), n=999)
                 patch_orig = "\n".join(diff)
-                patch = "\n".join(split_diff_lines(patch_orig)[5:]).strip('\n')
-                diff_code = f"\n\n```diff\n{patch.rstrip()}\n```"
+                patch = "\n".join(split_diff_lines(patch_orig)[5:]).strip('\n').rstrip(" \t\r\n")
+                diff_code = f"\n\n```diff\n{patch}\n```"
                 body = replace_suggestion_blocks(body, diff_code)
             except Exception as e:
                 get_logger().exception(f"Bitbucket failed to get diff code for publishing, error: {e}")
@@ -741,11 +741,17 @@ class BitbucketProvider(GitProvider):
         return True
 
     def get_line_link(self, relevant_file: str, relevant_line_start: int, relevant_line_end: int = None) -> str:
+        # Build on the canonical PR URL: _parse_pr_url also accepts a trailing slash and text after the PR number.
+        parsed_url = urlparse(self.pr_url)
+        pr_web_url = (
+            f"{parsed_url.scheme}://{parsed_url.netloc}/{self.workspace_slug}/{self.repo_slug}"
+            f"/pull-requests/{self.pr_num}"
+        )
         relevant_file = quote(relevant_file, safe="/")
         if relevant_line_start == -1:
-            link = f"{self.pr_url}/#L{relevant_file}"
+            link = f"{pr_web_url}/#L{relevant_file}"
         else:
-            link = f"{self.pr_url}/#L{relevant_file}T{relevant_line_start}"
+            link = f"{pr_web_url}/#L{relevant_file}T{relevant_line_start}"
         return link
 
     def publish_inline_comments(self, comments: list[dict]) -> bool:

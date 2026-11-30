@@ -1327,7 +1327,7 @@ def load_yaml(response_text: str, keys_fix_yaml: list[str] | None = None, first_
         data = try_fix_yaml(response_text, keys_fix_yaml=keys_fix_yaml, first_key=first_key, last_key=last_key,
                             response_text_original=response_text_original_sanitized,
                             suppress_diagnostics=suppress_diagnostics)
-        if not data:
+        if data is None:
             get_logger().error("Failed to parse AI prediction after fallbacks",
                                artifact={} if suppress_diagnostics else {'response_text': response_text})
         else:
@@ -1586,7 +1586,7 @@ def try_fix_yaml(response_text: str,
     for encoding in encodings_to_try:
         try:
             data = _parse_yaml(response_text.encode(encoding).decode("utf-8"))
-            if data:
+            if data is not None:
                 get_logger().info(f"Successfully parsed AI prediction after decoding with {encoding} encoding")
                 return data
         except Exception:

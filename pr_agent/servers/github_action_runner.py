@@ -298,7 +298,8 @@ async def _commenter_has_write_access(event_payload, token):
         get_logger().warning(f"GitHub collaborator permission lookup failed: {type(exc).__name__}")
         return False
 
-    return isinstance(permission, dict) and permission.get("role_name") in ("admin", "maintain", "write")
+    # GitHub reports effective base access in "permission", including maintainers as "write".
+    return isinstance(permission, dict) and permission.get("permission") in ("admin", "write")
 
 
 async def run_action():

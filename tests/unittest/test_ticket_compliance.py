@@ -7,6 +7,7 @@ Tests cover:
 - Edge cases (mixed content, no tickets, duplicates, API failures)
 """
 import asyncio
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -789,6 +790,53 @@ class _AsanaSession:
 
 
 class TestFetchAsanaTicketContent:
+    @pytest.mark.parametrize(("scope", "expected_ids"), [
+        pytest.param(["42"], ["222"], id="restricted"),
+        pytest.param(42, ["222"], id="environment-integer"),
+        pytest.param(["*"], ["111", "222", "333"], id="wildcard"),
+        pytest.param([], [], id="disabled"),
+        pytest.param(["bogus"], [], id="invalid"),
+    ])
+    async def test_asana_project_scope_at_ticket_context_entrypoint(self, monkeypatch, scope, expected_ids):
+        snapshot = _settings_helpers.snapshot_settings(["asana.api_token", "asana.project_gids"])
+        description = (
+            "https://app.asana.com/1/9/project/42/task/111 "
+            "https://app.asana.com/0/9/222 https://app.asana.com/1/9/home/task/333"
+        )
+        provider = _make_github_provider(description)
+        del provider.get_user_description
+        provider.get_pr_description_full = lambda: description
+        responses = {
+            "111": {"projects": [{"gid": "9"}], "name": "Other project", "notes": "Other notes"},
+            "222": {"projects": [{"gid": "9"}, {"gid": "42"}], "name": "Allowed task", "notes": "Keep notes"},
+            "333": {"name": "No project metadata"},
+        }
+
+        def get_task(url, params):
+            gid = url.rsplit("/", 1)[-1]
+            return _AsanaResponse(200, {"data": {"gid": gid, **responses[gid]}})
+
+        session = MagicMock()
+        session.__aenter__.return_value = session
+        session.get.side_effect = get_task
+        monkeypatch.setattr(tpc.aiohttp, "ClientSession", lambda **_kwargs: session)
+        monkeypatch.setattr(tpc, "add_jira_tickets", lambda _provider, tickets: tickets)
+        prompt_vars = {"related_tickets": []}
+        try:
+            get_settings().set("asana.api_token", "test-token")
+            get_settings().set("asana.project_gids", scope)
+            await tpc.extract_and_cache_pr_tickets(provider, prompt_vars, enabled=True, use_cache=False)
+        finally:
+            _settings_helpers.restore_settings(snapshot)
+
+        assert [t["ticket_id"] for t in prompt_vars["related_tickets"]] == expected_ids
+        if expected_ids:
+            assert all("projects.gid" in c.kwargs["params"]["opt_fields"].split(",")
+                       for c in session.get.call_args_list)
+            assert next(t for t in prompt_vars["related_tickets"] if t["ticket_id"] == "222")["body"] == "Keep notes"
+        else:
+            session.get.assert_not_called()
+
     @pytest.mark.asyncio
     async def test_maps_real_task_fields_and_truncates_notes(self):
         response = _AsanaResponse(

@@ -488,6 +488,22 @@ class TestBitbucketProvider:
         assert repo_slug == "MY_TEST_REPO"
         assert pr_number == 321
 
+    @pytest.mark.parametrize("pr_url", [
+        "https://bitbucket.org/WORKSPACE_XYZ/MY_TEST_REPO/pull-requests/321",
+        "https://bitbucket.org/WORKSPACE_XYZ/MY_TEST_REPO/pull-requests/321/",
+        "https://bitbucket.org/WORKSPACE_XYZ/MY_TEST_REPO/pull-requests/321/diff",
+        "https://bitbucket.org/WORKSPACE_XYZ/MY_TEST_REPO/pull-requests/321#comment-7",
+    ])
+    def test_get_line_link_uses_the_canonical_pr_url(self, pr_url):
+        provider = BitbucketProvider.__new__(BitbucketProvider)
+        provider.pr_url = pr_url
+        with patch.object(BitbucketProvider, "_get_pr"):
+            provider.set_pr(pr_url)
+        base = "https://bitbucket.org/WORKSPACE_XYZ/MY_TEST_REPO/pull-requests/321/#Lsrc/a%20b.py"
+
+        assert provider.get_line_link("src/a b.py", 12) == f"{base}T12"
+        assert provider.get_line_link("src/a b.py", -1) == base
+
     @pytest.mark.parametrize(
         (
             "status",
@@ -1557,13 +1573,17 @@ index 1111111..2222222 100644
         for response in responses:
             response.raise_for_status.assert_called_once_with()
 
-    @pytest.mark.parametrize("separator", ["", "\f", "\u2028"], ids=["backslashes", "form-feed", "unicode-separator"])
-    def test_publish_code_suggestions_preserves_source_characters_in_diff(self, separator):
+    @pytest.mark.parametrize(
+        ("separator", "suffix"),
+        [("", ""), ("\f", ""), ("\u2028", ""), ("", "\f"), ("", "\u2028")],
+        ids=["backslashes", "form-feed", "unicode-separator", "trailing-form-feed", "trailing-unicode-separator"],
+    )
+    def test_publish_code_suggestions_preserves_source_characters_in_diff(self, separator, suffix):
         provider = self._provider_for_code_suggestions()
         provider.publish_inline_comments = MagicMock(return_value=True)
         suggestion = self._code_suggestion(2)
-        existing_code = f'pattern = r"\\w+{separator}"'
-        improved_code = f'pattern = r"\\d+{separator}"'
+        existing_code = f'pattern = r"\\w+{separator}"{suffix}'
+        improved_code = f'pattern = r"\\d+{separator}"{suffix}'
         suggestion["body"] = f"```suggestion\n{improved_code}\n```"
         suggestion["original_suggestion"] = {
             "existing_code": existing_code,
@@ -2337,13 +2357,17 @@ class TestBitbucketServerProvider:
         assert result is True
         assert provider.bitbucket_client.post.call_count == 2
 
-    @pytest.mark.parametrize("separator", ["", "\f", "\u2028"], ids=["backslashes", "form-feed", "unicode-separator"])
-    def test_publish_code_suggestions_preserves_source_characters_in_diff(self, separator):
+    @pytest.mark.parametrize(
+        ("separator", "suffix"),
+        [("", ""), ("\f", ""), ("\u2028", ""), ("", "\f"), ("", "\u2028")],
+        ids=["backslashes", "form-feed", "unicode-separator", "trailing-form-feed", "trailing-unicode-separator"],
+    )
+    def test_publish_code_suggestions_preserves_source_characters_in_diff(self, separator, suffix):
         provider = self._provider_for_code_suggestions()
         provider.publish_inline_comments = MagicMock(return_value=True)
         suggestion = self._code_suggestion(2)
-        existing_code = f'pattern = r"\\w+{separator}"'
-        improved_code = f'pattern = r"\\d+{separator}"'
+        existing_code = f'pattern = r"\\w+{separator}"{suffix}'
+        improved_code = f'pattern = r"\\d+{separator}"{suffix}'
         suggestion["body"] = f"```suggestion\n{improved_code}\n```"
         suggestion["original_suggestion"] = {
             "existing_code": existing_code,
