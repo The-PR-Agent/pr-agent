@@ -18,6 +18,9 @@ Hidden markup is masked with a placeholder character before ``<details>`` tags a
 comment before it looks at tags, so a comment that hides a closing tag or splits an ``open`` attribute must not
 be able to change what the block pass sees. The placeholder is a code point that does not occur in the text, so
 text with nothing hidden always comes back identical.
+
+A ``<details>`` or ``</details>`` inside the quoted attribute of another well-formed tag is text, not a tag. A
+malformed tag is not skipped, so renderers that read it differently are a gap this does not close.
 """
 
 from __future__ import annotations
@@ -32,6 +35,12 @@ _HIDDEN_MARKUP = re.compile(
     re.DOTALL,
 )
 _DETAILS_TAG = re.compile(r"<(/?)details(?=[\s/>])", re.IGNORECASE)
+_OTHER_TAG = re.compile(  # a well-formed tag that is not details, as CommonMark reads one
+    r"<(?!/?details(?=[\s/>]))/?[A-Za-z][A-Za-z0-9-]*"
+    r"(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:[^\s\x22\x27=<>`]+|\x27[^\x27]*\x27|\x22[^\x22]*\x22))?)*"
+    r"\s*/?>",
+    re.IGNORECASE,
+)
 _OPEN_ONLY = re.compile(r"\s+open(?:\s*=\s*(?:\"\"|''|\"open\"|'open'))?\s*/?", re.IGNORECASE)
 _INVISIBLE = re.compile(
     "[\u00ad\u034f\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2\u115f\u1160\u17b4\u17b5\u180b-\u180f"
@@ -92,8 +101,15 @@ def _is_open(attributes: str) -> bool:
 
 
 def _details_tags(text: str):
+    others = _OTHER_TAG.finditer(text)
+    other = next(others, None)
     pos = 0
     while found := _DETAILS_TAG.search(text, pos):
+        while other and other.end() <= found.start():
+            other = next(others, None)
+        if other and other.start() < found.start():
+            pos = other.end()
+            continue
         end = text.find(">", found.end())
         if end == -1:
             return

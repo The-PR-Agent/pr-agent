@@ -265,6 +265,33 @@ def test_a_details_tag_inside_a_comment_is_not_a_tag():
     check("a<!-- <details> -->b</details>c", "ab</details>c", html_comment=1)
 
 
+@pytest.mark.parametrize(
+    "tag",
+    [
+        '<a title="</details>">',
+        "<a title='</details>'>",
+        '<summary title="</details>">',
+        '<a href="x" title="</details>" class=y>',
+        '<a\ntitle="</details>"\n>',
+    ],
+)
+def test_a_closing_tag_inside_another_tags_quoted_attribute_is_not_a_closing_tag(tag):
+    check(f"a<details>{tag}logs</a>{PAYLOAD}</details>c", "ac", details=1)
+
+
+def test_an_opening_tag_inside_another_tags_quoted_attribute_is_not_an_opening_tag():
+    text = 'a<a title="<details>">link</a>b</details>c'
+    check(text, text)
+
+
+def test_a_malformed_tag_does_not_swallow_a_real_details_tag():
+    check(f"a<b with <details>{PAYLOAD}</details>c", "a<b with c", details=1)
+
+
+def test_a_tag_with_an_unterminated_quote_does_not_swallow_a_real_details_tag():
+    check(f'a<a title="x <details>{PAYLOAD}</details>c', 'a<a title="x c', details=1)
+
+
 def test_a_comment_inside_a_collapsed_block_is_counted_once():
     check("a<details>x<!-- y -->z</details>b", "ab", html_comment=1, details=1)
 
@@ -302,7 +329,20 @@ def test_every_hidden_markup_form_is_masked_before_details_are_read():
         check(f"<details>{hidden}{PAYLOAD}</details>", "", html_comment=1, details=1)
 
 
-@pytest.mark.parametrize("text", ["<details " * 60000, "<!--" * 60000, "<details open " * 60000, "<details>" * 60000])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "<details " * 60000,
+        "<!--" * 60000,
+        "<details open " * 60000,
+        "<details>" * 60000,
+        '<a x="' * 60000,
+        "<a " * 60000,
+        "<a" + " b" * 120000,
+        "<a" + " " * 200000,
+        '<a x="1" ' * 60000,
+    ],
+)
 def test_unterminated_markup_is_scanned_in_linear_time(text):
     started = time.monotonic()
     strip_hidden(text)
