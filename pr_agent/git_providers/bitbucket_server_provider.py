@@ -92,8 +92,9 @@ class BitbucketServerProvider(GitProvider):
 
     def get_git_repo_url(self, pr_url: str=None) -> str: #bitbucket server does not support issue url, so ignore param
         try:
-            parsed_url = urlparse(self.pr_url)
-            return f"{parsed_url.scheme}://{parsed_url.netloc}/scm/{self.workspace_slug.lower()}/{self.repo_slug.lower()}.git"
+            # Keep the server's context path (https://host/bitbucket/...), as the API client does.
+            server_url = self._parse_bitbucket_server(self.pr_url)
+            return f"{server_url}/scm/{self.workspace_slug.lower()}/{self.repo_slug.lower()}.git"
         except Exception:
             get_logger().exception(f"url is not a valid merge requests url: {self.pr_url}")
             return ""
