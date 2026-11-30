@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="generator" content="Docusaurus v3.10.2">
 <title data-rh="true">Review | PR-Agent</title><meta data-rh="true" name="viewport" content="width=device-width,initial-scale=1"><meta data-rh="true" property="og:image" content="https://docs.pr-agent.ai/img/social-card.png"><meta data-rh="true" name="twitter:image" content="https://docs.pr-agent.ai/img/social-card.png"><meta data-rh="true" property="og:url" content="https://docs.pr-agent.ai/commands/review/"><meta data-rh="true" property="og:locale" content="en"><meta data-rh="true" name="docusaurus_locale" content="en"><meta data-rh="true" name="docsearch:language" content="en"><meta data-rh="true" name="twitter:card" content="summary_large_image"><meta data-rh="true" name="docusaurus_version" content="current"><meta data-rh="true" name="docusaurus_tag" content="docs-default-current"><meta data-rh="true" name="docsearch:version" content="current"><meta data-rh="true" name="docsearch:docusaurus_tag" content="docs-default-current"><meta data-rh="true" property="og:title" content="Review | PR-Agent"><meta data-rh="true" name="description" content="Overview"><meta data-rh="true" property="og:description" content="Overview"><link data-rh="true" rel="icon" href="/img/favicon.svg"><link data-rh="true" rel="canonical" href="https://docs.pr-agent.ai/commands/review/"><link data-rh="true" rel="alternate" href="https://docs.pr-agent.ai/commands/review/" hreflang="en"><link data-rh="true" rel="alternate" href="https://docs.pr-agent.ai/commands/review/" hreflang="x-default"><script data-rh="true" type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Review","item":"https://docs.pr-agent.ai/commands/review"}]}</script><script src="https://widget.kapa.ai/kapa-widget.bundle.js" data-website-id="5c89c0b1-b2ee-43c9-8c6f-43ed762b3c1e" data-project-name="PR-Agent" data-project-color="#2459db" data-project-logo="/img/favicon.svg" data-launcher-button-image="/img/favicon-white.svg" data-color-scheme-selector="[data-theme=&#39;dark&#39;]" async></script><link rel="stylesheet" href="/assets/css/styles.0fa13089.css">
-<script src="/assets/js/runtime~main.de7517ff.js" defer="defer"></script>
+<script src="/assets/js/runtime~main.744b0326.js" defer="defer"></script>
 <script src="/assets/js/main.8d9b03df.js" defer="defer"></script>
 </head>
 <body>
@@ -130,7 +130,8 @@ for the authoritative default values.</p>
   </tr>
   <tr>
     <td><b>enable_review_coverage_footer</b></td>
-    <td>If set to true, the command will display a review coverage footer when source changes were not reviewed or were only partially reviewed, including deleted files represented by filename notices.</td>
+    <td>If set to true, the command will display a review coverage footer when source changes were not reviewed or were only partially reviewed, including deleted files represented by filename notices.
+    A review with this footer is published even when <code>publish_output_no_suggestions</code> is false.</td>
   </tr>
   <tr>
     <td><b>enable_large_pr_chunking</b></td>
@@ -337,8 +338,8 @@ longer exist are not reviewed. Markers count only in comments PR-Agent wrote; wh
 that, the whole PR is reviewed in one review with a notice instead.
 On GitLab, a commit with a collapsed, too large or rename only file is reviewed again after a rebase, since its
 fingerprint includes its SHA.</p><p>Set <code>publish_output_no_suggestions = false</code> in the <code>[pr_reviewer]</code> section
-(<code>--pr_reviewer.publish_output_no_suggestions=false</code> on the command line) to skip the comment of a commit where
-nothing was found.
+(<code>--pr_reviewer.publish_output_no_suggestions=false</code> on the command line) to skip the comment of a commit with
+no findings and no coverage warning.
 With <code>inline_key_issues = true</code>, each finding is published as an inline comment on the commit it was found in,
 anchored to that commit&#x27;s own diff, so GitHub and GitLab show it as outdated once a later commit changes those lines.
 A finding that cannot be anchored there, for example because its line is outside that commit&#x27;s diff or the provider
