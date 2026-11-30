@@ -160,7 +160,7 @@ Git 托管平台的 SDK 是可选依赖。按需安装[对应平台的 SDK](http
 
 - 完全掌控自己的数据和基础设施
 - 根据团队需求定制提示词和工具行为
-- 可以自由更换供应商
+- 无供应商锁定
 - 由社区推动开发
 
 ## 功能
@@ -194,7 +194,7 @@ ___
 </div>
 <hr>
 
-在 `v0.50.0` 之后的版本中，`/improve` 并入了 `/review`，不再单独生成代码建议。新版用法见[修复与可直接应用并提交的代码建议](https://docs.pr-agent.ai/commands/review/#fixes-and-committable-suggestions)，旧版用法见 [v0.50.0 文档](https://github.com/The-PR-Agent/pr-agent/blob/v0.50.0/docs/docs/tools/improve.mdx)。
+在 `v0.50.0` 之后的版本中，`/improve` 并入了 `/review`，不再单独生成代码建议。新版用法见[修复方案与可直接提交的代码建议](https://docs.pr-agent.ai/commands/review/#fixes-and-committable-suggestions)，旧版用法见 [v0.50.0 文档](https://github.com/The-PR-Agent/pr-agent/blob/v0.50.0/docs/docs/tools/improve.mdx)。
 
 <hr>
 
@@ -206,10 +206,10 @@ ___
 # 在 PR 下发表评论（GitHub、GitLab、Bitbucket 等平台）
 /describe
 /review
-/ask "What does this PR change?" # 用自然语言就此 PR 进行问答
+/ask "What does this PR change?" # 用自然语言就这个 PR 提问
 
-# 与议题（Issue）相关的命令在对应的议题下运行
-/similar_issue # 在仓库中查找相似议题
+# 以下命令仅适用于议题（Issue），请在对应 Issue 的评论区运行
+/similar_issue # 在仓库中查找相似的 Issue
 
 # 也可通过本地 CLI 运行
 pr-agent --pr_url <PR_URL> review
@@ -253,6 +253,6 @@ Qodo 多年来与社区共同开发这款工具，如今已将 PR-Agent 捐赠�
 
 ## ❤️ 社区
 
-这个开源版本是 Qodo 对社区的贡献，也是现代 AI 辅助代码协作的起点。我们很自豪能继续在这里分享它，启发世界各地的开发者。
+这个开源版本是 Qodo 对社区的贡献，也是现代 AI 辅助代码协作的起点。我们很自豪能继续与大家分享 PR-Agent，也希望它能给世界各地的开发者带来启发。
 
 Naor（[@naorpeled](https://github.com/naorpeled)）已成为项目的首位外部维护者。将项目捐赠给一家开源基金会的工作正在进行中。

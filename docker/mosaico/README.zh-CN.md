@@ -6,11 +6,11 @@
 
 ## 与 PR-Agent 仓库的关系
 
-PR-Agent 的开发和版本发布都在上游仓库完成，本部署包直接使用上游发布的镜像。
+本部署包始终使用上游发布的 PR-Agent 镜像，不另行维护 PR-Agent 的派生仓库（Fork）。
 
 - MOSAICO A2A 服务端属于 PR-Agent，自 `v0.36.0` 起随各版本发布。部署包只包含 Docker Compose 叠加配置、注册模板、环境变量模板、冒烟测试脚本和本说明。
 - 每个发行版都会通过发布工作流推送 `pragent/pr-agent:<version>-mosaico_agent` 镜像。它与其他镜像共用同一套 CI 构建矩阵，如果 MOSAICO 镜像未能构建，整个版本发布都会失败。
-- [Eclipse CI](https://gitlab.eclipse.org/eclipse-research-labs/mosaico-project/qodo-pr-agent) 根据上游镜像索引的摘要锁定已有的 `0.41.0-mosaico_agent` 镜像，并将其重新发布为 `registry.eclipse.org/eclipse-research-labs/mosaico-project/qodo-pr-agent:0.41.0-mosaico_agent`。同一项目内的合并请求会发布带有 `mr-<iid>-<full-commit-sha>` 标签的预览镜像。只有推送到默认分支并通过前序 CI 检查后，才会发布稳定版本标签。首个稳定标签要等 Eclipse CI 的改动合并且发布成功后才可用，在此之前可用 `IMAGE=<preview-image> ./smoke_test.sh` 验证预览镜像。
+- [Eclipse CI](https://gitlab.eclipse.org/eclipse-research-labs/mosaico-project/qodo-pr-agent) 根据上游镜像索引的摘要锁定已有的 `0.41.0-mosaico_agent` 镜像，并将其重新发布为 `registry.eclipse.org/eclipse-research-labs/mosaico-project/qodo-pr-agent:0.41.0-mosaico_agent`。同一项目内的合并请求会发布带有 `mr-<iid>-<full-commit-sha>` 标签的预览镜像。只有推送到默认分支并通过前置 CI 检查后，才会发布稳定版本标签。首个稳定标签要等 Eclipse CI 的改动合并且发布成功后才可用，在此之前可用 `IMAGE=<preview-image> ./smoke_test.sh` 验证预览镜像。
 - 共用的部署文件在 `github.com/The-PR-Agent/pr-agent` 的 `docker/mosaico/` 目录中维护。修改这些共用文件时，请把对应的改动同步到 Eclipse 存放部署文件的 Git 仓库。该仓库根目录的 `Dockerfile` 和 `.gitlab-ci.yml` 属于 Eclipse，由其自行维护。
 - 升级时，请修改 Eclipse 仓库 `Dockerfile` 中的上游版本和镜像索引摘要，以及 `.gitlab-ci.yml` 中指定稳定版的 `IMAGE_TAG`。同时更新本仓库和 Eclipse 仓库中 Compose 叠加配置引用的镜像、冒烟测试的默认镜像和 README 中的镜像引用。合并版本更新前，请用现有的冒烟测试脚本验证已发布的预览镜像。
 
@@ -31,8 +31,8 @@ curl -s http://localhost:9000/.well-known/agent-card.json | python3 -m json.tool
 
 服务在 `9000` 端口提供以下接口。
 
-- `GET /.well-known/agent-card.json` 返回 A2A 智能体卡片。
-- `POST /` 接受 A2A 1.0 JSON-RPC 请求。调用 `SendMessage` 方法时必须附带 `A2A-Version: 1.0` 请求头。缺少该请求头时，服务端会将请求按 0.3 版协议处理并拒绝。回复以任务产物的形式返回，可从 `result.task.artifacts[].parts[].text` 字段读取正文。
+- `GET /.well-known/agent-card.json` 返回 A2A 智能体卡片（Agent Card）。
+- `POST /` 接受 A2A 1.0 JSON-RPC 请求。调用 `SendMessage` 方法时必须附带 `A2A-Version: 1.0` 请求头。缺少该请求头时，服务端会将请求按 0.3 版协议处理并拒绝。回复正文随任务产物（Artifact）返回，可从 `result.task.artifacts[].parts[].text` 读取。状态消息用于报告任务状态。
 - `GET /health` **实时检测与大语言模型（LLM）服务的连通性**。服务健康时返回 200，异常时返回 503。
 
 演示系统的 [`docs/agent-requirements.md`](https://gitlab.eclipse.org/eclipse-research-labs/mosaico-project/mosaico-demonstrator/-/blob/main/docs/agent-requirements.md) 定义了 MOSAICO 对智能体的要求。智能体使用以下环境变量。
@@ -47,7 +47,7 @@ curl -s http://localhost:9000/.well-known/agent-card.json | python3 -m json.tool
 
 ### 调用方认证与请求限制
 
-通过密钥配置在智能体环境中设置 `MOSAICO__BEARER_TOKENS='@json {"reference-agent":"replace-with-generated-secret"}'`，即可要求 JSON-RPC 请求和实时 `/health` 探测均使用 Bearer 令牌认证。每个配置的调用身份使用独立的密钥，拥有自己的任务、历史记录和产物。公开的智能体卡片会注明此认证要求。请配置参考调用方，使其通过 HTTPS 入口发送 `Authorization: Bearer <secret>` 请求头。映射默认为空，此时所有调用方共享同一匿名身份，任务、历史记录和产物不会按调用方隔离。仅在可信的单租户网络中使用此配置。
+通过密钥配置在智能体环境中设置 `MOSAICO__BEARER_TOKENS='@json {"reference-agent":"replace-with-generated-secret"}'`，即可要求 JSON-RPC 请求和实时 `/health` 探测均使用 Bearer 令牌认证。每个配置的调用身份使用独立的密钥，拥有自己的任务、历史记录和产物。公开的智能体卡片会注明此认证要求。请配置负责分派任务的参考调用方（reference caller），使其通过 HTTPS 入口发送 `Authorization: Bearer <secret>` 请求头。映射默认为空，此时所有调用方共享同一匿名身份，任务、历史记录和产物不会按调用方隔离。仅在可信的单租户网络中使用此配置。
 
 运行 `smoke_test.sh` 时，还需在脚本环境中设置客户端使用的 `MOSAICO_BEARER_TOKEN`。使用 Compose 叠加配置时，通过密钥配置将服务端用的 `MOSAICO__BEARER_TOKENS` 加入服务环境，并设置 `PR_AGENT_BEARER_TOKEN` 供健康检查使用。参考调用方需要单独配置凭据。启用认证后，缺少凭据或凭据无效会收到 HTTP 401，获取智能体卡片的 GET 请求始终公开。匿名模式下的探测无需令牌。
 
@@ -103,10 +103,10 @@ curl -s http://<host>:<port>/.well-known/agent-card.json \
 
 ## 故障排查
 
-- **容器持续显示 `unhealthy`，注册步骤始终不执行。** `/health` 会实时检测 LLM 的连通性，凭据有误或缺失时返回 `503`。这样可以避免注册一个 LLM 无法工作的智能体。对健康探测做过加固的镜像在 LLM 提供商调用失败时会返回 `Unhealthy: LLM probe failed`。健康检查自身的警告日志只记录异常类型，省略提供商的错误原文。
+- **容器持续显示 `unhealthy`，注册步骤始终不执行。** `/health` 会实时检测 LLM 的连通性，凭据有误或缺失时返回 `503`。这样可以避免注册一个 LLM 无法工作的智能体。在已改进健康探测错误处理的镜像中，调用 LLM 提供商失败时，接口统一返回 `Unhealthy: LLM probe failed`。健康探测自身的警告日志只记录异常类型，不记录提供商的错误原文。
   对于能响应取消请求的异步操作，`mosaico.health_timeout_seconds` 指定其超时时间，默认 10 秒，取值必须是有限正数。同步构造处理器和阻塞式 SDK 操作仍可能超出时限。早于这项改动发布的镜像可能仍会暴露提供商的错误详情。
-  要覆盖默认值，请在智能体容器环境中设置 `MOSAICO__HEALTH_TIMEOUT_SECONDS`。使用 Compose 时，将该变量加入服务的 `environment` 映射。值无效时，`/health` 会直接返回通用的不健康响应（503），不会回退到默认超时值。
-  随附的 Compose 探测另有 25 秒的 HTTP 超时。`/health` 超时后会及时返回表示服务异常的响应，清理流的操作可能仍在继续。健康探测没有为清理另设等待时限，也没有在本地限制可同时接入的流数量。将 HTTP 超时和 Docker 的 `healthcheck.timeout` 设得比健康检查时限稍长，为注册流程留出时间。排查 LLM 连接时，请核对 `API_BASE`、`API_KEY` 和 `MODEL_NAME` 的值，无须改动 Compose 文件。
+  要覆盖默认值，请在智能体容器环境中设置 `MOSAICO__HEALTH_TIMEOUT_SECONDS`。使用 Compose 时，将该变量加入服务的 `environment` 映射。值无效时，`/health` 会返回通用的健康检查失败响应（HTTP 503），不会回退到默认超时时间。
+  随附的 Compose 探测另有 25 秒的 HTTP 超时。`/health` 超时后会先返回健康检查失败响应，关闭 LLM 响应流的操作可能仍在继续。健康探测没有为关闭响应流另设等待时限，也不在本地限制可同时打开的响应流数量。将 HTTP 超时和 Docker 的 `healthcheck.timeout` 设得比健康检查时限稍长，为注册流程留出时间。排查 LLM 连接时，请核对 `API_BASE`、`API_KEY` 和 `MODEL_NAME` 的值，无须改动 Compose 文件。
 - **智能体注册成功，但参考智能体始终连不上。** 卡片公布的 URL 指向 `localhost`。请参阅上文关于 `AGENT_CARD_HOST` 和 `AGENT_CARD_PORT` 的设置说明。
 - **注册容器自身无法获取智能体卡片。** `01-compose.sh` 会回退到 `get_fallback_ip`，该函数可能返回 `localhost`。宿主机可以访问这个地址，Docker 网络中的 `pr-agent-solution-agent-registration` 容器却无法借此访问宿主机。如果注册时无法获取 `AGENT_CARD_URL`，请将 `PR_AGENT_HOST` 显式设为从 Docker 内部可访问的地址，例如宿主机的局域网 IP 地址或 `host.docker.internal`。同一部署中的所有任务智能体都可能遇到这个问题。
 

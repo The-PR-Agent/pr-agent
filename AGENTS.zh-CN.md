@@ -2,7 +2,7 @@
 
 [English](AGENTS.md) | 简体中文
 
-本译本供人参阅。英文原文是编程智能体共用的仓库指南。各工具的专用指令文件应直接引入英文原文，避免重复维护仓库通用规则。
+本页是供开发者查阅的简体中文译本。各编程智能体共用英文 `AGENTS.md` 中的仓库规则，各工具的专用指令文件应直接引入该文件，避免重复维护同一套规则。
 
 ## 基本要求与禁止事项
 
@@ -10,7 +10,7 @@
 - **运行测试时设置 `PYTHONPATH=.`**，确保模块能够正常导入，例如 `PYTHONPATH=. uv run pytest tests/unittest/test_output_models.py -q`。
 - **通过配置文件调整设置。** 修改 `.pr_agent.toml` 或 `pr_agent/settings/` 下的文件，避免在代码中硬编码配置值。
 - **不要提交机密信息或访问令牌。** 参照健康检查和端到端测试中的示例，通过环境变量提供这些值。
-- **不要对整个仓库重新排版或调整文件顺序。** 遵循现有的 120 字符行宽、导入顺序和文档字符串风格。
+- **不要对整个仓库的文件统一调整格式或重新排序。** Python 代码每行不得超过 120 个字符，导入顺序和文档字符串应沿用现有风格。
 - **未经维护者批准，不得删除或重命名配置、提示词或工作流文件。**
 
 ## 项目结构与模块划分
@@ -20,7 +20,7 @@ PR-Agent 可借助 AI 自动审查多个 Git 托管平台上的拉取请求（PR
 - `pr_agent/agent/` 通过 `pr_agent/agent/pr_agent.py` 调度 `review`、`describe`、`improve` 等命令。
 - `pr_agent/commands/` 实现代码审查、代码建议、文档更新和标签生成等具体功能。
 - `pr_agent/algo/` 包含共用算法、模型处理器、提示词与词元（token）的处理逻辑、类型定义和实用工具。
-- `pr_agent/git_providers/` 对接 GitHub、GitLab、Bitbucket（Cloud 和 Server）、Azure DevOps、Gitea、Gerrit 和 CodeCommit，也支持本地检出的代码和纯 diff 输入。`pr_agent/identity_providers/` 负责身份处理，`pr_agent/secret_providers/` 负责处理机密信息。
+- `pr_agent/git_providers/` 对接 GitHub、GitLab、Bitbucket（Cloud 和 Server）、Azure DevOps、Gitea、Gerrit 和 CodeCommit，也能处理本地检出的代码或直接提供的原始 diff 文本。`pr_agent/identity_providers/` 负责身份处理，`pr_agent/secret_providers/` 负责处理机密信息。
 - `pr_agent/settings/` 保存运行时使用的 Dynaconf 默认设置，包括提示词、配置模板和忽略列表。可用 `.pr_agent.toml` 在仓库级别覆盖默认行为。
 - `pr_agent/servers/` 包含 webhook 和服务入口。
 - `tests/unittest/`、`tests/e2e_tests/` 和 `tests/health_test/` 分别存放基于 pytest 的单元测试、端到端测试和冒烟测试。
@@ -75,7 +75,7 @@ PR-Agent 可作为命令行工具或服务运行。它能对受支持的 Git 托
 - 要运行完整单元测试套件，执行 `PYTHONPATH=. uv run pytest tests/unittest -v`。
 - CI 还会运行 `uv run pytest -q tests/packaging/test_help_docs_package.py`。该文件位于 `testpaths` 之外，运行单元测试套件时不会执行其中的测试。针对发行包的测试还会检查已安装的 uv 版本是否满足 `pyproject.toml` 中的 `tool.uv.required-version` 要求。
 - 准备好依赖和 API 密钥后，可通过 `uv run pr-agent --pr_url <https://host/org/repo/pull/123> review` 在本地运行 CLI。
-- 使用容器时，可运行 `docker build -f docker/Dockerfile --target test .` 构建与 CI 相同的 Docker 测试目标。该目标会加载开发依赖并复制 `tests/` 目录。
+- 使用容器时，运行 `docker build -f docker/Dockerfile --target test .` 构建与 CI 相同的 Docker 测试目标。构建时会安装开发依赖，并复制 `tests/` 目录。
 - 按 CI 的方式构建文档时使用 Node.js 22，在 `docs/` 中依次运行 `npm ci` 和 `npm run build`。`npm start` 可启动实时预览。构建完成后，在仓库根目录运行 `python3 scripts/check_docs_urls.py`，按 CI 的方式检查 `docs/build`。`docs-ci` 工作流会把 `docs/build` 发布到 GitHub Pages。
 
 ## 编码风格与现有工具
@@ -94,12 +94,20 @@ PR-Agent 可作为命令行工具或服务运行。它能对受支持的 Git 托
 
 ## 测试指南
 
-- 项目以 pytest 为标准测试框架。新测试应放到用途最接近的目录，单元逻辑测试放在 `tests/unittest/`，集成流程测试放在 `tests/e2e_tests/`，冒烟测试放在 `tests/health_test/`。
+- 项目以 pytest 为标准测试框架。新测试应按用途放到相应目录。单元测试放在 `tests/unittest/`，验证集成流程的测试放在 `tests/e2e_tests/`，冒烟测试放在 `tests/health_test/`。
 - pytest 配置位于 `pyproject.toml`，包括 `asyncio_mode = "auto"` 和 `testpaths = ["tests/unittest"]`。Docker 测试镜像将 `pyproject.toml` 放在 `/app` 目录，uv 据此安装项目，因此 CI 也继承这些设置。直接运行 `PYTHONPATH=. uv run pytest` 默认只执行单元测试套件，端到端测试需显式调用。
 - 优先编写有针对性的单元测试，单独验证 `pr_agent/algo/`、`pr_agent/commands/` 或平台适配器中的辅助函数。若现有测试文件已采用参数化测试，新增测试也沿用这一做法。
 - 从仓库根目录调用 pytest 时，设置 `PYTHONPATH=.` 以免发生导入错误。
-- 端到端测试套件需要 Git 托管平台的凭据，执行可能耗时数分钟。`TOKEN_GITHUB`、`TOKEN_GITLAB`、`BITBUCKET_USERNAME` 和 `BITBUCKET_PASSWORD` 是 CI 中机密项的名称，对应的运行时环境变量名见 `.github/workflows/e2e_tests.yaml` 中的映射。这些测试会在远端创建分支和拉取请求或合并请求，并依赖已部署的应用或 webhook 来处理。只有配置好凭据和沙箱后才可运行。
-- `tests/health_test/main.py` 用于手动测试 `/describe`、`/review` 和 `/improve`。它直接在脚本内用断言检查输出产物的标题，不与仓库中的产物文件比对。若提示词发生实质性变化，要同步更新这些内联断言。CI 用 `tests/health_test/test_github_smoke.py` 对 GitHub 适配器做冒烟测试，只测试 `/describe`，使用模拟模型和 `GITHUB.USER_TOKEN`。
+- 端到端测试套件需要 Git 托管平台的凭据，运行可能耗时数分钟。这些测试会在远端创建分支和拉取请求或合并请求，并依赖已部署的应用或 webhook 处理这些请求。运行前必须配置好凭据和沙箱。工作流 `.github/workflows/e2e_tests.yaml` 从 GitHub Actions 机密（Secrets）读取凭据，并通过下列环境变量传给测试容器。
+
+  | CI 机密名称 | 测试容器内的环境变量名 |
+  | --- | --- |
+  | `TOKEN_GITHUB` | `GITHUB.USER_TOKEN` |
+  | `TOKEN_GITLAB` | `gitlab.PERSONAL_ACCESS_TOKEN` |
+  | `BITBUCKET_USERNAME` | `BITBUCKET.USERNAME` |
+  | `BITBUCKET_PASSWORD` | `BITBUCKET.PASSWORD` |
+
+- `tests/health_test/main.py` 用于手动测试 `/describe`、`/review` 和 `/improve`。脚本直接用断言检查各命令生成的产物是否包含预期标题，不与仓库中的产物文件比对。若提示词发生实质性变化，要同步更新这些断言。CI 用 `tests/health_test/test_github_smoke.py` 对 GitHub 适配器做冒烟测试，只测试 `/describe`，使用模拟模型和 `GITHUB.USER_TOKEN`。
 
 ## 代码审查清单
 
@@ -112,7 +120,7 @@ PR-Agent 可作为命令行工具或服务运行。它能对受支持的 Git 托
 
 - 遵循 `CONTRIBUTING.md`，将改动集中在当前任务，新增或更新测试，并按约定式提交（Conventional Commits）的风格编写提交信息，例如 `fix: handle missing repo settings gracefully`。
 - 开展较大改动时，工作分支应按 `feature/<name>` 或 `fix/<issue>` 命名。
-- 在 PR 中引用相关议题。若面向用户的行为有变化，应更新 README 或文档。
+- 在 PR 中引用相关议题（Issue）。若面向用户的行为有变化，应更新 README 或文档。
 - 请求代码审查前，先运行上述与改动相关的本地检查，并确认相应 CI 工作流（`build-and-test`、`pre-commit`）通过。除仅修改文档页面的 PR 外，`build-and-test` 都会收集并上传覆盖率数据。仅修改文档页面的 PR 改为执行打包检查和文档检查。只要拉取请求改动了 `docs/**`，`docs-ci` 就会构建文档。只有向 `main` 或 `add-docs-portal` 分支推送时才发布。构建遇到失效的链接或锚点会失败，并且还会运行 `scripts/check_docs_urls.py`，确认 `pr_agent/` 和 README 中硬编码的文档 URL 仍然有效。
 - 修改用户可见的输出或文档预览时，应附上截图或终端输出记录。
 

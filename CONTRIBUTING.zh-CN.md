@@ -24,8 +24,8 @@
    uv run ruff check --fix <changed Python files>
    uvx pre-commit run --files <changed files>
    ```
-9. 提交改动时，按约定式提交（Conventional Commits）规范编写提交说明。
-10. 将改动推送到自己的仓库副本，然后创建拉取请求（PR）。
+9. 提交改动时，按约定式提交（Conventional Commits）规范编写提交信息。
+10. 将改动推送到自己的 Fork 仓库，然后创建拉取请求（PR）。
 
 ## 开发指南
 

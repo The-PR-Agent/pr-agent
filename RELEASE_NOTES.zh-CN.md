@@ -4,13 +4,13 @@
 
 **发布说明现已迁至 GitHub。** 从 `v0.12` 起，每个版本的发布说明都根据该版本合并的拉取请求（PR）生成，并发布在 [GitHub Releases](https://github.com/The-PR-Agent/pr-agent/releases)。本文件已停止按版本更新。
 
-从 `0.34.2` 起，Docker 镜像发布在 [`pragent/pr-agent`](https://hub.docker.com/r/pragent/pr-agent)。下文归档中列出的 `codiumai/pr-agent` 标签属于已冻结的旧命名空间，那里已停止发布新镜像。
+从 `0.34.2` 起，Docker 镜像发布在 [`pragent/pr-agent`](https://hub.docker.com/r/pragent/pr-agent)。下文归档中列出的 `codiumai/pr-agent` 标签属于旧命名空间，项目已停止向该命名空间推送新镜像。
 
 ---
 
 ## 历史存档
 
-以下是 `v0.7` 至 `v0.11`（2023 年 9 月至 12 月）的发布说明，当时项目位于 `Codium-ai/pr-agent`。文中的旧仓库链接现会自动跳转，Docker 标签仍指向已冻结的 `codiumai/` 命名空间。这些记录仅供查阅项目历史。
+以下是 `v0.7` 至 `v0.11`（2023 年 9 月至 12 月）的发布说明，当时项目位于 `Codium-ai/pr-agent`。文中的旧仓库链接现会自动跳转，Docker 标签仍指向已停止更新的 `codiumai/` 命名空间。这些记录仅供查阅项目历史。
 
 ### 0.11 版（2023-12-07）
 
@@ -117,7 +117,7 @@
 
 #### 算法更新
 
-- 新增 `/similar_issue` 工具，当时可在 GitHub App 和 CLI 中使用。它为仓库中的议题（Issue）建立索引，并找出与目标议题最相似的议题。
+- 新增 `/similar_issue` 工具，当时可在 GitHub App 和 CLI 中使用。它为仓库中的议题（Issue）建立索引，再从中找出与目标 Issue 最相似的条目。
 - 可以在 PR 描述模板中[插入标记](https://github.com/Codium-ai/pr-agent/pull/273)，指定 `/describe` 将生成的内容填入何处。
 - `/review` 工具现在会在审查结果中[给出预计的审查工作量](https://github.com/Codium-ai/pr-agent/pull/306)。
 
