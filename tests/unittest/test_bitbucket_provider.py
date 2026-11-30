@@ -488,6 +488,22 @@ class TestBitbucketProvider:
         assert repo_slug == "MY_TEST_REPO"
         assert pr_number == 321
 
+    @pytest.mark.parametrize("pr_url", [
+        "https://bitbucket.org/WORKSPACE_XYZ/MY_TEST_REPO/pull-requests/321",
+        "https://bitbucket.org/WORKSPACE_XYZ/MY_TEST_REPO/pull-requests/321/",
+        "https://bitbucket.org/WORKSPACE_XYZ/MY_TEST_REPO/pull-requests/321/diff",
+        "https://bitbucket.org/WORKSPACE_XYZ/MY_TEST_REPO/pull-requests/321#comment-7",
+    ])
+    def test_get_line_link_uses_the_canonical_pr_url(self, pr_url):
+        provider = BitbucketProvider.__new__(BitbucketProvider)
+        provider.pr_url = pr_url
+        with patch.object(BitbucketProvider, "_get_pr"):
+            provider.set_pr(pr_url)
+        base = "https://bitbucket.org/WORKSPACE_XYZ/MY_TEST_REPO/pull-requests/321/#Lsrc/a%20b.py"
+
+        assert provider.get_line_link("src/a b.py", 12) == f"{base}T12"
+        assert provider.get_line_link("src/a b.py", -1) == base
+
     @pytest.mark.parametrize(
         (
             "status",

@@ -741,11 +741,17 @@ class BitbucketProvider(GitProvider):
         return True
 
     def get_line_link(self, relevant_file: str, relevant_line_start: int, relevant_line_end: int = None) -> str:
+        # Build on the canonical PR URL: _parse_pr_url also accepts a trailing slash and text after the PR number.
+        parsed_url = urlparse(self.pr_url)
+        pr_web_url = (
+            f"{parsed_url.scheme}://{parsed_url.netloc}/{self.workspace_slug}/{self.repo_slug}"
+            f"/pull-requests/{self.pr_num}"
+        )
         relevant_file = quote(relevant_file, safe="/")
         if relevant_line_start == -1:
-            link = f"{self.pr_url}/#L{relevant_file}"
+            link = f"{pr_web_url}/#L{relevant_file}"
         else:
-            link = f"{self.pr_url}/#L{relevant_file}T{relevant_line_start}"
+            link = f"{pr_web_url}/#L{relevant_file}T{relevant_line_start}"
         return link
 
     def publish_inline_comments(self, comments: list[dict]) -> bool:
