@@ -48,7 +48,7 @@ dependencies = [
   "loguru==0.8.0",
   "openai>=1.55.3",
   "PyJWT>=2.15.1,<3",
-  "PyYAML==6.0.3",
+  "PyYAML==6.0.4",
   "starlette-context==0.5.1",
   "tiktoken==0.14.0",
   "ujson>=5.13.0,<7",
