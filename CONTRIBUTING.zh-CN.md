@@ -6,7 +6,7 @@
 
 ## 开始贡献
 
-1. Fork 本仓库，再将自己的 fork 克隆到本地。
+1. 使用 GitHub 的 Fork 功能，在自己的账号下创建本仓库的副本，再将该副本克隆到本地。
 2. 安装 [uv](https://docs.astral.sh/uv/) 和 Python 3.12 或更高版本。解释器和 uv 的版本要求见 `pyproject.toml`。
 3. 运行 `uv sync` 安装依赖。该命令会根据 `uv.lock` 创建 `.venv`。
 4. 为本次改动创建一个新分支。
@@ -25,7 +25,7 @@
    uvx pre-commit run --files <changed files>
    ```
 9. 提交改动时，按约定式提交（Conventional Commits）规范编写提交说明。
-10. 将改动推送到自己的 fork，并提交拉取请求（PR）。
+10. 将改动推送到自己的仓库副本，然后创建拉取请求（PR）。
 
 ## 开发指南
 
@@ -42,7 +42,7 @@
 3. 如有需要，更新 README.md。
 4. 等待维护者进行代码审查。
 
-同一 PR 的新推送取代旧推送时，`Build-and-test` 会取消旧推送对应的首次 CI 运行。`main` 分支上的运行和手动重跑的任务仍各自独立。
+同一 PR 收到新推送后，`Build-and-test` 会取消此前推送触发且尚未结束的首次 CI 运行。`main` 分支的 CI 运行和手动重跑各自独立，不受这项取消规则影响。
 
 ## 有疑问或需要帮助？
 

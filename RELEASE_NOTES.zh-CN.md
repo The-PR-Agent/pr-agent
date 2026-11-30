@@ -23,9 +23,9 @@
 
 #### 算法更新
 
-- 在 `/describe` 中新增 [PR 变更导览](https://github.com/Codium-ai/pr-agent/pull/509)。
+- `/describe` 生成的 PR 描述新增了 [PR 变更导览](https://github.com/Codium-ai/pr-agent/pull/509)一节。
 - 改进 PR-Agent 的[提示词](https://github.com/Codium-ai/pr-agent/pull/501)。
-- 使用持久评论的工具（`/review`、`/describe`）现在会在执行完毕后发送[更新消息](https://github.com/Codium-ai/pr-agent/pull/499)。
+- `/review` 更新原有的审查评论、`/describe` 更新 PR 描述时，默认都会在完成后另发一条[更新通知](https://github.com/Codium-ai/pr-agent/pull/499)。
 - 新增对 [Amazon Bedrock](https://github.com/Codium-ai/pr-agent/pull/483) 的支持。
 
 #### 修复
@@ -43,13 +43,13 @@
 
 #### 算法更新
 
-- 代码审查工具现在默认使用[持久评论](https://github.com/Codium-ai/pr-agent/pull/451)。
+- 对同一 PR 再次执行常规代码审查时，工具默认用最新结果[更新原有的审查评论](https://github.com/Codium-ai/pr-agent/pull/451)。
 - 在 Bitbucket 上发布审查建议时，会附上[对应代码的链接](https://github.com/Codium-ai/pr-agent/pull/428)。
 - 支持设置 [token 数量上限](https://github.com/Codium-ai/pr-agent/pull/437/files)。
 - 支持 [`gpt-4-1106-preview`](https://github.com/Codium-ai/pr-agent/pull/437/files) 模型。
 - 支持 Google 的 [Vertex AI](https://github.com/Codium-ai/pr-agent/pull/436)。
-- 为增量 PR 审查引入[阈值](https://github.com/Codium-ai/pr-agent/pull/423)。
-- 将自定义标签与 [PR 类型](https://github.com/Codium-ai/pr-agent/pull/431)解耦。
+- 新增用于决定是否启动增量代码审查的[阈值](https://github.com/Codium-ai/pr-agent/pull/423)。
+- 自定义标签现在可以独立于 [PR 类型](https://github.com/Codium-ai/pr-agent/pull/431)使用。
 
 #### 修复
 
@@ -117,16 +117,16 @@
 
 #### 算法更新
 
-- 新增 `/similar_issue` 工具，当时可在 GitHub App 和 CLI 中使用。它为仓库中的议题（issue）建立索引，并找出与目标议题最相似的议题。
-- 新增描述标记，使 [`/describe` 支持使用模板](https://github.com/Codium-ai/pr-agent/pull/273)。
+- 新增 `/similar_issue` 工具，当时可在 GitHub App 和 CLI 中使用。它为仓库中的议题（Issue）建立索引，并找出与目标议题最相似的议题。
+- 可以在 PR 描述模板中[插入标记](https://github.com/Codium-ai/pr-agent/pull/273)，指定 `/describe` 将生成的内容填入何处。
 - `/review` 工具现在会在审查结果中[给出预计的审查工作量](https://github.com/Codium-ai/pr-agent/pull/306)。
 
 #### 基础设施更新
 
 - 实现 GitLab webhook。
-- 实现 Bitbucket App。
+- 实现 Bitbucket 应用。
 
 #### 修复
 
-- 增加对未生成任何代码建议这一情况的处理。
-- 改进对无法自动识别编程语言的仓库的处理。
+- 工具现在能处理未生成任何代码建议的情况。
+- 改进了无法自动识别仓库编程语言时的处理。

@@ -9,7 +9,7 @@
 
 </picture>
 <br>
-最初的开源拉取请求（PR）审查工具
+开源 PR 审查工具的先行者
 <br><br>
 <a href="https://github.com/The-PR-Agent/pr-agent/releases/latest">
 <img alt="最新版本" src="https://img.shields.io/github/v/release/The-PR-Agent/pr-agent?style=for-the-badge" height="20">
@@ -41,9 +41,9 @@
 
 ---
 
-本仓库提供开源项目 PR-Agent。Qodo 面向开源项目提供的免费版是另一款产品。
+本仓库提供 PR-Agent 的源码。PR-Agent 是 Qodo 早期推出、现由社区维护的开源智能体，使用 AI 审查拉取请求（PR）。
 
-PR-Agent 是 Qodo 早期推出的开源 AI 代码审查智能体，现由社区维护。Qodo 如今的主力 AI 代码审查产品功能丰富，可以结合上下文审查代码。该产品为开源项目提供免费版本，可与 GitHub、GitLab、Bitbucket 和 Azure DevOps 无缝集成，提供高质量的自动化代码审查。
+Qodo 目前主推的 AI 代码审查平台是另一款产品，为开源项目提供免费版。该平台功能丰富，可与 GitHub、GitLab、Bitbucket 和 Azure DevOps 无缝集成，结合代码上下文提供高质量的自动化审查。
 
 ## 赞助商
 
@@ -75,7 +75,7 @@ PR-Agent 由开源社区维护，赞助商为项目的持续开发提供支持�
 
 ### 仓库中文文档
 
-- [贡献指南](CONTRIBUTING.zh-CN.md) · [贡献者行为准则](CODE_OF_CONDUCT.zh-CN.md) · [安全政策](SECURITY.zh-CN.md) · [编程代理的仓库指南](AGENTS.zh-CN.md)
+- [贡献指南](CONTRIBUTING.zh-CN.md) · [贡献者行为准则](CODE_OF_CONDUCT.zh-CN.md) · [安全政策](SECURITY.zh-CN.md) · [编程智能体指南](AGENTS.zh-CN.md)
 - [MOSAICO 部署指南](docker/mosaico/README.zh-CN.md) · [代码审查上下文工具](scripts/review_context/README.zh-CN.md)
 - [变更日志](CHANGELOG.zh-CN.md) · [发布说明](RELEASE_NOTES.zh-CN.md)
 
@@ -126,7 +126,7 @@ export GITHUB__USER_TOKEN=your_github_token
 pr-agent --pr_url https://github.com/owner/repo/pull/123 review
 ```
 
-Git 托管平台的 SDK 作为可选依赖提供。你可以安装[对应平台的可选依赖](https://docs.pr-agent.ai/installation/locally/#using-pip-package)，也可以安装 `pr-agent[all]` 以使用全部集成。
+Git 托管平台的 SDK 是可选依赖。按需安装[对应平台的 SDK](https://docs.pr-agent.ai/installation/locally/#using-pip-package)，或使用 `pr-agent[all]` 一次安装所有集成所需的依赖。
 
 [CLI 完整配置指南](https://docs.pr-agent.ai/usage-guide/automations_and_usage/#local-repo-cli)
 
@@ -142,9 +142,9 @@ Git 托管平台的 SDK 作为可选依赖提供。你可以安装[对应平台�
 
 ## 为什么使用 PR-Agent
 
-### 🎯 面向开发团队的实际工作
+### 🎯 为开发团队设计
 
-简单的 `/review` 和 `/ask` 请求可能只需调用一次大语言模型（LLM），因此**速度快、成本低**。需要重试、回退或进行较大规模的审查时，调用次数可能增加。
+**速度快、成本低。** 简单的 `/review` 或 `/ask` 请求可能只需调用一次大语言模型（LLM）。如果需要重试、改用备用模型或审查较大的 PR，调用次数可能增加。
 
 借助 [PR 压缩策略](https://docs.pr-agent.ai/core-abilities/compression_strategy/)，PR-Agent 可以**有效处理各种规模的 PR**。
 
@@ -152,9 +152,9 @@ Git 托管平台的 SDK 作为可选依赖提供。你可以安装[对应平台�
 
 **跨平台支持**
 
-- 支持的 **Git 托管平台**包括 GitHub、GitLab、Bitbucket、Azure DevOps 和 Gitea。
+- **Git 托管平台**包括 GitHub、GitLab、Bitbucket、Azure DevOps 和 Gitea。
 - **部署方式**包括 CLI、GitHub Actions、Docker、自托管和 webhook。
-- **AI 模型**可选 OpenAI GPT、Anthropic Claude、Google Gemini、DeepSeek、Mistral，以及通过 LiteLLM 可访问的其他任何模型，包括 Azure OpenAI、AWS Bedrock、Vertex AI、Databricks、OpenRouter、Ollama 等服务提供的模型。详情见[更换模型](https://docs.pr-agent.ai/usage-guide/changing_a_model/)。
+- **AI 模型**可选 OpenAI GPT、Anthropic Claude、Google Gemini、DeepSeek 和 Mistral，也可使用其他能通过 LiteLLM 访问的模型。LiteLLM 可对接 Azure OpenAI、AWS Bedrock、Vertex AI、Databricks、OpenRouter、Ollama 等。详情见[更换模型](https://docs.pr-agent.ai/usage-guide/changing_a_model/)。
 
 **开源的优势**
 
@@ -167,9 +167,9 @@ Git 托管平台的 SDK 作为可选依赖提供。你可以安装[对应平台�
 
 <div style="text-align:left;">
 
-PR-Agent 文档中的[功能与 Git 托管平台支持对照表](https://docs.pr-agent.ai/overview/supported_platforms/)列出了各平台当前支持的功能。
+各 Git 托管平台目前支持哪些功能，可查阅[平台功能对照表](https://docs.pr-agent.ai/overview/supported_platforms/)。
 
-⚠️ 自 `v0.36.1` 起，`/help_docs` 已临时停用，等待修复凭据泄露问题（[#2445](https://github.com/the-pr-agent/pr-agent/issues/2445)）。
+⚠️ 由于存在凭据暴露风险，`/help_docs` 自 `v0.36.1` 起暂时停用，等待修复。详见 [#2445](https://github.com/the-pr-agent/pr-agent/issues/2445)。
 
 ___
 
@@ -194,13 +194,13 @@ ___
 </div>
 <hr>
 
-在 v0.50.0 之后的版本中，`/improve` 的功能并入了 `/review`，代码建议也改为随审查结果一并生成。现行用法见[修复与可直接提交的建议](https://docs.pr-agent.ai/commands/review/#fixes-and-committable-suggestions)，旧版用法见 [v0.50.0 文档](https://github.com/The-PR-Agent/pr-agent/blob/v0.50.0/docs/docs/tools/improve.mdx)。
+在 `v0.50.0` 之后的版本中，`/improve` 并入了 `/review`，不再单独生成代码建议。新版用法见[修复与可直接应用并提交的代码建议](https://docs.pr-agent.ai/commands/review/#fixes-and-committable-suggestions)，旧版用法见 [v0.50.0 文档](https://github.com/The-PR-Agent/pr-agent/blob/v0.50.0/docs/docs/tools/improve.mdx)。
 
 <hr>
 
 ### 使用示例
 
-可以在 PR 下发表评论或通过 CLI 运行 PR-Agent 命令。下面列出几个常用命令。
+可以把 PR-Agent 命令写在 PR 评论里，也可以从 CLI 执行。下面是几个常用命令。
 
 ```bash
 # 在 PR 下发表评论（GitHub、GitLab、Bitbucket 等平台）
@@ -230,7 +230,7 @@ pr-agent --issue_url <ISSUE_URL> similar_issue
 
 ### 自托管 PR-Agent
 
-- 使用自己的 OpenAI API 密钥自托管 PR-Agent 时，相关数据隐私事项由你直接与 OpenAI 处理。详情见 [OpenAI 的 API 数据隐私政策](https://openai.com/enterprise-privacy)。
+- 使用自己的 OpenAI API 密钥自托管 PR-Agent 时，OpenAI 直接向你提供模型服务。有关 API 数据的处理方式，请参阅 [OpenAI 的 API 数据隐私政策](https://openai.com/enterprise-privacy)。
 
 ## 参与贡献
 
@@ -238,7 +238,7 @@ pr-agent --issue_url <ISSUE_URL> similar_issue
 
 在本地验证改动时，从仓库根目录运行 `PYTHONPATH=. uv run pytest`。pytest 默认会发现并运行 `tests/unittest` 下的单元测试。`tests/e2e_tests` 下的端到端测试需要相应平台的凭据，请显式指定要运行的测试，例如 `PYTHONPATH=. uv run pytest tests/e2e_tests/test_github_app.py`。
 
-## PR-Agent 的重大消息
+## PR-Agent 移交开源社区
 
 PR-Agent 有新家了！
 
@@ -249,7 +249,7 @@ Qodo 多年来与社区共同开发这款工具，如今已将 PR-Agent 捐赠�
 项目还有以下变化。
 
 - 文档已迁至 [docs.pr-agent.ai](https://docs.pr-agent.ai/)。
-- 原先通过托管网址访问的 PR-Agent 企业版 Qodo Merge（Qodo 1.0）已更名为 Qodo（Qodo 2.0），并发展为完整的 AI 代码审查平台。
+- Qodo Merge（Qodo 1.0）曾是 PR-Agent 的托管企业版，后来更名为 Qodo（Qodo 2.0），并发展为完整的 AI 代码审查平台。
 
 ## ❤️ 社区
 

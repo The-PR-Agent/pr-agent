@@ -15,12 +15,12 @@
 * 未经本人明确许可，公开其私人信息，例如通信地址或电子邮件地址
 * 其他不道德或有违职业规范的行为
 
-项目维护者有权也有责任删除、编辑或拒绝接受违反本准则的评论、提交、代码、Wiki 编辑、议题（Issue）及其他贡献。对于维护者认为不当、具有威胁性、冒犯性或有害的其他行为，他们也有权且有责任暂时或永久禁止相关贡献者参与项目。
+项目维护者有权也有责任执行本准则。他们可以删除、编辑或拒绝不符合准则的评论、提交、代码、Wiki 页面改动、议题（Issue）及其他贡献。对于维护者认定为不当、具有威胁性、冒犯性或有害的其他行为，也可以暂时或永久禁止相关贡献者参与项目。
 
 采用本准则意味着项目维护者承诺在项目管理的各个方面公平、一致地贯彻这些原则。维护者若不遵守或不执行本准则，可能被永久移出项目团队。
 
-本准则适用于项目内的各类活动空间。个人在公共场合代表项目或其社区时，本准则同样适用。
+本准则适用于项目的各类交流与活动场合。个人在公共场合代表本项目或其社区时，同样适用本准则。
 
-遇到辱骂、骚扰或其他不可接受的行为，可以私下向一位项目维护者举报。现任维护者名单见 [github.com/orgs/The-PR-Agent/people](https://github.com/orgs/The-PR-Agent/people)。维护者将审查并调查每一起投诉，针对具体情形作出必要且恰当的回应。维护者有义务对举报人的信息保密。如果举报涉及维护者，可以改向 [GitHub 支持团队](https://support.github.com/contact/report-abuse) 举报。
+如发现欺凌、辱骂、骚扰或其他不可接受的行为，可以私下联系项目维护者举报。现任维护者名单见 [github.com/orgs/The-PR-Agent/people](https://github.com/orgs/The-PR-Agent/people)。维护者将审查并调查每一起投诉，针对具体情形作出必要且恰当的回应。维护者有义务对举报人的信息保密。如果举报涉及维护者，可以改向 [GitHub 支持团队](https://support.github.com/contact/report-abuse) 举报。
 
 本行为准则改编自[《贡献者公约》（Contributor Covenant）](https://contributor-covenant.org) 1.3.0 版，原文见 [contributor-covenant.org/version/1/3/0/](https://contributor-covenant.org/version/1/3/0/)。

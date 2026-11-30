@@ -2,7 +2,7 @@
 
 [English](AGENTS.md) | 简体中文
 
-本译本供人参阅。英文原文是编程代理共用的仓库指南。各工具的专用指令文件应引用英文原文，避免重复维护仓库通用规则。
+本译本供人参阅。英文原文是编程智能体共用的仓库指南。各工具的专用指令文件应直接引入英文原文，避免重复维护仓库通用规则。
 
 ## 基本要求与禁止事项
 
@@ -15,7 +15,7 @@
 
 ## 项目结构与模块划分
 
-PR-Agent 支持多个 Git 提供商，可自动对拉取请求（PR）进行 AI 辅助代码审查。
+PR-Agent 可借助 AI 自动审查多个 Git 托管平台上的拉取请求（PR）。
 
 - `pr_agent/agent/` 通过 `pr_agent/agent/pr_agent.py` 调度 `review`、`describe`、`improve` 等命令。
 - `pr_agent/commands/` 实现代码审查、代码建议、文档更新和标签生成等具体功能。
@@ -32,7 +32,7 @@ PR-Agent 支持多个 Git 提供商，可自动对拉取请求（PR）进行 AI 
 
 PR-Agent 可作为命令行工具或服务运行。它能对受支持的 Git 托管平台上的拉取请求或本地输入执行 `/review`、`/describe`、`/improve`、`/ask` 等 AI 命令。命令的主要分发路径为 `pr_agent/agent/pr_agent.py` → `command2class` → `pr_agent/commands/` 下对应的命令类。
 
-命令通常先获取相应的 Git 提供商适配器，收集拉取请求的上下文，准备提示词变量和模板，再调用配置的模型处理器，最后通过该适配器发布或保存结果。
+命令通常先获取相应的 Git 适配器，收集拉取请求的上下文，准备提示词变量和模板，再调用配置的模型处理器，最后通过该适配器发布或保存结果。
 
 ### 构建提示词
 
@@ -56,24 +56,24 @@ PR-Agent 可作为命令行工具或服务运行。它能对受支持的 Git 托
 
 `docs/docs/usage-guide/configuration_reference.md` 根据 `configuration.toml` 自动生成，生成命令为 `python scripts/generate_config_reference.py [output_path]`，需在仓库根目录运行。页首注明请勿手动编辑。替换页面前，先将生成结果写到临时路径，再与现有页面比较差异。`tests/unittest/test_config_reference.py` 检查该页是否与生成结果一致，是否恰好列出所有生效的配置键，并按硬编码的预期数量核对生效配置键的总数。增删配置键时要同步更新该数量。
 
-仓库的覆盖配置由 `pr_agent/config_security.py` 过滤。仅限主机设置的配置键必须通过主机配置提供。合并配置文件时，同一配置节中的其他字段会保留，同名配置项的列表或字典值会整体替换，不会追加元素或做深度合并。环境变量优先于配置文件。
+仓库的覆盖配置由 `pr_agent/config_security.py` 过滤。有些配置项只能在 PR-Agent 的部署环境中设置，不能通过仓库级配置覆盖。合并配置文件时，同一配置节中的其他字段会保留，同名配置项的列表或字典值会整体替换，不会追加元素或做深度合并。环境变量优先于配置文件。
 
 敏感值应保存在环境变量中，或写入 `pr_agent/settings/` 和 `pr_agent/settings_prod/` 下已被 Git 忽略的 `.secrets.toml` 文件。`apply_secrets_manager_config()` 可按需从 AWS Secrets Manager 加载这些值。
 
-### Git 提供商
+### Git 适配器
 
-`pr_agent/git_providers/` 下的各个提供商实现共用 `pr_agent/git_providers/git_provider.py` 中的 `GitProvider` 接口。对于依赖具体平台的行为，应通过 `provider.is_supported("feature")` 等能力检查决定是否启用，避免直接判断提供商类型，因为各个提供商可以为某项能力提供占位实现，也可以重写该能力的实现。部分输出也受能力检查控制。语义文件类型和 `/describe` 的其他几个部分只在提供商支持 `gfm_markdown` 时输出。
+`pr_agent/git_providers/` 下的各个适配器都实现了 `pr_agent/git_providers/git_provider.py` 中定义的 `GitProvider` 接口。决定是否启用某项功能时，应通过 `provider.is_supported("feature")` 等方法检查当前适配器是否支持它。不同适配器可能只提供占位实现，也可能重写默认实现，因此应避免直接按适配器类型判断。`/describe` 中按改动性质（如文档、测试或缺陷修复）归类的文件清单和其他几个部分，只在适配器支持 `gfm_markdown` 时输出。
 
 ### 服务端与入口
 
-`pr_agent/servers/` 提供 webhook 和服务入口，将提供商事件转换为 `PRAgent.handle_request(...)` 调用。CLI 入口为 `pr_agent/cli.py`，注册的命令行脚本名为 `pr-agent`。
+`pr_agent/servers/` 提供 webhook 和服务入口，将 Git 托管平台发来的事件转换为 `PRAgent.handle_request(...)` 调用。CLI 入口为 `pr_agent/cli.py`，注册的命令行脚本名为 `pr-agent`。
 
 ## 构建、测试和开发命令
 
 - 使用符合 `pyproject.toml` 中 `tool.uv.required-version` 要求的 uv 版本，运行 `uv sync`，根据锁文件将运行时依赖和开发依赖安装到项目虚拟环境中。`uv run` 会在每次执行命令前自动同步依赖。
 - 单独运行一个单元测试文件可使用已验证的命令 `PYTHONPATH=. uv run pytest tests/unittest/test_output_models.py -q`。
 - 要运行完整单元测试套件，执行 `PYTHONPATH=. uv run pytest tests/unittest -v`。
-- CI 还会运行 `uv run pytest -q tests/packaging/test_help_docs_package.py`。该测试位于 `testpaths` 之外，单元测试套件不会覆盖它。发行包契约测试会检查已安装的 uv 版本是否满足 `pyproject.toml` 中的 `tool.uv.required-version` 要求。
+- CI 还会运行 `uv run pytest -q tests/packaging/test_help_docs_package.py`。该文件位于 `testpaths` 之外，运行单元测试套件时不会执行其中的测试。针对发行包的测试还会检查已安装的 uv 版本是否满足 `pyproject.toml` 中的 `tool.uv.required-version` 要求。
 - 准备好依赖和 API 密钥后，可通过 `uv run pr-agent --pr_url <https://host/org/repo/pull/123> review` 在本地运行 CLI。
 - 使用容器时，可运行 `docker build -f docker/Dockerfile --target test .` 构建与 CI 相同的 Docker 测试目标。该目标会加载开发依赖并复制 `tests/` 目录。
 - 按 CI 的方式构建文档时使用 Node.js 22，在 `docs/` 中依次运行 `npm ci` 和 `npm run build`。`npm start` 可启动实时预览。构建完成后，在仓库根目录运行 `python3 scripts/check_docs_urls.py`，按 CI 的方式检查 `docs/build`。`docs-ci` 工作流会把 `docs/build` 发布到 GitHub Pages。
@@ -84,7 +84,7 @@ PR-Agent 可作为命令行工具或服务运行。它能对受支持的 Git 托
 
 - Python 代码每行不得超过 `pyproject.toml` 规定的 120 个字符。
 - `pyproject.toml` 配置了 Ruff 的 `E`、`F`、`B`、`I`、`UP`、`FURB`、`PERF` 和 `PLE` 规则。对本次任务涉及的文件，应修复违反规则之处，避免新增忽略项。只有在某条忽略项不再需要时才将其移除，有意设置的例外要保留。
-- 提交前，对本次改动的 Python 文件运行 `uv run ruff check --fix <paths>`，解决它报告的每一项问题。清理时仅作重命名、删除未使用的导入、为导入排序等机械性修改，保持程序逻辑不变。如果某项修复会改变行为，应先说明它会带来什么影响。
+- 提交前，对本次改动的 Python 文件运行 `uv run ruff check --fix <paths>`，解决它报告的每一项问题。清理时仅作重命名、删除未使用的导入、为导入排序等机械性修改，保持程序逻辑不变。如果某项修复会改变程序行为，应单独列出对应的检查项并说明影响，不要在清理时直接应用该修复。
 - 已启用的 pre-commit 钩子以 `.pre-commit-config.yaml` 为准。对改动文件运行 `uvx pre-commit run --files <paths>`，检查自动修改的内容，避免带入与任务无关的改动。GitHub Actions 的 pre-commit 工作流会在拉取请求上运行，因此 CI 也会强制执行这些钩子。
 - 目前不强制使用通用 Python 格式化工具，项目明确暂不采用 `ruff format`。保持所在文件的格式，避免无关改写或全仓库格式化。
 - 在与文件现有风格一致的前提下，Python 字符串优先使用双引号。
@@ -96,22 +96,22 @@ PR-Agent 可作为命令行工具或服务运行。它能对受支持的 Git 托
 
 - 项目以 pytest 为标准测试框架。新测试应放到用途最接近的目录，单元逻辑测试放在 `tests/unittest/`，集成流程测试放在 `tests/e2e_tests/`，冒烟测试放在 `tests/health_test/`。
 - pytest 配置位于 `pyproject.toml`，包括 `asyncio_mode = "auto"` 和 `testpaths = ["tests/unittest"]`。Docker 测试镜像将 `pyproject.toml` 放在 `/app` 目录，uv 据此安装项目，因此 CI 也继承这些设置。直接运行 `PYTHONPATH=. uv run pytest` 默认只执行单元测试套件，端到端测试需显式调用。
-- 优先编写有针对性的单元测试，单独验证 `pr_agent/algo/`、`pr_agent/commands/` 或提供商适配器中的辅助函数。若现有测试文件已采用参数化测试，新增测试也沿用这一做法。
+- 优先编写有针对性的单元测试，单独验证 `pr_agent/algo/`、`pr_agent/commands/` 或平台适配器中的辅助函数。若现有测试文件已采用参数化测试，新增测试也沿用这一做法。
 - 从仓库根目录调用 pytest 时，设置 `PYTHONPATH=.` 以免发生导入错误。
-- 端到端测试套件需要提供商凭据，执行可能耗时数分钟。`TOKEN_GITHUB`、`TOKEN_GITLAB`、`BITBUCKET_USERNAME` 和 `BITBUCKET_PASSWORD` 是 CI 中机密项的名称，对应的运行时环境变量名见 `.github/workflows/e2e_tests.yaml` 中的映射。这些测试会在远端创建分支和拉取请求或合并请求，并依赖已部署的应用或 webhook 来处理。只有配置好凭据和沙箱后才可运行。
-- `tests/health_test/main.py` 用于手动测试 `/describe`、`/review` 和 `/improve`。它直接在脚本内用断言检查输出产物的标题，不与仓库中的产物文件比对。若提示词发生实质性变化，要同步更新这些内联断言。CI 中的提供商冒烟测试运行 `tests/health_test/test_github_smoke.py`，只测试 `/describe`，使用模拟模型和 `GITHUB.USER_TOKEN`。
+- 端到端测试套件需要 Git 托管平台的凭据，执行可能耗时数分钟。`TOKEN_GITHUB`、`TOKEN_GITLAB`、`BITBUCKET_USERNAME` 和 `BITBUCKET_PASSWORD` 是 CI 中机密项的名称，对应的运行时环境变量名见 `.github/workflows/e2e_tests.yaml` 中的映射。这些测试会在远端创建分支和拉取请求或合并请求，并依赖已部署的应用或 webhook 来处理。只有配置好凭据和沙箱后才可运行。
+- `tests/health_test/main.py` 用于手动测试 `/describe`、`/review` 和 `/improve`。它直接在脚本内用断言检查输出产物的标题，不与仓库中的产物文件比对。若提示词发生实质性变化，要同步更新这些内联断言。CI 用 `tests/health_test/test_github_smoke.py` 对 GitHub 适配器做冒烟测试，只测试 `/describe`，使用模拟模型和 `GITHUB.USER_TOKEN`。
 
 ## 代码审查清单
 
-- 配置值可能是 TOML 列表、普通字符串，也可能来自被 Dynaconf 按 TOML 解析的环境变量。例如，`SECTION__KEY=123` 会被解析为整数。读取配置的代码应能处理每一种形式。
-- 对某个 Git 提供商、AI 处理器或服务端的修复通常也适用于同类实现。检查其他实现中的相同逻辑，一并修复，或在 PR 中指明涉及的实现。
+- 配置值可能是 TOML 列表、普通字符串，也可能来自 Dynaconf 按 TOML 语法解析的环境变量。例如，在 `SECTION__KEY=123` 中，值 `123` 会被解析为整数。读取配置的代码应能处理每一种形式。
+- 对某个 Git 适配器、AI 处理器或服务端的修复通常也适用于同类实现。检查其他实现中的相同逻辑，一并修复，或在 PR 中指明涉及的实现。
 - 新增或修改的正则表达式必须以线性时间运行。不得嵌套或相邻使用能匹配相同字符的无界量词。在未锚定的搜索中，表达式开头不得使用无界量词。对用户提供的模式和 glob 通配模式，要先限制长度，再编译或转换。
 - 文档和配置注释应描述当前分支的实际行为。如果 PR 改变默认值或某项配置的行为，就要同步更新说明该行为的 `configuration.toml` 注释和文档页，两处均不应写入其他 PR 的行为。
 
 ## 提交与拉取请求指南
 
 - 遵循 `CONTRIBUTING.md`，将改动集中在当前任务，新增或更新测试，并按约定式提交（Conventional Commits）的风格编写提交信息，例如 `fix: handle missing repo settings gracefully`。
-- 较大改动的目标分支名称遵循 `feature/<name>` 或 `fix/<issue>` 格式。
+- 开展较大改动时，工作分支应按 `feature/<name>` 或 `fix/<issue>` 命名。
 - 在 PR 中引用相关议题。若面向用户的行为有变化，应更新 README 或文档。
 - 请求代码审查前，先运行上述与改动相关的本地检查，并确认相应 CI 工作流（`build-and-test`、`pre-commit`）通过。除仅修改文档页面的 PR 外，`build-and-test` 都会收集并上传覆盖率数据。仅修改文档页面的 PR 改为执行打包检查和文档检查。只要拉取请求改动了 `docs/**`，`docs-ci` 就会构建文档。只有向 `main` 或 `add-docs-portal` 分支推送时才发布。构建遇到失效的链接或锚点会失败，并且还会运行 `scripts/check_docs_urls.py`，确认 `pr_agent/` 和 README 中硬编码的文档 URL 仍然有效。
 - 修改用户可见的输出或文档预览时，应附上截图或终端输出记录。
