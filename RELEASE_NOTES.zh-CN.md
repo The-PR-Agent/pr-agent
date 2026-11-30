@@ -21,7 +21,7 @@
 - `codiumai/pr-agent:0.11-github_polling`
 - `codiumai/pr-agent:0.11-github_action`
 
-#### 算法更新
+#### 功能更新
 
 - `/describe` 生成的 PR 描述新增了 [PR 变更导览](https://github.com/Codium-ai/pr-agent/pull/509)一节。
 - 改进 PR-Agent 的[提示词](https://github.com/Codium-ai/pr-agent/pull/501)。
@@ -41,7 +41,7 @@
 - `codiumai/pr-agent:0.10-github_polling`
 - `codiumai/pr-agent:0.10-github_action`
 
-#### 算法更新
+#### 功能更新
 
 - 对同一 PR 再次执行常规代码审查时，工具默认用最新结果[更新原有的审查评论](https://github.com/Codium-ai/pr-agent/pull/451)。
 - 在 Bitbucket 上发布审查建议时，会附上[对应代码的链接](https://github.com/Codium-ai/pr-agent/pull/428)。
@@ -66,7 +66,7 @@
 - `codiumai/pr-agent:0.9-github_polling`
 - `codiumai/pr-agent:0.9-github_action`
 
-#### 算法更新
+#### 功能更新
 
 - 新增 [`generate_labels` 工具](https://github.com/Codium-ai/pr-agent/blob/v0.9/docs/GENERATE_CUSTOM_LABELS.md)。
 - `review` 和 `describe` 工具现在支持[自定义标签](https://github.com/Codium-ai/pr-agent/blob/v0.9/docs/GENERATE_CUSTOM_LABELS.md#how-to-enable-custom-labels)。
@@ -82,7 +82,7 @@
 
 #### 修复
 
-- 修复对 [Bitbucket Pipelines](https://github.com/Codium-ai/pr-agent/pull/386) 的支持。
+- 修复 [Bitbucket Pipelines](https://github.com/Codium-ai/pr-agent/pull/386) 集成中的问题。
 - 修复 `review -i` 工具中的问题。
 - `add_docs` 工具新增[文件扩展名排除列表](https://github.com/Codium-ai/pr-agent/pull/385/)。
 
@@ -95,7 +95,7 @@
 - `codiumai/pr-agent:0.8-github_polling`
 - `codiumai/pr-agent:0.8-github_action`
 
-#### 算法更新
+#### 功能更新
 
 - GitHub Action 现在支持指定新建 PR 时自动运行的工具。参见[使用指南](https://github.com/Codium-ai/pr-agent/blob/v0.8/Usage.md#working-with-github-action)。
 - 代码建议工具会尽量避免给出仅要求[添加注释](https://github.com/Codium-ai/pr-agent/pull/327)的建议。
@@ -115,7 +115,7 @@
 - `codiumai/pr-agent:0.7-github_polling`
 - `codiumai/pr-agent:0.7-github_action`
 
-#### 算法更新
+#### 功能更新
 
 - 新增 `/similar_issue` 工具，当时可在 GitHub App 和 CLI 中使用。它为仓库中的议题（Issue）建立索引，再从中找出与目标 Issue 最相似的条目。
 - 可以在 PR 描述模板中[插入标记](https://github.com/Codium-ai/pr-agent/pull/273)，指定 `/describe` 将生成的内容填入何处。

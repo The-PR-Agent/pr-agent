@@ -107,7 +107,7 @@ PR-Agent 可作为命令行工具或服务运行。它能对受支持的 Git 托
   | `BITBUCKET_USERNAME` | `BITBUCKET.USERNAME` |
   | `BITBUCKET_PASSWORD` | `BITBUCKET.PASSWORD` |
 
-- `tests/health_test/main.py` 用于手动测试 `/describe`、`/review` 和 `/improve`。脚本直接用断言检查各命令生成的产物是否包含预期标题，不与仓库中的产物文件比对。若提示词发生实质性变化，要同步更新这些断言。CI 用 `tests/health_test/test_github_smoke.py` 对 GitHub 适配器做冒烟测试，只测试 `/describe`，使用模拟模型和 `GITHUB.USER_TOKEN`。
+- `tests/health_test/main.py` 用于手动测试 `/describe`、`/review` 和 `/improve`。脚本直接用断言检查各命令生成的产物是否包含预期标题，不与仓库中的产物文件比对。若提示词发生实质性变化，要同步更新这些断言。CI 通过 `tests/health_test/test_github_smoke.py` 对 GitHub 适配器进行冒烟测试，只运行 `/describe`。测试用固定回复模拟模型调用，并使用 `GITHUB.USER_TOKEN` 访问 GitHub 上的真实 PR。
 
 ## 代码审查清单
 

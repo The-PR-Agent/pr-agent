@@ -8,7 +8,7 @@
 
 1. 使用 GitHub 的 Fork 功能，在自己的账号下创建本仓库的副本，再将该副本克隆到本地。
 2. 安装 [uv](https://docs.astral.sh/uv/) 和 Python 3.12 或更高版本。解释器和 uv 的版本要求见 `pyproject.toml`。
-3. 运行 `uv sync` 安装依赖。该命令会根据 `uv.lock` 创建 `.venv`。
+3. 运行 `uv sync`。uv 会按需创建项目虚拟环境 `.venv`，并按 `uv.lock` 同步依赖。
 4. 为本次改动创建一个新分支。
    - 开发新功能时使用 `git checkout -b feature/your-feature-name`。
    - 修复缺陷时使用 `git checkout -b fix/issue-description`。
@@ -42,7 +42,7 @@
 3. 如有需要，更新 README.md。
 4. 等待维护者进行代码审查。
 
-同一 PR 的新推送触发 `Build-and-test` 时，如果较早的 CI 运行仍处于首次尝试（`github.run_attempt == 1`）且尚未结束，工作流就会取消该次运行。`main` 分支的 CI 运行和手动重跑各自独立。
+新推送触发 `Build-and-test` 时，工作流会取消同一 PR 上尚未结束的旧运行。这项规则仅适用于每次运行的首次尝试（`github.run_attempt == 1`）。`main` 分支的 CI 运行和手动重跑不受此规则影响。
 
 ## 有疑问或需要帮助？
 

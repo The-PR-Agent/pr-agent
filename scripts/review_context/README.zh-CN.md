@@ -6,11 +6,19 @@
 
 构建器、阅读说明和最初的安全加固测试均引自 [IsmaelMartinez/pr-agent 的 `review-context-builder` 分支，提交 `3dcc022`](https://github.com/IsmaelMartinez/pr-agent/tree/3dcc02287589916e4b4a72897a208ee72ac1df26/scripts/review_context)。
 
-上下文包收录有变动的符号，包括签名及代码差异中未显示的实现代码行。包中也包含这些符号用到的模块级常量、它们调用的函数，以及调用这些符号的代码位置。此外，还会收录同类实现及同类配置、提示词和文档文件，仍在使用 PR 已移除模式的代码位置，相似代码及使用同一模式的位置，覆盖此次变更的测试，以及导入变更模块的代码。整个包的上限约为 1.2 万个 token。
+上下文包围绕本次变更收录以下内容。
+
+- 发生变更的符号，包括签名及代码差异中未显示的实现代码行。
+- 这些符号使用的模块级常量、调用的函数，以及调用这些符号的代码位置。
+- 同类实现，以及同类的配置、提示词和文档文件。
+- 仍在使用本次 PR 已移除模式的代码位置、相似代码，以及使用同一模式的位置。
+- 覆盖本次变更的测试，以及导入变更模块的代码。
+
+上下文包的大小上限约为 1.2 万个 token。
 
 某个符号的候选调用方超过 25 个时，构建器最多收录 10 个。排序时先看调用方是否传入本次变更涉及的参数，再看是否使用了返回值。前两项相同时，按调用方与被调用符号所在文件的路径远近排序，同一文件优先，其次是同一目录、同一顶层目录，最后是其他位置。
 
-所有语言都由同一个类处理，该类使用 tree-sitter 标签查询（tags queries）识别符号。结合 tree-sitter-language-pack 1.22.1 和文件扩展名列表，构建器能识别并处理 30 种语言，包括 Python、JavaScript、TypeScript、Go、Java、C、C++、C#、Rust、Ruby、PHP 和 Kotlin 等。目前只在 Python 代码上对构建器的效果进行过评分，对 Go 和 TypeScript 的支持仅做过冒烟测试。为兼容现有工作流，构建器仍接受 `--generic` 参数。这个参数没有实际作用，构建器始终使用标签查询。
+所有语言都由同一个类处理，该类使用 tree-sitter 标签查询（tags queries）识别符号。结合 tree-sitter-language-pack 1.22.1 和文件扩展名列表，构建器能识别并处理 30 种语言，包括 Python、JavaScript、TypeScript、Go、Java、C、C++、C#、Rust、Ruby、PHP 和 Kotlin 等。目前仅在 Python 代码上对构建器进行过量化效果评测，对 Go 和 TypeScript 的支持仅做过冒烟测试。为兼容现有工作流，构建器仍接受 `--generic` 参数。这个参数没有实际作用，构建器始终使用标签查询。
 
 ## 运行
 
@@ -84,4 +92,4 @@ GRAMMAR_CACHE=/tmp/review-context-grammars PYTHONPATH=. uv run pytest scripts/re
 
 使用 `PYTHONPATH=. uv run pytest tests/unittest/test_review_context_workflow.py -q` 运行工作流的 shell 测试。测试需要 Bash、Git、jq 和 GNU timeout。缺少工具时，对应的 shell 测试用例会跳过并说明原因。例如，精简的 Docker 测试镜像中没有 jq，但仍会运行工作流结构检查。
 
-测试把一个本地 Git 仓库设为远端，在其目标分支中放入修改过的构建器，再运行实际的工作流脚本。测试使用模拟的 API 和安装程序，覆盖授权、重放、SHA 不匹配、构建前清除旧输出、校验和验证失败、无效产物和不受信任的产物内容。构建器测试使用已校验的原生语法库，针对带有恶意内容的仓库运行，还会检查 Markdown 标题中的文件路径能否正确转义。对于每个以 `main` 为目标的 PR，`build-and-test` 工作流都会在专门的 Python 3.12 作业中运行这些构建器测试。该作业按锁定版本安装 wheel 包并校验哈希，也会在使用前校验语法库归档。准备环境或测试失败都会使该作业失败。GitHub 实际的事件投递和使用赞助密钥的 Docker Action 不在本地测试范围内。
+测试把一个本地 Git 仓库设为远端，在其目标分支中放入修改过的构建器，再运行实际的工作流脚本。测试使用模拟的 API 和安装程序，覆盖授权、重放、SHA 不匹配、构建前清除旧输出、语法库归档的校验和检查失败、无效产物和不受信任的产物内容。构建器测试使用已校验的原生语法库，针对带有恶意内容的仓库运行，还会检查 Markdown 标题中的文件路径能否正确转义。对于每个以 `main` 为目标的 PR，`build-and-test` 工作流都会在专门的 Python 3.12 作业中运行这些构建器测试。该作业按锁定版本安装 wheel 包并校验哈希，也会在使用前校验语法库归档。准备环境或测试失败都会使该作业失败。GitHub 实际的事件投递和使用赞助密钥的 Docker Action 不在本地测试范围内。

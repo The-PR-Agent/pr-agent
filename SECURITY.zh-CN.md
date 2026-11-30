@@ -74,7 +74,7 @@ gh attestation verify \
 
 ## 报告漏洞
 
-我们重视 PR-Agent 的安全。本仓库已启用 GitHub 的漏洞报告功能。如果你发现安全漏洞，请通过下方入口私下向维护者报告。
+我们重视 PR-Agent 的安全。本仓库已启用 GitHub 的私密漏洞报告功能。如果你发现安全漏洞，请通过下方入口向维护者报告。
 
 [**报告漏洞**](https://github.com/The-PR-Agent/pr-agent/security/advisories/new)
 
