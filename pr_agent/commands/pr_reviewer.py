@@ -835,6 +835,7 @@ class PRReviewer:
 
     async def _run_review(self) -> None:
         init_run_details()
+        self.remaining_files_list = []
         self.partial_files_list = []
         for name in ("_chunked_patches_diff_list", "_chunked_remaining_files_list", "_chunked_partial_files_list",
                      "_chunked_results", "_chunked_primary_model", "_review_deleted_files"):
