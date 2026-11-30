@@ -515,6 +515,13 @@ models retry only the pending work. Pending chunks can be split for a smaller mo
 the call limit; a larger model can also include previously omitted files. Chunks that still
 exceed the model's budget are not sent to it.
 
+When only one chunk is unfinished and all source files are already in the plan, a smaller
+fallback model can review fitting files beside oversized files. This requires a separate
+chunk for every file within the existing limit, including completed chunks. Oversized files
+remain pending for later models. If none of the recovered chunks succeeds, the original
+grouping is restored for the next model. Non-retryable errors stop fallback even when another
+chunk exceeds the budget; this includes guardrail rejections only when reported as non-retryable.
+
 If every fallback is exhausted, successful chunks are published as a partial review with a
 failed-chunk coverage warning, even when `publish_output_no_suggestions = false`. Incomplete
 reviews cannot resolve absent persistent findings. If no chunk succeeds, the review fails.
