@@ -41,9 +41,9 @@
 
 ---
 
-本仓库提供 PR-Agent 的源码。PR-Agent 是一款面向拉取请求（PR）的开源 AI 代码审查智能体，最初由 Qodo 推出，现由社区维护。
+PR-Agent 是一款面向拉取请求（PR）的开源 AI 代码审查智能体，源码托管在本仓库。它是 Qodo 的早期项目，现由社区维护。
 
-Qodo 目前主推的 AI 代码审查平台是另一款产品，为开源项目提供免费版。该平台功能丰富，可与 GitHub、GitLab、Bitbucket 和 Azure DevOps 无缝集成，结合代码上下文提供高质量的自动化审查。
+Qodo 目前的主要 AI 代码审查平台是另一款产品，为开源项目提供免费版。该平台功能丰富，可与 GitHub、GitLab、Bitbucket 和 Azure DevOps 无缝集成，结合代码上下文提供高质量的自动化审查。
 
 ## 赞助商
 
@@ -82,7 +82,7 @@ PR-Agent 由开源社区维护，赞助商为项目的持续开发提供支持�
 ## 开始使用
 
 > [!NOTE]
-> **Docker Hub 命名空间已迁移。** 自 `0.34.2` 起，新版本的镜像发布到 [`pragent/pr-agent`](https://hub.docker.com/r/pragent/pr-agent)。旧命名空间 [`codiumai/pr-agent`](https://hub.docker.com/r/codiumai/pr-agent) 已归档，项目已停止向其推送新镜像。`v0.31` 及更早版本的镜像仍可从旧命名空间获取。升级到 `0.34.2+` 时，请更新 `image:`、`docker pull` 或 `uses: docker://` 中固定指向旧镜像的引用。
+> **Docker Hub 命名空间已迁移。** 自 `0.34.2` 起，新版本的镜像发布到 [`pragent/pr-agent`](https://hub.docker.com/r/pragent/pr-agent)。旧命名空间 [`codiumai/pr-agent`](https://hub.docker.com/r/codiumai/pr-agent) 已归档，项目已停止向其推送新镜像。`v0.31` 及更早版本的镜像仍可从旧命名空间获取。升级到 `0.34.2+` 时，请检查 `image:` 配置、`docker pull` 命令和 `uses: docker://` 引用。若已固定使用旧命名空间的镜像，请将引用更新为新命名空间下的目标版本。
 
 ### 🚀 PR-Agent 快速上手
 

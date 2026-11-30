@@ -106,7 +106,7 @@ curl -s http://<host>:<port>/.well-known/agent-card.json \
 - **容器持续显示 `unhealthy`，注册步骤始终不执行。** `/health` 会实时检测 LLM 的连通性，凭据有误或缺失时返回 `503`。这样可以避免注册一个 LLM 无法工作的智能体。在已改进健康探测错误处理的镜像中，调用 LLM 服务失败时，`/health` 统一返回 `Unhealthy: LLM probe failed`。健康探测自身的警告日志只记录异常类型，不记录提供商的错误原文。
   对于能响应取消请求的异步操作，`mosaico.health_timeout_seconds` 指定其超时时间，默认 10 秒，取值必须是有限正数。以同步方式创建处理器或执行阻塞式 SDK 操作时，仍可能超出这一时限。早于这项改动发布的镜像可能仍会暴露提供商的错误详情。
   要覆盖默认值，请在智能体容器环境中设置 `MOSAICO__HEALTH_TIMEOUT_SECONDS`。使用 Compose 时，将该变量加入服务的 `environment` 映射。值无效时，`/health` 会返回通用的健康检查失败响应（HTTP 503），不会回退到默认超时时间。
-  随附的 Compose 探测另有 25 秒的 HTTP 超时。`/health` 超时后会先返回健康检查失败响应，关闭 LLM 响应流的操作可能仍在继续。健康探测没有为关闭响应流另设等待时限，也不在本地限制可同时打开的响应流数量。将 HTTP 超时和 Docker 的 `healthcheck.timeout` 设得比健康检查时限稍长，为注册流程留出时间。排查 LLM 连接时，请核对 `API_BASE`、`API_KEY` 和 `MODEL_NAME` 的值，无须改动 Compose 文件。
+  随附的 Compose 探测另有 25 秒的 HTTP 超时。`/health` 超时后会先返回健康检查失败响应，关闭 LLM 响应流的操作可能仍在继续。健康探测没有为关闭响应流另设等待时限，也不在本地限制可同时打开的响应流数量。将 HTTP 请求超时和 Docker 的 `healthcheck.timeout` 设得比健康检查时限稍长，让 `/health` 有时间返回探测结果。容器通过健康检查后，注册服务才能启动。排查 LLM 连接时，请核对 `API_BASE`、`API_KEY` 和 `MODEL_NAME` 的值，无须改动 Compose 文件。
 - **智能体注册成功，但参考智能体始终连不上。** 卡片公布的 URL 指向 `localhost`。请参阅上文关于 `AGENT_CARD_HOST` 和 `AGENT_CARD_PORT` 的设置说明。
 - **注册容器自身无法获取智能体卡片。** `01-compose.sh` 会回退到 `get_fallback_ip`，该函数可能返回 `localhost`。宿主机可以访问这个地址，Docker 网络中的 `pr-agent-solution-agent-registration` 容器却无法借此访问宿主机。如果注册时无法获取 `AGENT_CARD_URL`，请将 `PR_AGENT_HOST` 显式设为从 Docker 内部可访问的地址，例如宿主机的局域网 IP 地址或 `host.docker.internal`。同一部署中的所有任务智能体都可能遇到这个问题。
 

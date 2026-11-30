@@ -48,7 +48,7 @@
 - 支持设置 [token 数量上限](https://github.com/Codium-ai/pr-agent/pull/437/files)。
 - 支持 [`gpt-4-1106-preview`](https://github.com/Codium-ai/pr-agent/pull/437/files) 模型。
 - 支持 Google 的 [Vertex AI](https://github.com/Codium-ai/pr-agent/pull/436)。
-- 新增用于决定是否启动增量代码审查的[阈值](https://github.com/Codium-ai/pr-agent/pull/423)。
+- 增量代码审查开始前会[检查是否达到运行阈值](https://github.com/Codium-ai/pr-agent/pull/423)。
 - 自定义标签现在可以独立于 [PR 类型](https://github.com/Codium-ai/pr-agent/pull/431)使用。
 
 #### 修复
