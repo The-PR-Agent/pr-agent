@@ -47,7 +47,7 @@ curl -s http://localhost:9000/.well-known/agent-card.json | python3 -m json.tool
 
 ### 调用方认证与请求限制
 
-通过密钥配置在智能体环境中设置 `MOSAICO__BEARER_TOKENS='@json {"reference-agent":"replace-with-generated-secret"}'`，即可要求 JSON-RPC 请求和实时 `/health` 探测均使用 Bearer 令牌认证。每个配置的调用身份使用独立的密钥，拥有自己的任务、历史记录和产物。公开的智能体卡片会注明此认证要求。请配置负责分派任务的参考调用方（reference caller），使其通过 HTTPS 入口发送 `Authorization: Bearer <secret>` 请求头。映射默认为空，此时所有调用方共享同一匿名身份，任务、历史记录和产物不会按调用方隔离。仅在可信的单租户网络中使用此配置。
+通过密钥配置在智能体环境中设置 `MOSAICO__BEARER_TOKENS='@json {"reference-agent":"replace-with-generated-secret"}'`，即可要求 JSON-RPC 请求和实时 `/health` 探测均使用 Bearer 令牌认证。配置中的每个认证主体都使用独立的密钥，并拥有自己的任务、历史记录和产物。公开的智能体卡片会注明此认证要求。请配置负责分派任务的参考调用方（reference caller），使其通过 HTTPS 入口发送 `Authorization: Bearer <secret>` 请求头。映射默认为空，此时所有调用方共享同一匿名身份，任务、历史记录和产物不会按调用方隔离。仅在可信的单租户网络中使用此配置。
 
 运行 `smoke_test.sh` 时，还需在脚本环境中设置客户端使用的 `MOSAICO_BEARER_TOKEN`。使用 Compose 叠加配置时，通过密钥配置将服务端用的 `MOSAICO__BEARER_TOKENS` 加入服务环境，并设置 `PR_AGENT_BEARER_TOKEN` 供健康检查使用。参考调用方需要单独配置凭据。启用认证后，缺少凭据或凭据无效会收到 HTTP 401，获取智能体卡片的 GET 请求始终公开。匿名模式下的探测无需令牌。
 
