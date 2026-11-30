@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-本目录提供将 **PR-Agent** 部署为 [MOSAICO](https://mosaico-project.eu/) A2A *解决方案智能体*所需的文件。部署时直接使用已发布且版本固定的 PR-Agent Docker 镜像，目录内没有 Python 代码或 PR-Agent 源码。智能体源码位于 [`The-PR-Agent/pr-agent`](https://github.com/The-PR-Agent/pr-agent) 仓库的 `pr_agent/mosaico/` 目录，已合入 `main` 分支。自 `v0.36.0` 起，每个发行版的 wheel 包和镜像都包含该智能体。
+本目录提供将 PR-Agent 接入 MOSAICO 所需要的部署文件。PR-Agent 在其中担任 solution agent，通过 A2A 协议接收并处理代码审查任务。部署包直接使用 PR-Agent 已发布的指定版本 Docker 镜像，目录内没有 Python 代码或 PR-Agent 源码。智能体源码位于 [`The-PR-Agent/pr-agent`](https://github.com/The-PR-Agent/pr-agent) 仓库的 `pr_agent/mosaico/` 目录，已合入 `main` 分支。自 `v0.36.0` 起，每个发行版的 wheel 包和镜像都包含该智能体。
 
 ## 与 PR-Agent 仓库的关系
 
