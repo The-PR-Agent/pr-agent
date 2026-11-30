@@ -47,13 +47,13 @@ def _make_reviewer(git_provider=None):
     reviewer = PRReviewer.__new__(PRReviewer)
     reviewer.git_provider = git_provider or MagicMock()
     reviewer.pr_url = "https://example/pr/1"
+    reviewer.remaining_files_list = []
     return reviewer
 
 
 def _make_prediction_reviewer(git_provider=None):
     reviewer = _make_reviewer(git_provider)
     reviewer.token_handler = MagicMock()
-    reviewer.remaining_files_list = []
     reviewer.incremental = SimpleNamespace(is_incremental=False)
     reviewer.prediction = None
     return reviewer

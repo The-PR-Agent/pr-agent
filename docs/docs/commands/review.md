@@ -163,7 +163,8 @@ for the authoritative default values.
   </tr>
   <tr>
     <td><b>enable_review_coverage_footer</b></td>
-    <td>If set to true, the command will display a review coverage footer when source changes were not reviewed or were only partially reviewed, including deleted files represented by filename notices.</td>
+    <td>If set to true, the command will display a review coverage footer when source changes were not reviewed or were only partially reviewed, including deleted files represented by filename notices.
+    A review with this footer is published even when <code>publish_output_no_suggestions</code> is false.</td>
   </tr>
   <tr>
     <td><b>enable_large_pr_chunking</b></td>
@@ -461,8 +462,8 @@ On GitLab, a commit with a collapsed, too large or rename only file is reviewed 
 fingerprint includes its SHA.
 
 Set `publish_output_no_suggestions = false` in the `[pr_reviewer]` section
-(`--pr_reviewer.publish_output_no_suggestions=false` on the command line) to skip the comment of a commit where
-nothing was found.
+(`--pr_reviewer.publish_output_no_suggestions=false` on the command line) to skip the comment of a commit with
+no findings and no coverage warning.
 With `inline_key_issues = true`, each finding is published as an inline comment on the commit it was found in,
 anchored to that commit's own diff, so GitHub and GitLab show it as outdated once a later commit changes those lines.
 A finding that cannot be anchored there, for example because its line is outside that commit's diff or the provider

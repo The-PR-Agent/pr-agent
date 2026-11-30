@@ -954,6 +954,10 @@ class PRReviewer:
                 or state_changed
                 or state_blocked
                 or self.review_failed_chunk_count > 0
+                or (
+                    get_settings().pr_reviewer.enable_review_coverage_footer
+                    and bool(self.remaining_files_list or self.partial_files_list)
+                )
             )
             if not should_publish:
                 reason = "Review output is not published"
