@@ -1,4 +1,4 @@
-# 为 PR-Agent 的 `[artifacts]` 提取与代码差异相关的上下文
+# 构建与代码变更相关的审查上下文，供 PR-Agent 通过 `[artifacts]` 加载
 
 [English](README.md) | 简体中文
 

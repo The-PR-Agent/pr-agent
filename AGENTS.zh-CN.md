@@ -54,7 +54,7 @@ PR-Agent 可作为命令行工具或服务运行。它能对受支持的 Git 托
 
 若某个配置键需要在文档页详细说明，它在 `configuration.toml` 中的注释应限于一行且少于 160 个字符，写明该键的用途和允许值，并指向相应的文档页。
 
-`docs/docs/usage-guide/configuration_reference.md` 根据 `configuration.toml` 自动生成，生成命令为 `python scripts/generate_config_reference.py [output_path]`，需在仓库根目录运行。页首注明请勿手动编辑。替换页面前，先将生成结果写到临时路径，再与现有页面比较差异。`tests/unittest/test_config_reference.py` 检查该页是否与生成结果一致，是否恰好列出所有生效的配置键，并按硬编码的预期数量核对生效配置键的总数。增删配置键时要同步更新该数量。
+`docs/docs/usage-guide/configuration_reference.md` 根据 `configuration.toml` 自动生成，生成命令为 `python scripts/generate_config_reference.py [output_path]`，需在仓库根目录运行。页首注明请勿手动编辑。替换页面前，先将生成结果写到临时路径，再与现有页面比较差异。`tests/unittest/test_config_reference.py` 会检查页面是否与生成器输出一致，是否恰好列出了 `configuration.toml` 各配置节中所有未被注释掉的配置键。测试还会核对这些键的总数，因此增删配置键时要同步更新测试中的预期值。
 
 仓库的覆盖配置由 `pr_agent/config_security.py` 过滤。有些配置项只能在 PR-Agent 的部署环境中设置，不能通过仓库级配置覆盖。合并配置文件时，同一配置节中的其他字段会保留，同名配置项的列表或字典值会整体替换，不会追加元素或做深度合并。环境变量优先于配置文件。
 
@@ -62,7 +62,7 @@ PR-Agent 可作为命令行工具或服务运行。它能对受支持的 Git 托
 
 ### Git 适配器
 
-`pr_agent/git_providers/` 下的各个适配器都实现了 `pr_agent/git_providers/git_provider.py` 中定义的 `GitProvider` 接口。决定是否启用某项功能时，应通过 `provider.is_supported("feature")` 等方法检查当前适配器是否支持它。不同适配器可能只提供占位实现，也可能重写默认实现，因此应避免直接按适配器类型判断。`/describe` 中按改动性质（如文档、测试或缺陷修复）归类的文件清单和其他几个部分，只在适配器支持 `gfm_markdown` 时输出。
+`pr_agent/git_providers/` 下的各个适配器都实现了 `pr_agent/git_providers/git_provider.py` 中定义的 `GitProvider` 接口。决定是否启用某项功能时，应通过 `provider.is_supported("feature")` 等方法检查当前适配器是否支持它。不同适配器对同一项功能可能只提供占位实现，也可能重写默认实现，因此应避免直接按适配器类型判断。`/describe` 中按改动性质（如文档、测试或缺陷修复）归类的文件清单和其他几个部分，只在适配器支持 `gfm_markdown` 时输出。
 
 ### 服务端与入口
 
@@ -127,7 +127,7 @@ PR-Agent 可作为命令行工具或服务运行。它能对受支持的 Git 托
 ## 安全与权限
 
 - 添加依赖、重命名文件或更改工作流定义前，应先征得确认。许多使用方会在自己的系统中直接引用这些路径和提示词。
-- 遵守现有格式和目录约定，避免大范围重构、重新排列提示词，或重新排版本次涉及段落以外的 Markdown。
+- 遵守现有格式和目录约定，避免大范围重构或重新排列提示词。如需调整 Markdown 格式，应限于本次改动涉及的部分。
 - 读取文件、列出目录和运行有针对性的静态检查、测试或文档命令，无需事先批准。运行完整 Docker 构建或依赖外部凭据的端到端测试套件前，要先与相关人员协调。
 - 绝不能提交缓存的凭据、API 密钥或覆盖率产物。CI 已通过 GitHub Actions 管理机密信息。
 - 提示词和配置均以相应文件为唯一依据。当行为发生变化时，应同步更新 `pr_agent/settings/` 下相关的默认值和提示词。根目录的 `.pr_agent.toml` 用于配置本仓库的 Qodo 托管代码审查，其内容不等同于随包分发的默认配置，其中部分条目没有开源实现。

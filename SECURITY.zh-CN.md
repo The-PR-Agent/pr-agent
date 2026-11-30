@@ -4,11 +4,11 @@
 
 PR-Agent 是一款开源工具，可帮助你高效处理拉取请求（PR）并完成代码审查。
 
-本文介绍开源 PR-Agent 项目的安全政策。[Qodo](https://www.qodo.ai/) 是由托管服务 Qodo Merge 发展而来的独立商业产品，有关该产品的安全信息，请参阅 Qodo 自身的安全政策。
+本政策仅适用于开源项目 PR-Agent。[Qodo](https://www.qodo.ai/) 是由托管服务 Qodo Merge 发展而来的独立商业产品。有关该产品的安全信息，请参阅 Qodo 自身的安全政策。
 
 ## PR-Agent 自托管方案
 
-使用自己的 OpenAI 或其他大语言模型（LLM）提供商的 API 密钥运行 PR-Agent 时，模型服务的安全事项由你和该提供商直接处理。PR-Agent 不会将你的代码发送到本项目运营的任何服务器。
+使用自己的 API 密钥通过 PR-Agent 调用 OpenAI 或其他大语言模型（LLM）服务时，你直接与该服务的提供商建立安全关系。PR-Agent 不会将你的代码发送到本项目运营的任何服务器。
 
 [自托管方案](https://docs.pr-agent.ai/installation/)支持以下运行和集成方式。
 
