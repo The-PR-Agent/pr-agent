@@ -40,6 +40,8 @@ The Original Open-Source PR Reviewer
 </a>
 </div>
 
+English | [简体中文](README.zh-CN.md)
+
 ---
 
  This repository contains the open-source PR Agent Project.
