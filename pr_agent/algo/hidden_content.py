@@ -35,12 +35,10 @@ _HIDDEN_MARKUP = re.compile(
     re.DOTALL,
 )
 _DETAILS_TAG = re.compile(r"<(/?)details(?=[\s/>])", re.IGNORECASE)
-_OTHER_TAG = re.compile(  # a well-formed tag that is not details, as CommonMark reads one
-    r"<(?!/?details(?=[\s/>]))/?[A-Za-z][A-Za-z0-9-]*"
-    r"(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:[^\s\x22\x27=<>`]+|\x27[^\x27]*\x27|\x22[^\x22]*\x22))?)*"
-    r"\s*/?>",
-    re.IGNORECASE,
-)
+_TAG_NAME = re.compile(r"<(/?)([A-Za-z][A-Za-z0-9-]*)")
+_TAG_ATTRIBUTE = re.compile(r"\s+[A-Za-z_:][A-Za-z0-9_.:-]*")
+_TAG_VALUE = re.compile(r"\s*=\s*(?:[^\s\x22\x27=<>`]+|\x27[^\x27]*\x27|\x22[^\x22]*\x22)")
+_TAG_END = re.compile(r"\s*/?>")
 _OPEN_ONLY = re.compile(r"\s+open(?:\s*=\s*(?:\"\"|''|\"open\"|'open'))?\s*/?", re.IGNORECASE)
 _INVISIBLE_RANGES = (
     (0x00AD, 0x00AD),
@@ -123,15 +121,32 @@ def _is_open(attributes: str) -> bool:
     return bool(_OPEN_ONLY.fullmatch(attributes))
 
 
+def _other_tags(text: str):
+    """Yield the span of each well-formed tag that is not a details tag, as CommonMark reads a tag."""
+    pos = 0
+    while found := _TAG_NAME.search(text, pos):
+        end = found.end()
+        while attribute := _TAG_ATTRIBUTE.match(text, end):
+            end = attribute.end()
+            if value := _TAG_VALUE.match(text, end):
+                end = value.end()
+        close = _TAG_END.match(text, end)
+        if close and found.group(2).lower() != "details":
+            yield found.start(), close.end()
+            pos = close.end()
+        else:
+            pos = found.start() + 1
+
+
 def _details_tags(text: str):
-    others = _OTHER_TAG.finditer(text)
+    others = _other_tags(text)
     other = next(others, None)
     pos = 0
     while found := _DETAILS_TAG.search(text, pos):
-        while other and other.end() <= found.start():
+        while other and other[1] <= found.start():
             other = next(others, None)
-        if other and other.start() < found.start():
-            pos = other.end()
+        if other and other[0] < found.start():
+            pos = other[1]
             continue
         end = text.find(">", found.end())
         if end == -1:
