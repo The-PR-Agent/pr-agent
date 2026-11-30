@@ -56,7 +56,7 @@ from pr_agent.algo import (
     USER_MESSAGE_ONLY_MODELS,
     normalize_litellm_model,
 )
-from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
+from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler, api_version_text
 from pr_agent.algo.ai_handlers.cloud_auth import (
     _BEDROCK_MANTLE_ORIGINAL_SIGNER,  # noqa: F401  (module attribute asserted by tests)
     _BEDROCK_MANTLE_ORIGINAL_TOKEN_RESOLVER,  # noqa: F401  (module attribute asserted by tests)
@@ -825,7 +825,7 @@ class LiteLLMAIHandler(BaseAiHandler):
                     or os.environ.get("OPENAI_BASE_URL")
                     or os.environ.get("OPENAI_API_BASE")
                 ),
-                "api_version": settings.get("OPENAI.API_VERSION", None),
+                "api_version": api_version_text(settings.get("OPENAI.API_VERSION", None)),
                 "organization": settings.get("OPENAI.ORG", None) or os.environ.get("OPENAI_ORGANIZATION"),
             }.items()
             if value
@@ -844,7 +844,7 @@ class LiteLLMAIHandler(BaseAiHandler):
                 ] = bedrock_runtime_endpoint
 
         configured_api_base = settings.get("OPENAI.API_BASE", None)
-        configured_api_version = settings.get("OPENAI.API_VERSION", None)
+        configured_api_version = api_version_text(settings.get("OPENAI.API_VERSION", None))
         azure_api_base = os.environ.get("AZURE_API_BASE")
         azure_api_version = os.environ.get("AZURE_API_VERSION")
         azure_ad_api_base = settings.get("AZURE_AD.API_BASE", None) if self._azure_ad else None
