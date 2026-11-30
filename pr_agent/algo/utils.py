@@ -1586,7 +1586,7 @@ def try_fix_yaml(response_text: str,
     for encoding in encodings_to_try:
         try:
             data = _parse_yaml(response_text.encode(encoding).decode("utf-8"))
-            if data:
+            if data is not None:
                 get_logger().info(f"Successfully parsed AI prediction after decoding with {encoding} encoding")
                 return data
         except Exception:
