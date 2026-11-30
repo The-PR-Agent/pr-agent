@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="generator" content="Docusaurus v3.10.2">
 <title data-rh="true">Review | PR-Agent</title><meta data-rh="true" name="viewport" content="width=device-width,initial-scale=1"><meta data-rh="true" property="og:image" content="https://docs.pr-agent.ai/img/social-card.png"><meta data-rh="true" name="twitter:image" content="https://docs.pr-agent.ai/img/social-card.png"><meta data-rh="true" property="og:url" content="https://docs.pr-agent.ai/commands/review/"><meta data-rh="true" property="og:locale" content="en"><meta data-rh="true" name="docusaurus_locale" content="en"><meta data-rh="true" name="docsearch:language" content="en"><meta data-rh="true" name="twitter:card" content="summary_large_image"><meta data-rh="true" name="docusaurus_version" content="current"><meta data-rh="true" name="docusaurus_tag" content="docs-default-current"><meta data-rh="true" name="docsearch:version" content="current"><meta data-rh="true" name="docsearch:docusaurus_tag" content="docs-default-current"><meta data-rh="true" property="og:title" content="Review | PR-Agent"><meta data-rh="true" name="description" content="Overview"><meta data-rh="true" property="og:description" content="Overview"><link data-rh="true" rel="icon" href="/img/favicon.svg"><link data-rh="true" rel="canonical" href="https://docs.pr-agent.ai/commands/review/"><link data-rh="true" rel="alternate" href="https://docs.pr-agent.ai/commands/review/" hreflang="en"><link data-rh="true" rel="alternate" href="https://docs.pr-agent.ai/commands/review/" hreflang="x-default"><script data-rh="true" type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Review","item":"https://docs.pr-agent.ai/commands/review"}]}</script><script src="https://widget.kapa.ai/kapa-widget.bundle.js" data-website-id="5c89c0b1-b2ee-43c9-8c6f-43ed762b3c1e" data-project-name="PR-Agent" data-project-color="#2459db" data-project-logo="/img/favicon.svg" data-launcher-button-image="/img/favicon-white.svg" data-color-scheme-selector="[data-theme=&#39;dark&#39;]" async></script><link rel="stylesheet" href="/assets/css/styles.0fa13089.css">
-<script src="/assets/js/runtime~main.f2321a52.js" defer="defer"></script>
+<script src="/assets/js/runtime~main.de7517ff.js" defer="defer"></script>
 <script src="/assets/js/main.8d9b03df.js" defer="defer"></script>
 </head>
 <body>
@@ -374,7 +374,12 @@ temporary and is still removed before the merged review is published. A fallback
 the placeholder before it starts, so the visible count never moves backward.</p><p>If a chunk fails or returns malformed output, successful chunks are retained and fallback
 models retry only the pending work. Pending chunks can be split for a smaller model, within
 the call limit; a larger model can also include previously omitted files. Chunks that still
-exceed the model&#x27;s budget are not sent to it.</p><p>If every fallback is exhausted, successful chunks are published as a partial review with a
+exceed the model&#x27;s budget are not sent to it.</p><p>When only one chunk is unfinished and all source files are already in the plan, a smaller
+fallback model can review fitting files beside oversized files. This requires a separate
+chunk for every file within the existing limit, including completed chunks. Oversized files
+remain pending for later models. If none of the recovered chunks succeeds, the original
+grouping is restored for the next model. Non-retryable errors stop fallback even when another
+chunk exceeds the budget; this includes guardrail rejections only when reported as non-retryable.</p><p>If every fallback is exhausted, successful chunks are published as a partial review with a
 failed-chunk coverage warning, even when <code>publish_output_no_suggestions = false</code>. Incomplete
 reviews cannot resolve absent persistent findings. If no chunk succeeds, the review fails.
 With <code>config.propagate_command_errors = true</code>, an exhausted fallback chain still signals failure
