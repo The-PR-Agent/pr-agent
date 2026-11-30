@@ -185,12 +185,12 @@ class BitbucketServerProvider(GitProvider):
         original_suggestion = suggestion.get('original_suggestion', None)  # needed for diff code
         if original_suggestion:
             try:
-                existing_code = original_suggestion['existing_code'].rstrip() + "\n"
-                improved_code = original_suggestion['improved_code'].rstrip() + "\n"
+                existing_code = original_suggestion['existing_code'].rstrip(" \t\r\n") + "\n"
+                improved_code = original_suggestion['improved_code'].rstrip(" \t\r\n") + "\n"
                 diff = difflib.unified_diff(existing_code.split('\n'), improved_code.split('\n'), n=999)
                 patch_orig = "\n".join(diff)
-                patch = "\n".join(split_diff_lines(patch_orig)[5:]).strip('\n')
-                diff_code = f"\n\n```diff\n{patch.rstrip()}\n```"
+                patch = "\n".join(split_diff_lines(patch_orig)[5:]).strip('\n').rstrip(" \t\r\n")
+                diff_code = f"\n\n```diff\n{patch}\n```"
                 body = replace_suggestion_blocks(body, diff_code)
             except Exception as e:
                 get_logger().exception(f"Bitbucket failed to get diff code for publishing, error: {e}")

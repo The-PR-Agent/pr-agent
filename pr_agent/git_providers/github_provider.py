@@ -3341,16 +3341,16 @@ class GithubProvider(GitProvider):
                                     body = suggestion['body'].strip()
 
                                     # present new diff code in collapsible
-                                    existing_code = original_suggestion['existing_code'].rstrip() + "\n"
-                                    improved_code = original_suggestion['improved_code'].rstrip() + "\n"
+                                    existing_code = original_suggestion['existing_code'].rstrip(" \t\r\n") + "\n"
+                                    improved_code = original_suggestion['improved_code'].rstrip(" \t\r\n") + "\n"
                                     diff = difflib.unified_diff(existing_code.split('\n'),
                                                                 improved_code.split('\n'), n=999)
                                     patch_orig = "\n".join(diff)
-                                    patch = "\n".join(split_diff_lines(patch_orig)[5:]).strip('\n')
+                                    patch = "\n".join(split_diff_lines(patch_orig)[5:]).strip('\n').rstrip(" \t\r\n")
                                     fence = get_suggestion_fence(patch)
                                     diff_code = (
                                         f"\n\n<details><summary>New proposed code:</summary>\n\n"
-                                        f"{fence}diff\n{patch.rstrip()}\n{fence}\n\n</details>"
+                                        f"{fence}diff\n{patch}\n{fence}\n\n</details>"
                                     )
                                     # replace ```suggestion ... ``` with diff_code:
                                     body = replace_suggestion_blocks(body, diff_code)

@@ -259,15 +259,17 @@ def _first_call_rejected(p, create, error):
 
 
 @pytest.mark.parametrize(
-    ("separator", "fence"),
-    [("", "```"), ("\f", "```"), ("\u2028", "```"), ("\r```\r@all\r", "````")],
-    ids=["backslashes", "form-feed", "unicode-separator", "carriage-return-fence"],
+    ("separator", "suffix", "fence"),
+    [("", "", "```"), ("\f", "", "```"), ("\u2028", "", "```"), ("\r```\r@all\r", "", "````"),
+     ("", "\f", "```"), ("", "\u2028", "```")],
+    ids=["backslashes", "form-feed", "unicode-separator", "carriage-return-fence",
+         "trailing-form-feed", "trailing-unicode-separator"],
 )
-def test_live_fallback_is_posted_as_a_resolvable_file_level_thread(separator, fence):
+def test_live_fallback_is_posted_as_a_resolvable_file_level_thread(separator, suffix, fence):
     p = _gl_provider()
     calls = _first_call_rejected(p, p.mr.discussions.create, GitlabCreateError("position rejected", response_code=400))
-    existing_code = f'pattern = r"\\w+{separator}"'
-    improved_code = f'pattern = r"\\d+{separator}"'
+    existing_code = f'pattern = r"\\w+{separator}"{suffix}'
+    improved_code = f'pattern = r"\\d+{separator}"{suffix}'
     gs = _settings(as_review=False)
     try:
         assert p.publish_code_suggestions([_suggestion(

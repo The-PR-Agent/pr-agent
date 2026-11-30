@@ -2808,13 +2808,17 @@ class TestAzureDevopsProviderSuggestionFence:
 
         assert "```suggestion" in _created_threads(provider)[-1].comments[0].content
 
-    @pytest.mark.parametrize("separator", ["\t", "\f", "\u2028"], ids=["backslashes", "form-feed", "unicode-separator"])
-    def test_source_characters_in_proposed_code_are_preserved(self, separator):
+    @pytest.mark.parametrize(
+        ("separator", "suffix"),
+        [("\t", ""), ("\f", ""), ("\u2028", ""), ("", "\f"), ("", "\u2028")],
+        ids=["backslashes", "form-feed", "unicode-separator", "trailing-form-feed", "trailing-unicode-separator"],
+    )
+    def test_source_characters_in_proposed_code_are_preserved(self, separator, suffix):
         provider = _provider_with_diff("/src/app.py")
         provider.publish_comment = MagicMock()
         suggestion = self._committable_suggestion("/src/removed.py")
-        existing_code = f"print(1{separator})"
-        improved_code = f"print({separator}\\1\\d)"
+        existing_code = f"print(1{separator}){suffix}"
+        improved_code = f"print({separator}\\1\\d){suffix}"
         suggestion["original_suggestion"] = {
             "existing_code": existing_code,
             "improved_code": improved_code,
