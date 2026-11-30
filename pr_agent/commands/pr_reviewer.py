@@ -836,6 +836,7 @@ class PRReviewer:
 
     async def _run_review(self) -> None:
         init_run_details()
+        self.remaining_files_list = []
         self.partial_files_list = []
         for name in ("_chunked_patches_diff_list", "_chunked_remaining_files_list", "_chunked_partial_files_list",
                      "_chunked_results", "_chunked_primary_model", "_review_deleted_files"):
@@ -955,6 +956,10 @@ class PRReviewer:
                 or state_changed
                 or state_blocked
                 or self.review_failed_chunk_count > 0
+                or (
+                    get_settings().pr_reviewer.enable_review_coverage_footer
+                    and bool(self.remaining_files_list or self.partial_files_list)
+                )
             )
             if not should_publish:
                 reason = "Review output is not published"
