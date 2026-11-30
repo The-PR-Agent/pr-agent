@@ -652,6 +652,7 @@ See [Asana](../core-abilities/fetching_ticket_context.md#asana-integration).
 | Key | Default | Description |
 | --- | --- | --- |
 | `request_timeout` | 10 | seconds allowed for each Asana task API request |
+| `project_gids` | ["*"] | Host-only Asana project GIDs; ["*"] allows all, [] disables lookup. See core-abilities/fetching_ticket_context.md |
 
 
 ## `[linear]` {#linear}
@@ -661,6 +662,7 @@ See [Linear](../core-abilities/fetching_ticket_context.md#linear-integration).
 | Key | Default | Description |
 | --- | --- | --- |
 | `request_timeout` | 10 | seconds allowed for each Linear issue API request |
+| `team_keys` | ["*"] | Host-only Linear team keys; ["*"] allows all, [] disables lookup. See core-abilities/fetching_ticket_context.md |
 
 
 ## `[azure_devops]` {#azure_devops}
