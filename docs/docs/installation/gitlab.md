@@ -56,7 +56,7 @@ pr_agent_job:
     - echo "Running PR Agent action step"
     - export MR_URL="$CI_MERGE_REQUEST_PROJECT_URL/merge_requests/$CI_MERGE_REQUEST_IID"
     - echo "MR_URL=$MR_URL"
-    - export gitlab__url=$CI_SERVER_PROTOCOL://$CI_SERVER_FQDN
+    - export gitlab__url="$CI_SERVER_URL"
     - export gitlab__PERSONAL_ACCESS_TOKEN=$GITLAB_PERSONAL_ACCESS_TOKEN
     - export config__git_provider="gitlab"
     - export openai__key=$OPENAI_KEY
@@ -86,7 +86,7 @@ Add the following masked variables to your GitLab repository (CI/CD -> Variables
 
 Note that if your base branches are not protected, don't set the variables as `protected`, since the pipeline will not have access to them.
 
-> **Note**: The `$CI_SERVER_FQDN` variable is available starting from GitLab version 16.10. If you're using an earlier version, this variable will not be available. However, you can combine `$CI_SERVER_HOST` and `$CI_SERVER_PORT` to achieve the same result. Please ensure you're using a compatible version or adjust your configuration.
+> **Note**: `$CI_SERVER_URL` is the GitLab instance's base URL, including any port or deployment path prefix. See the [predefined CI/CD variables reference](https://docs.gitlab.com/ci/variables/predefined_variables/).
 
 > **Note**: The `gitlab__SSL_VERIFY` environment variable can be used to specify the path to a custom CA certificate bundle for SSL verification. GitLab exposes the `$CI_SERVER_TLS_CA_FILE` variable, which points to the custom CA certificate file configured in your GitLab instance.
 > Alternatively, SSL verification can be disabled entirely by setting `gitlab__SSL_VERIFY=false`, although this is not recommended.
@@ -96,7 +96,7 @@ Note that if your base branches are not protected, don't set the variables as `p
 
 #### CI artifact context
 
-A file produced by an earlier job — a test report, a coverage summary, a linter or SAST output — can be handed to `/review`, `/describe` and `/ask` as extra context, so the model reviews the merge request with your pipeline's own findings in hand. Save the file as a job artifact, make the PR-Agent job depend on that job with `needs:`, and point PR-Agent at it with `ARTIFACT_PATH`. The job above runs from `/app`, so give the path in full:
+A file produced by an earlier job — a test report, a coverage summary, a linter or SAST output — can be handed to `/review`, `/describe` and `/ask` as extra context, so the model reviews the merge request with your pipeline's own findings in hand. Save the file as a job artifact, make the PR-Agent job depend on that job with `needs:`, and point PR-Agent at it with `ARTIFACT_PATH`. In your existing pipeline, replace `test_job` in `needs` below with the name of the job that publishes the artifact. Ensure that job also runs in merge request pipelines without removing any existing triggers it still needs. To review failing tests, configure the producer to upload the report with `artifacts:paths` and `artifacts:when: always`, and keep the review job's `when: always` rule. Keep the `pr_agent` stage in your pipeline's `stages` list. The job runs from `/app`, so give the path in full:
 
 ```yaml
 pr_agent_job:
@@ -107,9 +107,17 @@ pr_agent_job:
     entrypoint: [""]
   script:
     - cd /app
+    - export MR_URL="$CI_MERGE_REQUEST_PROJECT_URL/merge_requests/$CI_MERGE_REQUEST_IID"
+    - export gitlab__url="$CI_SERVER_URL"
+    - export gitlab__PERSONAL_ACCESS_TOKEN=$GITLAB_PERSONAL_ACCESS_TOKEN
+    - export config__git_provider="gitlab"
+    - export openai__key=$OPENAI_KEY
     - export ARTIFACT_PATH="$CI_PROJECT_DIR/reports/pytest.xml"
     - export ARTIFACT_INSTRUCTIONS="These are the failing tests from this MR's pipeline. Call out any suggestion that would not fix them."
     - python -m pr_agent.cli --pr_url="$MR_URL" review
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: always
 ```
 
 Setting `ARTIFACT_PATH` turns the feature on by itself. The remaining knobs — which commands receive the context, the label, the size limit — are the `[artifacts]` settings described under [CI artifact context](./github.md#ci-artifact-context) for the GitHub Action, and they apply to the CLI in the same way.
