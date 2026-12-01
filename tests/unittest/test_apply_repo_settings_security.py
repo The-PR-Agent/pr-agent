@@ -163,6 +163,21 @@ _UNICODE_LOOKALIKES = (
 )
 
 
+def test_gitlab_auto_progress_uses_repository_settings(monkeypatch, settings_snapshot):
+    settings = get_settings()
+    settings.set("config.use_repo_settings_file", True)
+    settings.set("config.publish_auto_command_progress", False)
+    provider = FakeGitProvider(b"[config]\npublish_auto_command_progress = true\n")
+    captured = _install_provider(monkeypatch, provider)
+
+    apply_repo_settings("https://gitlab.example/group/project/-/merge_requests/1")
+
+    assert captured["errors"] in (None, [])
+    assert settings.get("config.publish_auto_command_progress") is True
+    accepted, _ = CliArgs.validate_user_args(["--config.publish_auto_command_progress=true"])
+    assert not accepted
+
+
 def _unicode_spelling(name: str) -> str:
     for ascii_text, lookalike in _UNICODE_LOOKALIKES:
         if ascii_text in name:
