@@ -31,6 +31,8 @@ To perform retrieval, the `similar_issue` command indexes the repository's issue
 - `force_update_dataset = true` makes every run re-index up to `max_issues_to_scan` issues: LanceDB replaces the repository's rows, Pinecone and Qdrant upsert over the existing rows.
 - `skip_comments = true` skips issue comments and embeds only the issue title and body.
 
+If a matched comment position no longer exists, the result links to its parent issue instead of aborting the report.
+
 Embedding inputs are limited to **8,191 tokens** (one token below the model's
 8,192-token context). Issues or comments exceeding this limit are skipped during
 indexing; an oversized issue also excludes its comments. Long similarity queries

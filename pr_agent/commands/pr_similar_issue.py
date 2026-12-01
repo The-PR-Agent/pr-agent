@@ -591,7 +591,11 @@ class PRSimilarIssue:
             url = issue.html_url
             if relevant_comment_number_list[i] != -1:
                 comment_index = relevant_comment_number_list[i]
-                url = list(islice(issue.get_comments(), comment_index, comment_index + 1))[0].html_url
+                comment = next(islice(issue.get_comments(), comment_index, comment_index + 1), None)
+                if comment is None:
+                    get_logger().warning(f"Indexed comment {comment_index} not found on issue {issue_number_similar}")
+                else:
+                    url = comment.html_url
             similar_issues_str += f"{i + 1}. **[{title}]({url})** (score={score_list[i]})\n\n"
         if get_settings().config.publish_output:
             issue_main.create_comment(similar_issues_str + show_custom_comment_footer())
