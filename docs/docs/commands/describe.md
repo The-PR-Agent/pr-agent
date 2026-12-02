@@ -41,6 +41,8 @@ pr-agent --pr_url https://github.com/org/repo/pull/123 --json-output describe.js
 
 The JSON file is written after the description is assembled. Place `--json-output` before `describe` or `describe_pr`; it works with `--pr_url` or with plain-diff input (`--stdin` or `--diff-file`).
 
+In Markdown output, the standalone diagram heading, the simple file-list label, and the short help footer (`enable_help_comment`) follow `response_language`.
+
 ### Automatic triggering
 
 To run the `describe` automatically when a PR is opened, define in a [configuration file](../usage-guide/configuration_options.md#local-configuration-file):

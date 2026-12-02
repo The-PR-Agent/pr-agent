@@ -15,6 +15,7 @@ from pr_agent.algo.artifacts import get_artifact_context
 from pr_agent.algo.chunk_runner import run_chunk_batch
 from pr_agent.algo.code_fence import strip_wrapping_code_fence
 from pr_agent.algo.comment_identity import PRDescriptionHeader
+from pr_agent.algo.i18n import t
 from pr_agent.algo.language_handler import filter_bad_extensions
 from pr_agent.algo.markdown_span import _markdown_code_span
 from pr_agent.algo.output_models import PRDescriptionAssembled
@@ -308,23 +309,25 @@ class PRDescription:
                 pr_body += "\n</details>\n"
             elif get_settings().pr_description.enable_help_comment and self.git_provider.is_supported("gfm_markdown"):
                 bot_display_name = get_bot_display_name()
+                help_heading = t("description_text.help_heading")
+                help_command = t(
+                    "description_text.help_command", command="<code>/help how to ...</code>", bot=bot_display_name,
+                )
+                docs_label = t("description_text.documentation")
+                docs_url = "https://docs.pr-agent.ai/usage-guide/"
                 if self.git_provider.supports_inline_help_footer():
+                    docs_link = f'<a href="{docs_url}">{docs_label}</a>'
+                    help_docs = t("description_text.help_docs", documentation=docs_link)
                     pr_body += (
-                        '\n\n___\n\n> <details> <summary>  Need help?</summary>'
-                        '<li>Type <code>/help how to ...</code> in the comments thread '
-                        f'for any questions about {bot_display_name} usage.</li>'
-                        '<li>Check out the '
-                        '<a href="https://docs.pr-agent.ai/usage-guide/">documentation</a> '
-                        'for more information.</li></details>'
+                        f"\n\n___\n\n> <details> <summary>  {help_heading}</summary>"
+                        f"<li>{help_command}</li><li>{help_docs}</li></details>"
                     )
                 else:  # bullets separated by <br>, for providers whose footer cannot inline a list
+                    docs_link = f"<a href='{docs_url}'>{docs_label}</a>"
+                    help_docs = t("description_text.help_docs", documentation=docs_link)
                     pr_body += (
-                        "\n\n___\n\n<details><summary>Need help?</summary>"
-                        "- Type <code>/help how to ...</code> in the comments "
-                        f"thread for any questions about {bot_display_name} usage.<br>"
-                        "- Check out the "
-                        "<a href='https://docs.pr-agent.ai/usage-guide/'>documentation</a> "
-                        "for more information.</details>"
+                        f"\n\n___\n\n<details><summary>{help_heading}</summary>"
+                        f"- {help_command}<br>- {help_docs}</details>"
                     )
                 # elif get_settings().pr_description.enable_help_comment:
                 #     pr_body += '\n\n___\n\n> 💡 **PR-Agent usage**: '
@@ -1222,7 +1225,7 @@ class PRDescription:
         pr_body, changes_walkthrough = "", ""
         for idx, (key, value) in enumerate(self.data.items()):
             if key == 'changes_diagram':
-                pr_body += f"### {PRDescriptionHeader.DIAGRAM_WALKTHROUGH.value}\n\n"
+                pr_body += f"### {t('description_text.diagram_walkthrough')}\n\n"
                 pr_body += f"{value}\n\n"
                 continue
             if key == 'pr_files':
@@ -1236,7 +1239,7 @@ class PRDescription:
                 pr_body += f"### **{key_publish}**\n"
             if 'walkthrough' in key.lower():
                 if self.git_provider.is_supported("gfm_markdown"):
-                    pr_body += "<details> <summary>files:</summary>\n\n"
+                    pr_body += f"<details> <summary>{t('description_text.files_heading')}</summary>\n\n"
                 for file in value:
                     filename = file['filename'].replace("'", "`")
                     description = file['changes_in_file']

@@ -60,3 +60,11 @@ ai_calls = "AI 呼叫次數"
 estimated_cost = "預估 API 費用"
 cost_unavailable = "無法取得（無法計算任何呼叫的費用）"
 cost_partial = "部分估算：成功呼叫共 {calls} 次，已計算費用 {priced} 次"
+
+[description_text]
+diagram_walkthrough = "圖表解說"
+files_heading = "檔案："
+help_heading = "需要協助？"
+help_command = "在留言中輸入 {command}，即可詢問 {bot} 的用法。"
+documentation = "使用說明"
+help_docs = "請參閱{documentation}，瞭解更多資訊。"

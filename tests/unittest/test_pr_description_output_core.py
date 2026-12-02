@@ -519,10 +519,17 @@ class TestPrepareAnswer:
         # The other sections are untouched.
         assert "Bug fix" in body
 
+    @pytest.mark.parametrize(("language", "diagram_heading"), [
+        ("en-US", PRDescriptionHeader.DIAGRAM_WALKTHROUGH.value),
+        ("zh-TW", "圖表解說"),
+    ])
     @patch("pr_agent.commands.pr_description.get_settings")
-    def test_diagram_and_walkthrough_survive_a_disabled_description(self, mock_get_settings):
+    def test_diagram_and_walkthrough_survive_a_disabled_description(
+        self, mock_get_settings, monkeypatch, language, diagram_heading,
+    ):
         """#2516: the point of the flag is to keep the diagram and the file walkthrough."""
         mock_get_settings.return_value = _settings(enable_pr_description=False, enable_pr_type=False)
+        monkeypatch.setitem(get_settings().config, "response_language", language)
         diagram = "\n```mermaid\ngraph LR\nA --> B\n```"
         obj = self._obj({
             "title": "t",
@@ -534,11 +541,22 @@ class TestPrepareAnswer:
         _, body, walkthrough = obj._prepare_pr_answer()
 
         assert "AI summary" not in body
-        assert f"### {PRDescriptionHeader.DIAGRAM_WALKTHROUGH.value}" in body
+        assert f"### {diagram_heading}" in body
         assert "```mermaid" in body
         assert PRDescriptionHeader.FILE_WALKTHROUGH.value in walkthrough
         # No section separator is left dangling once the description is gone.
         assert not body.rstrip().endswith("___")
+
+    @patch("pr_agent.commands.pr_description.get_settings")
+    def test_simple_file_list_localizes_its_summary(self, mock_get_settings, monkeypatch):
+        mock_get_settings.return_value = _settings()
+        monkeypatch.setitem(get_settings().config, "response_language", "zh-TW")
+        obj = self._obj({"title": "t", "walkthrough": [{"filename": "app.py", "changes_in_file": "Add cache."}]})
+
+        _, body, _ = obj._prepare_pr_answer()
+
+        assert "<summary>檔案：</summary>" in body
+        assert "- `app.py`: Add cache." in body
 
     @patch("pr_agent.commands.pr_description.get_settings")
     def test_description_kept_by_default(self, mock_get_settings):

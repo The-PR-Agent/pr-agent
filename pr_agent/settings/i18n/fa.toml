@@ -60,3 +60,11 @@ ai_calls = "فراخوانی‌های هوش مصنوعی"
 estimated_cost = "هزینهٔ برآوردی API"
 cost_unavailable = "نامشخص (محاسبهٔ هزینهٔ هیچ فراخوانی ممکن نبود)"
 cost_partial = "جزئی: تعداد فراخوانی‌های موفق با هزینهٔ محاسبه‌شده — {priced}؛ تعداد کل فراخوانی‌های موفق — {calls}"
+
+[description_text]
+diagram_walkthrough = "مرور نمودار"
+files_heading = "فایل‌ها:"
+help_heading = "به کمک نیاز دارید؟"
+help_command = "در رشتهٔ دیدگاه‌ها {command} را بنویسید تا دربارهٔ نحوهٔ استفاده از {bot} سؤال بپرسید."
+documentation = "مستندات"
+help_docs = "برای اطلاعات بیشتر به {documentation} مراجعه کنید."

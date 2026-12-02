@@ -60,3 +60,11 @@ ai_calls = "קריאות AI"
 estimated_cost = "עלות API משוערת"
 cost_unavailable = "לא זמינה (לא ניתן היה לחשב עלות לאף קריאה)"
 cost_partial = "נתון חלקי: קריאות שהצליחו ועלותן חושבה — {priced}; קריאות שהצליחו בסך הכול — {calls}"
+
+[description_text]
+diagram_walkthrough = "סקירת התרשים"
+files_heading = "קבצים:"
+help_heading = "צריך עזרה?"
+help_command = "הקלידו {command} בשרשור התגובות כדי לשאול שאלות על השימוש ב־{bot}."
+documentation = "התיעוד"
+help_docs = "למידע נוסף, עיינו ב־{documentation}."
