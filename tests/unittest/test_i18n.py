@@ -294,7 +294,7 @@ def test_resolved_findings_section_is_translated_and_state_marker_survives(langu
     ),
     (
         "ko-KR",
-        "리뷰를 다음 커밋까지 업데이트했습니다: https://example.com/commit/123",
+        "리뷰를 이 커밋까지 업데이트했습니다: https://example.com/commit/123",
         "**[계속 업데이트되는 리뷰](https://example.com/comment/1)** "
         "업데이트 완료: 최신 커밋 https://example.com/commit/123",
     ),
