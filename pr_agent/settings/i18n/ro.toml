@@ -23,6 +23,14 @@ lifecycle_reappeared = "- ↩️ Constatări reapărute după o corectare anteri
 lifecycle_still_open = "- ⏳ Constatări încă deschise: {count}"
 lifecycle_new = "- ✚ Constatări noi în această execuție: {count}"
 
+[describe]
+progress = "Se pregătește descrierea PR-ului..."
+finished = "Generarea descrierii PR-ului s-a încheiat."
+update_failed = "Descrierea PR-ului nu a putut fi actualizată"
+description_link = "Descrierea PR-ului"
+updated = "{link} actualizată până la cel mai recent commit {commit}"
+updated_until_commit = "Descriere actualizată până la commitul {commit}"
+
 [improve]
 alias_notice = "/improve a fost integrat în /review și va fi eliminat în versiunea următoare."
 merge_notice = "În versiunea următoare, /improve va fi integrat în /review."

@@ -23,6 +23,14 @@ lifecycle_reappeared = "- ↩️ Opnieuw verschenen na een eerdere oplossing: {c
 lifecycle_still_open = "- ⏳ Nog openstaand: {count}"
 lifecycle_new = "- ✚ Nieuw gevonden tijdens deze uitvoering: {count}"
 
+[describe]
+progress = "PR-beschrijving voorbereiden..."
+finished = "Het genereren van de PR-beschrijving is beëindigd."
+update_failed = "De PR-beschrijving kon niet worden bijgewerkt"
+description_link = "PR-beschrijving"
+updated = "{link} bijgewerkt tot en met de nieuwste commit {commit}"
+updated_until_commit = "Beschrijving bijgewerkt tot en met commit {commit}"
+
 [improve]
 alias_notice = "/improve is samengevoegd met /review en wordt in de volgende versie verwijderd."
 merge_notice = "/improve wordt in de volgende versie samengevoegd met /review."

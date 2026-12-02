@@ -23,6 +23,14 @@ lifecycle_reappeared = "- ↩️ Egy korábbi javítás után újra megjelent é
 lifecycle_still_open = "- ⏳ A még nyitott észrevételek száma: {count}"
 lifecycle_new = "- ✚ Az ebben a futásban talált új észrevételek száma: {count}"
 
+[describe]
+progress = "A PR-leírás előkészítése..."
+finished = "A PR-leírás elkészítése befejeződött."
+update_failed = "Nem sikerült frissíteni a PR-leírást"
+description_link = "PR-leírás"
+updated = "A {link} frissítve a legújabb commitig {commit}"
+updated_until_commit = "A leírás frissítve eddig a commitig: {commit}"
+
 [improve]
 alias_notice = "Az /improve beolvadt a /review parancsba, és a következő verzióban eltávolítjuk."
 merge_notice = "A következő kiadásban az /improve beolvad a /review parancsba."

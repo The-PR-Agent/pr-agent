@@ -23,6 +23,14 @@ lifecycle_reappeared = "- ↩️ Počet nálezů, které se znovu objevily po d�
 lifecycle_still_open = "- ⏳ Počet stále otevřených nálezů: {count}"
 lifecycle_new = "- ✚ Počet nových nálezů v tomto běhu: {count}"
 
+[describe]
+progress = "Příprava popisu pull requestu..."
+finished = "Vytváření popisu pull requestu skončilo."
+update_failed = "Popis pull requestu se nepodařilo aktualizovat"
+description_link = "Popis pull requestu"
+updated = "{link} byl aktualizován na nejnovější commit {commit}"
+updated_until_commit = "Popis byl aktualizován do commitu {commit} včetně"
+
 [improve]
 alias_notice = "/improve byl sloučen s /review a v příští verzi bude odstraněn."
 merge_notice = "/improve bude v příští verzi sloučeno s /review."
