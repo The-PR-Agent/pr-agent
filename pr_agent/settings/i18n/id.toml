@@ -40,6 +40,11 @@ high = "Tinggi"
 medium = "Sedang"
 low = "Rendah"
 
+[chunk_progress]
+analyzed = "{completed} dari {total} bagian dianalisis"
+with_one_failure = "{progress}, {failed} bagian gagal dianalisis"
+with_failures = "{progress}, {failed} bagian gagal dianalisis"
+
 [run_details]
 title = "Rincian proses agen"
 model = "Model"

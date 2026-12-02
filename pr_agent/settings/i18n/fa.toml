@@ -40,6 +40,11 @@ high = "زیاد"
 medium = "متوسط"
 low = "کم"
 
+[chunk_progress]
+analyzed = "بخش‌های تحلیل‌شده: {completed} از {total}"
+with_one_failure = "{progress}، تعداد بخش‌های ناموفق: {failed}"
+with_failures = "{progress}، تعداد بخش‌های ناموفق: {failed}"
+
 [run_details]
 title = "جزئیات اجرای عامل"
 model = "مدل"

@@ -1,5 +1,6 @@
 import asyncio
 
+from pr_agent.algo.i18n import t
 from pr_agent.log import get_logger
 
 
@@ -7,9 +8,10 @@ def chunk_progress_line(completed: int, total: int, failed: int = 0) -> str:
     """Render the `analyzed X of Y chunks` note shown while a chunked run is still working."""
     if total <= 0:
         return ""
-    line = f"analyzed {min(completed, total)} of {total} chunks"
+    line = t("chunk_progress.analyzed", completed=min(completed, total), total=total)
     if failed > 0:
-        line += f", {failed} chunk{'s' if failed != 1 else ''} failed"
+        key = "chunk_progress.with_one_failure" if failed == 1 else "chunk_progress.with_failures"
+        line = t(key, progress=line, failed=failed)
     return line
 
 
