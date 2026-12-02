@@ -96,6 +96,8 @@ def _bitbucket_server_settings(monkeypatch):
     values = {"BITBUCKET_SERVER.WEBHOOK_SECRET": "secret", "BITBUCKET_SERVER.URL": "https://bitbucket.example"}
     settings = SimpleNamespace(get=lambda key, default=None: values.get(key, default))
     monkeypatch.setattr(bitbucket_server_webhook, "get_settings", lambda: settings)
+    # Keep the per-request deepcopy isolated from the real application settings.
+    monkeypatch.setattr(bitbucket_server_webhook, "global_settings", settings)
 
 
 async def test_bitbucket_server_rejects_bad_signature_before_parsing(monkeypatch):
