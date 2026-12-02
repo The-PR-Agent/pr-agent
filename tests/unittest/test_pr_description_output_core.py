@@ -547,15 +547,16 @@ class TestPrepareAnswer:
         # No section separator is left dangling once the description is gone.
         assert not body.rstrip().endswith("___")
 
+    @pytest.mark.parametrize(("language", "heading"), [("en-US", "files:"), ("zh-TW", "檔案：")])
     @patch("pr_agent.commands.pr_description.get_settings")
-    def test_simple_file_list_localizes_its_summary(self, mock_get_settings, monkeypatch):
+    def test_simple_file_list_localizes_its_summary(self, mock_get_settings, monkeypatch, language, heading):
         mock_get_settings.return_value = _settings()
-        monkeypatch.setitem(get_settings().config, "response_language", "zh-TW")
+        monkeypatch.setitem(get_settings().config, "response_language", language)
         obj = self._obj({"title": "t", "walkthrough": [{"filename": "app.py", "changes_in_file": "Add cache."}]})
 
         _, body, _ = obj._prepare_pr_answer()
 
-        assert "<summary>檔案：</summary>" in body
+        assert f"<summary>{heading}</summary>" in body
         assert "- `app.py`: Add cache." in body
 
     @patch("pr_agent.commands.pr_description.get_settings")

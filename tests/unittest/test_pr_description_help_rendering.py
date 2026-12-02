@@ -136,8 +136,8 @@ def test_providers_declare_html_list_capability():
     assert GitLabProvider.__new__(GitLabProvider).supports_inline_help_footer() is False
 
 
-@pytest.mark.parametrize("html_lists", [True, False])
-async def test_description_help_rendering_localizes_visible_text(configured_settings, monkeypatch, html_lists):
+@pytest.mark.parametrize(("html_lists", "quote"), [(True, '"'), (False, "'")])
+async def test_description_help_rendering_localizes_visible_text(configured_settings, monkeypatch, html_lists, quote):
     settings = get_settings()
     settings.config.response_language = "zh-TW"
     settings.config.bot_display_name = "Acme Bot"
@@ -147,5 +147,5 @@ async def test_description_help_rendering_localizes_visible_text(configured_sett
 
     assert "需要協助？</summary>" in body
     assert "在留言中輸入 <code>/help how to ...</code>，即可詢問 Acme Bot 的用法。" in body
-    assert ">使用說明</a>" in body
-    assert "https://docs.pr-agent.ai/usage-guide/" in body
+    docs_link = f"<a href={quote}https://docs.pr-agent.ai/usage-guide/{quote}>使用說明</a>"
+    assert f"請參閱{docs_link}，瞭解更多資訊。" in body
