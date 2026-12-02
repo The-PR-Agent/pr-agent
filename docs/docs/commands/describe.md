@@ -69,6 +69,8 @@ GitLab descriptions no longer use description-list indentation for these summari
 The description reader can extract file summaries from both the current and legacy walkthrough formats.
 If separate PR-Agent installations generate walkthroughs and reuse their file summaries (for example, `/describe` and `/review`), upgrade them together; older readers cannot extract file summaries from the new format.
 
+When `/describe` produces a description despite failed or incomplete file-description chunks, it reports the coverage gap in the configured `response_language`.
+
 ## Preserving the original user description
 
 By default, PR-Agent tries to preserve your original PR description by placing it above the generated content.

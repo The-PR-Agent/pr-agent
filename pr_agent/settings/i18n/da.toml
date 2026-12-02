@@ -1,5 +1,11 @@
 # Fixed text of PR-Agent comments, in Danish. Keys mirror en.toml; a missing key falls back to English.
 
+[description_coverage]
+heading = "Beskrivelsens dækning:"
+summary = "Fejlede eller ufuldstændige dele af filbeskrivelsen: {failed} ud af {total}. Der mangler detaljerede resuméer for nogle ændrede filer."
+possibly_uncovered_files = "Filer fra fejlede eller ufuldstændige dele er muligvis ikke dækket:"
+more_files = "... og {count} mere"
+
 [review]
 intro = "Her er nogle vigtige observationer, som kan hjælpe med gennemgangen:"
 estimated_effort = "Anslået indsats til gennemgang"

@@ -1,5 +1,11 @@
 # Fixed text of PR-Agent comments, in Thai. Keys mirror en.toml.
 
+[description_coverage]
+heading = "ขอบเขตของคำอธิบาย:"
+summary = "ส่วนคำอธิบายไฟล์ที่ล้มเหลวหรือไม่สมบูรณ์: {failed} จาก {total} ส่วน จึงไม่มีสรุปโดยละเอียดสำหรับไฟล์ที่เปลี่ยนแปลงบางไฟล์"
+possibly_uncovered_files = "คำอธิบายอาจไม่ครอบคลุมไฟล์ในส่วนที่ล้มเหลวหรือไม่สมบูรณ์:"
+more_files = "... และอีก {count} ไฟล์"
+
 [review]
 intro = "ข้อสังเกตสำคัญต่อไปนี้จะช่วยในการตรวจทาน:"
 estimated_effort = "ประมาณการความพยายามในการตรวจทาน"

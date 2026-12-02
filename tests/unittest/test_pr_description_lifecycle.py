@@ -244,8 +244,20 @@ async def test_run_neutralizes_progress_comment_before_delete(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_run_appends_partial_description_coverage_to_output(monkeypatch):
-    settings_snapshot = snapshot_settings(_TRACKED_SETTINGS)
+@pytest.mark.parametrize(("language", "heading", "summary", "files_heading"), [
+    (
+        "en-US", "Description coverage:", "1 of 2 file-description chunks failed or were incomplete",
+        "Files from failed or incomplete chunks may not be covered:",
+    ),
+    (
+        "zh-TW", "描述涵蓋範圍：", "有 1 個檔案描述片段分析失敗或內容不完整（共 2 個）",
+        "分析失敗或不完整的片段可能未涵蓋以下檔案：",
+    ),
+])
+async def test_run_appends_partial_description_coverage_to_output(
+    monkeypatch, language, heading, summary, files_heading,
+):
+    settings_snapshot = snapshot_settings((*_TRACKED_SETTINGS, "config.response_language"))
     try:
         provider = MagicMock()
         provider.is_supported.return_value = False
@@ -261,6 +273,7 @@ async def test_run_appends_partial_description_coverage_to_output(monkeypatch):
         monkeypatch.setattr(pr_description_module, "retry_with_fallback_models", AsyncMock())
         settings = get_settings()
         settings.config.publish_output = False
+        settings.config.response_language = language
         settings.pr_description.enable_help_comment = False
         settings.pr_description.enable_help_text = False
         settings.pr_description.enable_semantic_files_types = False
@@ -270,11 +283,26 @@ async def test_run_appends_partial_description_coverage_to_output(monkeypatch):
         await description.run()
 
         artifact = get_settings().data["artifact"]
-        assert "Description coverage" in artifact
-        assert "1 of 2 file-description chunks failed" in artifact
-        assert "`src/file2.py`" in artifact
+        assert f"⚠️ **{heading}** {summary}" in artifact
+        assert f"{files_heading}\n- `src/file2.py`" in artifact
     finally:
         restore_settings(settings_snapshot)
+
+
+@pytest.mark.parametrize(("language", "overflow"), [
+    ("en-US", "... and 1 more"),
+    ("zh-TW", "……另有 1 個檔案"),
+])
+def test_description_coverage_localizes_the_count_of_omitted_file_names(monkeypatch, language, overflow):
+    monkeypatch.setitem(get_settings().config, "response_language", language)
+    description = _make_description(MagicMock())
+    description.description_failed_chunk_count = 1
+    description.description_failed_files = [f"src/file{index}.py" for index in range(1, 52)]
+
+    footer = description._get_description_coverage_footer()
+
+    assert footer.endswith(f"- `src/file50.py`\n{overflow}")
+    assert "src/file51.py" not in footer
 
 
 @pytest.fixture

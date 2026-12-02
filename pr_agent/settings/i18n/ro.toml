@@ -1,5 +1,11 @@
 # Fixed text of PR-Agent comments, in Romanian. Keys mirror en.toml; a missing key falls back to English.
 
+[description_coverage]
+heading = "Acoperirea descrierii:"
+summary = "Blocuri eșuate sau incomplete din descrierea fișierelor: {failed} din {total}. Pentru unele fișiere modificate nu sunt disponibile rezumate detaliate."
+possibly_uncovered_files = "Fișierele din blocurile eșuate sau incomplete ar putea să nu fie acoperite:"
+more_files = "... și încă {count}"
+
 [review]
 intro = "Iată câteva observații importante pentru a facilita revizuirea:"
 estimated_effort = "Efort estimat pentru revizuire"

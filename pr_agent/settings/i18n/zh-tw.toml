@@ -1,5 +1,11 @@
 # Fixed text of PR-Agent comments, in Traditional Chinese (Taiwan). Keys mirror en.toml.
 
+[description_coverage]
+heading = "描述涵蓋範圍："
+summary = "有 {failed} 個檔案描述片段分析失敗或內容不完整（共 {total} 個），部分變更檔案缺少詳細摘要。"
+possibly_uncovered_files = "分析失敗或不完整的片段可能未涵蓋以下檔案："
+more_files = "……另有 {count} 個檔案"
+
 [review]
 intro = "以下重點可協助進行程式碼審查："
 estimated_effort = "預估審查工作量"
