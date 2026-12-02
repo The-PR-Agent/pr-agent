@@ -787,6 +787,33 @@ ignore_pr_labels = ["do-not-merge"]
 
 Where the `ignore_pr_labels` is a list of labels that when present in the PR, the PR will be ignored.
 
+### Ignoring PRs by project or group labels (GitLab)
+
+`ignore_pr_labels` (see above) only matches labels on the merge request itself. In large
+GitLab installations it is often simpler to exclude whole projects or groups at once,
+using labels that the project or group itself carries:
+
+```
+[config]
+ignore_repo_labels = ["no-ai-review"]
+ignore_group_labels = ["no-ai-review"]
+```
+
+- `ignore_repo_labels`: ignore every merge request whose **project** carries one of the
+  listed labels.
+- `ignore_group_labels`: ignore every merge request whose project's **parent group**
+  carries one of the listed labels.
+
+Names are matched exactly (case-sensitive). Both settings apply
+to the project (or group) the merge request belongs to, so you can opt an entire GitLab
+group out of PR-Agent with a single group label instead of configuring each project.
+
+:::note
+Only the GitLab provider reads project and group labels, because they are not part of the
+webhook payload. They are fetched from the GitLab API when a command runs, so these two
+settings have no effect on other providers.
+:::
+
 ### Processing only PRs with selected labels
 
 To opt in only selected PRs or MRs to PR-Agent, specify one or more label names:

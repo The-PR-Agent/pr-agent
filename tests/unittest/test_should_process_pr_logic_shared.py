@@ -29,6 +29,8 @@ IGNORE_KEYS = (
     "CONFIG.IGNORE_PR_AUTHORS",
     "CONFIG.IGNORE_PR_TITLE",
     "CONFIG.IGNORE_PR_LABELS",
+    "CONFIG.IGNORE_REPO_LABELS",
+    "CONFIG.IGNORE_GROUP_LABELS",
     "CONFIG.IGNORE_PR_SOURCE_BRANCHES",
     "CONFIG.IGNORE_PR_TARGET_BRANCHES",
     "CONFIG.INCLUDE_PR_LABELS",
@@ -531,6 +533,35 @@ def test_zero_ignore_label_is_not_dropped(ignore_settings):
     ignore_settings.set("CONFIG.IGNORE_PR_LABELS", 0)
     assert shared_should_process_pr_logic(labels=["0"]) is False
     assert shared_should_process_pr_logic(labels=["ready"]) is True
+
+
+@pytest.mark.parametrize(("field", "setting"), [
+    ("repo_labels", "CONFIG.IGNORE_REPO_LABELS"),
+    ("group_labels", "CONFIG.IGNORE_GROUP_LABELS"),
+])
+@pytest.mark.parametrize(("labels", "allowed"), [
+    (("no-ai-review",), False),
+    (("other",), True),
+    ((), True),
+])
+def test_project_and_group_labels_gate_policy(ignore_settings, field, setting, labels, allowed):
+    """GitLab project/group label rules are exact matches, like ignore_pr_labels."""
+    ignore_settings.set(setting, ["no-ai-review"])
+    assert shared_should_process_pr_logic(**_fields(**{field: labels})) is allowed
+    # The raw-webhook path never supplies repo/group labels, so the rule stays dormant there.
+    assert shared_should_process_pr_logic() is True
+
+
+@pytest.mark.parametrize(("field", "setting"), [
+    ("repo_labels", "CONFIG.IGNORE_REPO_LABELS"),
+    ("group_labels", "CONFIG.IGNORE_GROUP_LABELS"),
+])
+@pytest.mark.parametrize("value", [2024, [2024]])
+def test_numeric_project_group_ignore_setting_is_matched_as_text(ignore_settings, field, setting, value):
+    """An environment value such as CONFIG__IGNORE_REPO_LABELS=2024 arrives as an int, not a string."""
+    ignore_settings.set(setting, value)
+    assert shared_should_process_pr_logic(**_fields(**{field: ("2024",)})) is False
+    assert shared_should_process_pr_logic(**_fields(**{field: ("ready",)})) is True
 
 
 @pytest.mark.parametrize("setting", IGNORE_KEYS)

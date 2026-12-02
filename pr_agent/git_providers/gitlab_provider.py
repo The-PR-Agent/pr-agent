@@ -330,10 +330,49 @@ class GitLabProvider(GitProvider):
     reuse_for_manual_command = True
 
     def get_request_policy_metadata(self, required_fields: set[str]) -> dict:
+        # Project and group labels are GitLab-specific and are not in the webhook payload, so they
+        # are only fetched (and only returned) when a configured rule actually needs them.
+        kwargs = {}
+        if "repo_labels" in required_fields:
+            kwargs["repo_labels"] = self._list_project_labels()
+        if "group_labels" in required_fields:
+            kwargs["group_labels"] = self._list_group_labels()
         return policy_metadata(title=self.mr.title, sender=policy_value(self.mr, "author", "username"),
                                repo_full_name=self._superproject_path(), source_branch=self.mr.source_branch,
                                target_branch=self.mr.target_branch,
-                               labels=self.get_pr_labels() if "labels" in required_fields else ())
+                               labels=self.get_pr_labels() if "labels" in required_fields else (),
+                               **kwargs)
+
+    @staticmethod
+    def _label_name(label) -> str:
+        # The label APIs expose the label text as "name"; python-gitlab objects support both
+        # attribute and dict access, so tolerate either shape.
+        if isinstance(label, dict):
+            return str(label.get("name", ""))
+        return str(getattr(label, "name", ""))
+
+    def _list_project_labels(self) -> list[str]:
+        """Return the MR project's label names, empty when the project has none or is unreadable."""
+        try:
+            project = self.gl.projects.get(self.id_project)
+            return [self._label_name(label) for label in project.labels.list(all=True)]
+        except (GitlabError, RequestException) as e:
+            get_logger().warning(f"Failed to read project labels for ignore_repo_labels policy: {e}")
+            return []
+
+    def _list_group_labels(self) -> list[str]:
+        """Return the labels of the project's parent group, empty when it is not a group or unreadable."""
+        try:
+            project = self.gl.projects.get(self.id_project)
+            namespace = getattr(project, "namespace", None)
+            # Project API responses mark group namespaces with kind "group" (not a "type" field).
+            if not isinstance(namespace, dict) or namespace.get("kind") != "group":
+                return []
+            group = self.gl.groups.get(namespace["id"])
+            return [self._label_name(label) for label in group.labels.list(all=True)]
+        except (GitlabError, RequestException) as e:
+            get_logger().warning(f"Failed to read group labels for ignore_group_labels policy: {e}")
+            return []
 
     def __init__(self, merge_request_url: str | None = None, incremental: bool | None = False):
         gitlab_url = get_settings().get("GITLAB.URL", None)

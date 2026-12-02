@@ -12,6 +12,8 @@ RULE_FIELDS = {
     "labels": "ignore_pr_labels",
     "source_branch": "ignore_pr_source_branches",
     "target_branch": "ignore_pr_target_branches",
+    "repo_labels": "ignore_repo_labels",
+    "group_labels": "ignore_group_labels",
 }
 
 
@@ -82,6 +84,17 @@ def policy_value(value, *path):
     return value
 
 
-def policy_metadata(*, title, sender, repo_full_name, source_branch, target_branch, labels=()):
-    return dict(title=title, sender=sender, repo_full_name=repo_full_name,
-                source_branch=source_branch, target_branch=target_branch, labels=labels)
+# Repo/group labels are GitLab-only and not present in the webhook payload, so they are omitted
+# from the metadata dict unless a provider can actually supply them (base default: absent).
+_POLICY_UNSET = object()
+
+
+def policy_metadata(*, title, sender, repo_full_name, source_branch, target_branch, labels=(),
+                    repo_labels=_POLICY_UNSET, group_labels=_POLICY_UNSET):
+    metadata = dict(title=title, sender=sender, repo_full_name=repo_full_name,
+                    source_branch=source_branch, target_branch=target_branch, labels=labels)
+    if repo_labels is not _POLICY_UNSET:
+        metadata["repo_labels"] = repo_labels
+    if group_labels is not _POLICY_UNSET:
+        metadata["group_labels"] = group_labels
+    return metadata

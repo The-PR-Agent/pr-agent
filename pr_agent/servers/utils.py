@@ -527,6 +527,8 @@ def should_process_pr_logic(
     labels: Sequence[str] | None = None,
     source_branch: str | None = None,
     target_branch: str | None = None,
+    repo_labels: Sequence[str] | None = None,
+    group_labels: Sequence[str] | None = None,
     check_include_labels: bool = True,
     raise_on_error: bool = False,
 ) -> bool:
@@ -540,6 +542,12 @@ def should_process_pr_logic(
       - CONFIG.IGNORE_PR_LABELS: exact match against any PR/MR label
       - CONFIG.IGNORE_PR_SOURCE_BRANCHES: regex match on source_branch
       - CONFIG.IGNORE_PR_TARGET_BRANCHES: regex match on target_branch
+      - CONFIG.IGNORE_REPO_LABELS: exact match against any project label (GitLab)
+      - CONFIG.IGNORE_GROUP_LABELS: exact match against any parent-group label (GitLab)
+
+    The repo/group label rules need labels that are not present in the webhook payload, so the
+    provider supplies them through ``get_request_policy_metadata`` and they are only evaluated on
+    that path (``repo_labels``/``group_labels`` stay empty for the raw-payload path).
 
     Can be called with a webhook payload dict (`data`), explicit keyword arguments, or both
     (explicit kwargs override extracted payload values).
@@ -617,6 +625,26 @@ def should_process_pr_logic(
             if any(label in ignore_pr_labels for label in labels):
                 labels_str = ", ".join(labels)
                 get_logger().info(f"Ignoring PR with labels '{labels_str}' due to config.ignore_pr_labels settings")
+                return False
+
+        # Ignore PRs whose project carries one of the configured project labels (GitLab only).
+        ignore_repo_labels = _ignore_patterns(get_settings().get("CONFIG.IGNORE_REPO_LABELS", []))
+        if repo_labels and ignore_repo_labels:
+            if any(label in ignore_repo_labels for label in repo_labels):
+                labels_str = ", ".join(repo_labels)
+                get_logger().info(
+                    f"Ignoring PR from a project with labels '{labels_str}' due to config.ignore_repo_labels settings"
+                )
+                return False
+
+        # Ignore PRs whose parent group carries one of the configured group labels (GitLab only).
+        ignore_group_labels = _ignore_patterns(get_settings().get("CONFIG.IGNORE_GROUP_LABELS", []))
+        if group_labels and ignore_group_labels:
+            if any(label in ignore_group_labels for label in group_labels):
+                labels_str = ", ".join(group_labels)
+                get_logger().info(
+                    f"Ignoring PR from a group with labels '{labels_str}' due to config.ignore_group_labels settings"
+                )
                 return False
 
         # Ignore PRs with specific source or target branches

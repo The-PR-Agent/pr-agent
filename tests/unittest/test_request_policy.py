@@ -199,6 +199,36 @@ async def test_numeric_ignore_labels_still_skip_command_entrypoint(environment, 
     command.run.assert_not_awaited()
 
 
+@pytest.mark.parametrize(("rule", "field"), [
+    ("ignore_repo_labels", "repo_labels"),
+    ("ignore_group_labels", "group_labels"),
+])
+@pytest.mark.parametrize(("labels", "allowed"), [
+    (["no-ai-review"], False),
+    (["other"], True),
+    ([], True),
+])
+async def test_project_and_group_labels_gate_command_entrypoint(
+        environment, monkeypatch, rule, field, labels, allowed):
+    settings, provider = environment
+    settings.set(f"config.{rule}", ["no-ai-review"])
+    command = SimpleNamespace(run=AsyncMock())
+    factory, notify = Mock(return_value=command), Mock()
+    monkeypatch.setitem(agent.command2class, "review", factory)
+    provider.get_request_policy_metadata.return_value = {**METADATA, field: labels}
+
+    result = await agent.PRAgent().handle_request(URL, "/review", notify=notify)
+    assert result is (True if allowed else RequestOutcome.SKIPPED)
+    if allowed:
+        command.run.assert_awaited_once()
+        notify.assert_called_once()
+    else:
+        command.run.assert_not_awaited()
+        notify.assert_not_called()
+    # The label rule is the only one configured, so only its metadata field is requested.
+    provider.get_request_policy_metadata.assert_called_once_with({field})
+
+
 async def test_provider_without_metadata_uses_empty_default(environment, monkeypatch):
     from pr_agent.git_providers.git_provider import GitProvider
     settings, provider = environment
@@ -321,6 +351,8 @@ def test_real_provider_metadata_uses_pr_author_and_branches(provider_id):
         provider.id_project = "org/repo"
         provider.mr = SimpleNamespace(title="Regular PR", author={"username": "author"},
                                       source_branch="feature/test", target_branch="main")
+        provider._list_project_labels = Mock(return_value=[])
+        provider._list_group_labels = Mock(return_value=[])
     elif provider_id == "bitbucket":
         provider.pr = SimpleNamespace(data={"title": "Regular PR", "author": {"nickname": "author"},
             "source": {"branch": {"name": "feature/test"}},
@@ -334,8 +366,9 @@ def test_real_provider_metadata_uses_pr_author_and_branches(provider_id):
         provider.pr = SimpleNamespace(title="Regular PR", created_by=SimpleNamespace(unique_name="author"),
                                       source_ref_name="refs/heads/feature/test", target_ref_name="refs/heads/main")
     fields = provider.get_request_policy_metadata(set(RULE_FIELDS))
-    assert {key: value for key, value in fields.items() if key != "labels"} == {
-        key: value for key, value in METADATA.items() if key != "labels"}
+    excluded = {"labels", "repo_labels", "group_labels"}
+    assert {key: value for key, value in fields.items() if key not in excluded} == \
+        {key: value for key, value in METADATA.items() if key not in excluded}
     provider.get_pr_labels.reset_mock()
     provider.get_request_policy_metadata({"title"})
     provider.get_pr_labels.assert_not_called()
