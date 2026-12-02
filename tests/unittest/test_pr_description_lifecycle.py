@@ -246,11 +246,14 @@ async def test_run_neutralizes_progress_comment_before_delete(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("language", "heading", "summary", "files_heading"), [
     (
-        "en-US", "Description coverage:", "1 of 2 file-description chunks failed or were incomplete",
+        "en-US", "Description coverage:",
+        "1 of 2 file-description chunks failed or were incomplete; detailed summaries are unavailable "
+        "for some changed files.",
         "Files from failed or incomplete chunks may not be covered:",
     ),
     (
-        "zh-TW", "描述涵蓋範圍：", "有 1 個檔案描述片段分析失敗或內容不完整（共 2 個）",
+        "zh-TW", "描述涵蓋範圍：",
+        "有 1 個檔案描述片段分析失敗或內容不完整（共 2 個），部分變更檔案缺少詳細摘要。",
         "分析失敗或不完整的片段可能未涵蓋以下檔案：",
     ),
 ])
@@ -283,8 +286,7 @@ async def test_run_appends_partial_description_coverage_to_output(
         await description.run()
 
         artifact = get_settings().data["artifact"]
-        assert f"⚠️ **{heading}** {summary}" in artifact
-        assert f"{files_heading}\n- `src/file2.py`" in artifact
+        assert f"⚠️ **{heading}** {summary}\n\n{files_heading}\n- `src/file2.py`" in artifact
     finally:
         restore_settings(settings_snapshot)
 
