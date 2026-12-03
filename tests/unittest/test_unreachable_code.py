@@ -104,11 +104,14 @@ def _corpus(roots: tuple[Path, ...] = SEARCH_ROOTS) -> list[str]:
     return texts
 
 
+_DEFINITION_PATTERN = r"[ \t]*(?:async[ \t]+)?(?:def|class)[ \t]+{}\b"
+_WORD = re.compile(r"\w+")
+_DEFINITION = re.compile(_DEFINITION_PATTERN.format(r"(\w+)"))
+
+
 def _is_referenced(name: str, corpus: list[str]) -> bool:
     occurrence = re.compile(r"\b" + re.escape(name) + r"\b")
-    definition = re.compile(
-        r"[ \t]*(?:async[ \t]+)?(?:def|class)[ \t]+" + re.escape(name) + r"\b"
-    )
+    definition = re.compile(_DEFINITION_PATTERN.format(re.escape(name)))
     for text in corpus:
         if name not in text:
             continue
@@ -118,6 +121,23 @@ def _is_referenced(name: str, corpus: list[str]) -> bool:
                 continue
             return True
     return False
+
+
+def _referenced_names(corpus: list[str], names: set[str]) -> set[str]:
+    # Index references once, preserving the original whole-word and
+    # definition-line exclusions. Some Unicode identifiers contain non-word
+    # characters; retain the original matcher for those.
+    word_names = {name for name in names if _WORD.fullmatch(name)}
+    referenced = set()
+    for text in corpus:
+        for line in text.split("\n"):
+            words = word_names.intersection(_WORD.findall(line))
+            if words:
+                definition = _DEFINITION.match(line)
+                if definition:
+                    words.discard(definition[1])
+                referenced.update(words)
+    return referenced | {name for name in names - word_names if _is_referenced(name, corpus)}
 
 
 @pytest.mark.parametrize(("corpus", "expected"), [
@@ -131,6 +151,24 @@ def _is_referenced(name: str, corpus: list[str]) -> bool:
 ])
 def test_is_referenced_preserves_match_rules(corpus, expected):
     assert _is_referenced("target", corpus) is expected
+    assert ("target" in _referenced_names(corpus, {"target"})) is expected
+
+
+def test_reference_index_preserves_definition_line_and_unicode_rules():
+    corpus = ["def target(): other(target)\n", "def x\u0338y(): pass\n", "def f(): x\u0338y()\n"]
+    names = {"target", "other", "x\u0338y", "f"}
+    assert _referenced_names(corpus, names) == {"other", "x\u0338y"}
+    assert _referenced_names(corpus, names) == {name for name in names if _is_referenced(name, corpus)}
+
+
+def test_reference_index_agrees_across_definition_forms():
+    names = {"target", "other", "é", "x\u0338y"}
+    for prefix in ("", "def ", "async def ", "class ", "\tasync\tdef\t"):
+        for name in sorted(names):
+            for suffix in ("(): pass", "(): other(target)", "\r\n    return other", "_suffix", "\u2028other"):
+                corpus = [f"{prefix}{name}{suffix}"]
+                expected = {candidate for candidate in names if _is_referenced(candidate, corpus)}
+                assert _referenced_names(corpus, names) == expected, corpus
 
 
 def test_search_roots_exclude_tests():
@@ -147,18 +185,15 @@ def test_helper_referenced_only_from_tests_is_dead(tmp_path):
     tests.mkdir()
     (tests / "test_tool.py").write_text("from pr_agent.tool import helper_only_tests_call\n")
 
-    assert not _is_referenced("helper_only_tests_call", _corpus((source,)))
+    assert not _referenced_names(_corpus((source,)), {"helper_only_tests_call"})
     # Control: with tests/ in the corpus the same helper looks referenced.
-    assert _is_referenced("helper_only_tests_call", _corpus((source, tests)))
+    assert _referenced_names(_corpus((source, tests)), {"helper_only_tests_call"}) == {"helper_only_tests_call"}
 
 
 def test_every_definition_is_reachable_or_allowlisted():
-    corpus = _corpus()
-    unreferenced = {
-        location
-        for location in _definitions()
-        if not _is_referenced(location[1], corpus)
-    }
+    definitions = _definitions()
+    referenced = _referenced_names(_corpus(), {name for _, name in definitions})
+    unreferenced = {location for location in definitions if location[1] not in referenced}
     allowlisted = set(_ALLOWLIST)
 
     assert unreferenced <= allowlisted, (

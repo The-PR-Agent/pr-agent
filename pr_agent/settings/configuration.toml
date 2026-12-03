@@ -227,7 +227,7 @@ minimal_commits_for_incremental_review=0
 minimal_minutes_for_incremental_review=0
 enable_intro_text=true
 enable_help_text=false # Determines whether to include help text in the PR review.
-enable_review_coverage_footer=true
+enable_review_coverage_footer=true # Publish warnings about skipped or clipped files even when publish_output_no_suggestions=false.
 # large-diff chunking (opt-in). When the token budget leaves files out of the review, split the diff
 # into chunks, review each chunk, and merge the per-chunk results into one review.
 enable_large_pr_chunking=false
@@ -321,7 +321,7 @@ ratelimit_retries = 5
 # unless an operator opts in. Raise them to throttle or retry on the GitHub API.
 seconds_between_requests = 0 # seconds between API requests; 0 = no pacing (1.59 behaviour)
 seconds_between_writes = 0 # seconds between write calls; 0 = no pacing (1.59 behaviour)
-api_retries = 0 # max retries per request with backoff; 0 = no retries (1.59 behaviour)
+api_retries = 0 # max retries per request with backoff; 0 = no retries (1.59 behaviour), but the first PR read retries a 5xx or connection error 3 times
 polling_request_timeout = 10 # total seconds for comment-history fallback; positive values capped at 60
 polling_repositories = [] # Host-only allowlist of GitHub repositories ("owner/repo") whose mention notifications polling may process. Empty disables all polling notifications. Repository settings and comment arguments cannot change this list
 base_url = "https://api.github.com"
@@ -635,9 +635,11 @@ task_store_max_tasks_per_owner = 1000 # maximum retained MOSAICO tasks per owner
 
 [asana]
 request_timeout = 10 # seconds allowed for each Asana task API request
+project_gids = ["*"] # Host-only Asana project GIDs; ["*"] allows all, [] disables lookup. See core-abilities/fetching_ticket_context.md
 
 [linear]
 request_timeout = 10 # seconds allowed for each Linear issue API request
+team_keys = ["*"] # Host-only Linear team keys; ["*"] allows all, [] disables lookup. See core-abilities/fetching_ticket_context.md
 
 [azure_devops]
 default_comment_status = "closed"

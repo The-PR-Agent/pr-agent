@@ -1,5 +1,6 @@
 """Keep LangChain token limits tied to its OpenAI client, not LiteLLM routing."""
 
+from datetime import date
 from types import SimpleNamespace
 
 import pytest
@@ -109,6 +110,18 @@ async def test_native_client_keeps_input_ceiling_despite_litellm_provider(monkey
     assert budget.context_window == 1_050_000
     assert budget.input_token_limit(100_000) == 922_000
     assert config.litellm.custom_llm_provider == "ollama"
+
+
+async def test_azure_client_receives_date_shaped_api_version_as_text(monkeypatch, settings):
+    config, values = settings
+    values["OPENAI.API_TYPE"] = "azure"
+    config.openai.api_version = date(2024, 6, 1)  # OPENAI__API_VERSION=2024-06-01 as Dynaconf parses it
+    received = {}
+    monkeypatch.setattr(langchain_module, "AzureChatOpenAI", lambda **kwargs: received.update(kwargs), raising=False)
+
+    await langchain_module.LangChainOpenAIHandler()._create_chat_async()
+
+    assert received["openai_api_version"] == "2024-06-01"
 
 
 @pytest.mark.parametrize(("api_type", "api_base", "expected"), [

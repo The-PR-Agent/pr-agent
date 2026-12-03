@@ -467,7 +467,7 @@ _ASANA_TASK_URL_PATTERN = re.compile(
 )
 # Security boundary: keep the token-bearing request target fixed to Asana rather than making it configurable.
 ASANA_TASK_API_URL = "https://app.asana.com/api/1.0/tasks/{task_gid}"
-ASANA_TASK_OPT_FIELDS = "gid,name,notes,permalink_url,tags.name"
+ASANA_TASK_OPT_FIELDS = "gid,name,notes,permalink_url,tags.name,projects.gid"
 DEFAULT_ASANA_REQUEST_TIMEOUT = 10
 MAX_ASANA_REQUEST_TIMEOUT = 60
 MAX_ASANA_TICKETS = 3
@@ -487,6 +487,8 @@ _LINEAR_ISSUE_PATH_PATTERN = re.compile(
     r"/([A-Za-z0-9_-]+)/issue/([A-Za-z][A-Za-z0-9]*-[0-9]+)(?:/[^/]+)?/?"
 )
 _LINEAR_URL_PATTERN = re.compile(r"(?<![\w@/])https://linear\.app/[^\s<>\[\]()`\"']+")
+_LINEAR_TEAM_KEY_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9]*")
+_ASANA_PROJECT_GID_PATTERN = re.compile(r"[0-9]+")
 MAX_GITHUB_TICKETS = 3
 MAX_GITHUB_TICKET_LOOKUPS = 30
 MAX_SUB_ISSUES_PER_TICKET = 10
@@ -593,6 +595,37 @@ def fit_related_tickets_to_prompt_budget(
     return prompt_vars, best_budget.token_handler
 
 
+def _external_ticket_scope(setting: str, pattern: re.Pattern, *, numeric: bool = False) -> set[str] | None:
+    """Read a host allowlist; only an explicit wildcard (or the default) allows all."""
+    configured = get_settings().get(setting, ["*"])
+    if isinstance(configured, str):
+        configured = configured.split(",")
+    elif numeric and type(configured) is int:
+        # Dynaconf can parse a single numeric environment value as an integer.
+        configured = [configured]
+    elif not isinstance(configured, (list, tuple)):
+        get_logger().warning(f"Invalid {setting}; skipping ticket lookups")
+        return set()
+
+    allowed = set()
+    for item in configured:
+        if numeric and type(item) is int:
+            item = str(item)
+        if isinstance(item, str):
+            item = item.strip()
+            if item == "*":
+                return None
+            if pattern.fullmatch(item):
+                allowed.add(item.upper())
+                continue
+        get_logger().warning(f"Ignoring invalid entry in {setting}")
+    return allowed
+
+
+def _asana_project_gids() -> set[str] | None:
+    return _external_ticket_scope("asana.project_gids", _ASANA_PROJECT_GID_PATTERN, numeric=True)
+
+
 def find_asana_tickets(text: str | None) -> list:
     """Extract Asana task references from text.
 
@@ -636,7 +669,10 @@ def _get_asana_request_timeout() -> float:
     return min(timeout, MAX_ASANA_REQUEST_TIMEOUT)
 
 
-async def _fetch_asana_ticket_content(session, ticket_url: str, max_body_characters: int) -> dict:
+async def _fetch_asana_ticket_content(session, ticket_url: str, max_body_characters: int) -> dict | None:
+    allowed_projects = _asana_project_gids()
+    if allowed_projects == set():
+        return None
     task_gid = _get_asana_task_gid(ticket_url)
     request_url = ASANA_TASK_API_URL.format(task_gid=task_gid)
     async with session.get(request_url, params={"opt_fields": ASANA_TASK_OPT_FIELDS}) as response:
@@ -647,6 +683,15 @@ async def _fetch_asana_ticket_content(session, ticket_url: str, max_body_charact
     task = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(task, dict):
         raise ValueError("Asana API response did not contain task data")
+
+    # URL project segments are not authoritative; use only the API's task memberships.
+    if allowed_projects is not None:
+        projects = task.get("projects")
+        if not isinstance(projects, list) or not any(
+            isinstance(project, dict) and isinstance(gid := project.get("gid"), str) and gid in allowed_projects
+            for project in projects
+        ):
+            return None
 
     body = task.get("notes") if isinstance(task.get("notes"), str) else ""
     if len(body) > max_body_characters:
@@ -671,7 +716,7 @@ async def _fetch_asana_ticket_contents(
     max_tickets: int,
     max_body_characters: int,
 ) -> list:
-    if not ticket_urls or max_tickets <= 0:
+    if not ticket_urls or max_tickets <= 0 or _asana_project_gids() == set():
         return []
 
     api_token = get_settings().get("asana.api_token", "")
@@ -713,7 +758,8 @@ async def _fetch_asana_ticket_contents(
         if error is not None:
             get_logger().warning(f"Failed to fetch Asana task {task_gid}: {error}")
             continue
-        tickets_content.append(ticket_content)
+        if ticket_content is not None:
+            tickets_content.append(ticket_content)
     return tickets_content
 
 
@@ -795,6 +841,19 @@ async def _fetch_linear_ticket_content(session, ticket_url: str, max_body_charac
 async def _fetch_linear_ticket_contents(ticket_urls: list, max_tickets: int, max_body_characters: int) -> list:
     if not ticket_urls or max_tickets <= 0:
         return []
+    allowed_teams = _external_ticket_scope("linear.team_keys", _LINEAR_TEAM_KEY_PATTERN)
+    if allowed_teams is not None:
+        scoped_urls = []
+        for url in ticket_urls:
+            try:
+                _, identifier = _get_linear_issue_identity(url)
+            except ValueError:
+                continue
+            if identifier.split("-", 1)[0] in allowed_teams:
+                scoped_urls.append(url)
+        ticket_urls = scoped_urls
+        if not ticket_urls:
+            return []
     api_token = get_settings().get("linear.api_token", "")
     if not isinstance(api_token, str) or not api_token.strip():
         get_logger().warning("Linear issue references found, but linear.api_token is not configured")
@@ -1385,12 +1444,6 @@ async def extract_tickets(git_provider):
                         'sub_issues': sub_issues_content  # Store sub-issues content
                     })
 
-            tickets_content.extend(asana_tickets_content)
-            # Provider-agnostic Jira lookup (see add_jira_tickets); no-op when Jira is unconfigured.
-            await _run_ticket_io(add_jira_tickets, git_provider, tickets_content)
-            tickets_content.extend(linear_tickets_content)
-            return tickets_content
-
         elif _provider_supports(git_provider, "supports_issue_reference_tickets"):
             own_project = str(getattr(git_provider, "id_project", "") or "")
             description_references = extract_gitlab_ticket_references(
@@ -1525,12 +1578,6 @@ async def extract_tickets(git_provider):
                 if len(tickets_content) >= MAX_GITLAB_TICKETS:
                     break
 
-            tickets_content.extend(asana_tickets_content)
-            # Provider-agnostic Jira lookup (see add_jira_tickets); no-op when Jira is unconfigured.
-            await _run_ticket_io(add_jira_tickets, git_provider, tickets_content)
-            tickets_content.extend(linear_tickets_content)
-            return tickets_content
-
         elif _provider_supports(git_provider, "supports_linked_work_item_tickets"):
             try:
                 tickets_info = await _run_ticket_io(git_provider.get_linked_work_items)
@@ -1569,30 +1616,29 @@ async def extract_tickets(git_provider):
                         f"Error processing Azure DevOps ticket: {e}",
                         artifact={"traceback": traceback.format_exc()},
                     )
-            # Preserve the existing Azure work-item result set. The independently bounded
-            # Asana results add context without imposing a new cap on Azure's established behaviour.
-            tickets_content.extend(asana_tickets_content)
-            # Provider-agnostic Jira lookup (see add_jira_tickets); no-op when Jira is unconfigured.
-            await _run_ticket_io(add_jira_tickets, git_provider, tickets_content)
+        else:
+            # Providers with no ticket integration of their own still reach Jira: keys are
+            # usually referenced in the PR title, description or branch name rather than by a
+            # provider-native link. The Asana results seed the list so they count against
+            # MAX_TICKETS, as on the provider-specific paths. Returning None when nothing at
+            # all was found keeps the "provider unsupported" contract intact.
+            tickets_content = await _run_ticket_io(add_jira_tickets, git_provider, list(asana_tickets_content))
             tickets_content.extend(linear_tickets_content)
-            return tickets_content
+            if asana_ticket_urls or linear_ticket_urls or tickets_content:
+                return tickets_content
+            return None
 
-        # Providers with no ticket integration of their own still reach Jira: keys are
-        # usually referenced in the PR title, description or branch name rather than by a
-        # provider-native link. The Asana results seed the list so they count against
-        # MAX_TICKETS, as on the provider-specific paths. Returning None when nothing at
-        # all was found keeps the "provider unsupported" contract intact.
-        tickets_content = await _run_ticket_io(add_jira_tickets, git_provider, list(asana_tickets_content))
+        # Preserve each provider's native tickets, then add the independently bounded Asana results
+        # before Jira calculates its remaining budget. Linear remains last.
+        tickets_content.extend(asana_tickets_content)
+        await _run_ticket_io(add_jira_tickets, git_provider, tickets_content)
         tickets_content.extend(linear_tickets_content)
-        if asana_ticket_urls or linear_ticket_urls or tickets_content:
-            return tickets_content
+        return tickets_content
 
     except Exception as e:
         get_logger().error(f"Error extracting tickets error= {e}",
                            artifact={"traceback": traceback.format_exc()})
         return []
-
-    return None
 
 
 async def extract_and_cache_pr_tickets(git_provider, vars, *, enabled: bool | None = None, use_cache: bool = True):

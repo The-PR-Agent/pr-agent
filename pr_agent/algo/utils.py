@@ -1024,12 +1024,12 @@ def drop_sign_off_after_wrapper_fence(text: str, fence: str = '```') -> str:
     from, so the reply carries only the closing one.
 
     *fence* is the wrapper's opening fence; its closing fence is a line of at least as
-    many backticks.
+    many fence characters (backticks or tildes).
     """
     lines = text.split('\n')
     for i in range(len(lines) - 1, -1, -1):
         line = lines[i].rstrip()
-        if not line.startswith(fence) or line.strip('`'):
+        if not line.startswith(fence) or line.strip(fence[0]):
             continue
         tail = '\n'.join(lines[i + 1:])
         if not tail.strip():
@@ -1141,6 +1141,29 @@ class _YamlScanWindow:
         return self.stream.read(remaining if size < 0 else min(size, remaining))
 
 
+def _fence_run(stripped: str) -> tuple[str, int] | None:
+    """Return (fence character, run length) for a standalone fence line, else None."""
+    if len(stripped) < 3 or stripped[0] not in "`~":
+        return None
+    char = stripped[0]
+    run = len(stripped) - len(stripped.lstrip(char))
+    if run < 3 or stripped[run:].strip():
+        return None
+    return char, run
+
+
+def _labelled_yaml_fence(stripped: str) -> tuple[str, int] | None:
+    """Return (fence character, run length) for an opening ```yaml / ~~~yaml line."""
+    if len(stripped) < 3 or stripped[0] not in "`~":
+        return None
+    char = stripped[0]
+    run = len(stripped) - len(stripped.lstrip(char))
+    label = stripped[run:].strip().lower()
+    if run < 3 or not (label == "yaml" or label == "yml" or label.startswith(("yaml ", "yml "))):
+        return None
+    return char, run
+
+
 def _extract_labelled_yaml_block(response_text: str) -> str | None:
     """Extract the last nonempty mapping in a labelled YAML fence amid prose."""
     lines = response_text.split('\n')
@@ -1156,14 +1179,18 @@ def _extract_labelled_yaml_block(response_text: str) -> str | None:
     n = len(lines)
     while i < n:
         line = lines[i]
-        stripped = line.strip()
-        if not (stripped.startswith('```yaml') or stripped.startswith('```yml')):
+        opener = _labelled_yaml_fence(line.strip())
+        if opener is None:
             i += 1
             continue
+        fence_char, fence_len = opener
 
         scan_offset = min(text_end, offsets[i] + len(line) + 1)
         first_fence = i + 1
-        while first_fence < n and lines[first_fence].strip() != '```':
+        while first_fence < n:
+            close = _fence_run(lines[first_fence].strip())
+            if close is not None and close[0] == fence_char and close[1] >= fence_len:
+                break
             first_fence += 1
         if first_fence < n:
             window_end = min(text_end, offsets[first_fence] + len(lines[first_fence]) + 1)
@@ -1198,12 +1225,14 @@ def _extract_labelled_yaml_block(response_text: str) -> str | None:
                     span_index += 1
                 in_scalar = (span_index < len(scalar_spans)
                              and scalar_spans[span_index][0] < offsets[j] < scalar_spans[span_index][1])
-                if j_stripped.startswith('```') and j_stripped != '```':
+                close = _fence_run(j_stripped)
+                if close is not None and close[0] == fence_char and close[1] >= fence_len:
+                    if fence_depth > 1 or not in_scalar:
+                        fence_depth -= 1
+                        if fence_depth == 0:
+                            break
+                elif close is None and j_stripped.startswith(fence_char * fence_len):
                     fence_depth += 1
-                elif j_stripped == '```' and (fence_depth > 1 or not in_scalar):
-                    fence_depth -= 1
-                    if fence_depth == 0:
-                        break
                 j += 1
             if j < n and offsets[j] < window_end and fence_depth == 0:
                 break
@@ -1261,7 +1290,7 @@ def load_yaml(response_text: str, keys_fix_yaml: list[str] | None = None, first_
     # blank runs would let the engine try every way of splitting a long run of blanks
     # when the fence is not followed by a line break, which backtracks quadratically
     opening_fence = ""
-    fence_match = re.match(r'^(?P<fence>`{3,})[ \t]*(?:(?i:yaml|yml)[ \t]*)?(?=\r?\n)', response_text)
+    fence_match = re.match(r'^(?P<fence>(?:`{3,}|~{3,}))[ \t]*(?:(?i:yaml|yml)[ \t]*)?(?=\r?\n)', response_text)
     if fence_match:
         opening_fence = fence_match.group("fence")
         unfenced = response_text[fence_match.end():]
@@ -1274,9 +1303,12 @@ def load_yaml(response_text: str, keys_fix_yaml: list[str] | None = None, first_
     response_text = unfenced.rstrip()
     response_text = drop_sign_off_after_wrapper_fence(response_text, opening_fence or '```')
     if opening_fence:
-        response_text = re.sub(rf'(?m)^{re.escape(opening_fence)}`*[ \t]*\Z', '', response_text)
-    elif response_text.split('\n')[-1] == '```':
-        response_text = response_text.removesuffix('```')
+        fence_char = re.escape(opening_fence[0])
+        response_text = re.sub(rf'(?m)^{re.escape(opening_fence)}{fence_char}*[ \t]*\Z', '', response_text)
+    else:
+        last_line = response_text.split('\n')[-1]
+        if len(last_line) >= 3 and last_line == last_line[0] * len(last_line) and last_line[0] in "`~":
+            response_text = response_text.removesuffix(last_line)
     response_text = sanitize_yaml_control_chars(response_text)
     response_text_original_sanitized = sanitize_yaml_control_chars(response_text_original, log=False)
     try:
@@ -1316,7 +1348,7 @@ def load_yaml(response_text: str, keys_fix_yaml: list[str] | None = None, first_
         data = try_fix_yaml(response_text, keys_fix_yaml=keys_fix_yaml, first_key=first_key, last_key=last_key,
                             response_text_original=response_text_original_sanitized,
                             suppress_diagnostics=suppress_diagnostics)
-        if not data:
+        if data is None:
             get_logger().error("Failed to parse AI prediction after fallbacks",
                                artifact={} if suppress_diagnostics else {'response_text': response_text})
         else:
@@ -1349,6 +1381,18 @@ def try_fix_yaml(response_text: str,
                 failed_original_parse = True
             raise
 
+    def _try_recovery(candidate: str, action: str) -> tuple[bool, Any]:
+        """Treat YAML null as a failed repair, while retaining other falsy values."""
+        try:
+            data = _parse_yaml(candidate)
+            if data is not None:
+                get_logger().info(f"Successfully parsed AI prediction after {action}")
+                return True, data
+        except Exception:
+            # A failed recovery attempt must not prevent later fallbacks.
+            pass
+        return False, None
+
     keys_yaml = ['relevant line:', 'suggestion content:', 'relevant file:', 'existing code:',
                  'improved code:', 'label:', 'why:', 'suggestion_summary:']
     keys_yaml = keys_yaml + keys_fix_yaml
@@ -1360,24 +1404,16 @@ def try_fix_yaml(response_text: str,
             if key in response_text_lines_copy[i] and "|" not in response_text_lines_copy[i]:
                 response_text_lines_copy[i] = response_text_lines_copy[i].replace(f'{key}',
                                                                                   f'{key} |\n        ')
-    try:
-        data = _parse_yaml('\n'.join(response_text_lines_copy))
-        if data is not None:
-            get_logger().info("Successfully parsed AI prediction after adding |-\n")
-            return data
-    except Exception:
-        pass
+    recovered, data = _try_recovery('\n'.join(response_text_lines_copy), 'adding |-\n')
+    if recovered:
+        return data
 
     # 1.5 fallback - try to convert '|' to '|2'. Will solve cases of indent decreasing during the code
     response_text_copy = copy.deepcopy(response_text)
     response_text_copy = response_text_copy.replace('|\n', '|2\n')
-    try:
-        data = _parse_yaml(response_text_copy)
-        if data is not None:
-            get_logger().info("Successfully parsed AI prediction after replacing | with |2")
-            return data
-    except Exception:
-        pass
+    recovered, data = _try_recovery(response_text_copy, 'replacing | with |2')
+    if recovered:
+        return data
     # try to add spaces to lines that are not indented properly, and contain '}'.
     # Moved out of the except block so it also runs when safe_load returned None (e.g. empty input).
     response_text_lines_copy = response_text_copy.split('\n')
@@ -1414,13 +1450,14 @@ def try_fix_yaml(response_text: str,
         get_logger().debug("YAML spacing fallback failed; trying the next recovery method")
 
     # second fallback - try to extract only range from first ```yaml to the last ```
-    snippet_pattern = r'```[ \t]*(?:(?i:yaml|yml)[ \t]*)?\r?\n([\s\S]*?)```(?=\s*$|")'
+    snippet_pattern = (r'(?P<fence>`{3,16}|~{3,16})[ \t]*(?:(?i:yaml|yml)[ \t]*)?\r?\n'
+                       r'(?P<snippet>[\s\S]*?)(?P=fence)(?=\s*$|")')
     snippet = re.search(snippet_pattern, '\n'.join(response_text_lines_copy))
     if not snippet:
         snippet = re.search(snippet_pattern, response_text_original) # before we removed the "```"
     if snippet:
         # group(1) is the snippet body, without the ``` fences or the optional yaml/yml language identifier
-        snippet_text = snippet.group(1)
+        snippet_text = snippet.group('snippet')
         try:
             data = _parse_yaml(snippet_text)
             if data is not None:
@@ -1455,13 +1492,9 @@ def try_fix_yaml(response_text: str,
 
     # third fallback - try to remove leading and trailing curly brackets
     response_text_copy = response_text.strip().rstrip().removeprefix('{').removesuffix('}').rstrip(':\n')
-    try:
-        data = _parse_yaml(response_text_copy)
-        if data is not None:
-            get_logger().info("Successfully parsed AI prediction after removing curly brackets")
-            return data
-    except Exception:
-        pass
+    recovered, data = _try_recovery(response_text_copy, 'removing curly brackets')
+    if recovered:
+        return data
 
 
     # forth fallback - try to extract yaml snippet by 'first_key' and 'last_key'
@@ -1482,26 +1515,18 @@ def try_fix_yaml(response_text: str,
                 break
         response_text_copy = response_text_copy.strip("`").strip()
         if response_text_copy:
-            try:
-                data = _parse_yaml(response_text_copy)
-                if data is not None:
-                    get_logger().info("Successfully parsed AI prediction after extracting yaml snippet")
-                    return data
-            except Exception:
-                pass
+            recovered, data = _try_recovery(response_text_copy, 'extracting yaml snippet')
+            if recovered:
+                return data
 
     # fifth fallback - try to remove leading '+' (sometimes added by AI for 'existing code' and 'improved code')
     response_text_lines_copy = response_text_lines.copy()
     for i in range(0, len(response_text_lines_copy)):
         if response_text_lines_copy[i].startswith('+'):
             response_text_lines_copy[i] = ' ' + response_text_lines_copy[i][1:]
-    try:
-        data = _parse_yaml('\n'.join(response_text_lines_copy))
-        if data is not None:
-            get_logger().info("Successfully parsed AI prediction after removing leading '+'")
-            return data
-    except Exception:
-        pass
+    recovered, data = _try_recovery('\n'.join(response_text_lines_copy), "removing leading '+'")
+    if recovered:
+        return data
 
     # 5.5 fallback - try to normalize diff-style removal markers ('-') within list items
     response_text_lines_copy = response_text_lines.copy()
@@ -1533,26 +1558,18 @@ def try_fix_yaml(response_text: str,
             response_text_lines_copy[i] = cleaned
             modified = True
     if modified:
-        try:
-            data = _parse_yaml('\n'.join(response_text_lines_copy))
-            if data is not None:
-                get_logger().info("Successfully parsed AI prediction after normalizing diff removal markers")
-                return data
-        except Exception:
-            pass
+        recovered, data = _try_recovery('\n'.join(response_text_lines_copy), 'normalizing diff removal markers')
+        if recovered:
+            return data
 
 
     # sixth fallback - replace tabs with spaces
     if '\t' in response_text:
         response_text_copy = copy.deepcopy(response_text)
         response_text_copy = response_text_copy.replace('\t', '    ')
-        try:
-            data = _parse_yaml(response_text_copy)
-            if data is not None:
-                get_logger().info("Successfully parsed AI prediction after replacing tabs with spaces")
-                return data
-        except Exception:
-            pass
+        recovered, data = _try_recovery(response_text_copy, 'replacing tabs with spaces')
+        if recovered:
+            return data
 
     # seventh fallback - add indent for sections of code blocks
     response_text_copy = copy.deepcopy(response_text)
@@ -1573,24 +1590,16 @@ def try_fix_yaml(response_text: str,
             response_text_copy_lines[i] = '    ' + line
     response_text_copy = '\n'.join(response_text_copy_lines)
     response_text_copy = response_text_copy.replace(' |\n', ' |2\n')
-    try:
-        data = _parse_yaml(response_text_copy)
-        if data is not None:
-            get_logger().info("Successfully parsed AI prediction after adding indent for sections of code blocks")
-            return data
-    except Exception:
-        pass
+    recovered, data = _try_recovery(response_text_copy, 'adding indent for sections of code blocks')
+    if recovered:
+        return data
 
     # eighth fallback - try to remove pipe chars at the root-level dicts
     response_text_copy = copy.deepcopy(response_text)
     response_text_copy = response_text_copy.lstrip('|\n')
-    try:
-        data = _parse_yaml(response_text_copy)
-        if data is not None:
-            get_logger().info("Successfully parsed AI prediction after removing pipe chars")
-            return data
-    except Exception:
-        pass
+    recovered, data = _try_recovery(response_text_copy, 'removing pipe chars')
+    if recovered:
+        return data
 
     # ninth fallback - try to decode the response text with different encodings.
     # GPT-5 can return text that is not utf-8 encoded.
@@ -1598,7 +1607,7 @@ def try_fix_yaml(response_text: str,
     for encoding in encodings_to_try:
         try:
             data = _parse_yaml(response_text.encode(encoding).decode("utf-8"))
-            if data:
+            if data is not None:
                 get_logger().info(f"Successfully parsed AI prediction after decoding with {encoding} encoding")
                 return data
         except Exception:

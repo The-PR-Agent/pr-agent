@@ -194,14 +194,20 @@ Verify the effective context with `ollama ps` and set `custom_model_max_tokens` 
 
 Qwen3.8 enables thinking by default. The example explicitly registers the tagged model for `reasoning_effort` forwarding even when LiteLLM lacks matching metadata; `"none"` maps to Ollama's [`think: false`](https://docs.ollama.com/capabilities/thinking). If you enable thinking, allow additional time and output-token headroom.
 
-:::note[Local models vs commercial models]
-PR-Agent is compatible with almost any AI model, but analyzing complex code repositories and pull requests requires a model specifically optimized for code analysis.
+:::note[Evaluating local and hosted models]
+PR-Agent can use many AI models, but complex code analysis requires reliable instruction following,
+structured output, and sufficient context for the prompts and pull-request diffs.
 
-Commercial models such as GPT-5, Claude Sonnet, and Gemini have demonstrated robust capabilities in generating structured output for code analysis tasks with large input. In contrast, most open-source models currently available (as of January 2025) face challenges with these complex tasks.
+Earlier PR-Agent testing found that the local models tested were better suited to experimentation
+and learning (particularly the `ask` command) than to production-level code analysis. These findings
+reflect the models available at the time (January 2025), not every newer model or deployment.
 
-Based on our testing, local open-source models are suitable for experimentation and learning purposes (mainly for the `ask` command), but they are not suitable for production-level code analysis tasks.
-
-Hence, for production workflows and real-world usage, we recommend using commercial models.
+For production workflows, use a model that has demonstrated reliable results on your workload.
+Hosted commercial models such as GPT-5, Claude Sonnet, and Gemini are established options. Before
+using a local model in production, evaluate it on representative pull requests with the intended
+PR-Agent commands. Check the quality and correctness of findings, structured-output reliability,
+effective context budget, and latency. Local deployment also requires sufficient memory and compute;
+model size, quantization, and serving configuration can affect the results.
 :::
 
 ### Hugging Face
@@ -236,7 +242,7 @@ model = "replicate/meta/meta-llama-3-8b-instruct"
 fallback_models=[]
 custom_model_max_tokens=8000 # Set an explicit limit because the locked LiteLLM version has no metadata for this model.
 [replicate] # in .secrets.toml
-key = ...
+key = "..."
 ```
 
 (you can obtain a Replicate API token from [here](https://replicate.com/account/api-tokens))
@@ -599,7 +605,7 @@ and fill up your key
 
 ```toml
 [deepseek] # in .secrets.toml
-key = ...
+key = "..."
 ```
 
 (you can obtain a deepseek-v4 key from [here](https://platform.deepseek.com/api_keys))
@@ -668,7 +674,7 @@ and fill up your key
 
 ```toml
 [zai] # in .secrets.toml
-key = ...
+key = "..."
 ```
 
 (you can obtain a Z.AI API key from [here](https://z.ai/))
@@ -687,7 +693,7 @@ and fill up your key
 
 ```toml
 [moonshot] # in .secrets.toml
-key = ...
+key = "..."
 ```
 
 (you can obtain a Moonshot API key from [here](https://platform.moonshot.ai/))
@@ -708,7 +714,7 @@ and fill up your key
 
 ```toml
 [dashscope] # in .secrets.toml
-key = ...
+key = "..."
 ```
 
 (you can obtain a DashScope API key from [here](https://dashscope.console.aliyun.com/))
@@ -727,7 +733,7 @@ and fill up your key
 
 ```toml
 [xiaomi_mimo] # in .secrets.toml
-key = ...
+key = "..."
 ```
 
 (you can obtain a Xiaomi MiMo API key from [here](https://platform.xiaomimimo.com/#/docs))
@@ -751,7 +757,7 @@ and fill up your key
 
 ```toml
 [opencode_go] # in .secrets.toml
-key = ...
+key = "..."
 ```
 
 You can also set the `OPENCODE_API_KEY` (or `OPENCODE_GO_API_KEY`) environment variable instead.
@@ -769,7 +775,7 @@ To use DeepSeek model with DeepInfra, for example, set:
 model = "deepinfra/deepseek-ai/DeepSeek-R1-Distill-Llama-70B"
 fallback_models = ["deepinfra/deepseek-ai/DeepSeek-R1-Distill-Qwen-32B"]
 [deepinfra] # in .secrets.toml
-key = ... # your DeepInfra api key
+key = "..." # your DeepInfra api key
 ```
 
 (you can obtain a DeepInfra key from [here](https://deepinfra.com/dash/api_keys))
@@ -937,11 +943,11 @@ If the relevant model doesn't appear [here](https://github.com/the-pr-agent/pr-a
    fallback_models=[]
    ```
 
-2. Set the maximal tokens for the model:
+2. Set the model or endpoint's supported input-token limit (replace the example value below):
 
    ```toml
    [config]
-   custom_model_max_tokens= ...
+   custom_model_max_tokens = 32000 # example; use the model or endpoint's supported input-token limit
    ```
 
 3. Go to [litellm documentation](https://litellm.vercel.app/docs/proxy/quick_start#supported-llms), find the model you want to use, and set the relevant environment variables.

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import traceback
 from collections import Counter
 from collections.abc import Callable
@@ -499,6 +500,14 @@ def _pack_pr_multi_diffs(file_dict: dict,
             delete_last_line=True,
             num_input_tokens=patch_tokens,
         )
+        if patch_clipped != patch:
+            # Ignore diff-like metadata before the source hunks.
+            first_hunk = re.search(r"(?m)^@@ ", patch)
+            if first_hunk is not None and not re.search(
+                r"(?m)^(?:[+-]|[0-9]+ \+)", patch_clipped[first_hunk.start():],
+            ):
+                get_logger().warning(f"Clipped patch has no changed lines, skipping: {filename}")
+                return None
         clipped_tokens = count_chunk([patch_clipped]) if patch_clipped else token_budget + 1
         if clipped_tokens > token_budget:
             get_logger().warning(f"Patch too large, skipping: {filename}")
@@ -1299,9 +1308,9 @@ def add_ai_summary_top_patch(file, full_extended_patch):
         full_extended_patch_lines = full_extended_patch.split("\n")
         for i, line in enumerate(full_extended_patch_lines):
             if line.startswith(("## File:", "## file:")):
-                # Metadata is prose, not an authoritative file boundary.
+                # Metadata is prose, not an authoritative file or hunk boundary.
                 summary = "\n".join(
-                    "> " + line if line.startswith(("## File:", "## file:")) else line
+                    "> " + line if line.startswith(("## File:", "## file:", "@@ ")) else line
                     for line in file.ai_file_summary["long_summary"].split("\n")
                 )
                 full_extended_patch_lines.insert(i + 1, f"### AI-generated changes summary:\n{summary}")

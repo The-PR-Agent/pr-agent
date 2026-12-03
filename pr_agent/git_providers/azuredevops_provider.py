@@ -305,15 +305,15 @@ class AzureDevopsProvider(GitProvider):
         if not original_suggestion:
             return body
         try:
-            existing_code = original_suggestion['existing_code'].rstrip() + "\n"
-            improved_code = original_suggestion['improved_code'].rstrip() + "\n"
+            existing_code = original_suggestion['existing_code'].rstrip(" \t\r\n") + "\n"
+            improved_code = original_suggestion['improved_code'].rstrip(" \t\r\n") + "\n"
             diff = difflib.unified_diff(existing_code.split('\n'),
                                         improved_code.split('\n'), n=999)
             patch_orig = "\n".join(diff)
-            patch = "\n".join(patch_orig.splitlines()[5:]).strip('\n')
+            patch = "\n".join(split_diff_lines(patch_orig)[5:]).strip('\n').rstrip(" \t\r\n")
             if not patch.strip():
                 return body
-            diff_code = f"\n\n```diff\n{patch.rstrip()}\n```"
+            diff_code = f"\n\n```diff\n{patch}\n```"
             return replace_suggestion_blocks(body, diff_code)
         except Exception as e:
             get_logger().exception(f"Azure failed to render a code suggestion as a diff, error: {e}")

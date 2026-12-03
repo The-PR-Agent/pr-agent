@@ -488,6 +488,22 @@ class TestBitbucketProvider:
         assert repo_slug == "MY_TEST_REPO"
         assert pr_number == 321
 
+    @pytest.mark.parametrize("pr_url", [
+        "https://bitbucket.org/WORKSPACE_XYZ/MY_TEST_REPO/pull-requests/321",
+        "https://bitbucket.org/WORKSPACE_XYZ/MY_TEST_REPO/pull-requests/321/",
+        "https://bitbucket.org/WORKSPACE_XYZ/MY_TEST_REPO/pull-requests/321/diff",
+        "https://bitbucket.org/WORKSPACE_XYZ/MY_TEST_REPO/pull-requests/321#comment-7",
+    ])
+    def test_get_line_link_uses_the_canonical_pr_url(self, pr_url):
+        provider = BitbucketProvider.__new__(BitbucketProvider)
+        provider.pr_url = pr_url
+        with patch.object(BitbucketProvider, "_get_pr"):
+            provider.set_pr(pr_url)
+        base = "https://bitbucket.org/WORKSPACE_XYZ/MY_TEST_REPO/pull-requests/321/#Lsrc/a%20b.py"
+
+        assert provider.get_line_link("src/a b.py", 12) == f"{base}T12"
+        assert provider.get_line_link("src/a b.py", -1) == base
+
     @pytest.mark.parametrize(
         (
             "status",
@@ -645,6 +661,67 @@ Binary files /dev/null and b/src/generated.py differ
 
         assert diff_file.patch == ""
         assert diff_file.edit_type == edit_type
+
+    def test_get_diff_files_real_content_read_failure_marks_unreadable(self):
+        provider = BitbucketProvider.__new__(BitbucketProvider)
+        provider.diff_files = None
+        provider.headers = {"Authorization": "Bearer token"}
+        provider.pr = MagicMock()
+
+        diffstat = MagicMock()
+        diffstat.new.path = diffstat.old.path = "src/example.py"
+        diffstat.old.get_data.return_value = {"self": {"href": "https://api.bitbucket.org/base"}}
+        diffstat.new.get_data.return_value = {"self": {"href": "https://api.bitbucket.org/head"}}
+        diffstat.data = {"status": "modified", "lines_added": 1, "lines_removed": 1}
+        provider.pr.diffstat.return_value = [diffstat]
+        provider.pr.diff.return_value = (
+            "diff --git a/src/example.py b/src/example.py\n"
+            "--- a/src/example.py\n+++ b/src/example.py\n@@ -1 +1 @@\n-old\n+new\n"
+        )
+
+        settings = MagicMock()
+        settings.get.return_value = False
+        with (
+            patch("pr_agent.git_providers.bitbucket_provider.filter_ignored", return_value=[diffstat]),
+            patch("pr_agent.git_providers.bitbucket_provider.get_settings", return_value=settings),
+            patch(
+                "pr_agent.git_providers.bitbucket_provider.requests.request",
+                side_effect=RequestsConnectionError("connection refused"),
+            ),
+        ):
+            diff_file = provider.get_diff_files()[0]
+
+        assert diff_file.content_fetch_failed is True
+        assert diff_file.base_file == ""
+        assert diff_file.head_file == ""
+        assert diff_file.patch == ""
+
+    def test_get_diff_files_marks_content_fetch_failure_unreadable(self):
+        provider = BitbucketProvider.__new__(BitbucketProvider)
+        provider.diff_files = None
+        provider.pr = MagicMock()
+
+        diffstat = MagicMock()
+        diffstat.new.path = diffstat.old.path = "src/example.py"
+        diffstat.data = {"status": "modified", "lines_added": 1, "lines_removed": 1}
+        provider.pr.diffstat.return_value = [diffstat]
+        provider.pr.diff.return_value = (
+            "diff --git a/src/example.py b/src/example.py\n"
+            "--- a/src/example.py\n+++ b/src/example.py\n@@ -1 +1 @@\n-old\n+new\n"
+        )
+        provider._get_pr_file_content = MagicMock(side_effect=RuntimeError("boom"))
+
+        settings = MagicMock()
+        settings.get.return_value = False
+        with (
+            patch("pr_agent.git_providers.bitbucket_provider.filter_ignored", return_value=[diffstat]),
+            patch("pr_agent.git_providers.bitbucket_provider.get_settings", return_value=settings),
+        ):
+            diff_file = provider.get_diff_files()[0]
+
+        assert diff_file.content_fetch_failed is True
+        assert diff_file.base_file == ""
+        assert diff_file.head_file == ""
 
     def test_get_diff_files_warns_for_nonempty_change_without_hunks(self):
         raw_diff = """diff --git a/src/example.py b/src/example.py
@@ -1496,14 +1573,21 @@ index 1111111..2222222 100644
         for response in responses:
             response.raise_for_status.assert_called_once_with()
 
-    def test_publish_code_suggestions_preserves_backslashes_in_diff(self):
+    @pytest.mark.parametrize(
+        ("separator", "suffix"),
+        [("", ""), ("\f", ""), ("\u2028", ""), ("", "\f"), ("", "\u2028")],
+        ids=["backslashes", "form-feed", "unicode-separator", "trailing-form-feed", "trailing-unicode-separator"],
+    )
+    def test_publish_code_suggestions_preserves_source_characters_in_diff(self, separator, suffix):
         provider = self._provider_for_code_suggestions()
         provider.publish_inline_comments = MagicMock(return_value=True)
         suggestion = self._code_suggestion(2)
-        suggestion["body"] = '```suggestion\npattern = r"\\d+"\n```'
+        existing_code = f'pattern = r"\\w+{separator}"{suffix}'
+        improved_code = f'pattern = r"\\d+{separator}"{suffix}'
+        suggestion["body"] = f"```suggestion\n{improved_code}\n```"
         suggestion["original_suggestion"] = {
-            "existing_code": 'pattern = r"\\w+"',
-            "improved_code": 'pattern = r"\\d+"',
+            "existing_code": existing_code,
+            "improved_code": improved_code,
         }
 
         result = provider.publish_code_suggestions([suggestion])
@@ -1511,8 +1595,8 @@ index 1111111..2222222 100644
         assert result is True
         post_parameters = provider.publish_inline_comments.call_args.args[0]
         assert len(post_parameters) == 1
-        assert r"\w+" in post_parameters[0]["body"]
-        assert r"\d+" in post_parameters[0]["body"]
+        assert f"-{existing_code}" in post_parameters[0]["body"]
+        assert f"+{improved_code}" in post_parameters[0]["body"]
 
     def test_publish_code_suggestions_reports_http_failures(self):
         provider = self._provider_for_code_suggestions()
@@ -2273,14 +2357,21 @@ class TestBitbucketServerProvider:
         assert result is True
         assert provider.bitbucket_client.post.call_count == 2
 
-    def test_publish_code_suggestions_preserves_backslashes_in_diff(self):
+    @pytest.mark.parametrize(
+        ("separator", "suffix"),
+        [("", ""), ("\f", ""), ("\u2028", ""), ("", "\f"), ("", "\u2028")],
+        ids=["backslashes", "form-feed", "unicode-separator", "trailing-form-feed", "trailing-unicode-separator"],
+    )
+    def test_publish_code_suggestions_preserves_source_characters_in_diff(self, separator, suffix):
         provider = self._provider_for_code_suggestions()
         provider.publish_inline_comments = MagicMock(return_value=True)
         suggestion = self._code_suggestion(2)
-        suggestion["body"] = '```suggestion\npattern = r"\\d+"\n```'
+        existing_code = f'pattern = r"\\w+{separator}"{suffix}'
+        improved_code = f'pattern = r"\\d+{separator}"{suffix}'
+        suggestion["body"] = f"```suggestion\n{improved_code}\n```"
         suggestion["original_suggestion"] = {
-            "existing_code": 'pattern = r"\\w+"',
-            "improved_code": 'pattern = r"\\d+"',
+            "existing_code": existing_code,
+            "improved_code": improved_code,
         }
 
         result = provider.publish_code_suggestions([suggestion])
@@ -2288,8 +2379,8 @@ class TestBitbucketServerProvider:
         assert result is True
         post_parameters = provider.publish_inline_comments.call_args.args[0]
         assert len(post_parameters) == 1
-        assert r"\w+" in post_parameters[0]["body"]
-        assert r"\d+" in post_parameters[0]["body"]
+        assert f"-{existing_code}" in post_parameters[0]["body"]
+        assert f"+{improved_code}" in post_parameters[0]["body"]
 
     def test_publish_code_suggestions_reports_failures_and_continues(self):
         provider = self._provider_for_code_suggestions()

@@ -2808,20 +2808,28 @@ class TestAzureDevopsProviderSuggestionFence:
 
         assert "```suggestion" in _created_threads(provider)[-1].comments[0].content
 
-    def test_backslashes_in_proposed_code_are_preserved(self):
+    @pytest.mark.parametrize(
+        ("separator", "suffix"),
+        [("\t", ""), ("\f", ""), ("\u2028", ""), ("", "\f"), ("", "\u2028")],
+        ids=["backslashes", "form-feed", "unicode-separator", "trailing-form-feed", "trailing-unicode-separator"],
+    )
+    def test_source_characters_in_proposed_code_are_preserved(self, separator, suffix):
         provider = _provider_with_diff("/src/app.py")
         provider.publish_comment = MagicMock()
         suggestion = self._committable_suggestion("/src/removed.py")
+        existing_code = f"print(1{separator}){suffix}"
+        improved_code = f"print({separator}\\1\\d){suffix}"
         suggestion["original_suggestion"] = {
-            "existing_code": "print(1)",
-            "improved_code": "print(\t\\1\\d)",
+            "existing_code": existing_code,
+            "improved_code": improved_code,
         }
 
         provider.publish_code_suggestions([suggestion])
 
         published = provider.publish_comment.call_args[0][0]
         assert "```diff" in published
-        assert "+print(\t\\1\\d)" in published
+        assert f"-{existing_code}" in published
+        assert f"+{improved_code}" in published
 
     def test_invalid_range_still_falls_back_to_pr_comment(self):
         provider = _provider_with_diff("/src/app.py")

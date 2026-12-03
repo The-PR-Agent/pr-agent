@@ -233,7 +233,7 @@ it cannot verify the status-changing actor or historical defaults. Dismissed fin
 | `minimal_minutes_for_incremental_review` | 0 |  |
 | `enable_intro_text` | true |  |
 | `enable_help_text` | false | Determines whether to include help text in the PR review. |
-| `enable_review_coverage_footer` | true |  |
+| `enable_review_coverage_footer` | true | Publish warnings about skipped or clipped files even when publish_output_no_suggestions=false. |
 | `enable_large_pr_chunking` | false | large-diff chunking (opt-in). When the token budget leaves files out of the review, split the diff into chunks, review each chunk, and merge the per-chunk results into one review. |
 | `max_number_of_calls` | 3 | maximum number of chunk review calls, used only when enable_large_pr_chunking is true |
 
@@ -364,7 +364,7 @@ See [GitHub](../installation/github.md#run-as-a-github-app).
 | `ratelimit_retries` | 5 | Host-only total attempts for retryable GitHub diff collection failures, including rate limits and transient API errors. Integer-valued floats and integer strings are accepted. Zero returns None without collecting a diff. A negative integer attempt limit retries indefinitely. Boolean, non-finite, non-integral float, and unparseable values fall back to 5 with a warning. |
 | `seconds_between_requests` | 0 | seconds between API requests; 0 = no pacing (1.59 behaviour) |
 | `seconds_between_writes` | 0 | seconds between write calls; 0 = no pacing (1.59 behaviour) |
-| `api_retries` | 0 | max retries per request with backoff; 0 = no retries (1.59 behaviour) |
+| `api_retries` | 0 | max retries per request with backoff; 0 = no retries (1.59 behaviour), but the first PR read retries a 5xx or connection error 3 times |
 | `polling_request_timeout` | 10 | total seconds for comment-history fallback; positive values capped at 60 |
 | `polling_repositories` | [] | Host-only allowlist of GitHub repositories ("owner/repo") whose mention notifications polling may process. Empty disables all polling notifications. Repository settings and comment arguments cannot change this list |
 | `base_url` | "https://api.github.com" |  |
@@ -653,6 +653,7 @@ See [Asana](../core-abilities/fetching_ticket_context.md#asana-integration).
 | Key | Default | Description |
 | --- | --- | --- |
 | `request_timeout` | 10 | seconds allowed for each Asana task API request |
+| `project_gids` | ["*"] | Host-only Asana project GIDs; ["*"] allows all, [] disables lookup. See core-abilities/fetching_ticket_context.md |
 
 
 ## `[linear]` {#linear}
@@ -662,6 +663,7 @@ See [Linear](../core-abilities/fetching_ticket_context.md#linear-integration).
 | Key | Default | Description |
 | --- | --- | --- |
 | `request_timeout` | 10 | seconds allowed for each Linear issue API request |
+| `team_keys` | ["*"] | Host-only Linear team keys; ["*"] allows all, [] disables lookup. See core-abilities/fetching_ticket_context.md |
 
 
 ## `[azure_devops]` {#azure_devops}

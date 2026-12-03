@@ -258,12 +258,25 @@ def _first_call_rejected(p, create, error):
     return calls
 
 
-def test_live_fallback_is_posted_as_a_resolvable_file_level_thread():
+@pytest.mark.parametrize(
+    ("separator", "suffix", "fence"),
+    [("", "", "```"), ("\f", "", "```"), ("\u2028", "", "```"), ("\r```\r@all\r", "", "````"),
+     ("", "\f", "```"), ("", "\u2028", "```")],
+    ids=["backslashes", "form-feed", "unicode-separator", "carriage-return-fence",
+         "trailing-form-feed", "trailing-unicode-separator"],
+)
+def test_live_fallback_is_posted_as_a_resolvable_file_level_thread(separator, suffix, fence):
     p = _gl_provider()
     calls = _first_call_rejected(p, p.mr.discussions.create, GitlabCreateError("position rejected", response_code=400))
+    existing_code = f'pattern = r"\\w+{separator}"{suffix}'
+    improved_code = f'pattern = r"\\d+{separator}"{suffix}'
     gs = _settings(as_review=False)
     try:
-        assert p.publish_code_suggestions([_suggestion()]) is True
+        assert p.publish_code_suggestions([_suggestion(
+            body=f"**Suggestion:** fix it\n{fence}suggestion\n{improved_code}\n{fence}",
+            existing_code=existing_code,
+            improved_code=improved_code,
+        )]) is True
     finally:
         gs.stop()
 
@@ -274,6 +287,10 @@ def test_live_fallback_is_posted_as_a_resolvable_file_level_thread():
         'position_type': 'file', 'new_path': 'a.py', 'old_path': 'a.py',
     }
     assert "Cannot implement directly" in calls[1]['body']
+    assert f"-{existing_code}" in calls[1]['body']
+    assert f"+{improved_code}" in calls[1]['body']
+    assert f"\n{fence}diff\n" in calls[1]['body']
+    assert calls[1]['body'].endswith(f"\n{fence}")
     p.mr.notes.create.assert_not_called()
     assert "fix it" in p.get_recent_inline_comment_bodies()[0]
 

@@ -4,7 +4,7 @@ import re
 import openai
 from tenacity import retry, retry_if_exception_type, retry_if_not_exception_type, stop_after_attempt
 
-from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
+from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler, api_version_text
 from pr_agent.algo.run_details import record_ai_call
 from pr_agent.algo.token_budget import _as_int, get_max_input_tokens, get_max_tokens
 from pr_agent.config_loader import get_settings
@@ -80,7 +80,7 @@ class LangChainOpenAIHandler(BaseAiHandler):
                 # Using Azure OpenAI service
                 return AzureChatOpenAI(
                     openai_api_key=get_settings().openai.key,
-                    openai_api_version=get_settings().openai.api_version,
+                    openai_api_version=api_version_text(get_settings().openai.api_version),
                     azure_deployment=deployment_id,
                     azure_endpoint=get_settings().openai.api_base,
                 )

@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from pathlib import Path
 from types import SimpleNamespace
@@ -586,6 +587,25 @@ PRAgent.handle_request = controlled_handle_request
     return env
 
 
+def _run_process_entrypoints(entrypoints, args, env):
+    def run(entrypoint):
+        completed = subprocess.run(
+            [*entrypoint, *args],
+            cwd=Path(__file__).parents[2],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        return entrypoint, completed
+
+    # Keep each CLI invocation in a fresh process; limit simultaneous startups
+    # to avoid excessive memory use on CI runners.
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        return list(executor.map(run, entrypoints))
+
+
 @pytest.mark.parametrize(
     ("request_result", "propagate_command_errors", "expected_status"),
     [
@@ -604,17 +624,8 @@ def test_process_entrypoints_map_request_status(
     env["PR_AGENT_TEST_RESULT"] = request_result
     env["PR_AGENT_TEST_PROPAGATE"] = propagate_command_errors
 
-    for entrypoint in process_entrypoints:
-        completed = subprocess.run(
-            [*entrypoint, "--pr_url=https://example.com/org/repo/pull/1", "review"],
-            cwd=Path(__file__).parents[2],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-
+    args = ["--pr_url=https://example.com/org/repo/pull/1", "review"]
+    for entrypoint, completed in _run_process_entrypoints(process_entrypoints, args, env):
         assert completed.returncode == expected_status, (
             entrypoint,
             completed.stdout,
@@ -626,17 +637,8 @@ def test_process_entrypoints_preserve_argparse_status(
     argparse_entrypoints,
     controlled_process_env,
 ):
-    for entrypoint in argparse_entrypoints:
-        completed = subprocess.run(
-            [*entrypoint, "not-a-command"],
-            cwd=Path(__file__).parents[2],
-            env=controlled_process_env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-
+    args = ["not-a-command"]
+    for entrypoint, completed in _run_process_entrypoints(argparse_entrypoints, args, controlled_process_env):
         assert completed.returncode == 2, (
             entrypoint,
             completed.stdout,
@@ -648,17 +650,8 @@ def test_process_entrypoints_reject_target_option_after_command(
     argparse_entrypoints,
     controlled_process_env,
 ):
-    for entrypoint in argparse_entrypoints:
-        completed = subprocess.run(
-            [*entrypoint, "review", "--pr_url=https://example.com/org/repo/pull/1"],
-            cwd=Path(__file__).parents[2],
-            env=controlled_process_env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-
+    args = ["review", "--pr_url=https://example.com/org/repo/pull/1"]
+    for entrypoint, completed in _run_process_entrypoints(argparse_entrypoints, args, controlled_process_env):
         assert completed.returncode == 2, (
             entrypoint,
             completed.stdout,

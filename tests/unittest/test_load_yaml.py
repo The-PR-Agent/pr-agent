@@ -400,6 +400,22 @@ class TestLoadYaml:
         mojibake = yaml.safe_dump(original, allow_unicode=True).encode('utf-8').decode('latin-1')
         assert load_yaml(mojibake) == original
 
+    @pytest.mark.parametrize("response, expected", [("[]", []), ("false", False), ("{}", {}), ("null", None)])
+    def test_load_yaml_preserves_falsy_mojibake_recovery(self, response, expected):
+        mojibake = f"{response} # €".encode().decode("latin-1")
+        with pytest.raises(yaml.reader.ReaderError):
+            yaml.safe_load(mojibake)
+        captured = []
+        sink_id = get_logger().add(lambda msg: captured.append(msg.record["message"]), level="INFO")
+        try:
+            result = load_yaml(mojibake, preserve_null=True)
+        finally:
+            get_logger().remove(sink_id)
+        assert type(result) is type(expected)
+        assert result == expected
+        success_message = "Successfully parsed AI prediction after decoding with latin-1 encoding"
+        assert (success_message in captured) == (expected is not None)
+
     def test_load_yaml_sanitized_to_empty_does_not_return_none_silently(self):
         # When the input consists entirely of illegal control characters, sanitize_yaml_control_chars()
         # strips them all and yaml.safe_load('') returns None without raising — which would skip all
@@ -413,6 +429,25 @@ class TestLoadYaml:
             assert any("Initial failure to parse AI prediction" in m for m in captured)
         finally:
             get_logger().remove(sink_id)
+
+    @pytest.mark.parametrize("response, expected", [('{false', False), ('{[]', []), ('[', None)])
+    @pytest.mark.parametrize("suppress_diagnostics", [False, True])
+    def test_fallback_diagnostics_distinguish_failure_from_falsy_values(self, response, expected, suppress_diagnostics):
+        captured = []
+        sink_id = get_logger().add(lambda msg: captured.append(msg.record), level="INFO")
+        try:
+            result = load_yaml(response, preserve_null=True, suppress_diagnostics=suppress_diagnostics)
+        finally:
+            get_logger().remove(sink_id)
+
+        assert type(result) is type(expected)
+        assert result == expected
+        records = [record for record in captured if record["message"].endswith("AI prediction after fallbacks")]
+        assert len(records) == 1
+        expected_message = "Failed to parse" if expected is None else "Successfully parsed"
+        assert records[0]["message"] == f"{expected_message} AI prediction after fallbacks"
+        assert records[0]["level"].name == ("ERROR" if expected is None else "INFO")
+        assert records[0]["extra"]["artifact"] == ({} if suppress_diagnostics else {"response_text": response})
 
     def test_load_yaml_genuinely_empty_input_unaffected(self):
         # Genuinely empty/whitespace input should not trigger the new pre-sanitization emptiness

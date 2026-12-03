@@ -6,6 +6,7 @@ import threading
 from dataclasses import replace
 from functools import partial
 
+from openai import APIError
 from pydantic import ValidationError
 
 from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
@@ -837,6 +838,7 @@ class PRReviewer:
 
     async def _run_review(self) -> None:
         init_run_details()
+        self.remaining_files_list = []
         self.partial_files_list = []
         for name in ("_chunked_patches_diff_list", "_chunked_remaining_files_list", "_chunked_partial_files_list",
                      "_chunked_results", "_chunked_primary_model", "_review_deleted_files"):
@@ -956,6 +958,10 @@ class PRReviewer:
                 or state_changed
                 or state_blocked
                 or self.review_failed_chunk_count > 0
+                or (
+                    get_settings().pr_reviewer.enable_review_coverage_footer
+                    and bool(self.remaining_files_list or self.partial_files_list)
+                )
             )
             if not should_publish:
                 reason = "Review output is not published"
@@ -1682,13 +1688,14 @@ class PRReviewer:
         Returns False when chunking does not apply, leaving the single-call flow in place.
         """
         patches_diff_list = getattr(self, "_chunked_patches_diff_list", None)
+        original_plan = None
         # Prediction preparation tracks deletions across both single and multi-chunk attempts.
         deleted_files = getattr(self, "_review_deleted_files", [])
         if patches_diff_list is not None:
             self._chunked_remaining_files_list = list(dict.fromkeys([
                 *self._chunked_remaining_files_list, *deleted_files,
             ]))
-            self._resize_pending_review_chunks(model)
+            original_plan = self._resize_pending_review_chunks(model)
             patches_diff_list = self._chunked_patches_diff_list
         if patches_diff_list is not None and self._chunked_remaining_files_list:
             self._include_newly_reviewable_files(model)
@@ -1778,12 +1785,18 @@ class PRReviewer:
             self._validate_review_schema(data)
             chunk_results[chunk_index] = (prediction, data, model)
         self._chunked_results = chunk_results
+        if original_plan is not None and len(chunk_results) == len(original_plan[1]):
+            self._chunked_patches_diff_list, self._chunked_results = original_plan
         if self._chunk_progress is not None:
             await self._chunk_progress.set_failed(len(patches_diff_list) - len(chunk_results))
 
         if len(chunk_results) < len(patches_diff_list):
             if chunk_errors:
-                raise chunk_errors[0]
+                raise next(
+                    (error for error in chunk_errors
+                     if not isinstance(error, (APIError, TimeoutError, FallbackEligibleError))),
+                    chunk_errors[0],
+                )
             raise FallbackEligibleError("No valid review output was produced for one or more chunks")
 
         return self._merge_cached_review_chunks()
@@ -1823,8 +1836,8 @@ class PRReviewer:
             )
         return diff
 
-    def _resize_pending_review_chunks(self, model: str) -> None:
-        """Split oversized pending chunks at file boundaries while preserving result order."""
+    def _resize_pending_review_chunks(self, model: str) -> tuple[list[str], dict] | None:
+        """Split pending chunks and return their original plan only for partial recovery."""
         chunks = self._chunked_patches_diff_list
         results = getattr(self, "_chunked_results", {})
         attempt_budget = self._review_attempt_budget(model)
@@ -1834,12 +1847,16 @@ class PRReviewer:
         )
         max_calls = get_settings().pr_reviewer.get("max_number_of_calls", 3)
         resized, retained = [], {}
+        original_plan = None
+        remaining_files = set(getattr(self, "_chunked_remaining_files_list", []))
+        remaining_files.difference_update(getattr(self, "_review_deleted_files", []))
         for index, chunk in enumerate(chunks):
             if index in results:
                 retained[len(resized)] = results[index]
                 resized.append(chunk)
                 continue
-            if attempt_budget.count_tokens(chunk) <= chunk_limit:
+            chunk_tokens = attempt_budget.count_tokens(chunk)
+            if chunk_tokens <= chunk_limit:
                 resized.append(chunk)
                 continue
             sections = re.split(r"""(?=^## File: ['"])""", chunk, flags=re.MULTILINE)
@@ -1855,11 +1872,24 @@ class PRReviewer:
             if (parts and len(resized) + len(parts) + reserved <= max_calls
                     and all(attempt_budget.count_tokens(part) <= chunk_limit for part in parts)):
                 resized.extend(parts)
-            else:
-                # Retain unsplittable work for a later model and report it as failed if none can fit it.
-                resized.append(chunk)
+                continue
+            # Partial recovery must not compete with other pending or omitted source.
+            if (len(chunks) - len(results) == 1 and not remaining_files
+                    and chunk_tokens > attempt_budget.available_tokens(
+                        OUTPUT_BUFFER_TOKENS_HARD_THRESHOLD, preserve_minimum=True,
+                    )):
+                # Keep each file in its own slot so later tokenizers need no further splits.
+                parts = [section for section in sections if section.strip()]
+                if (parts and len(resized) + len(parts) + reserved <= max_calls
+                        and any(attempt_budget.count_tokens(part) <= chunk_limit for part in parts)):
+                    resized.extend(parts)
+                    original_plan = chunks, results
+                    continue
+            # Retain unsplittable work for a later model and report it as failed if none can fit it.
+            resized.append(chunk)
         self._chunked_patches_diff_list = resized
         self._chunked_results = retained
+        return original_plan
 
     def _include_newly_reviewable_files(self, model: str) -> None:
         """Add newly fitting files to pending work without resending successful chunks."""

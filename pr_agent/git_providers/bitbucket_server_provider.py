@@ -10,13 +10,24 @@ from requests.exceptions import HTTPError
 from pr_agent.agent.request_policy import policy_metadata, policy_value
 
 from ..algo.file_filter import filter_ignored
-from ..algo.git_patch_processing import count_patch_lines, decode_if_bytes
+from ..algo.git_patch_processing import count_patch_lines, decode_if_bytes, split_diff_lines
 from ..algo.language_handler import is_valid_file
 from ..algo.types import EDIT_TYPE, FilePatchInfo
 from ..algo.utils import find_line_number_of_relevant_line_in_file, load_large_diff, replace_suggestion_blocks
 from ..config_loader import get_settings, get_verbosity_level
 from ..log import get_logger
 from .git_provider import GitProvider, cache_languages, get_git_ssl_env
+
+# Official Bitbucket Server API: Comment.getText() is
+# @RequiredString(size=32768) — "the raw text of the comment (limited to 32k)".
+# The REST API reports validation failures as HTTP 400, so an overlong review
+# would fail the whole publish rather than being truncated server-side.
+MAX_PR_COMMENT_BITBUCKET_SERVER_LENGTH = 32768
+
+# Official Bitbucket Server API: PullRequest.getDescription() is
+# @OptionalString(size=32768) — "limit to 32k". REST validation returns HTTP 400,
+# so an overlong /describe body would fail the whole publish.
+MAX_PR_DESCRIPTION_BITBUCKET_SERVER_LENGTH = 32768
 
 
 class BitbucketServerProvider(GitProvider):
@@ -42,6 +53,10 @@ class BitbucketServerProvider(GitProvider):
         self.diff_files = None
         self._pr_changes = None
         self.bitbucket_pull_request_api_url = pr_url
+        # The reviewer reserves the hidden state marker inside max_comment_chars
+        # (see PRReviewer._review_comment_max_chars). Without this, a long review
+        # is truncated at the tail by publish_comment and the marker is lost.
+        self.max_comment_chars = MAX_PR_COMMENT_BITBUCKET_SERVER_LENGTH
         self.bearer_token = get_settings().get("BITBUCKET_SERVER.BEARER_TOKEN", None)
         # Get username and password from settings
         username = get_settings().get("BITBUCKET_SERVER.USERNAME", None)
@@ -170,12 +185,12 @@ class BitbucketServerProvider(GitProvider):
         original_suggestion = suggestion.get('original_suggestion', None)  # needed for diff code
         if original_suggestion:
             try:
-                existing_code = original_suggestion['existing_code'].rstrip() + "\n"
-                improved_code = original_suggestion['improved_code'].rstrip() + "\n"
+                existing_code = original_suggestion['existing_code'].rstrip(" \t\r\n") + "\n"
+                improved_code = original_suggestion['improved_code'].rstrip(" \t\r\n") + "\n"
                 diff = difflib.unified_diff(existing_code.split('\n'), improved_code.split('\n'), n=999)
                 patch_orig = "\n".join(diff)
-                patch = "\n".join(patch_orig.splitlines()[5:]).strip('\n')
-                diff_code = f"\n\n```diff\n{patch.rstrip()}\n```"
+                patch = "\n".join(split_diff_lines(patch_orig)[5:]).strip('\n').rstrip(" \t\r\n")
+                diff_code = f"\n\n```diff\n{patch}\n```"
                 body = replace_suggestion_blocks(body, diff_code)
             except Exception as e:
                 get_logger().exception(f"Bitbucket failed to get diff code for publishing, error: {e}")
@@ -394,6 +409,7 @@ class BitbucketServerProvider(GitProvider):
 
     def publish_comment(self, pr_comment: str, is_temporary: bool = False, as_thread: bool = False):
         if not is_temporary:
+            pr_comment = self.limit_output_characters(pr_comment, MAX_PR_COMMENT_BITBUCKET_SERVER_LENGTH)
             return self.bitbucket_client.add_pull_request_comment(
                 self.workspace_slug, self.repo_slug, self.pr_num, pr_comment
             )
@@ -406,6 +422,7 @@ class BitbucketServerProvider(GitProvider):
         return True
 
     def edit_comment(self, comment, body: str) -> bool:
+        body = self.limit_output_characters(body, MAX_PR_COMMENT_BITBUCKET_SERVER_LENGTH)
         try:
             self.bitbucket_client.update_pull_request_comment(
                 self.workspace_slug,
@@ -506,6 +523,7 @@ class BitbucketServerProvider(GitProvider):
                                    "to publish an inline comment")
                 return False
             relevant_file, relevant_line_in_file = comment["path"], comment["position"]
+        body = self.limit_output_characters(body, MAX_PR_COMMENT_BITBUCKET_SERVER_LENGTH)
         payload = {
             "text": body,
             "severity": "NORMAL",
@@ -721,6 +739,9 @@ class BitbucketServerProvider(GitProvider):
             # re-fetch to preserve a title edited during the describe run.
             pr = self._get_pr()
             self.pr = pr
+        description = self.limit_description_characters(
+            description, MAX_PR_DESCRIPTION_BITBUCKET_SERVER_LENGTH
+        )
         payload = {
             "version": pr.version,
             "description": description,

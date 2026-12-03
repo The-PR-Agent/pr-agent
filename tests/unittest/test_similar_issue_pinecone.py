@@ -24,36 +24,6 @@ class SettingsStub:
         region = "us-east-1"
 
 
-class _PandasSeries(list):
-    @property
-    def values(self):
-        return list(self)
-
-    def to_list(self):
-        return list(self)
-
-
-class _PandasDataFrame:
-    def __init__(self, records):
-        self._records = list(records)
-        self._overrides = {}
-
-    def __getitem__(self, column):
-        if column in self._overrides:
-            return _PandasSeries(self._overrides[column])
-        return _PandasSeries([row[column] for row in self._records])
-
-    def __setitem__(self, column, values):
-        self._overrides[column] = list(values)
-
-    def to_dict(self, orient="records"):
-        rows = [dict(record) for record in self._records]
-        for column, values in self._overrides.items():
-            for row, value in zip(rows, values, strict=True):
-                row[column] = value
-        return rows
-
-
 def _make_issue(number):
     return SimpleNamespace(
         pull_request=False,
@@ -77,8 +47,6 @@ def _make_command(pc):
 
 
 def _stub_embeddings(monkeypatch):
-    monkeypatch.setitem(sys.modules, "pandas",
-                        SimpleNamespace(DataFrame=_PandasDataFrame))
     embedding = [0.5, 0.5]
     monkeypatch.setattr(psi, "get_settings", lambda: SettingsStub)
     monkeypatch.setattr(psi, "_embed_with_fallback",
@@ -148,7 +116,7 @@ def test_pinecone_namespace_does_not_collapse_repo_separators():
     assert psi._pinecone_namespace("foo/bar-baz") != psi._pinecone_namespace("foo-bar/baz")
 
 
-def test_pinecone_upsert_passes_batch_size_and_max_concurrency(monkeypatch):
+def test_pinecone_upsert_preserves_records_and_batch_options(monkeypatch):
     upsert_calls = []
     pinecone_namespace = psi._pinecone_namespace("Example/Repo")
 
@@ -161,9 +129,21 @@ def test_pinecone_upsert_passes_batch_size_and_max_concurrency(monkeypatch):
 
     command = _make_command(SimpleNamespace(Index=lambda name: FakeIndex()))
     _stub_embeddings(monkeypatch)
+    monkeypatch.setattr(SettingsStub.pr_similar_issue, "skip_comments", False)
+    comment = "This comment has enough words to be included in the index."
+    issue = _make_issue(7)
+    issue.get_comments = lambda: [SimpleNamespace(body=None), SimpleNamespace(body=comment)]
+    texts = []
+    embeddings = [[float(i), 0.5] for i in range(4)]
+
+    def embed(inputs):
+        texts.extend(inputs)
+        return embeddings
+
+    monkeypatch.setattr(psi, "_embed_with_fallback", embed)
 
     command._update_index_with_issues(
-        [_make_issue(7)],
+        [issue, _make_issue(8)],
         "example-repo",
         pinecone_namespace=pinecone_namespace,
         upsert=True,
@@ -172,9 +152,20 @@ def test_pinecone_upsert_passes_batch_size_and_max_concurrency(monkeypatch):
     assert upsert_calls[0]["namespace"] == pinecone_namespace
     assert upsert_calls[0]["batch_size"] == 100
     assert upsert_calls[0]["max_concurrency"] == 10
-    assert [vector[0] for vector in upsert_calls[0]["vectors"]] == ["issue_7.issue"]
-    assert [vector[0] for vector in upsert_calls[1]["vectors"]] == [
-        "example_issue_example-repo"
+    assert texts == [
+        'Issue Header: "Issue 7"\n\nIssue Body:\nBody', comment,
+        'Issue Header: "Issue 8"\n\nIssue Body:\nBody', "example_issue",
+    ]
+    metadata = dict(repo="example-repo", username="user", created_at="2020-01-01", level="issue")
+    assert upsert_calls[0]["vectors"] == [
+        ("issue_7.issue", embeddings[0], metadata),
+        ("issue_7.comment_1", embeddings[1], {**metadata, "level": "comment"}),
+        ("issue_8.issue", embeddings[2], metadata),
+    ]
+    assert upsert_calls[1]["vectors"] == [
+        ("example_issue_example-repo", embeddings[3], dict(
+            repo="example-repo", username="@codium", created_at="01-01-1970 00:00:00.00000", level="issue",
+        )),
     ]
     assert "batch_size" not in upsert_calls[1]
 
