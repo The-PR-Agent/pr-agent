@@ -1339,7 +1339,7 @@ def load_yaml(response_text: str, keys_fix_yaml: list[str] | None = None, first_
 
 
 _YAML_BLOCK_SCALAR_HEADER_RE = re.compile(r'^(?P<prefix> *(?:- +)*)[^\s:#-][^:]*:[ \t]+[|>][+-]?[ \t\r]*$')
-_YAML_PLAIN_KEY_RE = re.compile(r'^[A-Za-z_][\w\[\]-]*:(?:\s|$)')
+_YAML_SIBLING_KEY_RE = re.compile(r"""^(?:[A-Za-z_][\w\[\]-]*|"[^"]*"|'[^']*'):(?:\s|$)""")
 
 
 def _indent_same_level_block_scalars(lines: list[str]) -> list[str]:
@@ -1348,17 +1348,19 @@ def _indent_same_level_block_scalars(lines: list[str]) -> list[str]:
     The content runs until a shallower line or a sibling key at the key's indent.
     """
     fixed = []
-    shift_indent = -1
+    key_indent = -1  # indent of the key whose block scalar content is being read
+    shift = False  # that content sits at the key's indent and is moved under it
     for i, line in enumerate(lines):
-        indent = len(line) - len(line.lstrip(' '))
-        if shift_indent != -1:
-            if not line.strip():
-                fixed.append(line)
+        content = line.lstrip(' ')
+        indent = len(line) - len(content)
+        if key_indent != -1:
+            if not content.strip() or indent > key_indent:
+                fixed.append('  ' + line if shift and content.strip() else line)
                 continue
-            if indent > shift_indent or (indent == shift_indent and not _YAML_PLAIN_KEY_RE.match(line.lstrip(' '))):
+            if shift and indent == key_indent and not _YAML_SIBLING_KEY_RE.match(content):
                 fixed.append('  ' + line)
                 continue
-            shift_indent = -1
+            key_indent = -1
         fixed.append(line)
         header = _YAML_BLOCK_SCALAR_HEADER_RE.match(line)
         if header:
@@ -1366,10 +1368,8 @@ def _indent_same_level_block_scalars(lines: list[str]) -> list[str]:
             j = i + 1
             while j < len(lines) and not lines[j].strip():
                 j += 1
-            first_content = lines[j] if j < len(lines) else ''
-            content = first_content.lstrip(' ')
-            if content and len(first_content) - len(content) == key_indent and not _YAML_PLAIN_KEY_RE.match(content):
-                shift_indent = key_indent
+            first = lines[j].lstrip(' ') if j < len(lines) else ''
+            shift = bool(first) and len(lines[j]) - len(first) == key_indent and not _YAML_SIBLING_KEY_RE.match(first)
     return fixed
 
 
