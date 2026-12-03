@@ -2847,8 +2847,8 @@ class LiteLLMAIHandler(BaseAiHandler):
         return kwargs
 
     @staticmethod
-    def _capture_log_context(probe_key: str, message: str) -> dict:
-        """Read the command and PR URL of the current request out of the logging context.
+    def _capture_log_context(probe_key: str, message: str, keys=("command", "pr_url")) -> dict:
+        """Read selected values of the current request out of the logging context.
 
         The probe record is matched by identity, so a concurrent request adding
         its own sink at the same time cannot capture this request's context nor
@@ -2863,7 +2863,7 @@ class LiteLLMAIHandler(BaseAiHandler):
             if extra.get(probe_key) is not probe:
                 return
             log_entry = {}
-            for key in ("command", "pr_url"):
+            for key in keys:
                 if extra.get(key) is not None:
                     log_entry[key] = extra[key]
 
@@ -2937,6 +2937,46 @@ class LiteLLMAIHandler(BaseAiHandler):
             if isinstance(value, str) and len(value) > max_len:
                 context[key] = value[:max_len]
         return json.dumps(context, separators=(",", ":"))
+
+    def _add_gitlab_user_headers(self, kwargs: dict) -> None:
+        """Forward the GitLab user who triggered the command to LiteLLM.
+
+        The webhook puts the actor's id, username and display name into the
+        request's logging context. When add_user_to_requests is enabled, send
+        them as the headers LiteLLM maps to its user attribution, so usage can
+        be attributed to the developer who ran the command. Without GitLab
+        identity (other providers, CLI runs, health probes) this is a no-op.
+        """
+        if not _as_bool_setting(
+            get_settings().config.get("add_user_to_requests", False),
+            setting_name="CONFIG.ADD_USER_TO_REQUESTS",
+        ):
+            return
+        context = self._capture_log_context(
+            "gitlab_user_headers_probe",
+            "Capturing the GitLab user context for request headers",
+            keys=("gitlab_user_id", "gitlab_username", "gitlab_user_name"),
+        )
+        if not context:
+            return
+        header_names = (
+            ("gitlab_user_id", "X-GitLab-User-Id"),
+            ("gitlab_username", "X-GitLab-Username"),
+            ("gitlab_user_name", "X-GitLab-User-Name"),
+        )
+        headers = dict(kwargs.get("headers") or {})
+        existing = {name.lower() for name in headers}
+        for key, header_name in header_names:
+            value = context.get(key)
+            if value is None:
+                continue
+            value = str(value).strip()
+            if not value or header_name.lower() in existing:
+                continue
+            headers[header_name] = value
+            existing.add(header_name.lower())
+        if headers:
+            kwargs["headers"] = headers
 
     def _add_request_session_id(self, kwargs: dict) -> None:
         """Group every command run against the same PR into one LiteLLM session.
@@ -3969,6 +4009,7 @@ class LiteLLMAIHandler(BaseAiHandler):
         _completion = _completion or acompletion
         # Every completion, including health probes and doctor pings, passes here.
         self._add_request_session_id(kwargs)
+        self._add_gitlab_user_headers(kwargs)
         if getattr(self, "_drop_params", None):
             kwargs.setdefault("drop_params", self._drop_params)
         custom_llm_provider = str(kwargs.get("custom_llm_provider") or "").strip().lower()

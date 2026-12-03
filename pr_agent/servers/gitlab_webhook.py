@@ -544,6 +544,12 @@ async def process_gitlab_event(data: dict, log_context: dict):
         return
 
     log_context["sender"] = sender
+    # The actor of a merge request or note event is the user who triggered this
+    # command (not necessarily the MR author). Carry their identity through the
+    # request context so LiteLLM requests can be attributed to that user.
+    log_context["gitlab_user_id"] = actor.get("id")
+    log_context["gitlab_username"] = actor.get("username")
+    log_context["gitlab_user_name"] = actor.get("name")
     if data.get('object_kind') == 'merge_request':
         attributes = data.get('object_attributes')
         if not isinstance(attributes, dict) or attributes.get('action') not in ('open', 'reopen', 'update'):
