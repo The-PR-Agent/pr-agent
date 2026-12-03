@@ -255,3 +255,125 @@ def test_get_canonical_url_parts_rejects_repo_url_without_host():
     assert _provider().get_canonical_url_parts(
         repo_git_url="git@gitlab.example.com:group/docs.git", desired_branch="main"
     ) == ("", "")
+
+
+def test_get_line_link_uses_source_project_for_fork_merge_request():
+    from unittest.mock import Mock
+
+    provider = _provider()
+    provider.id_project = "group/project"
+    provider.gl = SimpleNamespace(
+        url="https://gitlab.example.com",
+        projects=SimpleNamespace(get=Mock(return_value=SimpleNamespace(
+            web_url="https://gitlab.example.com/contributor/project"
+        ))),
+    )
+    provider.mr = SimpleNamespace(
+        web_url="https://gitlab.example.com/group/project/-/merge_requests/1",
+        source_branch="feature/a#b",
+        source_project_id=20,
+        target_project_id=10,
+    )
+
+    expected = "https://gitlab.example.com/contributor/project/-/blob/feature/a%23b/src/app.py?ref_type=heads"
+    assert provider.get_line_link("src/app.py", -1) == expected
+    assert provider.get_line_link("src/app.py", 8, 10) == expected + "#L8-10"
+    provider.gl.projects.get.assert_called_once_with(20)
+
+
+def test_get_line_link_does_not_use_target_if_fork_project_cannot_be_read():
+    from unittest.mock import Mock
+
+    from gitlab.exceptions import GitlabGetError
+
+    provider = _provider()
+    provider.id_project = "group/project"
+    provider.gl = SimpleNamespace(
+        url="https://gitlab.example.com",
+        projects=SimpleNamespace(get=Mock(side_effect=GitlabGetError("unavailable"))),
+    )
+    provider.mr = SimpleNamespace(
+        web_url="https://gitlab.example.com/group/project/-/merge_requests/1",
+        source_branch="feature",
+        source_project_id=20,
+        target_project_id=10,
+    )
+
+    assert provider.get_line_link("src/app.py", -1) == ""
+    assert provider.get_line_link("src/other.py", 1) == ""
+    provider.gl.projects.get.assert_called_once_with(20)
+
+
+def test_get_line_link_keeps_submodule_link_without_fetching_fork():
+    from unittest.mock import Mock
+
+    provider = _provider()
+    provider.id_project = "group/project"
+    provider.gl = SimpleNamespace(url="https://gitlab.example.com", projects=SimpleNamespace(get=Mock()))
+    provider.mr = SimpleNamespace(
+        web_url="https://gitlab.example.com/group/project/-/merge_requests/1",
+        source_branch="feature",
+        source_project_id=20,
+        target_project_id=10,
+    )
+    provider._submodule_links = {"sub/src.py": "https://gitlab.example.com/sub/repo/-/blob/sha/src.py"}
+
+    assert provider.get_line_link("sub/src.py", 4) == "https://gitlab.example.com/sub/repo/-/blob/sha/src.py#L4"
+    provider.gl.projects.get.assert_not_called()
+
+
+def test_get_line_link_does_not_fetch_source_for_same_project():
+    from unittest.mock import Mock
+
+    provider = _provider()
+    provider.id_project = "group/project"
+    provider.gl = SimpleNamespace(url="https://gitlab.example.com", projects=SimpleNamespace(get=Mock()))
+    provider.mr = SimpleNamespace(
+        web_url="https://gitlab.example.com/group/project/-/merge_requests/1",
+        source_branch="feature",
+        source_project_id=10,
+        target_project_id=10,
+    )
+
+    assert provider.get_line_link("src/app.py", -1) == (
+        "https://gitlab.example.com/group/project/-/blob/feature/src/app.py?ref_type=heads"
+    )
+    provider.gl.projects.get.assert_not_called()
+
+
+def test_get_line_link_omits_link_for_deleted_source_project():
+    provider = _provider()
+    provider.id_project = "group/project"
+    provider.gl = SimpleNamespace(url="https://gitlab.example.com")
+    provider.mr = SimpleNamespace(
+        web_url="https://gitlab.example.com/group/project/-/merge_requests/1",
+        source_branch="feature",
+        source_project_id=None,
+        target_project_id=10,
+    )
+
+    assert provider.get_line_link("src/app.py", -1) == ""
+
+
+def test_get_line_link_refreshes_cache_if_source_project_changes():
+    from unittest.mock import Mock
+
+    provider = _provider()
+    provider.id_project = "group/project"
+    projects = Mock()
+    projects.get.side_effect = [
+        SimpleNamespace(web_url="https://gitlab.example.com/alice/project"),
+        SimpleNamespace(web_url="https://gitlab.example.com/bob/project"),
+    ]
+    provider.gl = SimpleNamespace(url="https://gitlab.example.com", projects=projects)
+    provider.mr = SimpleNamespace(
+        web_url="https://gitlab.example.com/group/project/-/merge_requests/1",
+        source_branch="feature",
+        source_project_id=20,
+        target_project_id=10,
+    )
+
+    assert "/alice/project/" in provider.get_line_link("src/app.py", -1)
+    provider.mr.source_project_id = 30
+    assert "/bob/project/" in provider.get_line_link("src/app.py", -1)
+    assert projects.get.call_count == 2
