@@ -209,6 +209,8 @@ CLI_HOST_ONLY_KEYS_BY_SECTION = {
         "ai_timeout",
         "enable_custom_labels",
         "fallback_models",
+        # Keep disclosure of commit email addresses an opt-in for maintainers, not commenters.
+        "include_commit_authors",
         "include_pr_labels",
         "num_retries",
         "output_relevant_configurations",

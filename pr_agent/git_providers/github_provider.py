@@ -72,6 +72,7 @@ from .git_provider import (
     PRCommit,
     cache_languages,
     commit_patch_fingerprint,
+    format_commit_entry,
     get_config_branch,
     redact_credentials,
 )
@@ -2716,11 +2717,23 @@ class GithubProvider(GitProvider):
         Returns:
             str: A string containing the commit messages of the pull request.
         """
-        max_tokens = get_settings().get("CONFIG.MAX_COMMITS_TOKENS", None)
+        settings = get_settings()
+        max_tokens = settings.get("CONFIG.MAX_COMMITS_TOKENS", None)
+        include_commit_authors = settings.get("CONFIG.INCLUDE_COMMIT_AUTHORS", False) is True
         try:
             # Reuse the commits read with the PR (re-read when it moves) instead of listing them again.
             commit_list = self.pr_commits if self._loaded_commits_match_pr() else self.pr.get_commits()
-            commit_messages = [commit.commit.message for commit in commit_list]
+            commit_messages = []
+            for commit in commit_list:
+                details = commit.commit
+                author = getattr(details, "author", None) if include_commit_authors else None
+                committer = getattr(details, "committer", None) if include_commit_authors else None
+                commit_messages.append(format_commit_entry(
+                    details.message,
+                    include_commit_authors=include_commit_authors,
+                    author=(getattr(author, "name", None), getattr(author, "email", None)),
+                    committer=(getattr(committer, "name", None), getattr(committer, "email", None)),
+                ))
             commit_messages_str = "\n".join([f"{i + 1}. {message}" for i, message in enumerate(commit_messages)])
         except (GithubException, RequestException, AttributeError) as e:
             get_logger().warning(f"Failed to get commit messages: {e}")
