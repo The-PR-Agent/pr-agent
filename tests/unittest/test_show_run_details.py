@@ -323,3 +323,60 @@ def test_fallback_note_lists_every_model_of_a_merged_run(run_details_flag):
     output = append_run_details("body", object())
 
     assert "> Includes output from a fallback model (models used: `model-a`, `model-b`)" in output
+
+
+@pytest.fixture
+def command_arguments():
+    """Record command arguments for one test and restore the previous ones afterwards."""
+    token = run_details._command_arguments.set(())
+    yield run_details.record_command_arguments
+    run_details._command_arguments.reset(token)
+
+
+def _arguments_line(output):
+    return next((line for line in output.splitlines() if line.startswith("- Arguments: ")), None)
+
+
+def test_lists_the_setting_arguments_the_command_was_invoked_with(command_arguments):
+    init_run_details()
+    record_model_used("litellm_proxy/gpt-6.2-sol", is_fallback=False)
+    command_arguments(["--config.model=litellm_proxy/gpt-6.2-sol", "--extended",
+                       "  --config.full_file_context_max_lines=1500"])
+
+    output = show_run_details(gfm_supported=True)
+
+    assert _arguments_line(output) == ("- Arguments: `--config.model=litellm_proxy/gpt-6.2-sol` "
+                                       "`--config.full_file_context_max_lines=1500`")
+
+
+@pytest.mark.parametrize("args", [[], ["--extended"], None])
+def test_no_arguments_line_without_setting_arguments(command_arguments, args):
+    init_run_details()
+    record_model_used("openai/gpt-5.4", is_fallback=False)
+    command_arguments(args)
+
+    assert _arguments_line(show_run_details(gfm_supported=True)) is None
+
+
+def test_argument_is_shown_on_one_line_clipped_in_a_closed_code_span(command_arguments):
+    init_run_details()
+    record_model_used("openai/gpt-5.4", is_fallback=False)
+    command_arguments(["--pr_reviewer.extra_instructions=" + "check `x` twice\n" * 20])
+
+    line = _arguments_line(show_run_details(gfm_supported=False))
+
+    # The value holds single backticks, so the span needs a double fence to stay closed
+    assert line.startswith("- Arguments: ``--pr_reviewer.extra_instructions=check `x` twice check")
+    assert line.endswith("...``")
+    assert len(line) == len("- Arguments: ") + 2 + 120 + 2
+
+
+def test_argument_credentials_are_redacted(command_arguments):
+    init_run_details()
+    record_model_used("openai/gpt-5.4", is_fallback=False)
+    command_arguments(["--config.url=https://user:hunter2@example.com/repo.git"])
+
+    line = _arguments_line(show_run_details(gfm_supported=True))
+
+    assert line is not None
+    assert "hunter2" not in line
