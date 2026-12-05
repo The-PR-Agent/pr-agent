@@ -531,3 +531,39 @@ code_suggestions:
         response = "valid: value\ntruncated: ["
         assert try_fix_yaml(response) is None
         assert sum(call.args[0] == response for call in parse.call_args_list) == 1
+
+    @pytest.mark.parametrize(("response", "expected"), [
+        # https://github.com/The-PR-Agent/pr-agent/issues/5256
+        ("review:\n  key_issues_to_review:\n    - relevant_file: |\n      src/A.java\n"
+         "      issue_header: |\n        Bug\n",
+         {"review": {"key_issues_to_review": [{"relevant_file": "src/A.java\n", "issue_header": "Bug\n"}]}}),
+        ("a:\n  b: |-\n  one\n    deeper\n\n  two\n  c: >\n  folded\n  d: 1\n",
+         {"a": {"b": "one\n  deeper\n\ntwo", "c": "folded\n", "d": 1}}),
+        ("a:\n  b: |\n  - one\n  - two\n  c: 1\n", {"a": {"b": "- one\n- two\n", "c": 1}}),
+        ("a:\r\n  b: |\r\n  h\u00e9llo \u4f60\u597d\r\n  c: 1\r\n", {"a": {"b": "h\u00e9llo \u4f60\u597d\n", "c": 1}}),
+        ("a:\n  b: |\n  only", {"a": {"b": "only"}}),
+        # quoted sibling keys end the content too
+        ("a:\n  \"b\": |\n  one\n  \"c\": |\n  two\n  'd': 1\n", {"a": {"b": "one\n", "c": "two\n", "d": 1}}),
+        # header-looking text inside correctly indented content is left as written
+        ("a:\n  b: |\n  one\n  c: |\n    example: |\n    text\n", {"a": {"b": "one\n", "c": "example: |\ntext\n"}}),
+    ])
+    def test_block_scalar_content_at_key_indent(self, response, expected):
+        assert try_fix_yaml(response) == expected
+
+    def test_block_scalar_content_at_key_indent_in_review(self):
+        from pr_agent.commands.pr_reviewer import PRReviewer
+
+        finding = ("    - relevant_file: |\n      src/{0}.java\n      issue_header: |\n      Bug\n"
+                   "      issue_content: |\n        Indented.\n      start_line: 12\n")
+        review_text = ("review:\n  key_issues_to_review:\n" + finding.format("A") + finding.format("B")
+                       + "  security_concerns: |\n    No\n")
+        issues = [{"relevant_file": f"src/{name}.java\n", "issue_header": "Bug\n", "issue_content": "Indented.\n",
+                   "start_line": 12} for name in "AB"]
+        assert PRReviewer._load_review_yaml(review_text) == {
+            "review": {"key_issues_to_review": issues, "security_concerns": "No"}}
+
+    def test_empty_block_scalar_before_sibling_key_is_kept(self):
+        from pr_agent.algo.utils import _indent_same_level_block_scalars
+
+        lines = "a:\n  b: |\n  c: 1\n  d: |\n    text\n".split("\n")
+        assert _indent_same_level_block_scalars(lines) == lines
