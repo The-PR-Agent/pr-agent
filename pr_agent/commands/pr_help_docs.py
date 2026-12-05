@@ -18,6 +18,7 @@ from pr_agent.algo.pr_processing import (
     retry_with_fallback_models,
 )
 from pr_agent.algo.run_output import append_run_details
+from pr_agent.algo.setting_utils import normalize_setting_list
 from pr_agent.algo.token_budget import AttemptTokenBudget, FittedPrompt, clip_tokens
 from pr_agent.algo.token_handler import TokenHandler
 from pr_agent.algo.utils import ModelType, load_yaml
@@ -446,12 +447,16 @@ class PRHelpDocs:
             self.repo_desired_branch = get_settings().get('PR_HELP_DOCS.REPO_DEFAULT_BRANCH', 'main')
             # Ignored if self.repo_url is empty
             self.include_root_readme_file = not(get_settings()['PR_HELP_DOCS.EXCLUDE_ROOT_README'])
-            self.supported_doc_exts = get_settings()['PR_HELP_DOCS.SUPPORTED_DOC_EXTS']
+            raw_supported_doc_exts = get_settings()['PR_HELP_DOCS.SUPPORTED_DOC_EXTS']
             self.docs_path = get_settings()['PR_HELP_DOCS.DOCS_PATH']
 
-            retrieved_settings = [self.include_root_readme_file, self.supported_doc_exts, self.docs_path]
+            retrieved_settings = [self.include_root_readme_file, raw_supported_doc_exts, self.docs_path]
             if any([setting is None for setting in retrieved_settings]):
                 raise Exception(f"One of the settings is invalid: {retrieved_settings}")
+            # An environment value or a plain string such as ".md,.rst" must not be iterated by character
+            self.supported_doc_exts = [
+                str(ext) for ext in normalize_setting_list(raw_supported_doc_exts, split_commas=True)
+            ]
 
             self.git_provider = get_git_provider_with_context(ctx_url)
             if not self.git_provider:
