@@ -361,6 +361,14 @@ timestamp correlation.
 add_user_to_requests = true
 ```
 
+For GitLab webhook events, the same setting also forwards the user who triggered the merge
+request or comment command as `X-GitLab-User-Id`, `X-GitLab-Username` and
+`X-GitLab-User-Name` HTTP headers. The user id comes from the event's `user.id`, so it identifies
+the actor who ran the command rather than the merge request author. LiteLLM can map these headers
+through `user_header_mappings`, for example `X-GitLab-User-Id`, to attribute usage and costs to
+individual developers. Missing user information adds no headers and leaves the existing request
+behavior unchanged.
+
 The setting is disabled by default, since it shares request-attribution data with the model
 provider: enabling it is an explicit operator choice.
 
