@@ -22,7 +22,10 @@ from tests.unittest._settings_helpers import (
 )
 
 _TRACKED_SETTINGS = (
+    "config.git_provider",
     "config.publish_output",
+    "config.publish_output_progress",
+    "config.publish_auto_command_progress",
     "config.is_auto_command",
     "config.propagate_command_errors",
     "pr_description.enable_help_comment",
@@ -55,9 +58,18 @@ def _configure_published_run():
     settings.config.propagate_command_errors = False
 
 
+def _enable_gitlab_auto_progress():
+    settings = get_settings()
+    settings.set("config.git_provider", "gitlab")
+    settings.set("config.is_auto_command", True)
+    settings.set("config.publish_output_progress", True)
+    settings.set("config.publish_auto_command_progress", True)
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("gitlab_auto_progress", [False, True])
 async def test_run_removes_progress_comment_when_description_generation_fails(
-    monkeypatch,
+    monkeypatch, gitlab_auto_progress,
 ):
     settings_snapshot = snapshot_settings(_TRACKED_SETTINGS)
     try:
@@ -77,6 +89,8 @@ async def test_run_removes_progress_comment_when_description_generation_fails(
             AsyncMock(side_effect=RuntimeError("model unavailable")),
         )
         _configure_published_run()
+        if gitlab_auto_progress:
+            _enable_gitlab_auto_progress()
 
         await description.run()
 
@@ -84,6 +98,10 @@ async def test_run_removes_progress_comment_when_description_generation_fails(
             "Preparing PR description...", is_temporary=True
         )
         provider.remove_comment.assert_called_once_with(progress_comment)
+        if gitlab_auto_progress:
+            provider.publish_command_failure.assert_called_once_with("describe", "Failed to generate PR description")
+        else:
+            provider.publish_command_failure.assert_not_called()
     finally:
         restore_settings(settings_snapshot)
 
@@ -173,7 +191,8 @@ async def test_run_re_raises_incomplete_provider_diff_after_progress_cleanup(mon
 
 
 @pytest.mark.asyncio
-async def test_run_removes_progress_comment_when_cancelled(monkeypatch):
+@pytest.mark.parametrize("is_auto", [False, True])
+async def test_run_removes_progress_comment_when_cancelled(monkeypatch, is_auto):
     settings_snapshot = snapshot_settings(_TRACKED_SETTINGS)
     try:
         provider = MagicMock()
@@ -192,11 +211,15 @@ async def test_run_removes_progress_comment_when_cancelled(monkeypatch):
             AsyncMock(side_effect=asyncio.CancelledError()),
         )
         _configure_published_run()
+        if is_auto:
+            _enable_gitlab_auto_progress()
 
         with pytest.raises(asyncio.CancelledError):
             await description.run()
 
+        provider.publish_comment.assert_called_once_with("Preparing PR description...", is_temporary=True)
         provider.remove_comment.assert_called_once_with(progress_comment)
+        provider.publish_command_failure.assert_not_called()
     finally:
         restore_settings(settings_snapshot)
 
@@ -311,10 +334,14 @@ def published_description(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("propagate_command_errors", [False, True])
-async def test_run_reports_description_publication_failure(published_description, propagate_command_errors):
+@pytest.mark.parametrize("gitlab_auto_progress", [False, True])
+async def test_run_reports_description_publication_failure(
+        published_description, propagate_command_errors, gitlab_auto_progress):
     description, provider, progress_comment = published_description
     provider.publish_description.side_effect = RuntimeError("permission denied")
     get_settings().config.propagate_command_errors = propagate_command_errors
+    if gitlab_auto_progress:
+        _enable_gitlab_auto_progress()
 
     if propagate_command_errors:
         with pytest.raises(RuntimeError, match="permission denied"):
