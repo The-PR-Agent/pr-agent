@@ -147,6 +147,23 @@ def _get_fence(content: str) -> str:
     return "`" * backtick_len
 
 
+def get_diff_fence(patch: str, *, python_markdown: bool = False) -> str:
+    """Choose a short Markdown fence that no diff line can close.
+
+    Renderers normalize CR as a line break. CommonMark also permits up to three
+    leading spaces on a closing fence (including a unified diff context prefix).
+    Only standalone fence runs can close the block; do not inflate the fence
+    for runs in added/removed lines or inline code.
+    """
+    # Only Bitbucket Cloud uses Python-Markdown's STX/ETX normalization.
+    normalized = patch
+    if python_markdown:
+        normalized = normalized.replace("\x02", "").replace("\x03", "")
+    normalized = normalized.replace("\r\n", "\n").replace("\r", "\n")
+    closers = re.findall(r"^ {0,3}(?:`{3,}|~{3,})[ \t]*$", normalized, re.MULTILINE)
+    return _get_fence("\n".join(closers))
+
+
 def get_suggestion_fence(code: str) -> str:
     """Return the backtick fence (minimum 3) for a ``suggestion`` block around *code*.
 
