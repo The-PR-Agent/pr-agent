@@ -1,5 +1,11 @@
 # Fixed text of PR-Agent comments, in Swedish. Keys mirror en.toml; a missing key falls back to English.
 
+[description_coverage]
+heading = "Beskrivningens täckning:"
+summary = "Misslyckade eller ofullständiga delar av filbeskrivningen: {failed} av {total}. Detaljerade sammanfattningar saknas för vissa ändrade filer."
+possibly_uncovered_files = "Filer från misslyckade eller ofullständiga delar kanske inte omfattas:"
+more_files = "... och {count} till"
+
 [review]
 intro = "Här är några viktiga observationer som stöd för granskningen:"
 estimated_effort = "Uppskattad granskningsinsats"

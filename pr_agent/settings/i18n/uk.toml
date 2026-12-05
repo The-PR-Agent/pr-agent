@@ -1,5 +1,11 @@
 # Fixed text of PR-Agent comments, in Ukrainian. Keys mirror en.toml; a missing key falls back to English.
 
+[description_coverage]
+heading = "Охоплення опису:"
+summary = "Фрагменти описів файлів із помилками або неповними результатами: {failed} із {total}. Для деяких змінених файлів немає докладних підсумків."
+possibly_uncovered_files = "Опис може не охоплювати файли з фрагментів із помилками або неповними результатами:"
+more_files = "... і ще {count}"
+
 [review]
 intro = "Основні спостереження, що допоможуть під час перевірки:"
 estimated_effort = "Орієнтовні зусилля на перевірку"

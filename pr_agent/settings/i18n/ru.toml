@@ -1,5 +1,11 @@
 # Fixed text of PR-Agent comments, in Russian. Keys mirror en.toml.
 
+[description_coverage]
+heading = "Охват описания:"
+summary = "Фрагменты описаний файлов с ошибками обработки или неполными результатами: {failed} из {total}. Для некоторых изменённых файлов подробные сводки недоступны."
+possibly_uncovered_files = "Файлы из фрагментов с ошибками обработки или неполными результатами могут отсутствовать в описании:"
+more_files = "... и ещё {count}"
+
 [review]
 intro = "Основные замечания, которые помогут при проверке:"
 estimated_effort = "Оценка трудозатрат на проверку"
