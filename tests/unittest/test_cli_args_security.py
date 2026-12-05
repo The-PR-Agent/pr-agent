@@ -96,6 +96,10 @@ FORBIDDEN_ARGS = [
     "--config.repo_context_expand_imports=true",
     "--config__repo_context_expand_imports=true",
     '--config={"repo_context_expand_imports": true}',
+    # Commit emails sent to the model are a configuration-file opt-in, not a comment override.
+    "--config.include_commit_authors=true",
+    "--config__include_commit_authors=true",
+    '--config={"include_commit_authors": true}',
     # repo_context_sibling_repos is the host-only allowlist of sibling repositories whose
     # files may be selected; neither repo settings nor comment arguments can change it.
     "--config.repo_context_sibling_repos=[]",
