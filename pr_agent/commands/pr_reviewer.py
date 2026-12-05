@@ -32,6 +32,7 @@ from pr_agent.algo.comment_identity import (
 from pr_agent.algo.deterministic_risk import build_risk_checks
 from pr_agent.algo.findings import Finding
 from pr_agent.algo.git_patch_processing import quote_diff_filename, split_diff_lines
+from pr_agent.algo.hidden_content import clean_prompt_text
 from pr_agent.algo.i18n import t
 from pr_agent.algo.inline_comment_dedup import (
     KEY_ISSUE_LOCATION_MARKER_RE,
@@ -416,9 +417,9 @@ class PRReviewer:
         commit_messages_begin, commit_messages_end = prompt_boundary_markers("COMMIT_MESSAGES")
         commit_message_begin, commit_message_end = prompt_boundary_markers("COMMIT_MESSAGE")
         self.vars = {
-            "title": self.git_provider.pr.title,
+            "title": clean_prompt_text(self.git_provider.pr.title, "title"),
             "branch": self.git_provider.get_pr_branch(),
-            "description": self.pr_description,
+            "description": clean_prompt_text(self.pr_description, "description"),
             "language": self.main_language,
             "diff": "",  # empty diff for initial calculation
             "num_pr_files": self.git_provider.get_num_of_files(),
@@ -447,7 +448,9 @@ class PRReviewer:
             "repo_context": build_repo_context(self.git_provider),
             "previous_findings": previous_findings,
             "commit_messages_str": (
-                "" if self._deferred_commit_messages else self.git_provider.get_commit_messages()
+                ""
+                if self._deferred_commit_messages
+                else clean_prompt_text(self.git_provider.get_commit_messages(), "commit messages")
             ),
             "commit_messages_begin": commit_messages_begin,
             "commit_messages_end": commit_messages_end,
@@ -711,8 +714,9 @@ class PRReviewer:
                 done = False
                 try:
                     self.git_provider.set_commit_review_scope(commit, self.incremental)
-                    message = clip_tokens(commit.message, max_message_tokens) if max_message_tokens \
-                        else commit.message
+                    message = clean_prompt_text(commit.message, "commit message")
+                    if max_message_tokens:
+                        message = clip_tokens(message, max_message_tokens)
                     self.vars = dict(copy.deepcopy(base_vars), commit_under_review=message, commit_messages_str="",
                                      previous_findings="")
                     self._review_commit = commit
@@ -880,7 +884,8 @@ class PRReviewer:
                     self.vars["previous_findings"] = self._load_previous_findings_context()
                     self._deferred_previous_findings = False
                 if not self.incremental.is_incremental and getattr(self, "_deferred_commit_messages", False):
-                    self.vars["commit_messages_str"] = self.git_provider.get_commit_messages()
+                    self.vars["commit_messages_str"] = clean_prompt_text(
+                        self.git_provider.get_commit_messages(), "commit messages")
                     self._deferred_commit_messages = False
 
             # if isinstance(self.args, list) and self.args and self.args[0] == 'auto_approve':
