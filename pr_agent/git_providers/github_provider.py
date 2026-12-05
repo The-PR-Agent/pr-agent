@@ -1224,7 +1224,7 @@ class GithubProvider(GitProvider):
         updated = False
         for name in list(self._check_runs_in_progress - self._check_runs_progress_blocked):
             base = self._check_run_base_summaries.get(name, "")
-            summary = f"{base} {line}".strip() if line else base
+            summary = f"{base}\n\nLast reported progress: {line}".strip() if line else base
             body = {"output": {"title": self._check_run_name(name), "summary": summary[:300]}}
             run_id = self._check_run_ids[name]
             try:
