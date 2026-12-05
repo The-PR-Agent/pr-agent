@@ -112,6 +112,7 @@ from pr_agent.algo.ai_handlers.cloud_auth import (
     _install_vertex_wif_project_bridge,
     _is_cloudflare_gateway,
     _is_openai_compatible_request_provider,
+    _json_provider_api_key_env_vars,
     _load_vertex_default_adc,  # noqa: F401  (module attribute asserted by tests)
     _merge_sdk_headers,
     _raw_api_key_guard_auth,
@@ -966,10 +967,7 @@ class LiteLLMAIHandler(BaseAiHandler):
             provider_config = JSONProviderRegistry.get(provider)
             if provider_config is None or provider in provider_api_keys:
                 continue
-            api_key_env = getattr(provider_config, "api_key_env", None)
-            if not api_key_env:
-                continue
-            api_key = os.environ.get(api_key_env)
+            api_key = _first_environment_value(_json_provider_api_key_env_vars(provider_config))
             if api_key:
                 provider_api_keys[provider] = api_key
         return provider_api_keys

@@ -1169,13 +1169,20 @@ def _has_provider_api_key_global(provider: str) -> bool:
     return any(getattr(litellm, name, None) for name in PROVIDER_API_KEY_GLOBALS.get(provider, ()))
 
 
+def _json_provider_api_key_env_vars(provider_config) -> tuple[str, ...]:
+    """Return registry key aliases in LiteLLM's lookup order."""
+    aliases = getattr(provider_config, "api_key_envs", ())
+    if isinstance(aliases, tuple) and aliases:
+        return aliases
+    api_key_env = getattr(provider_config, "api_key_env", None)
+    return (api_key_env,) if api_key_env else ()
+
+
 def _has_live_provider_api_key_environment(provider: str) -> bool:
     """Return whether a provider key is currently available in the environment."""
     environment_variables = PROVIDER_API_KEY_ENV_VARS.get(provider, ())
     if not environment_variables:
-        provider_config = _resolve_provider_registry().get(provider)
-        api_key_env = getattr(provider_config, "api_key_env", None)
-        environment_variables = (api_key_env,) if api_key_env else ()
+        environment_variables = _json_provider_api_key_env_vars(_resolve_provider_registry().get(provider))
     return any(os.environ.get(environment_variable) for environment_variable in environment_variables)
 
 
