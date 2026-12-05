@@ -40,6 +40,11 @@ high = "Magas"
 medium = "Közepes"
 low = "Alacsony"
 
+[chunk_progress]
+analyzed = "elemzett részek: {completed}/{total}"
+with_one_failure = "{progress}, sikertelen részek: {failed}"
+with_failures = "{progress}, sikertelen részek: {failed}"
+
 [run_details]
 title = "Az ügynök futásának részletei"
 model = "Modell"

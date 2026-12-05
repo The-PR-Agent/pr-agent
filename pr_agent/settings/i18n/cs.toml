@@ -40,6 +40,11 @@ high = "Vysoký"
 medium = "Střední"
 low = "Nízký"
 
+[chunk_progress]
+analyzed = "analyzované části: {completed} z {total}"
+with_one_failure = "{progress}, neúspěšné části: {failed}"
+with_failures = "{progress}, neúspěšné části: {failed}"
+
 [run_details]
 title = "Podrobnosti běhu agenta"
 model = "Model"

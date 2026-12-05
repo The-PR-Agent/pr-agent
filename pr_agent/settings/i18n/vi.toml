@@ -40,6 +40,11 @@ high = "Cao"
 medium = "Trung bình"
 low = "Thấp"
 
+[chunk_progress]
+analyzed = "đã phân tích {completed} trong số {total} phần"
+with_one_failure = "{progress}, không phân tích được {failed} phần"
+with_failures = "{progress}, không phân tích được {failed} phần"
+
 [run_details]
 title = "Chi tiết lần chạy của tác tử"
 model = "Mô hình"
