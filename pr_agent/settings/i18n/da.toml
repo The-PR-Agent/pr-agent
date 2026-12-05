@@ -60,3 +60,11 @@ ai_calls = "AI-kald"
 estimated_cost = "Anslået API-omkostning"
 cost_unavailable = "ikke tilgængelig (prisen kunne ikke beregnes for noget kald)"
 cost_partial = "delvist: pris beregnet for {priced} af {calls} vellykkede kald"
+
+[description_text]
+diagram_walkthrough = "Gennemgang af diagrammet"
+files_heading = "filer:"
+help_heading = "Brug for hjælp?"
+help_command = "Skriv {command} i kommentartråden for at stille spørgsmål om brugen af {bot}."
+documentation = "dokumentationen"
+help_docs = "Se {documentation} for flere oplysninger."

@@ -60,3 +60,11 @@ ai_calls = "AI 调用次数"
 estimated_cost = "预计 API 费用"
 cost_unavailable = "不可用（无法计算任何调用的费用）"
 cost_partial = "部分估算：成功调用共 {calls} 次，已计算费用 {priced} 次"
+
+[description_text]
+diagram_walkthrough = "图表解读"
+files_heading = "文件："
+help_heading = "需要帮助？"
+help_command = "在评论中输入 {command}，即可询问如何使用 {bot}。"
+documentation = "文档"
+help_docs = "查阅{documentation}了解更多信息。"

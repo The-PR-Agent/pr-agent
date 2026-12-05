@@ -60,3 +60,11 @@ ai_calls = "AI 呼び出し回数"
 estimated_cost = "推定 API コスト"
 cost_unavailable = "算出不可（コストを算出できる呼び出しがありません）"
 cost_partial = "一部のみ：成功した呼び出し {calls} 回のうち、{priced} 回のコストを算出"
+
+[description_text]
+diagram_walkthrough = "図の解説"
+files_heading = "ファイル："
+help_heading = "ヘルプが必要ですか？"
+help_command = "コメントスレッドに {command} と入力して、{bot} の使い方について質問できます。"
+documentation = "ドキュメント"
+help_docs = "詳細は {documentation} を参照してください。"

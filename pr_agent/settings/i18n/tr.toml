@@ -60,3 +60,11 @@ ai_calls = "Yapay zekâ çağrıları"
 estimated_cost = "Tahmini API maliyeti"
 cost_unavailable = "kullanılamıyor (hiçbir çağrının maliyeti hesaplanamadı)"
 cost_partial = "kısmi: {calls} başarılı çağrının {priced} tanesinin maliyeti hesaplandı"
+
+[description_text]
+diagram_walkthrough = "Diyagram açıklaması"
+files_heading = "dosyalar:"
+help_heading = "Yardıma ihtiyacınız var mı?"
+help_command = "{command} komutunu yorum dizisine yazarak {bot} kullanımı hakkında soru sorabilirsiniz."
+documentation = "belgelere"
+help_docs = "Daha fazla bilgi için {documentation} göz atın."
