@@ -2,7 +2,7 @@ import functools
 import io
 import json
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any
 from urllib.parse import quote, urlparse
 
@@ -19,6 +19,7 @@ from pr_agent.algo.git_patch_processing import (
     decode_if_bytes,
     split_diff_lines,
 )
+from pr_agent.algo.inline_comment_dedup import is_agent_inline_comment
 from pr_agent.algo.language_handler import is_valid_file
 from pr_agent.algo.setting_utils import _as_bool_setting
 from pr_agent.algo.token_budget import clip_tokens
@@ -27,6 +28,7 @@ from pr_agent.algo.utils import find_line_number_of_relevant_line_in_file
 from pr_agent.config_loader import get_settings
 from pr_agent.git_providers.git_provider import (
     MAX_FILES_ALLOWED_FULL,
+    CodeSuggestionThread,
     FilePatchInfo,
     GitProvider,
     IncompleteProviderPullRequestFilesError,
@@ -1137,6 +1139,119 @@ class GiteaProvider(GitProvider):
             return False
         return True
 
+    def supports_review_finding_state(self) -> bool:
+        return self._get_own_user_id() is not None
+
+    def review_finding_state_fails_closed(self) -> bool:
+        # A token without the read:user scope, or one that names no regular user, is a setup made before Gitea had
+        # finding state, so the ordinary persistent review continues. Any other failure keeps the stored state.
+        self._get_own_user_id()
+        return not getattr(self, "_identity_unavailable_by_configuration", False)
+
+    def _get_own_user_id(self) -> int | None:
+        """ID of the user the access token belongs to, or None when it cannot be determined. Cached per instance."""
+        if not hasattr(self, "_own_user_id"):
+            self._own_user_id = None
+            self._identity_unavailable_by_configuration = False
+            unavailable = ("features that verify PR-Agent's own comments, such as review finding state, "
+                           "are off for this run")
+            try:
+                user = self.repo_api.get_authenticated_user()
+            except ApiException as e:
+                if e.status == 403:
+                    self._identity_unavailable_by_configuration = True
+                    self.logger.warning(f"Could not resolve the authenticated Gitea user because the access token "
+                                        f"lacks the read:user scope; {unavailable}")
+                else:
+                    self.logger.warning(f"Could not resolve the authenticated Gitea user; {unavailable}, "
+                                        f"and the stored review state is kept: {e.status} {e.reason}")
+                return None
+            except Exception as e:
+                self.logger.warning(f"Could not resolve the authenticated Gitea user; {unavailable}, "
+                                    f"and the stored review state is kept: {e}")
+                return None
+            user_id = user.get("id")
+            if not isinstance(user_id, int) or isinstance(user_id, bool):
+                self.logger.warning(f"Gitea returned no usable user id ({user_id!r}); {unavailable}, "
+                                    f"and the stored review state is kept")
+            elif user_id > 0:
+                self._own_user_id = user_id
+            else:
+                # An Actions token answers with a shared system user (id -2), which cannot tell PR-Agent apart.
+                self._identity_unavailable_by_configuration = True
+                self.logger.warning(f"The access token belongs to no regular Gitea user (id {user_id}), so "
+                                    f"PR-Agent cannot recognize its own comments; {unavailable}")
+        return self._own_user_id
+
+    def is_comment_authored_by_pr_agent(self, comment) -> bool:
+        author = comment.get("user") if isinstance(comment, Mapping) else getattr(comment, "user", None)
+        author_id = author.get("id") if isinstance(author, Mapping) else getattr(author, "id", None)
+        if not isinstance(author_id, int) or isinstance(author_id, bool):
+            raise RuntimeError("Gitea comment author cannot be verified")
+        own_user_id = self._get_own_user_id()
+        if own_user_id is None:
+            raise RuntimeError("Gitea authenticated user cannot be verified")
+        return author_id == own_user_id
+
+    def _iter_code_suggestion_threads(self) -> Iterator[CodeSuggestionThread]:
+        """Yield PR-Agent's inline review threads, newest first.
+
+        Gitea groups a conversation by review, file and line, and records who resolved it on its first comment.
+        """
+        if not self.enabled_pr:
+            return
+        try:
+            comments = self.repo_api.list_pull_review_comments(self.owner, self.repo, self.pr_number)
+        except Exception as e:
+            self.logger.warning(f"Failed to list review comments of pull request {self.pr_number}: {e}")
+            return
+        conversations = {}
+        for comment in comments:
+            if not isinstance(comment, Mapping) or not isinstance(comment.get("id"), int):
+                continue
+            key = (comment.get("pull_request_review_id"), comment.get("path"),
+                   comment.get("position"), comment.get("original_position"))
+            conversations.setdefault(key, []).append(comment)
+        threads = sorted((sorted(thread, key=lambda c: c["id"]) for thread in conversations.values()),
+                         key=lambda thread: thread[0]["id"], reverse=True)
+        for thread in threads:
+            opener = thread[0]
+            body = opener.get("body")
+            path = opener.get("path")
+            line = opener.get("position")
+            # PR-Agent comments on the new side only; `position` is 0 for a comment on a removed line.
+            if (not isinstance(body, str) or not is_agent_inline_comment(body) or not isinstance(path, str)
+                    or not path.strip() or not isinstance(line, int) or isinstance(line, bool) or line < 1):
+                continue
+            try:
+                authored_by_agent = self.is_comment_authored_by_pr_agent(opener)
+            except RuntimeError:
+                authored_by_agent = None
+            replies = []
+            for comment in thread[1:]:
+                author = comment.get("user") if isinstance(comment.get("user"), Mapping) else {}
+                replies.append((author.get("full_name") or author.get("login"), comment.get("body")))
+            yield CodeSuggestionThread(
+                thread_id=opener["id"],
+                status=self._code_suggestion_thread_status(opener),
+                file=path,
+                start_line=line,
+                end_line=line,
+                suggestion=body,
+                replies=replies,
+                authored_by_agent=authored_by_agent,
+            )
+
+    def _code_suggestion_thread_status(self, opener: Mapping) -> str:
+        """Return `auto_resolved` (resolved by the verified PR-Agent user), `resolved` (by anyone else) or `open`."""
+        resolver = opener.get("resolver")
+        if not isinstance(resolver, Mapping) or resolver.get("id") is None:
+            return "open"
+        own_user_id = self._get_own_user_id()
+        if own_user_id is not None and resolver.get("id") == own_user_id:
+            return "auto_resolved"
+        return "resolved"
+
     def get_git_repo_url(self, issues_or_pr_url: str) -> str:
         return f"{self.base_url}/{self.owner}/{self.repo}.git" #base_url / <OWNER>/<REPO>.git
 
@@ -1404,13 +1519,37 @@ class RepoApi(giteapy.RepositoryApi):
             index=index
         )
 
+    def get_authenticated_user(self) -> dict[str, Any]:
+        """Get the user the access token belongs to. Gitea requires the read:user scope for it."""
+        response = self.api_client.call_api(
+            '/user',
+            'GET',
+            path_params={},
+            response_type=None,
+            _return_http_data_only=False,
+            _preload_content=False,
+            auth_settings=['AuthorizationHeaderToken']
+        )
+        raw_response = response[0] if isinstance(response, tuple) else response.data
+        user = json.loads(raw_response.read().decode('utf-8'))
+        if not isinstance(user, dict):
+            raise RuntimeError("Gitea returned no user object")
+        return user
+
     def list_pull_review_comment_bodies(self, owner: str, repo: str, pr_number: int) -> list[str]:
         """Get the body of every review comment on the pull request.
+
+        Errors propagate: a partial listing must not pass for the complete one.
+        """
+        return [comment.get("body", "") for comment in self.list_pull_review_comments(owner, repo, pr_number)]
+
+    def list_pull_review_comments(self, owner: str, repo: str, pr_number: int) -> list:
+        """Get every review comment on the pull request, replies and outdated comments included.
 
         Reviews are paginated, but the comments of one review come back in a single response.
         Errors propagate: a partial listing must not pass for the complete one.
         """
-        bodies = []
+        review_comments = []
         for review in self._list_all_pages(f'/repos/{owner}/{repo}/pulls/{pr_number}/reviews'):
             if not review.get("comments_count"):
                 continue
@@ -1424,9 +1563,8 @@ class RepoApi(giteapy.RepositoryApi):
                 auth_settings=['AuthorizationHeaderToken']
             )
             raw_response = response[0] if isinstance(response, tuple) else response.data
-            comments = json.loads(raw_response.read().decode('utf-8'))
-            bodies.extend(comment.get("body", "") for comment in comments)
-        return bodies
+            review_comments.extend(json.loads(raw_response.read().decode('utf-8')))
+        return review_comments
 
     def get_pull_request_diff(self, owner: str, repo: str, pr_number: int) -> str:
         """Get the diff content of a pull request using direct API call"""
