@@ -707,8 +707,9 @@ When no findings are detected, the row is omitted completely so clean reviews st
 - **Risky change shapes**: Scans added and removed lines in diff hunks for destructive SQL (`DROP TABLE`, `ALTER ... RENAME`,
   `REVOKE ... ON/FROM`, `TRUNCATE`), authentication and secrets keywords, cache invalidations, and any custom patterns
   configured in `extra_risky_shapes`. Removed lines are also checked for removed function signatures (Python, JS/TS, Go,
-  Rust) and, in `.toml`, `.yaml`, `.yml`, `.json`, `.ini` and `.env` files, removed configuration defaults. Changes to
-  prompt files (`*prompt*.toml`, `*prompt*.yaml`, or files under a `*prompts*/` directory) are flagged as well.
+  Rust); a function that is added back under the same name (and, for Go methods, the same receiver type) in the same file
+  counts as a signature change and is not flagged. In `.toml`, `.yaml`, `.yml`, `.json`, `.ini` and `.env` files,
+  removed lines are checked for removed configuration defaults. Changes to prompt files (`*prompt*.toml`, `*prompt*.yaml`, or files under a `*prompts*/` directory) are flagged as well.
 - **Deleted files**: Flags removed files.
 
 **Custom patterns.** Additional regular expressions can be configured via `extra_risky_shapes`. Because regex execution

@@ -247,6 +247,49 @@ def test_scan_file_diff_removed_functions(line, expected_cat):
 
 
 @pytest.mark.parametrize(
+    ("filename", "removed", "added"),
+    [
+        # A regenerated gomock method gained a parameter.
+        (
+            "mock/repo.go",
+            "-func (m *MockRepo) GetTxs(ctx context.Context, limit, offset int64) ([]Tx, error) {",
+            "+func (m *MockRepo) GetTxs(ctx context.Context, limit, offset int64, min Decimal) ([]Tx, error) {",
+        ),
+        ("svc.go", "-func (s Service) Run(a int) {", "+func (svc *Service) Run(a, b int) {"),
+        ("svc.go", "-func Map[T any](xs []T) []T {", "+func Map[T comparable](xs []T) []T {"),
+        ("svc.py", "-    def get_files(self):", "+    async def get_files(self, limit=None):"),
+        ("svc.ts", "-export function load(a) {", "+export async function load(a, b) {"),
+        ("svc.rs", "-fn verify(data: &[u8]) -> bool {", "+pub(crate) fn verify(data: &[u8], key: &Key) -> bool {"),
+    ],
+)
+def test_scan_file_diff_signature_change_is_not_a_removal(filename, removed, added):
+    patch = f"@@ -1,3 +1,3 @@\n context\n{removed}\n{added}\n context"
+    findings = dr.scan_file_diff(_file(filename, patch))
+    assert not [item for item in findings if item["category"] == "removed_function"]
+
+
+@pytest.mark.parametrize(
+    ("removed", "added"),
+    [
+        # Same name on a different Go receiver type is a different method.
+        ("-func (m *MockA) Get() error {", "+func (m *MockB) Get() error {"),
+        # A method re-added under the same name as a plain function still removes the method.
+        ("-func (m *MockA) Get() error {", "+func Get() error {"),
+        ("-func Old() {", "+func New() {"),
+    ],
+)
+def test_scan_file_diff_go_removal_still_reported(removed, added):
+    patch = f"@@ -1,3 +1,3 @@\n context\n{removed}\n{added}\n context"
+    findings = dr.scan_file_diff(_file("svc.go", patch))
+    assert [item["category"] for item in findings] == ["removed_function"]
+
+
+def test_scan_file_diff_function_re_added_in_other_file_is_still_removed():
+    removed = dr.scan_file_diff(_file("a.go", "@@ -1,2 +1,1 @@\n context\n-func Get() error {"))
+    assert [item["category"] for item in removed] == ["removed_function"]
+
+
+@pytest.mark.parametrize(
     ("patch", "expected_categories"),
     [
         ("@@ -1 +1 @@\n+const sql = \"safe\u2028DROP TABLE users;\";", ["destructive_sql"]),
