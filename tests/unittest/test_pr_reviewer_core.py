@@ -2623,7 +2623,6 @@ def test_prepare_review_publishes_provider_neutral_structured_data(monkeypatch):
     git_provider.is_supported.return_value = False
     git_provider.get_diff_files.return_value = []
     reviewer = _make_prediction_reviewer(git_provider)
-    reviewer.vars = {"require_security_review": True}
     reviewer.prediction = """review:
   key_issues_to_review: []
   security_concerns: no

@@ -306,14 +306,18 @@ def _reviewer():
     reviewer.token_handler = MagicMock()
     reviewer.remaining_files_list = []
     reviewer.incremental = SimpleNamespace(is_incremental=False)
-    reviewer.vars = {"require_tests": True}
+    reviewer.vars = {}
     return reviewer
 
 
-def test_prepare_pr_review_adds_row_when_input_file_exists(reach_settings, tmp_path):
+@pytest.mark.parametrize("require_tests", [True, False])
+def test_prepare_pr_review_adds_row_when_input_file_exists(reach_settings, tmp_path, require_tests):
     reach_settings.set("pr_reviewer.structural_reach_input_file", _write_input(tmp_path, STRUCTURE))
-    markdown = _prepare(_reviewer(), "review:\n  relevant_tests: |\n    No\n", [_file("a.ts", "+a")])
+    reviewer = _reviewer()
+    reviewer.vars["require_tests"] = require_tests
+    markdown = _prepare(reviewer, "review:\n  relevant_tests: |\n    No\n", [_file("a.ts", "+a")])
     assert "🔗&nbsp;<strong>Structural reach</strong>: <strong>Moderate</strong>" in markdown
+    assert ("No relevant tests" in markdown) is require_tests
 
 
 def test_prepare_pr_review_has_no_row_without_input_file(reach_settings):
