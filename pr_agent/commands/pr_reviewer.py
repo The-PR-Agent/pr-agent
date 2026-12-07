@@ -2109,6 +2109,13 @@ class PRReviewer:
             data["review"]["artifact_findings"] = parse_artifact_findings(
                 data["review"]["artifact_findings"], getattr(self, "vars", {}).get("artifact_context")
             )
+        has_review_data = isinstance(data, dict) and isinstance(data.get("review"), dict) and bool(data["review"])
+        if has_review_data:
+            # Keep deterministic review sections eligible even if all model fields are disabled.
+            if not getattr(self, "vars", {}).get("require_tests", True):
+                data["review"].pop("relevant_tests", None)
+            if not getattr(self, "vars", {}).get("require_security_review", True):
+                data["review"].pop("security_concerns", None)
         require_merge_recommendation = getattr(self, "vars", {}).get("require_merge_recommendation", False)
         action_output_written = False
 
@@ -2124,7 +2131,7 @@ class PRReviewer:
         if not require_merge_recommendation:
             _write_action_output()
 
-        if not isinstance(data, dict) or not isinstance(data.get('review'), dict) or not data['review']:
+        if not has_review_data:
             if self._review_finding_state_enabled():
                 self._review_state_blocked = True
                 self._review_state_block_reason = _STATE_BLOCK_REVIEW_DATA
