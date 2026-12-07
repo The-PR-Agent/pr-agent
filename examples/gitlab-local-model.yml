@@ -1,0 +1,36 @@
+# Include this file from a trusted GitLab CI configuration. Requires a shell
+# runner with Python, PR-Agent's GitLab extra, and Ollama on the same machine.
+pr_agent_local:
+  stage: test
+  tags:
+    - pr-agent-local
+  variables:
+    CONFIG__GIT_PROVIDER: gitlab
+    GITLAB__AUTH_TYPE: private_token
+    CONFIG__MODEL: "ollama_chat/qwen2.5-coder:1.5b"
+    CONFIG__MODEL_WEAK: "ollama_chat/qwen2.5-coder:1.5b"
+    CONFIG__FALLBACK_MODELS: "[]"
+    MODEL_ROUTING__ENABLE: "false"
+    CONFIG__USE_REPO_SETTINGS_FILE: "false"
+    CONFIG__USE_GLOBAL_SETTINGS_FILE: "false"
+    CONFIG__AI_TIMEOUT: "600"
+    CONFIG__CUSTOM_MODEL_MAX_TOKENS: "16384"
+    CONFIG__MAX_OUTPUT_TOKENS: "4096"
+    CONFIG__DUPLICATE_PROMPT_EXAMPLES: "true"
+    LITELLM__CUSTOM_LLM_PROVIDER: ollama_chat
+    LITELLM__ENABLE_CALLBACKS: "false"
+    LITELLM__TURN_OFF_MESSAGE_LOGGING: "true"
+    LITELLM_LOCAL_MODEL_COST_MAP: "True"
+    OLLAMA__API_BASE: "http://127.0.0.1:11434"
+  script:
+    - |
+      set -eu
+      : "${GITLAB_PERSONAL_ACCESS_TOKEN:?Set a masked GitLab API token}"
+      export GITLAB__PERSONAL_ACCESS_TOKEN="$GITLAB_PERSONAL_ACCESS_TOKEN"
+      export GITLAB__URL="$CI_SERVER_URL"
+      MR_URL="$CI_MERGE_REQUEST_PROJECT_URL/-/merge_requests/$CI_MERGE_REQUEST_IID"
+      python -m pr_agent.cli doctor
+      python -m pr_agent.cli --pr_url="$MR_URL" describe
+      python -m pr_agent.cli --pr_url="$MR_URL" review
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID'
