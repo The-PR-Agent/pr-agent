@@ -15,7 +15,7 @@ Which commands, triggers and core abilities work on each git provider.
 |       | [Add Docs](../commands/add_docs.md)                                                       |   ✅   |   ✅   |       ✅        |       ✅        |      ✅       |  ✅   |
 |       | [Generate Labels](../commands/generate_labels.md)                                         |   ✅   |   ✅   |       💬        |       💬        |      ✅       |  ✅   |
 |       | [Similar Issues](../commands/similar_issues.md)                                           |   ✅   |        |                 |                 |              |       |
-|       | [Help](../commands/help.md)                                                               |   ✅   |   ✅   |   ✅[^help]    |       ✅        |      ✅       |  ✅   |
+|       | [Help](../commands/help.md)                                                               |   ✅   |   ✅   |   ✅    |       ✅        |      ✅       |  ✅   |
 |       | [Help Docs](../commands/help_docs.md) ⚠️                                                   |        |        |                 |                 |              |       |
 |       | [Update CHANGELOG](../commands/update_changelog.md)                                       |   ✅   |   ✅   |       ✅        |       💬        |      💬       |  💬  |
 |       |                                                                                       |        |        |                 |                 |              |       |
@@ -39,9 +39,7 @@ Legend: ✅ = supported. 💬 = the command runs, but its output is posted as a 
 
 [^tickets]: On Bitbucket Cloud, Bitbucket Server, and Gitea, fetching ticket context means the Jira, Asana, and Linear integrations. Native issue links are used on GitHub and GitLab, and work items on Azure DevOps.
 
-[^help]: `/help <question>` is supported, but `/help` without a question displays an unsupported-format notice instead of the command list on Bitbucket Cloud, Gerrit and CodeCommit.
-
-[^help-list]: Plain-diff mode supports the `/help` command list only. `/help <question>` is currently unavailable in both local and plain-diff modes; local mode displays an unsupported-format notice for `/help` without a question.
+[^help-list]: Local and plain-diff modes support the `/help` command list only; `/help <question>` is currently unavailable in both modes.
 
 ## Diff-only providers
 
@@ -53,7 +51,7 @@ The `local`, `plain-diff`, and MOSAICO modes do not use a hosting platform. The 
 |       | [Add Docs](../commands/add_docs.md)                                                       |   ✅   |   ✅   |       |
 |       | [Generate Labels](../commands/generate_labels.md)                                         |   💬   |   💬   |       |
 |       | [Similar Issues](../commands/similar_issues.md)                                           |        |        |       |
-|       | [Help](../commands/help.md)                                                               |        | ✅[^help-list] |       |
+|       | [Help](../commands/help.md)                                                               |   ✅[^help-list]   | ✅[^help-list] |       |
 |       | [Update CHANGELOG](../commands/update_changelog.md)                                       |   💬   |   💬   |       |
 | [USAGE](../usage-guide/index.md) | [CLI](../usage-guide/automations_and_usage.md#local-repo-cli)                  |   ✅   |   ✅   |       |
 |       | A2A server                                                                             |        |        |   ✅   |
@@ -67,7 +65,7 @@ Gerrit and CodeCommit are registered providers but are kept out of the main tabl
 |       |    | <span class="pra-provider"><span class="pra-logo pra-logo--gerrit" aria-hidden="true"></span>Gerrit</span> | <span class="pra-provider"><span class="pra-logo pra-logo--codecommit" aria-hidden="true"></span>CodeCommit</span> |
 | ----- |---------------------------------------------------------------------------------------|:------:|:----------:|
 | [COMMANDS](../commands/index.md) | [Describe](../commands/describe.md), [Review](../commands/review.md), [Improve](../commands/improve.mdx), [Ask](../commands/ask.md), [Add Docs](../commands/add_docs.md) |   ✅   |     ✅     |
-|       | [Help](../commands/help.md)                                                               | ✅[^help] | ✅[^help] |
+|       | [Help](../commands/help.md)                                                               | ✅ | ✅ |
 |       | [Ask on code lines](../commands/ask.md#ask-lines)                                         |        |            |
 |       | [Generate Labels](../commands/generate_labels.md)                                         |   💬   |     💬     |
 |       | [Update CHANGELOG](../commands/update_changelog.md)                                       |   💬   |     💬     |

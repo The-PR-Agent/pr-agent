@@ -16,6 +16,7 @@ from tests.unittest._settings_helpers import restore_settings, snapshot_settings
 
 INTERACTIVE_MARKER = "Trigger Interactively"
 PLAIN_TABLE_MARKER = "| Command  | Description |"
+PLAIN_LIST_MARKER = "- **[DESCRIBE]"
 UNSUPPORTED_MARKER = "requires gfm markdown"
 CURRENT_DOCS_URL = "https://docs.pr-agent.ai"
 RETIRED_DOCS_HOSTS = ("qodo-merge-docs.qodo.ai", "pr-agent-docs.codium.ai")
@@ -323,7 +324,7 @@ async def test_question_does_not_link_to_document_that_failed_to_load(
         (dict(gfm_markdown=True), "<table>", INTERACTIVE_MARKER),
         # without gfm markdown, a provider that renders pipe tables gets the basic table
         (dict(gfm_markdown=False, markdown_tables=True), PLAIN_TABLE_MARKER, "<table>"),
-        (dict(gfm_markdown=False), UNSUPPORTED_MARKER, "<table>"),
+        (dict(gfm_markdown=False), PLAIN_LIST_MARKER, "<table>"),
     ],
 )
 async def test_rendering_follows_capabilities(published_output, capabilities, expected, unexpected):
@@ -334,7 +335,7 @@ async def test_rendering_follows_capabilities(published_output, capabilities, ex
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("publish_output", [False, True])
-async def test_unsupported_help_notice_obeys_publish_output(monkeypatch, publish_output):
+async def test_plain_list_help_fallback_obeys_publish_output(monkeypatch, publish_output):
     saved = snapshot_settings(["config.publish_output"])
     try:
         get_settings().set("config.publish_output", publish_output)
@@ -350,10 +351,13 @@ async def test_unsupported_help_notice_obeys_publish_output(monkeypatch, publish
 
         if publish_output:
             assert len(provider.published) == 1
-            assert UNSUPPORTED_MARKER in provider.published[0]
+            assert PLAIN_LIST_MARKER in provider.published[0]
+            assert UNSUPPORTED_MARKER not in provider.published[0]
+            assert PLAIN_TABLE_MARKER not in provider.published[0]
+            assert "<table>" not in provider.published[0]
         else:
             assert provider.published == []
-            assert any(UNSUPPORTED_MARKER in str(call.args[0]) for call in logger.info.call_args_list)
+            assert any(PLAIN_LIST_MARKER in str(call.args[0]) for call in logger.info.call_args_list)
     finally:
         restore_settings(saved)
 
