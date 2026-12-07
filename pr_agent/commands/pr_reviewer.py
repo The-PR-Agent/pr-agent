@@ -2095,6 +2095,10 @@ class PRReviewer:
                 data["review"].pop("failure_modes", None)
             if not getattr(self, "vars", {}).get("require_artifact_findings", False):
                 data["review"].pop("artifact_findings", None)
+            if not getattr(self, "vars", {}).get("require_tests", False):
+                data["review"].pop("relevant_tests", None)
+            if not getattr(self, "vars", {}).get("require_security_review", False):
+                data["review"].pop("security_concerns", None)
             for key in [k for k in data["review"]
                         if _is_structural_reach_key(k)
                         or _is_risk_checks_key(k)

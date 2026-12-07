@@ -306,7 +306,7 @@ def _reviewer():
     reviewer.token_handler = MagicMock()
     reviewer.remaining_files_list = []
     reviewer.incremental = SimpleNamespace(is_incremental=False)
-    reviewer.vars = {}
+    reviewer.vars = {"require_tests": True}
     return reviewer
 
 
