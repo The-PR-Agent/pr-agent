@@ -104,7 +104,7 @@ SECTION_DOCS = {
     "bitbucket": ("Bitbucket", "../usage-guide/automations_and_usage.md#bitbucket-app"),
     "bitbucket_app": ("Bitbucket App", "../usage-guide/automations_and_usage.md#bitbucket-app"),
     "local": ("Local git provider", "../usage-guide/local_git_provider.md#when-to-use-it"),
-    "gerrit": ("Supported platforms", "../overview/supported_platforms.md#gerrit-and-codecommit"),
+    "gerrit": ("Gerrit", "../installation/gerrit.md#configuration"),
     "bitbucket_server": (
         "Bitbucket Server",
         "../usage-guide/automations_and_usage.md#bitbucket-server-webhook",
