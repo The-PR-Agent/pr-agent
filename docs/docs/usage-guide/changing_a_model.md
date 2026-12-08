@@ -215,8 +215,8 @@ model size, quantization, and serving configuration can affect the results.
 To use [Ollama's cloud models](https://ollama.com/search?c=cloud), create an API key at [ollama.com/settings/keys](https://ollama.com/settings/keys) and set these environment variables. Set the base URL here, not with `[ollama] api_base`, which PR-Agent does not use to look up the model's context window:
 
 ```bash
-OLLAMA_API_KEY=...
-OLLAMA_API_BASE=https://ollama.com
+export OLLAMA_API_KEY=...
+export OLLAMA_API_BASE=https://ollama.com
 ```
 
 Then select a model with the `ollama_chat/` prefix and enable streaming:
