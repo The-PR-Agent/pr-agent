@@ -268,14 +268,16 @@ def test_gitlab_manual_author_heading_keeps_the_existing_author_section(monkeypa
     "First note.\n\n___\n\nSecond note with some___identifier.",
     "First note.\n\n### Diagram Walkthrough notes\nAuthor-owned notes.",
     "First note.\n\n### Diagram Walkthrough\nAuthor-owned notes.",
+    "First note.\n\n### Diagram Walkthrough\n```mermaid```\nAuthor-owned notes.",
 ])
-@pytest.mark.parametrize("fence", ["```mermaid", '```mermaid title="Flow"'])
+@pytest.mark.parametrize("fence", ["```mermaid", '```mermaid title="Flow"', "````mermaid"])
 def test_gitlab_manual_author_heading_does_not_take_diagram_as_an_author_note(monkeypatch, author, fence):
     provider = GitLabProvider.__new__(GitLabProvider)
+    closing_fence = fence.partition("mermaid")[0]
     body = (
         "### **User description**\nNew note.\n\n<!-- pr-agent-generated -->\n"
         f"### **User description**\n{author}\n\n___\n\n"
-        f"### Diagram Walkthrough\n\n{fence}\ngraph TD\nA-->B\n```"
+        f"### Diagram Walkthrough\n\n{fence}\ngraph TD\nA-->B\n{closing_fence}"
     )
     monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
 
@@ -340,12 +342,13 @@ def test_gitlab_manual_author_heading_keeps_inner_notes_with_a_copied_walkthroug
     assert provider.get_user_description() == f"New note.\n\n{original}"
 
 
-def test_gitlab_manual_author_heading_keeps_pasted_description_after_its_type_was_deleted(monkeypatch):
+@pytest.mark.parametrize("pasted_section", ["### **Description**\nCopied summary.", ""])
+def test_gitlab_manual_author_heading_keeps_pasted_description_after_its_type_was_deleted(monkeypatch, pasted_section):
     provider = GitLabProvider.__new__(GitLabProvider)
     old_token = "1" * 24
     original = (
-        f"New note.\n\n<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{old_token} -->\n"
-        "### **Description**\nCopied summary.\n\nMore author notes."
+        "First note.\n\n___\n\nSecond note.\n\n<!-- pr-agent-generated -->\n"
+        f"{MR_TYPE_DOCUMENT_MARKER}{old_token} -->\n{pasted_section}\n\nMore author notes."
     )
     generated = (
         f"<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n"

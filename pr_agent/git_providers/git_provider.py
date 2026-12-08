@@ -929,12 +929,14 @@ class GitProvider(ABC):
         previous_marker = False
         seen_generated_marker = False
         in_author_notes = False
-        for line in description.split("\n"):
+        lines = description.split("\n")
+        for line_index, line in enumerate(lines):
             # Only LF starts a new physical line; preserve CRLF and Unicode offsets.
             delimiter = line.lstrip(" ")
             indent = len(line) - len(delimiter)
             if pending_diagram and delimiter.strip():
-                if indent <= 3 and re.match(r"```mermaid(?![A-Za-z0-9_-])", delimiter):
+                opening = re.match(r"`{3,}mermaid(?![A-Za-z0-9_-])", delimiter)
+                if indent <= 3 and opening and "`" not in delimiter[opening.end():]:
                     headers.append(pending_diagram)
                     in_author_notes = False
                 pending_diagram = None
@@ -960,10 +962,15 @@ class GitProvider(ABC):
                         mr_document_end = end
                     previous_marker = bool(self._GENERATED_MARKER_LINE.fullmatch(stripped))
                     if previous_marker and manual_author_heading:
-                        if mr_tokens and mr_heading is None and not seen_description_section:
-                            # Keep the declaration until its marked title is read.
-                            previous_marker = False
-                        else:
+                        pending_type = mr_tokens and mr_heading is None and not seen_description_section
+                        if pending_type:
+                            # An isolated comment cannot replace a pending declaration.
+                            following = line_index + 1
+                            while following < len(lines) and not lines[following].strip():
+                                following += 1
+                            previous_marker = (following < len(lines)
+                                               and _MR_TYPE_DOCUMENT_RE.fullmatch(lines[following].strip()) is not None)
+                        if previous_marker:
                             # An author heading above the preamble may contain pasted sections.
                             if mr_preamble and (mr_heading or len(headers) > 1):
                                 previous_mr_sections = (mr_preamble, mr_document_end, mr_heading, headers)
