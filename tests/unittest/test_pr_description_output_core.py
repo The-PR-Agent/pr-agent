@@ -192,14 +192,15 @@ def test_description_keeps_a_list_fence_ended_by_the_following_boundary(author):
     assert "- ```text\n  Keep this example." in body
 
 
-def test_numbered_marker_cannot_interrupt_a_paragraph_and_hide_the_author_section(monkeypatch):
+@pytest.mark.parametrize("overview", ["Overview", "Overview\n1.", "==="])
+def test_numbered_marker_cannot_interrupt_a_paragraph_and_hide_the_author_section(monkeypatch, overview):
     provider = GithubProvider.__new__(GithubProvider)
-    generated = "### **描述**\nOverview\n2. ```text\n   ```python\n   example"
+    generated = f"### **描述**\n{overview}\n2. ```text\n   ```python\n   example"
     rendered = render_description_with_author(generated, "Author notes.", "使用者描述")
     body = f"<!-- pr-agent-generated -->\n{rendered}"
     monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
 
-    assert "Overview\n2. ```text" in rendered
+    assert f"{overview}\n2. ```text" in rendered
     assert "```python" not in rendered
     assert not has_unterminated_fence(rendered)
     assert provider.get_user_description() == "Author notes."
@@ -207,6 +208,7 @@ def test_numbered_marker_cannot_interrupt_a_paragraph_and_hide_the_author_sectio
 
 @pytest.mark.parametrize("continuation", [
     "", "   Continuation text.\n", "Lazy continuation.\n", "\n   Next paragraph.\n",
+    "\n   ### Details\n\n   More text.\n",
 ])
 def test_numbered_list_fence_can_start_on_the_second_item(continuation):
     generated = (
@@ -217,6 +219,24 @@ def test_numbered_list_fence_can_start_on_the_second_item(continuation):
     body = render_description_with_author(generated, "Author notes.", "使用者描述")
 
     assert generated in body
+
+
+@pytest.mark.parametrize("prefix", ["> ### Notes", "Overview\n- - -", "Overview\n* * *"])
+def test_numbered_list_fence_can_follow_a_block_boundary(prefix):
+    generated = f"### **描述**\n{prefix}\n2. ```text\n   example\n   ```\n\nSummary."
+
+    assert generated in render_description_with_author(generated, "Author notes.", "使用者描述")
+
+
+def test_list_outdent_ends_nested_comment_before_a_top_level_fence(monkeypatch):
+    provider = GithubProvider.__new__(GithubProvider)
+    generated = "### **描述**\n- Intro\n  <!-- Comment\n~~~text\nUnterminated example."
+    rendered = render_description_with_author(generated, "Author notes.", "使用者描述")
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: f"<!-- pr-agent-generated -->\n{rendered}")
+
+    assert "- Intro" in rendered
+    assert "~~~text" not in rendered
+    assert provider.get_user_description() == "Author notes."
 
 
 def test_generated_footer_remains_readable_after_a_fence_quoted_in_an_html_comment(monkeypatch):
