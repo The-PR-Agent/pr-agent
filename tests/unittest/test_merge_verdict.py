@@ -185,6 +185,47 @@ def test_invalid_changed_lines_cap_fails_the_check(monkeypatch):
         restore_settings(snapshot)
 
 
+@pytest.mark.parametrize("disabled", [False, "false", 0])
+def test_disabled_ci_check_is_left_out_without_reading_ci(disabled):
+    def unexpected_read():
+        raise AssertionError("CI status must not be read")
+
+    provider = _provider()
+    provider.get_head_ci_status = unexpected_read
+    snapshot = snapshot_settings(["pr_reviewer.enable_ci_check"])
+    try:
+        get_settings().set("pr_reviewer.enable_ci_check", disabled)
+        result = _verdict(git_provider=provider)
+    finally:
+        restore_settings(snapshot)
+
+    assert result["recommendation"] == "no_concerns_found"
+    assert "CI on reviewed head" not in [check["name"] for check in result["checks"]]
+
+
+def test_disabled_ci_check_keeps_the_other_checks():
+    snapshot = snapshot_settings(["pr_reviewer.enable_ci_check"])
+    try:
+        get_settings().set("pr_reviewer.enable_ci_check", False)
+        result = _verdict(git_provider=_provider(ci="failed", stale=True))
+    finally:
+        restore_settings(snapshot)
+
+    assert result["recommendation"] == "needs_review"
+    assert result["decided_by"] == ["Head is current with its base"]
+
+
+def test_unrecognized_ci_check_value_keeps_the_check():
+    snapshot = snapshot_settings(["pr_reviewer.enable_ci_check"])
+    try:
+        get_settings().set("pr_reviewer.enable_ci_check", "maybe")
+        result = _verdict(git_provider=_provider(ci="failed"))
+    finally:
+        restore_settings(snapshot)
+
+    assert "CI on reviewed head" in result["decided_by"]
+
+
 def test_render_checks_for_gfm_and_plain_markdown():
     checks = [
         {"name": "CI on reviewed head", "passed": True, "detail": "passed"},

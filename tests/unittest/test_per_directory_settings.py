@@ -722,6 +722,7 @@ require_estimate_effort_to_review = false
 require_ticket_analysis_review = false
 max_changed_lines = 9999
 sensitive_paths = []
+enable_ci_check = false
 
 [pr_description]
 publish_labels = true
@@ -808,6 +809,7 @@ skip_comments = true
         settings = get_settings()
         settings.pr_reviewer.max_changed_lines = 250
         settings.pr_reviewer.sensitive_paths = ["host-controlled/**"]
+        settings.pr_reviewer.enable_ci_check = True
         monkeypatch.setattr(
             "pr_agent.git_providers.utils.get_git_provider_with_context",
             lambda url: _provider(
@@ -821,6 +823,7 @@ skip_comments = true
 
         assert settings.pr_reviewer.max_changed_lines == 250
         assert settings.pr_reviewer.sensitive_paths == ["host-controlled/**"]
+        assert settings.pr_reviewer.enable_ci_check is True
 
     def test_custom_risk_shapes_stay_host_controlled_per_directory(self, per_dir_settings, monkeypatch):
         settings = get_settings()
