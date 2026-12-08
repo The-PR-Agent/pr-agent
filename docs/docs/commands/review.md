@@ -706,7 +706,8 @@ When no findings are detected, the row is omitted completely so clean reviews st
   infrastructure configs, and database migrations.
 - **Risky change shapes**: Scans added and removed lines in diff hunks for destructive SQL (`DROP TABLE`, `ALTER ... RENAME`,
   `REVOKE ... ON/FROM`, `TRUNCATE`), authentication and secrets keywords, cache invalidations, and any custom patterns
-  configured in `extra_risky_shapes`. Removed lines are also checked for removed function signatures (Python, JS/TS, Go,
+  configured in `extra_risky_shapes`. Because "truncate" is also an English verb, a lowercase `truncate name` counts
+  only with `TABLE` or when it ends like a statement (`;`, `RESTART IDENTITY`, `CASCADE`, ...). Removed lines are also checked for removed function signatures (Python, JS/TS, Go,
   Rust) and, in `.toml`, `.yaml`, `.yml`, `.json`, `.ini` and `.env` files, removed configuration defaults. Changes to
   prompt files (`*prompt*.toml`, `*prompt*.yaml`, or files under a `*prompts*/` directory) are flagged as well.
 - **Deleted files**: Flags removed files.
