@@ -151,6 +151,29 @@ def test_empty_author_section_ignores_copied_generated_end_marker(monkeypatch):
     assert provider.get_user_description() == "New author notes."
 
 
+@pytest.mark.parametrize("bullet,indent", [("-", "  "), ("1.", "   ")])
+@pytest.mark.parametrize("author", ["", "Author notes."])
+def test_description_keeps_valid_fences_opened_on_list_items(bullet, indent, author):
+    generated = (
+        f"### **描述**\n{bullet} ```python\n{indent}print(1)\n{indent}```\n\n"
+        "Summary after the example."
+    )
+
+    body = render_description_with_author(generated, author, "使用者描述")
+
+    assert f"{indent}```\n\nSummary after the example." in body
+
+
+def test_description_marker_outdents_a_list_fence_in_prepended_author_notes(monkeypatch):
+    provider = GithubProvider.__new__(GithubProvider)
+    prefix = "- ```text\n  Code example"
+    body = f"<!-- pr-agent-generated -->\n{prefix}\n"
+    body += render_description_with_author("Generated summary.", "Original notes.", "使用者描述")
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == f"{prefix}\n\nOriginal notes."
+
+
 def test_codecommit_newline_formatting_preserves_generated_author_markers(monkeypatch):
     provider = CodeCommitProvider.__new__(CodeCommitProvider)
     author = "Author notes.\n\nMore notes."

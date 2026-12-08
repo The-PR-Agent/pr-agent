@@ -10,6 +10,7 @@ import re
 # standard Markdown for embedding ``` inside a block.
 _OPEN_FENCE_RE = re.compile(r"^(?P<fence>`{3,}|~{3,})")
 _CLOSING_FENCE_RE = re.compile(r"^(?P<fence>`{3,}|~{3,})$")
+_LIST_FENCE_RE = re.compile(r"^ {0,3}(?:[-+*]|[0-9]{1,9}[.)]) {1,4}(?=`{3,}|~{3,})")
 
 
 def strip_wrapping_code_fence(text: str) -> str:
@@ -75,12 +76,21 @@ def has_unterminated_fence(body: str, fence_char: str | None = None) -> bool:
 def unterminated_fence_start(body: str, fence_char: str | None = None) -> int | None:
     """Track open/close state so a shorter fence inside a longer block stays content."""
     active = ""
+    list_indent = 0
     opening_offset = None
     offset = 0
     for line in body.split("\n"):
         line_start = offset
         offset += len(line) + 1
+        opening_list_indent = 0
         if fence_char is None:
+            if list_indent and line[:list_indent] != " " * list_indent and line.strip():
+                active = ""
+                opening_offset = None
+                list_indent = 0
+            if not active and (list_marker := _LIST_FENCE_RE.match(line)):
+                opening_list_indent = list_marker.end()
+            line = line[list_indent or opening_list_indent:]
             stripped = line.lstrip(" ")
             if len(line) - len(stripped) > 3:
                 continue
@@ -95,6 +105,7 @@ def unterminated_fence_start(body: str, fence_char: str | None = None) -> int | 
                     continue
                 active = opening
                 opening_offset = line_start
+                list_indent = opening_list_indent
             continue
         match = _CLOSING_FENCE_RE.match(stripped)
         if match:
@@ -102,4 +113,5 @@ def unterminated_fence_start(body: str, fence_char: str | None = None) -> int | 
             if candidate[0] == active[0] and len(candidate) >= len(active):
                 active = ""
                 opening_offset = None
+                list_indent = 0
     return opening_offset

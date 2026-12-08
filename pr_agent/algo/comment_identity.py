@@ -111,14 +111,14 @@ def read_description_author(description: str) -> DescriptionAuthor | None:
     author_only = _AUTHOR_ONLY_LAYOUT.search(description, 0, layout.start() if layout else len(description))
     if author_only:
         prefix = description[:author_only.start()].strip()
-        if not has_unterminated_fence(prefix):
+        if not has_unterminated_fence(description[:author_only.end()]):
             notes = "\n\n".join(filter(None, (prefix, description[author_only.end():].strip())))
             return DescriptionAuthor(author_only.start(), None, notes)
         if not layout:
             return DescriptionAuthor(0, None, description)
     if not layout:
         return None
-    if has_unterminated_fence(description[:layout.start()]):
+    if has_unterminated_fence(description[:layout.end()]):
         return DescriptionAuthor(0, None, description)
     token = layout[1]
     leading_notes = "\n\n".join(filter(None, (
