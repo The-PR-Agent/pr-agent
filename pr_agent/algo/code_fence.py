@@ -11,7 +11,10 @@ from collections.abc import Iterator
 # standard Markdown for embedding ``` inside a block.
 _OPEN_FENCE_RE = re.compile(r"^(?P<fence>`{3,}|~{3,})")
 _CLOSING_FENCE_RE = re.compile(r"^(?P<fence>`{3,}|~{3,})$")
-_LIST_FENCE_RE = re.compile(r"^ {0,3}(?:[-+*]|[0-9]{1,9}[.)]) {1,4}(?=`{3,}|~{3,})")
+_LIST_FENCE_RE = re.compile(r"^ {0,3}(?:[-+*]|([0-9]{1,9})([.)])) {1,4}(?=`{3,}|~{3,})")
+_ORDERED_ITEM_RE = re.compile(r"^([0-9]{1,9})([.)])(?: {1,4}|$)")
+_ATX_HEADING_RE = re.compile(r"^#{1,6}(?:[ \t]|$)")
+_BLOCK_DIVIDER_RE = re.compile(r"^(?:=+|-+|(?:\* *){3,}|(?:- *){3,}|(?:_ *){3,})$")
 
 
 def strip_wrapping_code_fence(text: str) -> str:
@@ -93,28 +96,52 @@ def _iter_fence_states(body: str, fence_char: str | None = None) -> Iterator[tup
     active = ""
     list_indent = 0
     opening_offset = None
+    in_paragraph = False
+    ordered_delimiter = None
+    ordered_indent = 0
+    in_comment = False
     offset = 0
     for line in body.split("\n"):
         line_start = offset
         offset += len(line) + 1
         opening_list_indent = 0
+        opening_ordered_delimiter = None
         content = line
+        content_indent = 0
         if fence_char is None:
             content = content.expandtabs(4)
             if list_indent and content[:list_indent] != " " * list_indent and content.strip():
                 active = ""
                 opening_offset = None
                 list_indent = 0
+            if in_comment:
+                in_comment = "-->" not in content
+                continue
+            content_indent = len(content) - len(content.lstrip(" "))
+            if ordered_delimiter and not in_paragraph and content_indent < ordered_indent and content.strip():
+                ordered_delimiter = None
             if not active and (list_marker := _LIST_FENCE_RE.match(content)):
-                opening_list_indent = list_marker.end()
+                ordinal = list_marker[1]
+                # A numbered list may interrupt a paragraph only when it starts at 1.
+                if not in_paragraph or ordinal is None or int(ordinal) == 1 or list_marker[2] == ordered_delimiter:
+                    opening_list_indent = list_marker.end()
+                    opening_ordered_delimiter = list_marker[2]
             content = content[list_indent or opening_list_indent:]
             stripped = content.lstrip(" ")
             if len(content) - len(stripped) > 3:
                 yield line_start, line, opening_offset
                 continue
             stripped = stripped.rstrip(" \t\r")
+            if not active and stripped.startswith("<!--"):
+                in_paragraph = False
+                ordered_delimiter = None
+                in_comment = "-->" not in stripped[4:]
+                yield line_start, line, opening_offset
+                continue
         else:
             stripped = content.strip()
+        previous_paragraph = in_paragraph
+        in_paragraph = False
         if active:
             if match := _CLOSING_FENCE_RE.match(stripped):
                 candidate = match.group("fence")
@@ -129,4 +156,19 @@ def _iter_fence_states(body: str, fence_char: str | None = None) -> Iterator[tup
                 active = opening
                 opening_offset = line_start
                 list_indent = opening_list_indent
+                ordered_delimiter = opening_ordered_delimiter
+                ordered_indent = opening_list_indent
+        elif fence_char is None:
+            ordered_item = _ORDERED_ITEM_RE.match(stripped)
+            if ordered_item and (not previous_paragraph or int(ordered_item[1]) == 1
+                                 or ordered_item[2] == ordered_delimiter):
+                ordered_delimiter = ordered_item[2]
+                ordered_indent = content_indent + ordered_item.end()
+                in_paragraph = True
+            else:
+                in_paragraph = bool(stripped) and not (
+                    _ATX_HEADING_RE.match(stripped) or _BLOCK_DIVIDER_RE.fullmatch(stripped)
+                )
+                if stripped and not in_paragraph:
+                    ordered_delimiter = None
         yield line_start, line, opening_offset

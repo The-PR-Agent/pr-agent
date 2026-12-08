@@ -192,6 +192,43 @@ def test_description_keeps_a_list_fence_ended_by_the_following_boundary(author):
     assert "- ```text\n  Keep this example." in body
 
 
+def test_numbered_marker_cannot_interrupt_a_paragraph_and_hide_the_author_section(monkeypatch):
+    provider = GithubProvider.__new__(GithubProvider)
+    generated = "### **描述**\nOverview\n2. ```text\n   ```python\n   example"
+    rendered = render_description_with_author(generated, "Author notes.", "使用者描述")
+    body = f"<!-- pr-agent-generated -->\n{rendered}"
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert "Overview\n2. ```text" in rendered
+    assert "```python" not in rendered
+    assert not has_unterminated_fence(rendered)
+    assert provider.get_user_description() == "Author notes."
+
+
+@pytest.mark.parametrize("continuation", [
+    "", "   Continuation text.\n", "Lazy continuation.\n", "\n   Next paragraph.\n",
+])
+def test_numbered_list_fence_can_start_on_the_second_item(continuation):
+    generated = (
+        f"### **描述**\n1. Intro\n{continuation}2. ````md\n"
+        "   ```shell\n   echo 2\n   ```\n   ````\n\nSummary."
+    )
+
+    body = render_description_with_author(generated, "Author notes.", "使用者描述")
+
+    assert generated in body
+
+
+def test_generated_footer_remains_readable_after_a_fence_quoted_in_an_html_comment(monkeypatch):
+    provider = GithubProvider.__new__(GithubProvider)
+    rendered = render_description_with_author("### **描述**\nGenerated summary.", "", "使用者描述")
+    head, footer = rendered.rsplit("\n\n", 1)
+    body = f"<!-- pr-agent-generated -->\n{head}\n\n<!-- Example\n~~~text\n-->\n\n{footer}\n\nAuthor notes."
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == "Author notes."
+
+
 def test_description_marker_outdents_a_list_fence_in_prepended_author_notes(monkeypatch):
     provider = GithubProvider.__new__(GithubProvider)
     prefix = "- ```text\n  Code example"
