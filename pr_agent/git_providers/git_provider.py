@@ -902,6 +902,7 @@ class GitProvider(ABC):
         mr_heading = None
         headers = []
         previous_marker = False
+        in_author_notes = False
         for line in description.split("\n"):
             # Only LF starts a new physical line; preserve CRLF and Unicode offsets.
             delimiter = line.lstrip(" ")
@@ -921,7 +922,7 @@ class GitProvider(ABC):
                 comparison = line.lower()
                 end = offset + len(line)
                 stripped = line.strip()
-                if uses_mr and stripped:
+                if uses_mr and stripped and not in_author_notes:
                     if previous_marker and (marker := _MR_TYPE_DOCUMENT_RE.fullmatch(stripped)):
                         mr_tokens.add(marker[1])
                         mr_token_prefixes.add(marker[1][:8])
@@ -951,6 +952,8 @@ class GitProvider(ABC):
                         match = (header, offset, offset + len(header))
                         if uses_mr:
                             headers.append(match)
+                            if header == "### **user description**":
+                                in_author_notes = True
                         else:
                             yield match
                         break
@@ -995,7 +998,9 @@ class GitProvider(ABC):
                 while previous >= 0 and not lines[previous].strip():
                     previous -= 1
                 if previous >= 0 and self._GENERATED_MARKER_LINE.fullmatch(lines[previous].strip()):
-                    return "\n".join(lines[:previous] + lines[marker_index + 1:]).strip()
+                    notes = "\n".join(lines[:previous] + lines[marker_index + 1:]).strip()
+                    prefix, _, last_line = notes.rpartition("\n")
+                    return prefix.rstrip() if self._SEPARATOR_LINE.fullmatch(last_line.strip()) else notes
 
         def is_edge(line: str) -> bool:
             stripped = line.strip()

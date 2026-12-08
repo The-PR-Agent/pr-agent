@@ -144,6 +144,35 @@ def test_gitlab_ignores_a_marked_mr_heading_copied_from_another_body(monkeypatch
     assert provider.get_user_description() == original
 
 
+def test_gitlab_keeps_type_only_example_inside_notes_when_its_own_type_is_disabled(monkeypatch):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    original = (
+        f"Example:\n\n<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n"
+        f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->\nOld type.\n\nKeep these notes."
+    )
+    body = (
+        f"<!-- pr-agent-generated -->\n### **User description**\n{original}"
+        "\n\n___\n\n### **Description**\nNew."
+    )
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == original
+
+
+@pytest.mark.parametrize("separator", ["___", "---", "***"])
+@pytest.mark.parametrize("author", ["", "Keep this note.\n\n___"])
+def test_gitlab_removed_author_heading_does_not_turn_generated_divider_into_notes(monkeypatch, separator, author):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    body = (
+        f"<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n"
+        f"{author}\n\n{separator}\n\n"
+        f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->\nEnhancement."
+    )
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == author
+
+
 def test_gitlab_preserves_notes_after_a_copied_type_only_description(monkeypatch):
     provider = GitLabProvider.__new__(GitLabProvider)
     other_token = "1" * 24
