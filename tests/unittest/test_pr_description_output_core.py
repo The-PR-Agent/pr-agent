@@ -110,6 +110,30 @@ def test_gitlab_keeps_notes_above_a_generated_type_only_description(monkeypatch,
     assert provider.get_user_description() == "Added notes."
 
 
+@pytest.mark.parametrize("compact", [False, True])
+def test_gitlab_preserves_a_fenced_copy_of_the_selected_type_declaration(monkeypatch, compact):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    marker = f"<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->"
+    original = f"Intro.\n\n```text\n{marker}\n```\n\nKeep this note."
+    heading_marker = (f"<!-- mr-type:{MR_TYPE_TOKEN[:8]} -->" if compact
+                      else f"{MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->")
+    body = f"{original}\n\n{marker}\n### **MR Type** {heading_marker}\nEnhancement."
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == original
+
+
+def test_gitlab_preserves_setext_heading_across_selected_type_preamble(monkeypatch):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    body = (
+        f"Release validation\n<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n"
+        f"---\n\n___\n\n### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->\nEnhancement."
+    )
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == "Release validation\n---"
+
+
 @pytest.mark.parametrize("cut_in_heading", [-8, -1, 0, 12, len(MR_TYPE_HEADING_MARKER) + len("### **MR Type** ")])
 @pytest.mark.parametrize("indent", ["", "   "])
 def test_gitlab_capping_at_the_type_heading_preserves_author_notes(monkeypatch, cut_in_heading, indent):
@@ -269,6 +293,7 @@ def test_gitlab_manual_author_heading_keeps_the_existing_author_section(monkeypa
     "First note.\n\n### Diagram Walkthrough notes\nAuthor-owned notes.",
     "First note.\n\n### Diagram Walkthrough\nAuthor-owned notes.",
     "First note.\n\n### Diagram Walkthrough\n```mermaid```\nAuthor-owned notes.",
+    "First note.\n\n### Diagram Walkthrough\n```mermaid\ngraph LR\nX-->Y\n```\nAuthor-owned notes.",
 ])
 @pytest.mark.parametrize("fence", ["```mermaid", '```mermaid title="Flow"', "````mermaid"])
 def test_gitlab_manual_author_heading_does_not_take_diagram_as_an_author_note(monkeypatch, author, fence):
