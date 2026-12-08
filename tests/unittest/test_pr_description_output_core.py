@@ -321,17 +321,49 @@ def test_gitlab_manual_author_heading_does_not_take_diagram_as_an_author_note(mo
     assert provider.get_user_description() == f"New note.\n\n{author}"
 
 
-def test_gitlab_uses_the_divider_to_find_the_generated_diagram(monkeypatch):
+@pytest.mark.parametrize("between_diagrams", ["", "    ___\n\n", "\t___\n\n"])
+def test_gitlab_uses_the_divider_to_find_the_generated_diagram(monkeypatch, between_diagrams):
     provider = GitLabProvider.__new__(GitLabProvider)
     diagram = "### Diagram Walkthrough\n\n```mermaid\ngraph TD\nA-->B\n```"
     body = (
         "### **User description**\nNew note.\n\n<!-- pr-agent-generated -->\n"
         f"### **User description**\nOriginal note.\n\n___\n\n{diagram}\n\n"
-        f"{diagram.replace('A-->B', 'C-->D')}"
+        f"{between_diagrams}{diagram.replace('A-->B', 'C-->D')}"
     )
     monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
 
     assert provider.get_user_description() == "New note.\n\nOriginal note."
+
+
+def test_gitlab_uses_the_diagram_when_both_walkthroughs_are_generated(monkeypatch):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    file_list = "<details open> <summary><h3> File Walkthrough</h3></summary>\n</details>"
+    original = f"First note.\n\n___\n\n{file_list}\n\nKeep this note."
+    generated = f"### Diagram Walkthrough\n\n```mermaid\ngraph TD\nA-->B\n```\n\n{file_list}"
+    body = (
+        "### **User description**\nNew note.\n\n<!-- pr-agent-generated -->\n"
+        f"### **User description**\n{original}\n\n___\n\n{generated}"
+    )
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == f"New note.\n\n{original}"
+
+
+@pytest.mark.parametrize("trailing", [False, True])
+def test_gitlab_prefers_the_generated_file_walkthrough_over_an_unmarked_diagram(monkeypatch, trailing):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    diagram = "### Diagram Walkthrough\n\n```mermaid\ngraph TD\nA-->B\n```"
+    original = "Original note." if trailing else f"Original note.\n\n{diagram}\n\nKeep this note."
+    file_list = "<details open> <summary><h3> File Walkthrough</h3></summary>\n</details>"
+    body = (
+        "### **User description**\nNew note.\n\n<!-- pr-agent-generated -->\n"
+        f"### **User description**\n{original}\n\n___\n\n{file_list}"
+    )
+    if trailing:
+        body += f"\n\n{diagram}"
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == f"New note.\n\n{original}"
 
 
 def test_gitlab_manual_author_heading_keeps_notes_above_the_file_walkthrough(monkeypatch):
