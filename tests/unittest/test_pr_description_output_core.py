@@ -360,6 +360,22 @@ def test_gitlab_manual_author_heading_keeps_pasted_description_after_its_type_wa
     assert provider.get_user_description() == original
 
 
+@pytest.mark.parametrize("compact", [False, True])
+def test_gitlab_manual_author_heading_keeps_the_declaration_with_a_matching_type(monkeypatch, compact):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    earlier_notes = "First note.\n\n___\n\nSecond note."
+    copied_marker = f"<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{'1' * 24} -->"
+    heading = (f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->" if not compact
+               else f"### **MR Type** <!-- mr-type:{MR_TYPE_TOKEN[:8]} -->")
+    body = (
+        f"### **User description**\n{earlier_notes}\n\n<!-- pr-agent-generated -->\n"
+        f"{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n{copied_marker}\n{heading}\nCurrent type."
+    )
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == f"{earlier_notes}\n\n{copied_marker}"
+
+
 def test_gitlab_manual_author_heading_ignores_trailing_unpaired_generated_marker(monkeypatch):
     provider = GitLabProvider.__new__(GitLabProvider)
     notes = "First note.\n\n___\n\nSecond note."

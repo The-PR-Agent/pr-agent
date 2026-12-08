@@ -923,6 +923,7 @@ class GitProvider(ABC):
         mr_preamble = None
         mr_document_end = None
         previous_mr_sections = None
+        pending_mr_documents = {}
         seen_description_section = False
         pending_diagram = None
         headers = []
@@ -974,6 +975,11 @@ class GitProvider(ABC):
                             # An author heading above the preamble may contain pasted sections.
                             if mr_preamble and (mr_heading or len(headers) > 1):
                                 previous_mr_sections = (mr_preamble, mr_document_end, mr_heading, headers)
+                            if mr_preamble and mr_heading is None:
+                                for token in mr_tokens:
+                                    document = (mr_preamble, mr_document_end, token, headers)
+                                    pending_mr_documents[token] = document
+                                    pending_mr_documents[token[:8]] = document
                             mr_preamble = (_MR_PREAMBLE, offset, end)
                             mr_heading = None
                             mr_document_end = None
@@ -985,18 +991,23 @@ class GitProvider(ABC):
                 candidate = comparison.removesuffix(_DESCRIPTION_TRUNCATED) if end == len(description) else comparison
                 if indent <= 3:
                     candidate = candidate[indent:]
-                if mr_tokens and candidate.startswith("### **"):
-                    type_marker = _MR_TYPE_HEADING_RE.search(candidate)
-                    if type_marker and type_marker[1] in mr_tokens:
-                        mr_heading = (MR_TYPE_HEADING, offset, end)
-                        if manual_author_heading:
-                            in_author_notes = False
-                if mr_token_prefixes and (candidate.startswith("<!--") or candidate.startswith("### **")):
-                    compact_marker = _MR_TYPE_COMPACT_RE.search(candidate)
-                    if compact_marker and compact_marker[1] in mr_token_prefixes:
-                        mr_heading = (MR_TYPE_HEADING, offset, end)
-                        if manual_author_heading:
-                            in_author_notes = False
+                if mr_tokens or pending_mr_documents:
+                    type_marker = None
+                    if candidate.startswith("### **"):
+                        type_marker = _MR_TYPE_HEADING_RE.search(candidate)
+                    if type_marker is None and candidate.startswith(("<!--", "### **")):
+                        type_marker = _MR_TYPE_COMPACT_RE.search(candidate)
+                    if type_marker:
+                        token = type_marker[1]
+                        if (token not in mr_tokens and token not in mr_token_prefixes
+                                and token in pending_mr_documents):
+                            mr_preamble, mr_document_end, declared_token, headers = pending_mr_documents[token]
+                            mr_tokens = {declared_token}
+                            mr_token_prefixes = {declared_token[:8]}
+                        if token in mr_tokens or token in mr_token_prefixes:
+                            mr_heading = (MR_TYPE_HEADING, offset, end)
+                            if manual_author_heading:
+                                in_author_notes = False
                 generated_by_comparison = comparison.rstrip()
                 if manual_author_heading and mr_preamble:
                     if candidate.rstrip() == _DIAGRAM_WALKTHROUGH_HEADING:
