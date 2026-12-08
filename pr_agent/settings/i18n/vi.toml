@@ -60,3 +60,8 @@ ai_calls = "Lượt gọi AI"
 estimated_cost = "Chi phí API ước tính"
 cost_unavailable = "không có (không tính được chi phí cho bất kỳ lượt gọi nào)"
 cost_partial = "một phần: đã tính chi phí cho {priced} trong tổng số {calls} lượt gọi thành công"
+
+[description_sections]
+user_description = "Mô tả của người dùng"
+type = "Loại yêu cầu hợp nhất"
+description = "Mô tả"

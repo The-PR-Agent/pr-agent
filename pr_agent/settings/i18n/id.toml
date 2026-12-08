@@ -60,3 +60,8 @@ ai_calls = "Panggilan AI"
 estimated_cost = "Perkiraan biaya API"
 cost_unavailable = "tidak tersedia (biaya tidak dapat dihitung untuk panggilan mana pun)"
 cost_partial = "sebagian: biaya telah dihitung untuk {priced} dari {calls} panggilan yang berhasil"
+
+[description_sections]
+user_description = "Deskripsi pengguna"
+type = "Jenis pull request"
+description = "Deskripsi"

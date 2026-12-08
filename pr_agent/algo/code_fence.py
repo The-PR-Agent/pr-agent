@@ -63,24 +63,43 @@ def strip_wrapping_code_fence(text: str) -> str:
     # With an opening fence consumed, the trailing fence closes the wrapper. Without one it
     # closes it only when the body has no unterminated block of the same character; otherwise
     # it closes that inner block and the whole text is kept verbatim.
-    if had_open or not _has_unterminated_fence(body, fence_char):
+    if had_open or not has_unterminated_fence(body, fence_char):
         return body
     return text
 
 
-def _has_unterminated_fence(body: str, fence_char: str) -> bool:
+def has_unterminated_fence(body: str, fence_char: str | None = None) -> bool:
+    return unterminated_fence_start(body, fence_char) is not None
+
+
+def unterminated_fence_start(body: str, fence_char: str | None = None) -> int | None:
     """Track open/close state so a shorter fence inside a longer block stays content."""
     active = ""
+    opening_offset = None
+    offset = 0
     for line in body.split("\n"):
-        stripped = line.strip()
+        line_start = offset
+        offset += len(line) + 1
+        if fence_char is None:
+            stripped = line.lstrip(" ")
+            if len(line) - len(stripped) > 3:
+                continue
+            stripped = stripped.rstrip(" \t\r")
+        else:
+            stripped = line.strip()
         if not active:
             match = _OPEN_FENCE_RE.match(stripped)
-            if match and match.group("fence")[0] == fence_char:
-                active = match.group("fence")
+            if match and (fence_char is None or match.group("fence")[0] == fence_char):
+                opening = match.group("fence")
+                if fence_char is None and opening[0] == "`" and "`" in stripped[len(opening):]:
+                    continue
+                active = opening
+                opening_offset = line_start
             continue
         match = _CLOSING_FENCE_RE.match(stripped)
         if match:
             candidate = match.group("fence")
             if candidate[0] == active[0] and len(candidate) >= len(active):
                 active = ""
-    return bool(active)
+                opening_offset = None
+    return opening_offset

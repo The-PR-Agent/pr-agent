@@ -29,12 +29,17 @@ import pytest
 import yaml
 from jinja2 import Environment, StrictUndefined, select_autoescape
 
-from pr_agent.algo.comment_identity import PRDescriptionHeader
+from pr_agent.algo.comment_identity import (
+    PR_DESCRIPTION_AUTHOR_ONLY,
+    PRDescriptionHeader,
+    render_description_with_author,
+)
 from pr_agent.algo.pr_processing import add_ai_metadata_to_diff_files
 from pr_agent.algo.types import FilePatchInfo
 from pr_agent.algo.utils import process_description
 from pr_agent.commands.pr_description import PRDescription, sanitize_diagram
 from pr_agent.config_loader import get_settings
+from pr_agent.git_providers.codecommit_provider import CodeCommitProvider
 from pr_agent.git_providers.github_provider import GithubProvider
 from pr_agent.git_providers.gitlab_provider import GitLabProvider
 from tests.unittest._settings_helpers import restore_settings, snapshot_settings
@@ -55,6 +60,219 @@ def _make_instance(prediction_yaml: str = "") -> PRDescription:
     obj.file_label_dict = {}
     obj.COLLAPSIBLE_FILE_LIST_THRESHOLD = 8
     return obj
+
+
+@pytest.mark.parametrize("author", [
+    "Author notes.\n\n___\n\nMore notes.",
+    "Author notes.\n\n### **Description**\n\nMore notes.",
+    "- Example\n\n  ```sh\n  echo nested\n\nOutside the list.\n\n```\necho top-level\n```",
+    "Author notes.\n\n~~~md\n___\nMore notes.",
+    "Author notes.\n<!-- pr-agent:describe:author:0123456789abcdef0123456789abcdef:start -->\nMore notes.",
+])
+@pytest.mark.parametrize("edit", [
+    "none", "remove_heading", "replace_heading", "remove_start", "add_to_end", "prepend", "prepend_code",
+    "prepend_marker_example", "edit_preamble", "unbold_heading",
+    "space_before_heading",
+])
+def test_localized_description_recovers_author_after_edits(monkeypatch, author, edit):
+    provider = GithubProvider.__new__(GithubProvider)
+    generated = "### **描述**\nGenerated summary."
+    body = "<!-- pr-agent-generated -->\n" + render_description_with_author(generated, author, "使用者描述")
+    assert body.index(generated) < body.index(f"\n{author}")
+    if edit == "remove_heading":
+        body = "\n".join(line for line in body.split("\n") if not line.startswith("### **使用者描述**"))
+    elif edit == "replace_heading":
+        body = body.replace("### **使用者描述**", "### **User description**", 1)
+    elif edit == "remove_start":
+        body = re.sub(r"<!-- pr-agent:describe:author:[0-9a-f]{32}:start -->\n", "", body, count=1)
+    elif edit == "add_to_end":
+        body += "\n\nNew author paragraph."
+        author += "\n\nNew author paragraph."
+    elif edit in {"prepend", "prepend_code", "prepend_marker_example"}:
+        intro = {
+            "prepend": "New author paragraph.",
+            "prepend_code": "```python\ncode()\n```",
+            "prepend_marker_example": f"```md\n{PR_DESCRIPTION_AUTHOR_ONLY}\n```",
+        }[edit]
+        body = f"{intro}\n\n{body}"
+        author = f"{intro}\n\n{author}"
+    elif edit == "space_before_heading":
+        body = body.replace("### **使用者描述**", "\n### **使用者描述**", 1)
+    elif edit == "edit_preamble":
+        body = body.replace("<!-- pr-agent-generated -->\n", "<!-- pr-agent-generated -->\n\nNew author note.\n\n")
+        author = f"New author note.\n\n{author}"
+    elif edit == "unbold_heading":
+        body = body.replace("### **使用者描述**", "### 使用者描述", 1)
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == author
+
+
+@pytest.mark.parametrize("append", [False, True])
+def test_empty_author_section_preserves_added_notes(monkeypatch, append):
+    provider = GithubProvider.__new__(GithubProvider)
+    generated = "### **描述**\nGenerated summary."
+    body = "<!-- pr-agent-generated -->\n" + render_description_with_author(generated, "", "使用者描述")
+    if append:
+        body += "\n\n### **User description**\nNew author paragraph."
+    else:
+        body = body.replace("### **描述**", "New author paragraph.\n\n### **描述**")
+    body = body.replace("<!-- ", "<!--").replace(" -->", "-->")
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == "New author paragraph."
+
+
+def test_codecommit_newline_formatting_preserves_generated_author_markers(monkeypatch):
+    provider = CodeCommitProvider.__new__(CodeCommitProvider)
+    author = "Author notes.\n\nMore notes."
+    rendered = render_description_with_author("### **描述**\nGenerated summary.", author, "使用者描述")
+    body = provider._add_additional_newlines("<!-- pr-agent-generated -->\n" + rendered)
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == author
+
+
+def test_codecommit_does_not_double_author_newlines_during_publication(monkeypatch):
+    provider = CodeCommitProvider.__new__(CodeCommitProvider)
+    provider.pr_num = 1
+    provider.codecommit_client = MagicMock()
+    author = "First line.\nSecond line.\nThird line."
+    rendered = render_description_with_author("### **描述**\nGenerated summary.", author, "使用者描述")
+
+    provider.publish_description(None, "<!-- pr-agent-generated -->\n" + rendered)
+    stored = provider.codecommit_client.publish_description.call_args.kwargs["pr_body"]
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: stored)
+
+    assert provider.get_user_description() == author
+
+
+def test_review_context_keeps_author_notes_after_the_file_walkthrough(monkeypatch):
+    provider = GithubProvider.__new__(GithubProvider)
+    generated = "### **Description**\nSummary.\n\n<details> <summary><h3> File Walkthrough</h3></summary>"
+    rendered = render_description_with_author(generated, "Author notes.", "User description")
+    body = "Prepended context.\n\n<!-- pr-agent-generated -->\n" + rendered
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    description, _ = provider.get_pr_description(split_changes_walkthrough=True)
+
+    assert "Summary." in description
+    assert "Author notes." in description
+    assert description.count("Prepended context.") == 1
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_description_token_limit_prioritizes_author_notes(monkeypatch, split):
+    provider = GithubProvider.__new__(GithubProvider)
+    generated = "### **Description**\n" + "Generated summary. " * 600
+    rendered = render_description_with_author(generated, "Important author notes.", "User description")
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: "<!-- pr-agent-generated -->\n" + rendered)
+    result = provider.get_pr_description(split_changes_walkthrough=split)
+    context = result[0] if split else result
+    assert context.startswith("Important author notes.")
+    assert len(context) < len(rendered)
+
+
+@pytest.mark.parametrize("headroom", [50, 350])
+def test_length_limit_preserves_author_before_generated_summary(monkeypatch, headroom):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    author = "Important author content.\n\n### **PR Type**\n\n" + "notes " * 20 + "end."
+    generated = "### **描述**\n" + "generated text " * 200
+    prefix = "Prepended notes.\n\n"
+    body = prefix + "<!-- pr-agent-generated -->\n" + render_description_with_author(generated, author, "使用者描述")
+    author = prefix + author
+    limit = len(author) + headroom
+
+    limited = provider.limit_description_characters(body, limit)
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: limited)
+
+    assert len(limited) <= limit
+    assert provider.get_user_description() == author
+    if headroom >= 350:
+        assert "generated text" in limited
+
+
+def test_description_limit_rejects_publishing_if_author_notes_cannot_fit_with_the_marker():
+    provider = GitLabProvider.__new__(GitLabProvider)
+    author = "Important author notes."
+    rendered = render_description_with_author("Generated summary.", author, "使用者描述")
+    body = "<!-- pr-agent-generated -->\n" + rendered
+
+    with pytest.raises(ValueError, match="cannot accommodate the complete author notes"):
+        provider.limit_description_characters(body, len(author))
+
+
+def test_author_only_description_preserves_prepended_notes(monkeypatch):
+    provider = GithubProvider.__new__(GithubProvider)
+    original = "Author notes.\n\n### **PR Type**\n\nMore notes."
+    body = f"Prepended note.\n\n{PR_DESCRIPTION_AUTHOR_ONLY}\n{original}"
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == f"Prepended note.\n\n{original}"
+
+
+def test_length_limit_does_not_leave_the_author_heading_inside_a_generated_fence(monkeypatch):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    author = "Important author notes."
+    generated = (
+        "### **Description**\nShort summary.\n\n### Diagram Walkthrough\n\n```mermaid\n"
+        + "generated diagram content " * 500 + "\n```"
+    )
+    body = "<!-- pr-agent-generated -->\n" + render_description_with_author(generated, author, "使用者描述")
+
+    capped = provider.limit_description_characters(body, 400)
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: capped)
+
+    assert "Short summary." in capped
+    assert "Diagram Walkthrough" not in capped
+    assert provider.get_user_description() == author
+
+
+@pytest.mark.parametrize("fence", ["```py\nprint('unclosed')", "````md\n```\n~~~"])
+def test_author_section_is_not_swallowed_by_unterminated_generated_markdown(monkeypatch, fence):
+    provider = GithubProvider.__new__(GithubProvider)
+    author = "Author notes."
+    generated = f"### **Description**\nExpected summary.\n\n{fence}"
+    body = "<!-- pr-agent-generated -->\n" + render_description_with_author(generated, author, "使用者描述")
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert "Expected summary." in body
+    assert fence not in body
+    assert provider.get_user_description() == author
+
+
+def test_length_limit_keeps_author_notes_outside_truncated_run_details(monkeypatch):
+    provider = GithubProvider.__new__(GithubProvider)
+    author = "Author notes."
+    generated = "### **Description**\nSummary.\n\n<details>\n" + "run details " * 500 + "\n</details>"
+    body = "<!-- pr-agent-generated -->\n" + render_description_with_author(generated, author, "使用者描述")
+
+    capped = provider.limit_description_characters(body, 400)
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: capped)
+
+    assert "Summary." in capped
+    assert "<details>" not in capped
+    assert provider.get_user_description() == author
+
+
+@pytest.mark.parametrize("language,headings", [
+    ("en-US", ("User description", "PR Type", "Description")),
+    ("zh-TW", ("使用者描述", "PR 類型", "描述")),
+])
+def test_description_translates_only_fixed_section_headings(monkeypatch, language, headings):
+    monkeypatch.setitem(get_settings().config, "response_language", language)
+    monkeypatch.setitem(get_settings().pr_description, "enable_pr_type", True)
+    command = _make_instance()
+    command.git_provider = GithubProvider.__new__(GithubProvider)
+    command.vars = {"title": "Title"}
+    command.data = {"User Description": "Original text.", "type": ["Enhancement"], "description": "Summary."}
+
+    _, body, _ = command._prepare_pr_answer()
+
+    for heading in headings:
+        assert f"### **{heading}**\n" in body
+    assert "Original text." in body
+    assert "Enhancement" in body
 
 
 def _settings(

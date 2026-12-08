@@ -14,7 +14,12 @@ from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
 from pr_agent.algo.artifacts import get_artifact_context
 from pr_agent.algo.chunk_runner import run_chunk_batch
 from pr_agent.algo.code_fence import strip_wrapping_code_fence
-from pr_agent.algo.comment_identity import PRDescriptionHeader
+from pr_agent.algo.comment_identity import (
+    PR_DESCRIPTION_SECTION_LABELS,
+    PRDescriptionHeader,
+    render_description_with_author,
+)
+from pr_agent.algo.i18n import t
 from pr_agent.algo.language_handler import filter_bad_extensions
 from pr_agent.algo.markdown_span import _markdown_code_span
 from pr_agent.algo.output_models import PRDescriptionAssembled
@@ -290,10 +295,20 @@ class PRDescription:
 
             # Preserve labels before rendering can remove them from model data.
             label_data = {"labels": self.data["labels"]} if "labels" in (self.data or {}) else {}
+            preserve_author_section = False
+            author_notes = ""
             if get_settings().pr_description.use_description_markers:
                 pr_title, pr_body = self._prepare_pr_answer_with_markers()
             else:
-                pr_title, pr_body, changes_walkthrough = self._prepare_pr_answer()
+                author_value = getattr(self, "user_description", None)
+                if not get_settings().pr_description.add_original_user_description:
+                    author_value = None
+                author_notes = author_value if isinstance(author_value, str) else ""
+                preserve_author_section = self._uses_localized_description_layout(author_notes)
+                if preserve_author_section:
+                    pr_title, pr_body, changes_walkthrough = self._prepare_pr_answer(include_author=False)
+                else:
+                    pr_title, pr_body, changes_walkthrough = self._prepare_pr_answer()
                 pr_body += "\n\n" + changes_walkthrough + "___\n\n"
             pr_body += self._get_description_coverage_footer()
             get_logger().debug("PR output", artifact={"title": pr_title, "body": pr_body})
@@ -336,13 +351,18 @@ class PRDescription:
 
             # Output the fallback-model note, and the agent run details (model, tokens, time cost) if enabled
             pr_body = append_run_details(pr_body, self.git_provider)
+            heading = t("description_sections.user_description") if preserve_author_section else ""
 
             if get_settings().config.publish_output:
                 # Emit to the optional external sinks before touching the provider, so a sink
                 # still receives the description if publishing it to the PR fails.
+                sink_body = (
+                    render_description_with_author(pr_body, author_notes, heading, marked=False)
+                    if preserve_author_section else pr_body
+                )
                 await push_outputs_async(
                     "describe", payload=self._prepare_output_payload(pr_title, label_data),
-                    markdown=pr_body, git_provider=self.git_provider,
+                    markdown=sink_body, git_provider=self.git_provider,
                 )
 
                 # publish labels
@@ -388,6 +408,8 @@ class PRDescription:
                     # Prepend a hidden HTML comment so recognition can match it
                     # anywhere in the body without depending on visible section
                     # headers that a human might quote.
+                    if preserve_author_section:
+                        pr_body = render_description_with_author(pr_body, author_notes, heading)
                     pr_body = '<!-- pr-agent-generated -->\n' + pr_body
                     self._description_output_touched = True
                     try:
@@ -1045,6 +1067,10 @@ class PRDescription:
                 if any(value.strip() for value in valid_values):
                     self.data[field] = valid_values
 
+        # Only the provider can supply captured author notes.
+        for key in list(self.data):
+            if isinstance(key, str) and "_".join(key.rstrip(":").lower().split()) == "user_description":
+                self.data.pop(key)
         # A separate comment leaves the PR body untouched, so repeating the user text would duplicate it.
         if (get_settings().pr_description.add_original_user_description and self.user_description
                 and not get_settings().pr_description.publish_description_as_comment):
@@ -1190,7 +1216,17 @@ class PRDescription:
 
         return title, body
 
-    def _prepare_pr_answer(self) -> tuple[str, str, str]:
+    def _uses_localized_description_layout(self, author_notes: str) -> bool:
+        settings = get_settings()
+        if (not settings.config.publish_output or settings.pr_description.publish_description_as_comment
+                or getattr(self.git_provider, "preserves_description_section_markers", True) is False):
+            return False
+        return (
+            any(t(f"description_sections.{key}") != label for key, label in PR_DESCRIPTION_SECTION_LABELS.items())
+            or any(mark in author_notes for mark in ("### ", "___", "```", "~~~"))
+        )
+
+    def _prepare_pr_answer(self, *, include_author: bool = True) -> tuple[str, str, str]:
         """
         Prepare the PR description based on the AI prediction data.
 
@@ -1220,7 +1256,8 @@ class PRDescription:
         # Iterate over the remaining dictionary items and append the key and value to 'pr_body' in a markdown format,
         # except for the items containing the word 'walkthrough'
         pr_body, changes_walkthrough = "", ""
-        for idx, (key, value) in enumerate(self.data.items()):
+        sections = [(key, value) for key, value in self.data.items() if include_author or key != "User Description"]
+        for idx, (key, value) in enumerate(sections):
             if key == 'changes_diagram':
                 pr_body += f"### {PRDescriptionHeader.DIAGRAM_WALKTHROUGH.value}\n\n"
                 pr_body += f"{value}\n\n"
@@ -1228,11 +1265,9 @@ class PRDescription:
             if key == 'pr_files':
                 value = self.file_label_dict
             else:
-                key_publish = key.rstrip(':').replace("_", " ").capitalize()
-                if key_publish == "Type":
-                    key_publish = "PR Type"
-                # elif key_publish == "Description":
-                #     key_publish = "PR Description"
+                section = key.rstrip(":").replace(" ", "_").lower()
+                key_publish = (t(f"description_sections.{section}") if section in PR_DESCRIPTION_SECTION_LABELS
+                               else section.replace("_", " ").capitalize())
                 pr_body += f"### **{key_publish}**\n"
             if 'walkthrough' in key.lower():
                 if self.git_provider.is_supported("gfm_markdown"):
@@ -1269,7 +1304,7 @@ class PRDescription:
                 if isinstance(value, list):
                     value = ', '.join(v.rstrip() for v in value)
                 pr_body += f"{value}\n"
-            if idx < len(self.data) - 1:
+            if idx < len(sections) - 1:
                 pr_body += "\n\n___\n\n"
 
         return title, pr_body, changes_walkthrough

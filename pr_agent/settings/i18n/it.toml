@@ -60,3 +60,8 @@ ai_calls = "Chiamate all’IA"
 estimated_cost = "Costo stimato dell’API"
 cost_unavailable = "non disponibile (impossibile calcolare il costo di qualsiasi chiamata)"
 cost_partial = "parziale: chiamate riuscite con costo calcolato: {priced}; totale delle chiamate riuscite: {calls}"
+
+[description_sections]
+user_description = "Descrizione dell’utente"
+type = "Tipo di pull request"
+description = "Descrizione"

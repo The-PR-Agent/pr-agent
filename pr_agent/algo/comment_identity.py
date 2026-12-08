@@ -4,7 +4,10 @@ import re
 import string
 from collections.abc import Iterable
 from enum import StrEnum
+from hashlib import sha256
+from typing import NamedTuple
 
+from pr_agent.algo.code_fence import has_unterminated_fence, unterminated_fence_start
 from pr_agent.config_loader import get_settings
 from pr_agent.log import get_logger
 
@@ -46,6 +49,105 @@ class PRDescriptionHeader(StrEnum):
 
 class PRDescriptionIdentity(StrEnum):
     PERSISTENT = "<!-- pr-agent:describe:persistent -->"
+
+
+PR_DESCRIPTION_SECTION_LABELS = {
+    "user_description": "User description",
+    "type": "PR Type",
+    "description": "Description",
+}
+PR_DESCRIPTION_AUTHOR_DIVIDER = "\n\n___\n\n"
+PR_DESCRIPTION_AUTHOR_ONLY = "<!-- pr-agent:describe:author-only -->"
+_GENERATED_DESCRIPTION_START = "<!-- pr-agent:describe:generated:start -->"
+_GENERATED_DESCRIPTION = re.compile(r"^<!--[ \t]*pr-agent-generated[ \t]*-->[ \t]*(?:\r?\n|$)", re.MULTILINE)
+_AUTHOR_LAYOUT = re.compile(
+    r"^<!--[ \t]*pr-agent:describe:author:(none|[0-9a-f]{32})[ \t]*-->(?:\r?\n|$)", re.MULTILINE,
+)
+_AUTHOR_ONLY_LAYOUT = re.compile(r"^<!--[ \t]*pr-agent:describe:author-only[ \t]*-->[ \t]*(?:\r?\n|$)", re.MULTILINE)
+_GENERATED_DESCRIPTION_START_RE = re.compile(r"<!--[ \t]*pr-agent:describe:generated:start[ \t]*-->")
+_LEGACY_AUTHOR_HEADING = re.compile(r"^### \*\*user description\*\*[ \t]*(?:\r?\n|$)", re.IGNORECASE | re.MULTILINE)
+
+
+class DescriptionAuthor(NamedTuple):
+    generated_start: int
+    author_start: int | None
+    text: str
+
+
+def render_description_with_author(body: str, author: str, heading: str, *, marked: bool = True) -> str:
+    """Put the preserved Markdown last, where any open fence cannot affect generated sections."""
+    if not marked:
+        return f"### **{heading}**\n{author}{PR_DESCRIPTION_AUTHOR_DIVIDER}{body}" if author else body
+    if not author:
+        first, newline, tail = body.lstrip("\n").partition("\n")
+        if first.startswith("### "):
+            first = f"{first} {_GENERATED_DESCRIPTION_START}"
+        else:
+            first = f"{_GENERATED_DESCRIPTION_START}\n{first}"
+        return f"<!-- pr-agent:describe:author:none -->\n{first}{newline}{tail}"
+    if (opener := unterminated_fence_start(body)) is not None:
+        body = body[:opener]
+    token = sha256(f"{body}\n{author}".encode()).hexdigest()[:32]
+    return (
+        f"<!-- pr-agent:describe:author:{token} -->\n{body.rstrip()}"
+        f"{PR_DESCRIPTION_AUTHOR_DIVIDER}<!-- pr-agent:describe:author:{token}:start -->\n"
+        f"### **{heading}** <!-- pr-agent:describe:author:{token}:heading -->\n{author}"
+    )
+
+
+def read_description_author(description: str) -> DescriptionAuthor | None:
+    """Read a published author block using its token, independently of its visible heading."""
+    generated_marker = _GENERATED_DESCRIPTION.search(description)
+    layout = _AUTHOR_LAYOUT.search(description, generated_marker.end()) if generated_marker else None
+    author_only = _AUTHOR_ONLY_LAYOUT.search(description, 0, layout.start() if layout else len(description))
+    if author_only:
+        prefix = description[:author_only.start()].strip()
+        if not has_unterminated_fence(prefix):
+            notes = "\n\n".join(filter(None, (prefix, description[author_only.end():].strip())))
+            return DescriptionAuthor(author_only.start(), None, notes)
+        if not layout:
+            return DescriptionAuthor(0, None, description)
+    if not layout:
+        return None
+    if has_unterminated_fence(description[:layout.start()]):
+        return DescriptionAuthor(0, None, description)
+    token = layout[1]
+    leading_notes = "\n\n".join(filter(None, (
+        description[:generated_marker.start()].strip(),
+        description[generated_marker.end():layout.start()].strip(),
+    )))
+    if token == "none":
+        generated_start = _GENERATED_DESCRIPTION_START_RE.search(description, layout.end())
+        end = len(description)
+        added_section = ""
+        if generated_start:
+            end = max(layout.end(), description.rfind("\n", layout.end(), generated_start.start()) + 1)
+            heading = _LEGACY_AUTHOR_HEADING.search(description, generated_start.end())
+            if heading and not has_unterminated_fence(description[generated_start.end():heading.start()]):
+                added_section = description[heading.end():].strip()
+        added_notes = description[layout.end():end].strip()
+        notes = "\n\n".join(filter(None, (leading_notes, added_notes, added_section)))
+        return DescriptionAuthor(layout.start(), None, notes)
+    prefix = rf"<!--[ \t]*pr-agent:describe:author:{token}:"
+    start = re.compile(rf"^ {{0,3}}{prefix}start[ \t]*-->[ \t]*(?:\r?\n|$)", re.MULTILINE)
+    heading = re.compile(
+        rf"^### [^\r\n]+{prefix}heading[ \t]*-->[ \t]*(?:\r?\n|$)", re.MULTILINE,
+    )
+    start_marker = start.search(description, layout.end())
+    heading_marker = heading.search(description, start_marker.end() if start_marker else layout.end())
+    if start_marker:
+        if heading_marker:
+            added_notes = description[start_marker.end():heading_marker.start()].strip()
+            notes = (leading_notes, added_notes, description[heading_marker.end():].strip())
+        else:
+            notes = (leading_notes, description[start_marker.end():].strip())
+        return DescriptionAuthor(layout.start(), start_marker.start(), "\n\n".join(filter(None, notes)))
+    if heading_marker:
+        notes = "\n\n".join(filter(None, (leading_notes, description[heading_marker.end():].strip())))
+        return DescriptionAuthor(layout.start(), heading_marker.start(), notes)
+    # A manual edit removed both boundaries. Keep all surviving text available.
+    notes = "\n\n".join(filter(None, (leading_notes, description[layout.end():].strip())))
+    return DescriptionAuthor(layout.start(), None, notes)
 
 
 class PRApprovalIdentity(StrEnum):

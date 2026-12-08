@@ -60,3 +60,8 @@ ai_calls = "Apeluri AI"
 estimated_cost = "Cost estimat pentru API"
 cost_unavailable = "indisponibil (nu s-a putut calcula costul niciunui apel)"
 cost_partial = "parțial: apeluri reușite cu cost calculat — {priced}; apeluri reușite în total — {calls}"
+
+[description_sections]
+user_description = "Descrierea utilizatorului"
+type = "Tipul cererii de integrare"
+description = "Descriere"
