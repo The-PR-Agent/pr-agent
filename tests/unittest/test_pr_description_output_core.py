@@ -269,12 +269,13 @@ def test_gitlab_manual_author_heading_keeps_the_existing_author_section(monkeypa
     "First note.\n\n### Diagram Walkthrough notes\nAuthor-owned notes.",
     "First note.\n\n### Diagram Walkthrough\nAuthor-owned notes.",
 ])
-def test_gitlab_manual_author_heading_does_not_take_diagram_as_an_author_note(monkeypatch, author):
+@pytest.mark.parametrize("fence", ["```mermaid", '```mermaid title="Flow"'])
+def test_gitlab_manual_author_heading_does_not_take_diagram_as_an_author_note(monkeypatch, author, fence):
     provider = GitLabProvider.__new__(GitLabProvider)
     body = (
         "### **User description**\nNew note.\n\n<!-- pr-agent-generated -->\n"
         f"### **User description**\n{author}\n\n___\n\n"
-        "### Diagram Walkthrough\n\n```mermaid\ngraph TD\nA-->B\n```"
+        f"### Diagram Walkthrough\n\n{fence}\ngraph TD\nA-->B\n```"
     )
     monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
 
@@ -314,21 +315,46 @@ def test_gitlab_manual_author_heading_preserves_pasted_walkthroughs(monkeypatch,
     assert provider.get_user_description() == original
 
 
-def test_gitlab_manual_author_heading_keeps_inner_notes_with_a_copied_file_walkthrough(monkeypatch):
+@pytest.mark.parametrize(("stored_type", "copied_marker"), [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("walkthrough", [
+    "### Diagram Walkthrough\n\n```mermaid\ngraph TD\nA-->B\n```",
+    "<details open> <summary><h3> File Walkthrough</h3></summary>\n</details>",
+])
+def test_gitlab_manual_author_heading_keeps_inner_notes_with_a_copied_walkthrough(
+    monkeypatch, stored_type, copied_marker, walkthrough,
+):
     provider = GitLabProvider.__new__(GitLabProvider)
-    original = (
-        "Original note.\n\n<details open> <summary><h3> File Walkthrough</h3></summary>\n</details>"
-        "\n\nAdditional note."
+    quote = "\n\n<!-- pr-agent-generated -->" if copied_marker else ""
+    original = f"Original note.\n\n{walkthrough}{quote}\n\nAdditional note."
+    document = (
+        f"{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n" if stored_type else ""
     )
+    generated = (f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->\nCurrent type."
+                 if stored_type else "### **Description**\nSummary.")
     body = (
         "### **User description**\nNew note.\n\n<!-- pr-agent-generated -->\n"
-        f"{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n"
-        f"### **User description**\n{original}\n\n___\n\n"
-        f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->\nCurrent type."
+        f"{document}### **User description**\n{original}\n\n___\n\n{generated}"
     )
     monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
 
     assert provider.get_user_description() == f"New note.\n\n{original}"
+
+
+def test_gitlab_manual_author_heading_keeps_pasted_description_after_its_type_was_deleted(monkeypatch):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    old_token = "1" * 24
+    original = (
+        f"New note.\n\n<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{old_token} -->\n"
+        "### **Description**\nCopied summary.\n\nMore author notes."
+    )
+    generated = (
+        f"<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n"
+        f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->\nCurrent type."
+    )
+    body = f"### **User description**\n{original}\n\n{generated}"
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == original
 
 
 def test_gitlab_manual_author_heading_ignores_trailing_unpaired_generated_marker(monkeypatch):

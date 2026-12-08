@@ -923,6 +923,7 @@ class GitProvider(ABC):
         mr_preamble = None
         mr_document_end = None
         previous_mr_sections = None
+        seen_description_section = False
         pending_diagram = None
         headers = []
         previous_marker = False
@@ -933,7 +934,7 @@ class GitProvider(ABC):
             delimiter = line.lstrip(" ")
             indent = len(line) - len(delimiter)
             if pending_diagram and delimiter.strip():
-                if indent <= 3 and re.fullmatch(r"`{3,}mermaid", delimiter.rstrip()):
+                if indent <= 3 and re.match(r"```mermaid(?![A-Za-z0-9_-])", delimiter):
                     headers.append(pending_diagram)
                     in_author_notes = False
                 pending_diagram = None
@@ -959,15 +960,20 @@ class GitProvider(ABC):
                         mr_document_end = end
                     previous_marker = bool(self._GENERATED_MARKER_LINE.fullmatch(stripped))
                     if previous_marker and manual_author_heading:
-                        # An author heading above the generated preamble may contain pasted sections.
-                        if mr_preamble and (mr_heading or len(headers) > 1):
-                            previous_mr_sections = (mr_preamble, mr_document_end, mr_heading, headers)
-                        mr_preamble = (_MR_PREAMBLE, offset, end)
-                        mr_heading = None
-                        mr_document_end = None
-                        mr_tokens.clear()
-                        mr_token_prefixes.clear()
-                        headers = [manual_author_heading]
+                        if mr_tokens and mr_heading is None and not seen_description_section:
+                            # Keep the declaration until its marked title is read.
+                            previous_marker = False
+                        else:
+                            # An author heading above the preamble may contain pasted sections.
+                            if mr_preamble and (mr_heading or len(headers) > 1):
+                                previous_mr_sections = (mr_preamble, mr_document_end, mr_heading, headers)
+                            mr_preamble = (_MR_PREAMBLE, offset, end)
+                            mr_heading = None
+                            mr_document_end = None
+                            seen_description_section = False
+                            mr_tokens.clear()
+                            mr_token_prefixes.clear()
+                            headers = [manual_author_heading]
                     seen_generated_marker = seen_generated_marker or previous_marker
                 candidate = comparison.removesuffix(_DESCRIPTION_TRUNCATED) if end == len(description) else comparison
                 if indent <= 3:
@@ -1010,6 +1016,7 @@ class GitProvider(ABC):
                                 elif manual_author_heading is None:
                                     manual_author_heading = match
                             elif manual_author_heading:
+                                seen_description_section = True
                                 in_author_notes = False
                         else:
                             yield match
@@ -1019,10 +1026,16 @@ class GitProvider(ABC):
             if previous_mr_sections and mr_heading is None and len(headers) == 1:
                 mr_preamble, mr_document_end, mr_heading, headers = previous_mr_sections
             if mr_heading:
-                auxiliary_headers = (_DIAGRAM_WALKTHROUGH_HEADING, PRDescriptionHeader.FILE_WALKTHROUGH.value)
-                headers = [header for header in headers if header[0] not in auxiliary_headers
-                           or header[1] > mr_heading[1]]
                 headers.append(mr_heading)
+            if mr_preamble:
+                generated_section = mr_heading or next((
+                    header for header in headers
+                    if header[0].startswith("### **") and header[0] != "### **user description**"
+                ), None)
+                if generated_section:
+                    auxiliary_headers = (_DIAGRAM_WALKTHROUGH_HEADING, PRDescriptionHeader.FILE_WALKTHROUGH.value)
+                    headers = [header for header in headers if header[0] not in auxiliary_headers
+                               or header[1] > generated_section[1]]
             if mr_preamble and len(headers) > 1:
                 if mr_document_end is not None:
                     mr_preamble = (_MR_PREAMBLE, mr_preamble[1], mr_document_end)
