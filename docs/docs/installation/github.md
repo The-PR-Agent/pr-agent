@@ -341,6 +341,33 @@ To use local models via Ollama:
 
 For a local Ollama endpoint, no `OPENAI_KEY` is needed. Follow the [Ollama model configuration guide](../usage-guide/changing_a_model.md#ollama) for the thinking controls and to size the server context and adjust `config.custom_model_max_tokens` accordingly.
 
+##### Using Ollama Cloud
+
+To use [Ollama's cloud models](https://ollama.com/search?c=cloud):
+
+```yaml
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
+        OLLAMA_API_BASE: "https://ollama.com"
+        config.model: "ollama_chat/kimi-k3.1-pro"
+        config.fallback_models: '["ollama_chat/glm-5.3"]'
+        # Stream responses so long reasoning runs do not hit config.ai_timeout
+        litellm.custom_llm_provider: "ollama_chat"
+        litellm.force_streaming_custom_llm_provider: "ollama_chat"
+        litellm.force_streaming_api_base_substrings: '["ollama.com"]'
+        # Command configuration
+        github_action_config.auto_review: "true"
+        github_action_config.auto_describe: "true"
+        github_action_config.auto_improve: "true"
+```
+
+**Required Secrets:**
+
+- `OLLAMA_API_KEY`: An API key from [ollama.com/settings/keys](https://ollama.com/settings/keys)
+
+See the [Ollama Cloud model configuration guide](../usage-guide/changing_a_model.md#ollama-cloud) for model names, streaming, and context windows.
+
 ##### Using Amazon Bedrock
 
 To use Amazon Bedrock models with static IAM credentials:
