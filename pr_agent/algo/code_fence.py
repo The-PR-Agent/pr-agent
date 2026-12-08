@@ -5,6 +5,7 @@ description paths) do not import each other.
 """
 
 import re
+from collections.abc import Iterator
 
 # Fence lines: 3+ backticks, optionally indented. Four-backtick fences are
 # standard Markdown for embedding ``` inside a block.
@@ -74,7 +75,21 @@ def has_unterminated_fence(body: str, fence_char: str | None = None) -> bool:
 
 
 def unterminated_fence_start(body: str, fence_char: str | None = None) -> int | None:
-    """Track open/close state so a shorter fence inside a longer block stays content."""
+    opening_offset = None
+    for _, _, fence_start in _iter_fence_states(body, fence_char):
+        opening_offset = fence_start
+    return opening_offset
+
+
+def iter_lines_outside_fences(body: str) -> Iterator[tuple[int, str]]:
+    """Yield line offsets and contents for a single pass over visible Markdown."""
+    for offset, line, opening_offset in _iter_fence_states(body):
+        if opening_offset is None:
+            yield offset, line
+
+
+def _iter_fence_states(body: str, fence_char: str | None = None) -> Iterator[tuple[int, str, int | None]]:
+    """Track the opening offset after each line, including list-contained fences."""
     active = ""
     list_indent = 0
     opening_offset = None
@@ -83,6 +98,7 @@ def unterminated_fence_start(body: str, fence_char: str | None = None) -> int | 
         line_start = offset
         offset += len(line) + 1
         opening_list_indent = 0
+        content = line
         if fence_char is None:
             if list_indent and line[:list_indent] != " " * list_indent and line.strip():
                 active = ""
@@ -90,28 +106,26 @@ def unterminated_fence_start(body: str, fence_char: str | None = None) -> int | 
                 list_indent = 0
             if not active and (list_marker := _LIST_FENCE_RE.match(line)):
                 opening_list_indent = list_marker.end()
-            line = line[list_indent or opening_list_indent:]
-            stripped = line.lstrip(" ")
-            if len(line) - len(stripped) > 3:
+            content = line[list_indent or opening_list_indent:]
+            stripped = content.lstrip(" ")
+            if len(content) - len(stripped) > 3:
+                yield line_start, line, opening_offset
                 continue
             stripped = stripped.rstrip(" \t\r")
         else:
-            stripped = line.strip()
-        if not active:
-            match = _OPEN_FENCE_RE.match(stripped)
-            if match and (fence_char is None or match.group("fence")[0] == fence_char):
-                opening = match.group("fence")
-                if fence_char is None and opening[0] == "`" and "`" in stripped[len(opening):]:
-                    continue
+            stripped = content.strip()
+        if active:
+            if match := _CLOSING_FENCE_RE.match(stripped):
+                candidate = match.group("fence")
+                if candidate[0] == active[0] and len(candidate) >= len(active):
+                    active = ""
+                    opening_offset = None
+                    list_indent = 0
+        elif match := _OPEN_FENCE_RE.match(stripped):
+            opening = match.group("fence")
+            if (fence_char == opening[0]
+                    or (fence_char is None and (opening[0] != "`" or "`" not in stripped[len(opening):]))):
                 active = opening
                 opening_offset = line_start
                 list_indent = opening_list_indent
-            continue
-        match = _CLOSING_FENCE_RE.match(stripped)
-        if match:
-            candidate = match.group("fence")
-            if candidate[0] == active[0] and len(candidate) >= len(active):
-                active = ""
-                opening_offset = None
-                list_indent = 0
-    return opening_offset
+        yield line_start, line, opening_offset

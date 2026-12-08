@@ -7,7 +7,7 @@ from enum import StrEnum
 from hashlib import sha256
 from typing import NamedTuple
 
-from pr_agent.algo.code_fence import has_unterminated_fence, unterminated_fence_start
+from pr_agent.algo.code_fence import has_unterminated_fence, iter_lines_outside_fences, unterminated_fence_start
 from pr_agent.config_loader import get_settings
 from pr_agent.log import get_logger
 
@@ -132,11 +132,12 @@ def read_description_author(description: str) -> DescriptionAuthor | None:
         if generated_start:
             end = max(layout.end(), description.rfind("\n", layout.end(), generated_start.start()) + 1)
             generated_end = next((
-                match for match in _GENERATED_DESCRIPTION_END_RE.finditer(description, generated_start.end())
-                if token == f"none:{match[1]}"
+                end + offset + len(line)
+                for offset, line in iter_lines_outside_fences(description[end:])
+                if (match := _GENERATED_DESCRIPTION_END_RE.fullmatch(line.rstrip("\r"))) and token == f"none:{match[1]}"
             ), None)
-            if generated_end:
-                added_section = description[generated_end.end():].strip()
+            if generated_end is not None:
+                added_section = description[generated_end:].strip()
                 if heading := _LEGACY_AUTHOR_HEADING.match(added_section):
                     added_section = added_section[heading.end():].strip()
             else:

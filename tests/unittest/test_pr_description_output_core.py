@@ -109,13 +109,19 @@ def test_localized_description_recovers_author_after_edits(monkeypatch, author, 
     assert provider.get_user_description() == author
 
 
-@pytest.mark.parametrize("edit", ["prepend", "append_under_heading", "append_plain_text"])
+@pytest.mark.parametrize("edit", [
+    "prepend", "append_under_heading", "append_under_localized_heading", "append_plain_text",
+])
 def test_empty_author_section_preserves_added_notes(monkeypatch, edit):
     provider = GithubProvider.__new__(GithubProvider)
     generated = "### **描述**\nGenerated summary."
     body = "<!-- pr-agent-generated -->\n" + render_description_with_author(generated, "", "使用者描述")
+    expected = "New author paragraph."
     if edit == "append_under_heading":
         body += "\n\n### **User description**\nNew author paragraph."
+    elif edit == "append_under_localized_heading":
+        expected = "### **使用者描述**\nNew author paragraph."
+        body += f"\n\n{expected}"
     elif edit == "append_plain_text":
         body += "\n\nNew author paragraph."
     else:
@@ -123,7 +129,7 @@ def test_empty_author_section_preserves_added_notes(monkeypatch, edit):
     body = body.replace("<!-- ", "<!--").replace(" -->", "-->")
     monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
 
-    assert provider.get_user_description() == "New author paragraph."
+    assert provider.get_user_description() == expected
 
 
 @pytest.mark.parametrize("fenced", [False, True])
@@ -137,14 +143,18 @@ def test_capped_description_without_author_can_recover_appended_notes(monkeypatc
 
     assert len(capped) <= 500
     assert not has_unterminated_fence(capped)
+    assert "(description truncated due to length limit)" in capped
     assert provider.get_user_description() == "New author paragraph."
 
 
-def test_empty_author_section_ignores_copied_generated_end_marker(monkeypatch):
+@pytest.mark.parametrize("matching_token", [False, True])
+def test_empty_author_section_ignores_copied_generated_end_marker(monkeypatch, matching_token):
     provider = GithubProvider.__new__(GithubProvider)
     copied = "<!-- pr-agent:describe:generated:end:" + "0" * 32 + " -->"
     generated = f"### **描述**\n```md\n{copied}\n```\nGenerated summary."
     rendered = render_description_with_author(generated, "", "使用者描述")
+    if matching_token:
+        rendered = rendered.replace(copied, rendered.splitlines()[-1], 1)
     body = f"<!-- pr-agent-generated -->\n{rendered}\n\nNew author notes."
     monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
 

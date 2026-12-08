@@ -1564,8 +1564,12 @@ class GitProvider(ABC):
             remaining = max_chars - len(footer)
             if footer and remaining >= len(_DESCRIPTION_TRUNCATED):
                 generated = self._limit_generated_description(generated, remaining)
-                if (opener := unterminated_fence_start(generated)) is not None:
-                    generated = generated[:opener]
+                if has_unterminated_fence(generated):
+                    notice = "\n" + _DESCRIPTION_TRUNCATED.lstrip()
+                    generated = generated[:remaining - len(notice)]
+                    if (opener := unterminated_fence_start(generated)) is not None:
+                        generated = generated[:opener]
+                    generated = generated.rstrip() + notice
                 return generated.rstrip() + footer
         return self._limit_generated_description(pr_body, max_chars)
 
