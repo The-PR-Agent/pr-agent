@@ -29,6 +29,7 @@ import pytest
 import yaml
 from jinja2 import Environment, StrictUndefined, select_autoescape
 
+from pr_agent.algo.code_fence import has_unterminated_fence
 from pr_agent.algo.comment_identity import (
     PR_DESCRIPTION_AUTHOR_ONLY,
     PRDescriptionHeader,
@@ -108,19 +109,46 @@ def test_localized_description_recovers_author_after_edits(monkeypatch, author, 
     assert provider.get_user_description() == author
 
 
-@pytest.mark.parametrize("append", [False, True])
-def test_empty_author_section_preserves_added_notes(monkeypatch, append):
+@pytest.mark.parametrize("edit", ["prepend", "append_under_heading", "append_plain_text"])
+def test_empty_author_section_preserves_added_notes(monkeypatch, edit):
     provider = GithubProvider.__new__(GithubProvider)
     generated = "### **描述**\nGenerated summary."
     body = "<!-- pr-agent-generated -->\n" + render_description_with_author(generated, "", "使用者描述")
-    if append:
+    if edit == "append_under_heading":
         body += "\n\n### **User description**\nNew author paragraph."
+    elif edit == "append_plain_text":
+        body += "\n\nNew author paragraph."
     else:
         body = body.replace("### **描述**", "New author paragraph.\n\n### **描述**")
     body = body.replace("<!-- ", "<!--").replace(" -->", "-->")
     monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
 
     assert provider.get_user_description() == "New author paragraph."
+
+
+@pytest.mark.parametrize("fenced", [False, True])
+def test_capped_description_without_author_can_recover_appended_notes(monkeypatch, fenced):
+    provider = GithubProvider.__new__(GithubProvider)
+    summary = "Long summary. " * 300
+    generated = "### **描述**\n" + (f"```text\n{summary}\n```" if fenced else summary)
+    body = "<!-- pr-agent-generated -->\n" + render_description_with_author(generated, "", "使用者描述")
+    capped = provider.limit_description_characters(body, 500)
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: capped + "\n\nNew author paragraph.")
+
+    assert len(capped) <= 500
+    assert not has_unterminated_fence(capped)
+    assert provider.get_user_description() == "New author paragraph."
+
+
+def test_empty_author_section_ignores_copied_generated_end_marker(monkeypatch):
+    provider = GithubProvider.__new__(GithubProvider)
+    copied = "<!-- pr-agent:describe:generated:end:" + "0" * 32 + " -->"
+    generated = f"### **描述**\n```md\n{copied}\n```\nGenerated summary."
+    rendered = render_description_with_author(generated, "", "使用者描述")
+    body = f"<!-- pr-agent-generated -->\n{rendered}\n\nNew author notes."
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == "New author notes."
 
 
 def test_codecommit_newline_formatting_preserves_generated_author_markers(monkeypatch):

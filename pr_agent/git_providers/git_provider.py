@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 
 from starlette_context import context
 
-from pr_agent.algo.code_fence import has_unterminated_fence
+from pr_agent.algo.code_fence import has_unterminated_fence, unterminated_fence_start
 from pr_agent.algo.comment_identity import (
     PR_DESCRIPTION_AUTHOR_DIVIDER,
     PR_DESCRIPTION_AUTHOR_ONLY,
@@ -27,6 +27,7 @@ from pr_agent.algo.comment_identity import (
     comment_matches_identity,
     read_description_author,
     render_hidden_marker,
+    split_generated_description_end,
 )
 from pr_agent.algo.i18n import t
 from pr_agent.algo.language_handler import build_language_file_matcher, numeric_languages
@@ -819,6 +820,7 @@ class GitProvider(ABC):
         description = self.get_pr_description_full() if full else self.get_user_description()
         author_section = read_description_author(description) if full and isinstance(description, str) else None
         author_notes = ""
+        files = []
         if author_section is not None and author_section.author_start is not None:
             start, end, author_notes = author_section
             description = description[start:end].removesuffix(PR_DESCRIPTION_AUTHOR_DIVIDER)
@@ -1557,6 +1559,14 @@ class GitProvider(ABC):
             if len(author_only) <= max_chars:
                 return author_only
             raise ValueError("Description limit cannot accommodate the complete author notes")
+        if author_section is not None:
+            generated, footer = split_generated_description_end(pr_body)
+            remaining = max_chars - len(footer)
+            if footer and remaining >= len(_DESCRIPTION_TRUNCATED):
+                generated = self._limit_generated_description(generated, remaining)
+                if (opener := unterminated_fence_start(generated)) is not None:
+                    generated = generated[:opener]
+                return generated.rstrip() + footer
         return self._limit_generated_description(pr_body, max_chars)
 
     def _limit_generated_description(self, pr_body: str, max_chars: int) -> str:
