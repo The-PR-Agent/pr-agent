@@ -173,6 +173,22 @@ def test_gitlab_removed_author_heading_does_not_turn_generated_divider_into_note
     assert provider.get_user_description() == author
 
 
+@pytest.mark.parametrize(("heading", "author"), [
+    ("### **User description**\n", "First note.\n\n___\n\nSecond note."),
+    ("### **User description**\n", "Keep this divider.\n\n___"),
+    ("", "Rollout checklist\n---"),
+])
+def test_gitlab_preserves_manual_notes_above_the_generated_document(monkeypatch, heading, author):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    body = (
+        f"{heading}{author}\n\n<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n"
+        f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->\nEnhancement."
+    )
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == author
+
+
 def test_gitlab_preserves_notes_after_a_copied_type_only_description(monkeypatch):
     provider = GitLabProvider.__new__(GitLabProvider)
     other_token = "1" * 24

@@ -867,11 +867,21 @@ class GitProvider(ABC):
             return ""
 
         # Ignore quoted headers and sections preceding the selected user description.
-        end_position = next((start for header, start, _ in headers if header != user_description_header), None)
-        if end_position is not None:
+        next_heading = next((entry for entry in headers if entry[0] != user_description_header), None)
+        if next_heading is not None:
+            header, end_position, heading_end = next_heading
             original_user_description = description[start_position:end_position].strip()
             if original_user_description.endswith("___"):
                 original_user_description = original_user_description[:-3].strip()
+            if header == MR_TYPE_HEADING:
+                heading_line = description[end_position:heading_end]
+                heading_marker = _MR_TYPE_HEADING_RE.search(heading_line) or _MR_TYPE_COMPACT_RE.search(heading_line)
+                notes, _, marker_line = original_user_description.rpartition("\n")
+                document_marker = _MR_TYPE_DOCUMENT_RE.fullmatch(marker_line.strip())
+                if (heading_marker and document_marker and document_marker[1].startswith(heading_marker[1])):
+                    notes, _, marker_line = notes.rstrip().rpartition("\n")
+                    if self._GENERATED_MARKER_LINE.fullmatch(marker_line.strip()):
+                        original_user_description = notes.rstrip()
         else:
             original_user_description = description[start_position:].split("___")[0].strip()
 
@@ -902,6 +912,7 @@ class GitProvider(ABC):
         mr_heading = None
         headers = []
         previous_marker = False
+        seen_generated_marker = False
         in_author_notes = False
         for line in description.split("\n"):
             # Only LF starts a new physical line; preserve CRLF and Unicode offsets.
@@ -927,6 +938,7 @@ class GitProvider(ABC):
                         mr_tokens.add(marker[1])
                         mr_token_prefixes.add(marker[1][:8])
                     previous_marker = bool(self._GENERATED_MARKER_LINE.fullmatch(stripped))
+                    seen_generated_marker = seen_generated_marker or previous_marker
                 candidate = comparison.removesuffix(_DESCRIPTION_TRUNCATED) if end == len(description) else comparison
                 if indent <= 3:
                     candidate = candidate[indent:]
@@ -952,7 +964,7 @@ class GitProvider(ABC):
                         match = (header, offset, offset + len(header))
                         if uses_mr:
                             headers.append(match)
-                            if header == "### **user description**":
+                            if header == "### **user description**" and seen_generated_marker:
                                 in_author_notes = True
                         else:
                             yield match
@@ -998,9 +1010,12 @@ class GitProvider(ABC):
                 while previous >= 0 and not lines[previous].strip():
                     previous -= 1
                 if previous >= 0 and self._GENERATED_MARKER_LINE.fullmatch(lines[previous].strip()):
-                    notes = "\n".join(lines[:previous] + lines[marker_index + 1:]).strip()
-                    prefix, _, last_line = notes.rpartition("\n")
-                    return prefix.rstrip() if self._SEPARATOR_LINE.fullmatch(last_line.strip()) else notes
+                    notes = lines[marker_index + 1:]
+                    while notes and not notes[-1].strip():
+                        notes.pop()
+                    if notes and self._SEPARATOR_LINE.fullmatch(notes[-1].strip()):
+                        notes.pop()
+                    return "\n".join(lines[:previous] + notes).strip()
 
         def is_edge(line: str) -> bool:
             stripped = line.strip()
