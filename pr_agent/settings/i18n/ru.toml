@@ -60,3 +60,8 @@ ai_calls = "Вызовы ИИ"
 estimated_cost = "Оценочная стоимость API"
 cost_unavailable = "недоступна (не удалось рассчитать стоимость ни одного вызова)"
 cost_partial = "частично: успешных вызовов с рассчитанной стоимостью — {priced}; всего успешных вызовов — {calls}"
+
+[description_sections]
+user_description = "Описание пользователя"
+type = "Тип запроса на слияние"
+description = "Описание"

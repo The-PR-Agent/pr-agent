@@ -60,3 +60,8 @@ ai_calls = "AI-aanroepen"
 estimated_cost = "Geschatte API-kosten"
 cost_unavailable = "niet beschikbaar (voor geen enkele aanroep konden de kosten worden berekend)"
 cost_partial = "gedeeltelijk: kosten bekend voor {priced} van {calls} geslaagde aanroepen"
+
+[description_sections]
+user_description = "Gebruikersbeschrijving"
+type = "Type pull request"
+description = "Beschrijving"

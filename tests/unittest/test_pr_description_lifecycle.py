@@ -16,6 +16,7 @@ from pr_agent.git_providers.git_provider import (
     IncompleteBitbucketPullRequestFilesError,
     IncompletePullRequestFilesError,
 )
+from pr_agent.git_providers.github_provider import GithubProvider
 from tests.unittest._settings_helpers import (
     restore_settings,
     snapshot_settings,
@@ -23,9 +24,11 @@ from tests.unittest._settings_helpers import (
 
 _TRACKED_SETTINGS = (
     "config.publish_output",
+    "config.response_language",
     "config.is_auto_command",
     "config.propagate_command_errors",
     "pr_description.enable_help_comment",
+    "pr_description.add_original_user_description",
     "pr_description.enable_help_text",
     "pr_description.enable_semantic_files_types",
     "pr_description.final_update_message",
@@ -307,6 +310,51 @@ def published_description(monkeypatch):
         yield description, provider, progress_comment
     finally:
         restore_settings(settings_snapshot)
+
+
+@pytest.mark.asyncio
+async def test_run_preserves_author_notes_on_upgrade_and_locale_change(published_description, monkeypatch):
+    description, provider, _ = published_description
+    get_settings().pr_description.add_original_user_description = True
+    output_sink = AsyncMock()
+    monkeypatch.setattr(pr_description_module, "push_outputs_async", output_sink)
+    original = "Author notes.\n\n___\n\nMore notes."
+    body = (
+        f"<!-- pr-agent-generated -->\n### **User description**\n{original}"
+        "\n\n___\n\n### **Description**\nOld summary."
+    )
+    for count, (language, summary) in enumerate(
+        (("zh-TW", "描述"), ("en-US", "Description"), ("fr-FR", "Description")), start=1,
+    ):
+        get_settings().set("config.response_language", language)
+        reader = GithubProvider.__new__(GithubProvider)
+        monkeypatch.setattr(reader, "get_pr_description_full", lambda value=body: value)
+        description.user_description = reader.get_user_description()
+        description.data = {"User Description": description.user_description, "description": "New summary."}
+        description.vars = {"title": "Title"}
+        description._prepare_pr_answer = PRDescription._prepare_pr_answer.__get__(description)
+        await description.run()
+        assert provider.publish_description.call_count == count
+        assert output_sink.call_count == count
+        _, body = provider.publish_description.call_args.args
+        assert output_sink.call_args.kwargs["payload"]["User Description"] == original
+        assert "pr-agent:describe:author:" not in output_sink.call_args.kwargs["markdown"]
+        assert original in output_sink.call_args.kwargs["markdown"]
+        assert f"### **{summary}**\nNew summary." in body
+        assert body.endswith(original)
+
+
+@pytest.mark.asyncio
+async def test_describe_layout_does_not_treat_model_boolean_as_author_markdown(published_description):
+    description, provider, _ = published_description
+    get_settings().set("config.response_language", "en-US")
+    description.data = {"User Description": True, "description": "Generated text."}
+    description.vars = {"title": "Title"}
+    description._prepare_pr_answer = PRDescription._prepare_pr_answer.__get__(description)
+
+    await description.run()
+
+    provider.publish_description.assert_called_once()
 
 
 @pytest.mark.asyncio
