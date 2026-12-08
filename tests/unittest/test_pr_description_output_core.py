@@ -322,12 +322,13 @@ def test_gitlab_manual_author_heading_does_not_take_diagram_as_an_author_note(mo
 
 
 @pytest.mark.parametrize("between_diagrams", ["", "    ___\n\n", "\t___\n\n"])
-def test_gitlab_uses_the_divider_to_find_the_generated_diagram(monkeypatch, between_diagrams):
+@pytest.mark.parametrize("divider_gap", ["\n", "\n\n"])
+def test_gitlab_uses_the_divider_to_find_the_generated_diagram(monkeypatch, between_diagrams, divider_gap):
     provider = GitLabProvider.__new__(GitLabProvider)
     diagram = "### Diagram Walkthrough\n\n```mermaid\ngraph TD\nA-->B\n```"
     body = (
         "### **User description**\nNew note.\n\n<!-- pr-agent-generated -->\n"
-        f"### **User description**\nOriginal note.\n\n___\n\n{diagram}\n\n"
+        f"### **User description**\nOriginal note.{divider_gap}___\n\n{diagram}\n\n"
         f"{between_diagrams}{diagram.replace('A-->B', 'C-->D')}"
     )
     monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
@@ -360,10 +361,22 @@ def test_gitlab_prefers_the_generated_file_walkthrough_over_an_unmarked_diagram(
         f"### **User description**\n{original}\n\n___\n\n{file_list}"
     )
     if trailing:
-        body += f"\n\n{diagram}"
+        body += f"\n\n___\n\n{diagram}"
     monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
 
     assert provider.get_user_description() == f"New note.\n\n{original}"
+
+
+@pytest.mark.parametrize("diagram_first", [False, True])
+def test_gitlab_prefers_a_walkthrough_immediately_after_the_preamble(monkeypatch, diagram_first):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    diagram = "### Diagram Walkthrough\n\n```mermaid\ngraph TD\nA-->B\n```"
+    files = "<details open> <summary><h3> File Walkthrough</h3></summary>\n</details>"
+    generated, example = (diagram, files) if diagram_first else (files, diagram)
+    body = f"### **User description**\nNew note.\n\n<!-- pr-agent-generated -->\n{generated}\n\n___\n\n{example}"
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == "New note."
 
 
 def test_gitlab_manual_author_heading_keeps_notes_above_the_file_walkthrough(monkeypatch):
