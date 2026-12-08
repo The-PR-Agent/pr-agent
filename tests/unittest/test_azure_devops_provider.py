@@ -191,6 +191,7 @@ def _linked_work_item_provider(relations, raw_items=()):
     provider.workspace_slug = "my-project"
     provider.repo_slug = "my-repo"
     provider.pr_num = 17
+    provider.pr_url = "https://dev.azure.com/org/My%20Project/_git/my-repo/pullrequest/17"
     provider.azure_devops_client = MagicMock()
     provider.azure_devops_client.get_pull_request_work_item_refs.return_value = relations
     provider.azure_devops_board_client = MagicMock()
@@ -201,7 +202,10 @@ def _linked_work_item_provider(relations, raw_items=()):
 def _work_item(item_id, **fields):
     return SimpleNamespace(
         id=item_id,
-        url=f"https://dev.azure.com/org/project/_workitems/edit/{item_id}",
+        url=f"https://dev.azure.com/org/project/_apis/wit/workItems/{item_id}",
+        _links=SimpleNamespace(
+            html=SimpleNamespace(href=f"https://dev.azure.com/org/project/_workitems/edit/{item_id}")
+        ),
         fields=fields,
     )
 
@@ -285,8 +289,33 @@ def test_get_linked_work_items_canonicalizes_ids_and_preserves_response_mapping_
         },
     ]
     provider.azure_devops_board_client.get_work_items.assert_called_once_with(
-        project="my-project", ids=[1, 2], error_policy="Fail"
+        project="my-project", ids=[1, 2], expand="Links", error_policy="Fail"
     )
+
+
+def test_get_work_items_prefers_the_web_link_over_the_rest_url():
+    item = SimpleNamespace(
+        id=7,
+        url="https://dev.azure.com/org/project/_apis/wit/workItems/7",
+        _links=SimpleNamespace(html=SimpleNamespace(href="https://dev.azure.com/org/My%20Project/_workitems/edit/7")),
+        fields={"System.Title": "Seven"},
+    )
+    provider = _linked_work_item_provider([], [item])
+    provider.azure_devops_board_client.get_work_items.return_value = [item]
+
+    assert provider.get_work_items([7])[0]["url"] == "https://dev.azure.com/org/My%20Project/_workitems/edit/7"
+
+
+def test_get_work_items_builds_a_web_url_when_the_links_block_is_missing():
+    item = SimpleNamespace(
+        id=7,
+        url="https://dev.azure.com/org/project/_apis/wit/workItems/7",
+        fields={},
+    )
+    provider = _linked_work_item_provider([])
+    provider.azure_devops_board_client.get_work_items.return_value = [item]
+
+    assert provider.get_work_items([7])[0]["url"] == "https://dev.azure.com/org/My%20Project/_workitems/edit/7"
 
 
 @pytest.mark.parametrize(
@@ -332,7 +361,7 @@ def test_get_linked_work_items_deduplicates_before_enforcing_batch_limit():
 
     assert len(provider.get_linked_work_items()) == 200
     provider.azure_devops_board_client.get_work_items.assert_called_once_with(
-        project="my-project", ids=list(range(1, 201)), error_policy="Fail"
+        project="my-project", ids=list(range(1, 201)), expand="Links", error_policy="Fail"
     )
 
 
