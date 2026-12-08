@@ -82,7 +82,8 @@ def render_description_with_author(body: str, author: str, heading: str, *, mark
     """Put the preserved Markdown last, where any open fence cannot affect generated sections."""
     if not marked:
         return f"### **{heading}**\n{author}{PR_DESCRIPTION_AUTHOR_DIVIDER}{body}" if author else body
-    if (opener := unterminated_fence_start(body)) is not None:
+    # The footer or author divider starts at the top level, ending any active list item.
+    if (opener := unterminated_fence_start(f"{body}\n{_GENERATED_DESCRIPTION_START}")) is not None:
         body = body[:opener]
     if not author:
         first, newline, tail = body.lstrip("\n").partition("\n")

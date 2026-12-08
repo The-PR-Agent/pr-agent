@@ -174,6 +174,24 @@ def test_description_keeps_valid_fences_opened_on_list_items(bullet, indent, aut
     assert f"{indent}```\n\nSummary after the example." in body
 
 
+@pytest.mark.parametrize("author", ["", "Author notes."])
+def test_description_keeps_tab_indented_content_inside_a_list_fence(author):
+    generated = "### **描述**\n- ````md\n  ```shell\n\tcommand\n  ````\n\nSummary after the example."
+
+    body = render_description_with_author(generated, author, "使用者描述")
+
+    assert "\tcommand\n  ````\n\nSummary after the example." in body
+
+
+@pytest.mark.parametrize("author", ["", "Author notes."])
+def test_description_keeps_a_list_fence_ended_by_the_following_boundary(author):
+    generated = "### **描述**\n- ```text\n  Keep this example."
+
+    body = render_description_with_author(generated, author, "使用者描述")
+
+    assert "- ```text\n  Keep this example." in body
+
+
 def test_description_marker_outdents_a_list_fence_in_prepended_author_notes(monkeypatch):
     provider = GithubProvider.__new__(GithubProvider)
     prefix = "- ```text\n  Code example"

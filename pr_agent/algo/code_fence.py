@@ -100,13 +100,14 @@ def _iter_fence_states(body: str, fence_char: str | None = None) -> Iterator[tup
         opening_list_indent = 0
         content = line
         if fence_char is None:
-            if list_indent and line[:list_indent] != " " * list_indent and line.strip():
+            content = content.expandtabs(4)
+            if list_indent and content[:list_indent] != " " * list_indent and content.strip():
                 active = ""
                 opening_offset = None
                 list_indent = 0
-            if not active and (list_marker := _LIST_FENCE_RE.match(line)):
+            if not active and (list_marker := _LIST_FENCE_RE.match(content)):
                 opening_list_indent = list_marker.end()
-            content = line[list_indent or opening_list_indent:]
+            content = content[list_indent or opening_list_indent:]
             stripped = content.lstrip(" ")
             if len(content) - len(stripped) > 3:
                 yield line_start, line, opening_offset
