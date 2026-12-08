@@ -60,3 +60,11 @@ ai_calls = "استدعاءات الذكاء الاصطناعي"
 estimated_cost = "التكلفة التقديرية لواجهة API"
 cost_unavailable = "غير متاحة (تعذر حساب تكلفة أي استدعاء)"
 cost_partial = "جزئية: عدد الاستدعاءات الناجحة المحسوبة تكلفتها: {priced}؛ إجمالي الاستدعاءات الناجحة: {calls}"
+
+[describe_mr]
+progress = "جارٍ إعداد وصف طلب الدمج..."
+finished = "انتهت عملية إنشاء وصف طلب الدمج."
+update_failed = "تعذّر تحديث وصف طلب الدمج"
+description_link = "وصف طلب الدمج"
+updated = "{link} محدّث حتى أحدث commit {commit}"
+type = "نوع طلب الدمج"

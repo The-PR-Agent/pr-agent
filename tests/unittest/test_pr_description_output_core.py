@@ -29,7 +29,7 @@ import pytest
 import yaml
 from jinja2 import Environment, StrictUndefined, select_autoescape
 
-from pr_agent.algo.comment_identity import PRDescriptionHeader
+from pr_agent.algo.comment_identity import MR_TYPE_DOCUMENT_MARKER, MR_TYPE_HEADING_MARKER, PRDescriptionHeader
 from pr_agent.algo.pr_processing import add_ai_metadata_to_diff_files
 from pr_agent.algo.types import FilePatchInfo
 from pr_agent.algo.utils import process_description
@@ -40,6 +40,7 @@ from pr_agent.git_providers.gitlab_provider import GitLabProvider
 from tests.unittest._settings_helpers import restore_settings, snapshot_settings
 
 KEYS_FIX = ["filename:", "language:", "changes_summary:", "changes_title:", "description:", "title:"]
+MR_TYPE_TOKEN = "0" * 24
 
 
 def _make_instance(prediction_yaml: str = "") -> PRDescription:
@@ -55,6 +56,109 @@ def _make_instance(prediction_yaml: str = "") -> PRDescription:
     obj.file_label_dict = {}
     obj.COLLAPSIBLE_FILE_LIST_THRESHOLD = 8
     return obj
+
+
+@pytest.mark.parametrize("provider_class,heading", [(GithubProvider, "PR Type"), (GitLabProvider, "MR Type")])
+@pytest.mark.parametrize("enable_type", [True, False])
+def test_describe_type_uses_the_actual_provider(monkeypatch, provider_class, heading, enable_type):
+    monkeypatch.setitem(get_settings().config, "response_language", "en-US")
+    monkeypatch.setitem(get_settings().pr_description, "enable_pr_type", enable_type)
+    command = _make_instance()
+    provider = provider_class.__new__(provider_class)
+    command.git_provider = provider
+    command.vars = {"title": "Title"}
+    command.data = {"User Description": "Original notes.", "type": ["Enhancement"], "description": "Summary."}
+
+    _, body, _ = command._prepare_pr_answer()
+
+    assert (f"### **{heading}**" in body) is enable_type
+    assert MR_TYPE_HEADING_MARKER not in body
+    body = command._mark_stored_mr_type(body)
+    assert (MR_TYPE_HEADING_MARKER in body) is (enable_type and provider_class is GitLabProvider)
+    body = body.replace("\n\n\n___", "\n\nMore author notes.\n\n___", 1)
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: "<!-- pr-agent-generated -->\n" + body)
+    assert provider.get_user_description() == "Original notes.\n\nMore author notes."
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_gitlab_does_not_treat_author_mr_heading_as_generated(monkeypatch, generated):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    original = "Intro.\n\n### **MR Type**\n\nAuthor context."
+    if generated:
+        body = (
+            f"<!-- pr-agent-generated -->\n### **User description**\n{original}"
+            "\n\n___\n\n### **PR Type**\nEnhancement."
+        )
+    else:
+        body = original
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == original
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_gitlab_keeps_notes_above_a_generated_type_only_description(monkeypatch, compact):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    body = (
+        f"Added notes.\n\n<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n"
+        f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->\nEnhancement."
+    )
+    if compact:
+        body = body.replace("<!-- ", "<!--").replace(" -->", "-->")
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == "Added notes."
+
+
+@pytest.mark.parametrize("cut_in_heading", [-8, -1, 0, 12, len(MR_TYPE_HEADING_MARKER) + len("### **MR Type** ")])
+@pytest.mark.parametrize("indent", ["", "   "])
+def test_gitlab_capping_at_the_type_heading_preserves_author_notes(monkeypatch, cut_in_heading, indent):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    original = "Intro.\n\n___\n\nAuthor context."
+    body = (
+        f"<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n"
+        f"### **User description**\n{original}\n\n\n___\n\n"
+        f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->\n" + "long description " * 30
+    )
+    limit = body.index("### **MR Type**") + cut_in_heading + len(" ... (description truncated due to length limit)")
+
+    capped = provider.limit_description_characters(body, limit)
+    lines = capped.split("\n")
+    lines[-1] = indent + lines[-1]
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: "\n".join(lines))
+
+    assert len(capped) <= limit
+    assert provider.get_user_description() == original
+
+
+def test_gitlab_ignores_a_marked_mr_heading_copied_from_another_body(monkeypatch):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    original = f"Example.\n\n### **MR Type** {MR_TYPE_HEADING_MARKER}{'1' * 24} -->\n\nMore notes."
+    body = (
+        f"<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n"
+        f"### **User description**\n{original}\n\n___\n\n"
+        f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->\nEnhancement."
+    )
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == original
+
+
+def test_gitlab_preserves_notes_after_a_copied_type_only_description(monkeypatch):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    other_token = "1" * 24
+    pasted = (
+        f"<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{other_token} -->\n"
+        f"### **MR Type** {MR_TYPE_HEADING_MARKER}{other_token} -->\nOld type."
+    )
+    current = (
+        f"<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n"
+        f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->\nCurrent type."
+    )
+    original = f"{pasted}\n\nNotes after the example."
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: f"{original}\n\n{current}")
+
+    assert provider.get_user_description() == original
 
 
 def _settings(

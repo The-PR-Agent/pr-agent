@@ -60,3 +60,11 @@ ai_calls = "KI-Aufrufe"
 estimated_cost = "Geschätzte API-Kosten"
 cost_unavailable = "nicht verfügbar (Kosten konnten für keinen Aufruf berechnet werden)"
 cost_partial = "teilweise: Kosten für {priced} von {calls} erfolgreichen Aufrufen berechnet"
+
+[describe_mr]
+progress = "MR-Beschreibung wird vorbereitet..."
+finished = "Die Erstellung der MR-Beschreibung ist beendet."
+update_failed = "MR-Beschreibung konnte nicht aktualisiert werden"
+description_link = "MR-Beschreibung"
+updated = "{link} wurde auf den neuesten Commit {commit} aktualisiert"
+type = "MR-Typ"

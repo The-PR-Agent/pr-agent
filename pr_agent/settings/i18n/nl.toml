@@ -60,3 +60,11 @@ ai_calls = "AI-aanroepen"
 estimated_cost = "Geschatte API-kosten"
 cost_unavailable = "niet beschikbaar (voor geen enkele aanroep konden de kosten worden berekend)"
 cost_partial = "gedeeltelijk: kosten bekend voor {priced} van {calls} geslaagde aanroepen"
+
+[describe_mr]
+progress = "MR-beschrijving voorbereiden..."
+finished = "Het genereren van de MR-beschrijving is beëindigd."
+update_failed = "De MR-beschrijving kon niet worden bijgewerkt"
+description_link = "MR-beschrijving"
+updated = "{link} bijgewerkt tot en met de nieuwste commit {commit}"
+type = "Type merge request"

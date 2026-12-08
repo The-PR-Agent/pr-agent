@@ -60,3 +60,11 @@ ai_calls = "Lượt gọi AI"
 estimated_cost = "Chi phí API ước tính"
 cost_unavailable = "không có (không tính được chi phí cho bất kỳ lượt gọi nào)"
 cost_partial = "một phần: đã tính chi phí cho {priced} trong tổng số {calls} lượt gọi thành công"
+
+[describe_mr]
+progress = "Đang chuẩn bị mô tả MR..."
+finished = "Quá trình tạo mô tả MR đã kết thúc."
+update_failed = "Không thể cập nhật mô tả MR"
+description_link = "Mô tả MR"
+updated = "Đã cập nhật {link} đến commit mới nhất {commit}"
+type = "Loại yêu cầu hợp nhất"
