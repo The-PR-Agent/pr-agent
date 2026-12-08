@@ -123,6 +123,18 @@ def test_gitlab_preserves_a_fenced_copy_of_the_selected_type_declaration(monkeyp
     assert provider.get_user_description() == original
 
 
+@pytest.mark.parametrize("indent", ["    ", "\t"])
+def test_gitlab_ignores_indented_copies_of_the_type_declaration(monkeypatch, indent):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    marker = f"<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->"
+    example = "\n".join(indent + line for line in marker.splitlines())
+    heading = f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->"
+    body = f"Intro.\n\n{marker}\n\n{example}\n\nKeep this note.\n\n{heading}\nEnhancement."
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == f"Intro.\n\n\n{example}\n\nKeep this note."
+
+
 def test_gitlab_preserves_setext_heading_across_selected_type_preamble(monkeypatch):
     provider = GitLabProvider.__new__(GitLabProvider)
     body = (
@@ -307,6 +319,19 @@ def test_gitlab_manual_author_heading_does_not_take_diagram_as_an_author_note(mo
     monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
 
     assert provider.get_user_description() == f"New note.\n\n{author}"
+
+
+def test_gitlab_uses_the_divider_to_find_the_generated_diagram(monkeypatch):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    diagram = "### Diagram Walkthrough\n\n```mermaid\ngraph TD\nA-->B\n```"
+    body = (
+        "### **User description**\nNew note.\n\n<!-- pr-agent-generated -->\n"
+        f"### **User description**\nOriginal note.\n\n___\n\n{diagram}\n\n"
+        f"{diagram.replace('A-->B', 'C-->D')}"
+    )
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == "New note.\n\nOriginal note."
 
 
 def test_gitlab_manual_author_heading_keeps_notes_above_the_file_walkthrough(monkeypatch):
