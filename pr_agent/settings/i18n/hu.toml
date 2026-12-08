@@ -60,3 +60,11 @@ ai_calls = "AI-hívások"
 estimated_cost = "Becsült API-költség"
 cost_unavailable = "nem érhető el (egyetlen hívás költségét sem lehetett kiszámítani)"
 cost_partial = "részleges: a sikeres hívások közül {priced} hívás költségét számítottuk ki; a sikeres hívások teljes száma: {calls}"
+
+[describe_mr]
+progress = "Az MR-leírás előkészítése..."
+finished = "Az MR-leírás elkészítése befejeződött."
+update_failed = "Nem sikerült frissíteni az MR-leírást"
+description_link = "MR-leírás"
+updated = "{link} frissítve a legújabb commitig {commit}"
+type = "A merge request típusa"

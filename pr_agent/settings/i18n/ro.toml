@@ -60,3 +60,11 @@ ai_calls = "Apeluri AI"
 estimated_cost = "Cost estimat pentru API"
 cost_unavailable = "indisponibil (nu s-a putut calcula costul niciunui apel)"
 cost_partial = "parțial: apeluri reușite cu cost calculat — {priced}; apeluri reușite în total — {calls}"
+
+[describe_mr]
+progress = "Se pregătește descrierea MR-ului..."
+finished = "Generarea descrierii MR-ului s-a încheiat."
+update_failed = "Descrierea MR-ului nu a putut fi actualizată"
+description_link = "Descrierea MR-ului"
+updated = "{link} actualizată până la cel mai recent commit {commit}"
+type = "Tipul cererii de îmbinare"

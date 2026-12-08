@@ -60,3 +60,11 @@ ai_calls = "קריאות AI"
 estimated_cost = "עלות API משוערת"
 cost_unavailable = "לא זמינה (לא ניתן היה לחשב עלות לאף קריאה)"
 cost_partial = "נתון חלקי: קריאות שהצליחו ועלותן חושבה — {priced}; קריאות שהצליחו בסך הכול — {calls}"
+
+[describe_mr]
+progress = "תיאור בקשת המיזוג בהכנה..."
+finished = "יצירת תיאור בקשת המיזוג הסתיימה."
+update_failed = "לא ניתן לעדכן את תיאור בקשת המיזוג"
+description_link = "תיאור בקשת המיזוג"
+updated = "{link} עודכן עד ל־commit האחרון {commit}"
+type = "סוג בקשת המיזוג"

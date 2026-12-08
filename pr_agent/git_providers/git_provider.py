@@ -16,6 +16,10 @@ from urllib.parse import urlsplit
 from starlette_context import context
 
 from pr_agent.algo.comment_identity import (
+    MR_TYPE_COMPACT_MARKER,
+    MR_TYPE_DOCUMENT_MARKER,
+    MR_TYPE_HEADING,
+    MR_TYPE_HEADING_MARKER,
     PRCommandNoticeIdentity,
     PRDescriptionHeader,
     PRDescriptionIdentity,
@@ -84,6 +88,19 @@ _FILE_WALKTHROUGH_OPENERS = tuple(
     for status in ("", " open")
 )
 _DESCRIPTION_TRUNCATED = " ... (description truncated due to length limit)"
+
+
+_MR_TYPE_DOCUMENT_RE = re.compile(
+    rf"<!--[ \t]*{re.escape(MR_TYPE_DOCUMENT_MARKER.removeprefix('<!-- '))}([0-9a-f]{{24}})[ \t]*-->"
+)
+_MR_TYPE_HEADING_RE = re.compile(
+    rf"\*\*[ \t]*<!--[ \t]*{re.escape(MR_TYPE_HEADING_MARKER.removeprefix('<!-- '))}"
+    r"([0-9a-f]{24})[ \t]*-->[ \t\r]*$"
+)
+_MR_TYPE_COMPACT_RE = re.compile(r"<!--[ \t]*mr-type:([0-9a-f]{8})[ \t]*-->[ \t\r]*$")
+_MR_PREAMBLE = "<!-- pr-agent-generated -->"
+_DIAGRAM_WALKTHROUGH_HEADING = f"### {PRDescriptionHeader.DIAGRAM_WALKTHROUGH.value.lower()}"
+_MR_WALKTHROUGH_OPENERS = tuple(opener.lower() for opener in _FILE_WALKTHROUGH_OPENERS)
 
 
 @dataclass
@@ -385,6 +402,8 @@ def _is_line_number(value) -> bool:
 
 
 class GitProvider(ABC):
+    uses_merge_request_terminology = False
+
     # Keep manual-command reuse opt-in because providers can retain PR revision state.
     reuse_for_manual_command = False
 
@@ -851,11 +870,27 @@ class GitProvider(ABC):
             return ""
 
         # Ignore quoted headers and sections preceding the selected user description.
-        end_position = next((start for header, start, _ in headers if header != user_description_header), None)
-        if end_position is not None:
-            original_user_description = description[start_position:end_position].strip()
-            if original_user_description.endswith("___"):
-                original_user_description = original_user_description[:-3].strip()
+        next_heading = next((entry for entry in headers if entry[0] != user_description_header), None)
+        if next_heading is not None:
+            header, end_position, heading_end = next_heading
+            if header == _MR_PREAMBLE:
+                next_heading = next(headers, None)
+                notes_end = next_heading[1] if next_heading else len(description)
+                following_notes = description[heading_end:notes_end].strip()
+                if next_heading and next_heading[0] == MR_TYPE_HEADING:
+                    text, _, last_line = following_notes.rpartition("\n")
+                    if self._SEPARATOR_LINE.fullmatch(last_line.strip()):
+                        following_notes = text.rstrip()
+                notes = [description[start_position:end_position].strip(), following_notes]
+                if next_heading and next_heading[0] == user_description_header:
+                    author_start = next_heading[2]
+                    section = next((entry for entry in headers if entry[0] != user_description_header), None)
+                    author_end = section[1] if section else len(description)
+                    notes.append(description[author_start:author_end].strip().removesuffix("___").rstrip())
+                original_user_description = "\n\n".join(filter(None, notes))
+            else:
+                original_user_description = description[start_position:end_position].strip()
+                original_user_description = original_user_description.removesuffix("___").rstrip()
         else:
             original_user_description = description[start_position:].split("___")[0].strip()
 
@@ -880,10 +915,48 @@ class GitProvider(ABC):
         fence_char = ""
         fence_length = 0
         offset = 0
-        for line in description.split("\n"):
+        uses_mr = getattr(self, "uses_merge_request_terminology", False) is True
+        mr_tokens = set()
+        mr_token_prefixes = set()
+        mr_heading = None
+        mr_declaration_offsets = {}
+        matched_mr_preamble = None
+        marker_start = 0
+        manual_author_heading = None
+        mr_preamble = None
+        mr_document_end = None
+        previous_mr_sections = None
+        pending_mr_documents = {}
+        seen_description_section = False
+        pending_diagram = None
+        walkthrough_evidence = {}
+        last_line_is_divider = False
+        last_nonblank_offset = None
+        headers = []
+        previous_marker = False
+        seen_generated_marker = False
+        in_author_notes = False
+        lines = description.split("\n")
+        for line_index, line in enumerate(lines):
             # Only LF starts a new physical line; preserve CRLF and Unicode offsets.
             delimiter = line.lstrip(" ")
             indent = len(line) - len(delimiter)
+            stripped = line.strip()
+            indented_code = indent >= 4 or delimiter.startswith("\t")
+            previous_line_is_divider = last_line_is_divider
+            previous_nonblank_offset = last_nonblank_offset
+            if uses_mr and stripped:
+                last_nonblank_offset = offset
+                last_line_is_divider = (
+                    not fence_char and not indented_code and self._SEPARATOR_LINE.fullmatch(stripped) is not None
+                    and (not stripped.startswith("-") or line_index == 0 or not lines[line_index - 1].strip())
+                )
+            if pending_diagram and delimiter.strip():
+                opening = re.match(r"`{3,}mermaid(?![A-Za-z0-9_-])", delimiter)
+                if indent <= 3 and opening and "`" not in delimiter[opening.end():]:
+                    headers.append(pending_diagram)
+                    in_author_notes = False
+                pending_diagram = None
             if indent <= 3 and delimiter[:1] in ("`", "~"):
                 char = delimiter[0]
                 length = len(delimiter) - len(delimiter.lstrip(char))
@@ -892,11 +965,86 @@ class GitProvider(ABC):
                         fence_char = ""
                 elif length >= 3 and (char != "`" or "`" not in delimiter[length:]):
                     fence_char, fence_length = char, length
+                previous_marker = False
                 offset += len(line) + 1
                 continue
             if not fence_char:
                 comparison = line.lower()
+                end = offset + len(line)
+                if indented_code and stripped:
+                    previous_marker = False
+                if uses_mr and stripped and not in_author_notes and not indented_code:
+                    if previous_marker and (marker := _MR_TYPE_DOCUMENT_RE.fullmatch(stripped)):
+                        mr_tokens.add(marker[1])
+                        mr_token_prefixes.add(marker[1][:8])
+                        mr_document_end = end
+                        if manual_author_heading is None:
+                            declaration = (_MR_PREAMBLE, marker_start, end)
+                            mr_declaration_offsets[marker[1]] = declaration
+                            mr_declaration_offsets[marker[1][:8]] = declaration
+                    previous_marker = bool(self._GENERATED_MARKER_LINE.fullmatch(stripped))
+                    if previous_marker:
+                        marker_start = offset
+                    if previous_marker and manual_author_heading:
+                        pending_type = mr_tokens and mr_heading is None and not seen_description_section
+                        if pending_type:
+                            # An isolated comment cannot replace a pending declaration.
+                            following = line_index + 1
+                            while following < len(lines) and not lines[following].strip():
+                                following += 1
+                            previous_marker = (following < len(lines)
+                                               and _MR_TYPE_DOCUMENT_RE.fullmatch(lines[following].strip()) is not None)
+                        if previous_marker:
+                            # An author heading above the preamble may contain pasted sections.
+                            if mr_preamble and (mr_heading or len(headers) > 1):
+                                previous_mr_sections = (mr_preamble, mr_document_end, mr_heading, headers)
+                            if mr_preamble and mr_heading is None:
+                                for token in mr_tokens:
+                                    document = (mr_preamble, mr_document_end, token, headers)
+                                    pending_mr_documents[token] = document
+                                    pending_mr_documents[token[:8]] = document
+                            mr_preamble = (_MR_PREAMBLE, offset, end)
+                            mr_heading = None
+                            mr_document_end = None
+                            seen_description_section = False
+                            mr_tokens.clear()
+                            mr_token_prefixes.clear()
+                            headers = [manual_author_heading]
+                    seen_generated_marker = seen_generated_marker or previous_marker
+                candidate = comparison.removesuffix(_DESCRIPTION_TRUNCATED) if end == len(description) else comparison
+                if indent <= 3:
+                    candidate = candidate[indent:]
+                if mr_tokens or pending_mr_documents:
+                    type_marker = None
+                    if candidate.startswith("### **"):
+                        type_marker = _MR_TYPE_HEADING_RE.search(candidate)
+                    if type_marker is None and candidate.startswith(("<!--", "### **")):
+                        type_marker = _MR_TYPE_COMPACT_RE.search(candidate)
+                    if type_marker:
+                        token = type_marker[1]
+                        if (token not in mr_tokens and token not in mr_token_prefixes
+                                and token in pending_mr_documents):
+                            mr_preamble, mr_document_end, declared_token, headers = pending_mr_documents[token]
+                            mr_tokens = {declared_token}
+                            mr_token_prefixes = {declared_token[:8]}
+                        if token in mr_tokens or token in mr_token_prefixes:
+                            mr_heading = (MR_TYPE_HEADING, offset, end)
+                            matched_mr_preamble = mr_declaration_offsets.get(token)
+                            if manual_author_heading:
+                                in_author_notes = False
                 generated_by_comparison = comparison.rstrip()
+                if manual_author_heading and mr_preamble:
+                    diagram_heading = candidate.rstrip() == _DIAGRAM_WALKTHROUGH_HEADING
+                    file_walkthrough = candidate.startswith(_MR_WALKTHROUGH_OPENERS)
+                    if diagram_heading:
+                        pending_diagram = (_DIAGRAM_WALKTHROUGH_HEADING, offset, end)
+                    if file_walkthrough:
+                        headers.append((PRDescriptionHeader.FILE_WALKTHROUGH.value, offset, end))
+                        in_author_notes = False
+                    if diagram_heading or file_walkthrough:
+                        # A walkthrough can be the first generated section, before any divider.
+                        directly_after_preamble = previous_nonblank_offset == mr_preamble[1]
+                        walkthrough_evidence[offset] = 2 if directly_after_preamble else int(previous_line_is_divider)
                 for header in self._possible_headers():
                     generated_by_header = header.startswith("### 🤖 generated by ")
                     if generated_by_header:
@@ -907,9 +1055,64 @@ class GitProvider(ABC):
                     else:
                         matches = comparison.startswith(header)
                     if matches:
-                        yield header, offset, offset + len(header)
+                        match = (header, offset, offset + len(header))
+                        if uses_mr:
+                            headers.append(match)
+                            if header == "### **user description**":
+                                if seen_generated_marker:
+                                    in_author_notes = True
+                                elif manual_author_heading is None:
+                                    manual_author_heading = match
+                            elif manual_author_heading:
+                                seen_description_section = True
+                                in_author_notes = False
+                        else:
+                            yield match
                         break
             offset += len(line) + 1
+        if uses_mr:
+            if previous_mr_sections and mr_heading is None and len(headers) == 1:
+                mr_preamble, mr_document_end, mr_heading, headers = previous_mr_sections
+            if mr_heading:
+                headers.append(mr_heading)
+            if mr_preamble:
+                auxiliary_headers = (_DIAGRAM_WALKTHROUGH_HEADING, PRDescriptionHeader.FILE_WALKTHROUGH.value)
+                generated_section = mr_heading or next((
+                    header for header in headers
+                    if header[0].startswith("### **") and header[0] != "### **user description**"
+                ), None)
+                if generated_section:
+                    headers = [header for header in headers if header[0] not in auxiliary_headers
+                               or header[1] > generated_section[1]]
+                else:
+                    walkthroughs = {}
+                    for header in headers:
+                        if header[0] not in auxiliary_headers:
+                            continue
+                        previous = walkthroughs.get(header[0])
+                        if previous is None or walkthrough_evidence[header[1]] >= walkthrough_evidence[previous[1]]:
+                            walkthroughs[header[0]] = header
+                    diagram = walkthroughs.get(_DIAGRAM_WALKTHROUGH_HEADING)
+                    file_heading = PRDescriptionHeader.FILE_WALKTHROUGH.value
+                    files = walkthroughs.get(file_heading)
+                    if diagram and files:
+                        diagram_rank = walkthrough_evidence[diagram[1]]
+                        files_rank = walkthrough_evidence[files[1]]
+                        file_after_diagram = any(header[0] == file_heading and header[1] > diagram[1]
+                                                 for header in headers)
+                        if files_rank > diagram_rank:
+                            del walkthroughs[_DIAGRAM_WALKTHROUGH_HEADING]
+                        elif files[1] < diagram[1] and (diagram_rank > files_rank or file_after_diagram):
+                            del walkthroughs[file_heading]
+                    headers = [header for header in headers if header[0] not in auxiliary_headers]
+                    headers.extend(walkthroughs.values())
+            if mr_preamble and len(headers) > 1:
+                if mr_document_end is not None:
+                    mr_preamble = (_MR_PREAMBLE, mr_preamble[1], mr_document_end)
+                headers.append(mr_preamble)
+            elif matched_mr_preamble and manual_author_heading is None:
+                headers.append(matched_mr_preamble)
+            yield from sorted(headers, key=lambda item: item[1])
 
     # Unique headers tolerate leading content in old generated descriptions (#2633).
     _UNIQUE_PR_AGENT_HEADERS = frozenset((
@@ -926,17 +1129,30 @@ class GitProvider(ABC):
 
     def _get_text_before_first_header(self, description: str) -> str:
         """Return author text left above the first pr-agent section after its header was removed."""
-        first_header = next(iter(self._iter_description_headers(description)), None)
+        headers = iter(self._iter_description_headers(description))
+        first_header = next(headers, None)
         # Marker mode interleaves "Generated by" sections with the user's template; text above
         # the first one is a template fragment, and republishing it would drop the rest.
         if first_header is None or first_header[0].startswith("### 🤖 generated by "):
             return ""
+        if first_header[0] == _MR_PREAMBLE:
+            _, preamble_start, preamble_end = first_header
+            next_header = next(headers, None)
+            notes_end = next_header[1] if next_header else len(description)
+            tail = description[preamble_end + 1:notes_end].split("\n")
+            while tail and not tail[-1].strip():
+                tail.pop()
+            if tail and self._SEPARATOR_LINE.fullmatch(tail[-1].strip()):
+                tail.pop()
+            return (description[:preamble_start] + "\n".join(tail)).strip()
         lines = description[:first_header[1]].split("\n")
 
         def is_edge(line: str) -> bool:
             stripped = line.strip()
             return (not stripped or bool(self._SEPARATOR_LINE.fullmatch(stripped))
-                    or bool(self._GENERATED_MARKER_LINE.fullmatch(stripped)))
+                    or bool(self._GENERATED_MARKER_LINE.fullmatch(stripped))
+                    or (getattr(self, "uses_merge_request_terminology", False) is True
+                        and bool(_MR_TYPE_DOCUMENT_RE.fullmatch(stripped))))
 
         start, end = 0, len(lines)
         while start < end and is_edge(lines[start]):
@@ -952,7 +1168,7 @@ class GitProvider(ABC):
         unique_headers = self._UNIQUE_PR_AGENT_HEADERS | {
             f"### \U0001f916 generated by {get_bot_display_name().lower()}"
         }
-        return any(header in unique_headers or start == 0
+        return any(header in unique_headers or header == MR_TYPE_HEADING or start == 0
                    for header, start, _ in self._iter_description_headers(description_lowercase))
 
     @abstractmethod
@@ -1524,10 +1740,30 @@ class GitProvider(ABC):
             if walkthrough_start != -1:
                 pr_body = pr_body[:walkthrough_start]
         if len(pr_body) > max_chars:
-            pr_body = pr_body[:max_chars - len(_DESCRIPTION_TRUNCATED)] + _DESCRIPTION_TRUNCATED
+            cutoff = max_chars - len(_DESCRIPTION_TRUNCATED)
+            capped = pr_body[:cutoff] + _DESCRIPTION_TRUNCATED
+            if cutoff >= 0 and getattr(self, "uses_merge_request_terminology", False) is True:
+                capped = self._retain_capped_mr_type(pr_body, max_chars, cutoff) or capped
+            pr_body = capped
         get_logger().warning(f"PR description of {full_length} characters is over the limit of {max_chars}; "
                              f"publishing {len(pr_body)}")
         return pr_body
+
+    def _retain_capped_mr_type(self, body: str, max_chars: int, cutoff: int) -> str | None:
+        for header, start, end in self._iter_description_headers(body):
+            if header != MR_TYPE_HEADING or not start - len("\n\n\n___\n\n") <= cutoff <= end:
+                continue
+            if end <= max_chars:
+                return body[:end]
+            line = body[start:end]
+            marker = _MR_TYPE_HEADING_RE.search(line) or _MR_TYPE_COMPACT_RE.search(line)
+            if marker:
+                compact = f"{MR_TYPE_COMPACT_MARKER}{marker[1][:8]} -->"
+                visible = line[:marker.start() + 2].rstrip() if line.startswith("### **") else ""
+                if visible and start + len(visible) + 1 + len(compact) <= max_chars:
+                    return f"{body[:start]}{visible} {compact}"
+                return f"{body[:start]}{compact}"
+        return None
 
 
 def get_main_pr_language(languages, files) -> str:

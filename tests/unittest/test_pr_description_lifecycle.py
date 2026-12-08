@@ -16,6 +16,7 @@ from pr_agent.git_providers.git_provider import (
     IncompleteBitbucketPullRequestFilesError,
     IncompletePullRequestFilesError,
 )
+from pr_agent.git_providers.gitlab_provider import GitLabProvider
 from tests.unittest._settings_helpers import (
     restore_settings,
     snapshot_settings,
@@ -35,6 +36,17 @@ _TRACKED_SETTINGS = (
     "pr_description.publish_labels",
     "pr_description.use_description_markers",
 )
+
+
+@pytest.mark.parametrize("language,notice", [
+    ("en-US", "Preparing MR description..."),
+    ("zh-TW", "正在準備 MR 描述..."),
+])
+def test_gitlab_describe_progress_label(monkeypatch, language, notice):
+    monkeypatch.setitem(get_settings().config, "response_language", language)
+    provider = GitLabProvider.__new__(GitLabProvider)
+    description = _make_description(provider)
+    assert description._describe_progress_body("progress") == f"{notice} progress"
 
 
 def _make_description(provider):

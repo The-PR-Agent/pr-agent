@@ -29,7 +29,7 @@ import pytest
 import yaml
 from jinja2 import Environment, StrictUndefined, select_autoescape
 
-from pr_agent.algo.comment_identity import PRDescriptionHeader
+from pr_agent.algo.comment_identity import MR_TYPE_DOCUMENT_MARKER, MR_TYPE_HEADING_MARKER, PRDescriptionHeader
 from pr_agent.algo.pr_processing import add_ai_metadata_to_diff_files
 from pr_agent.algo.types import FilePatchInfo
 from pr_agent.algo.utils import process_description
@@ -40,6 +40,7 @@ from pr_agent.git_providers.gitlab_provider import GitLabProvider
 from tests.unittest._settings_helpers import restore_settings, snapshot_settings
 
 KEYS_FIX = ["filename:", "language:", "changes_summary:", "changes_title:", "description:", "title:"]
+MR_TYPE_TOKEN = "0" * 24
 
 
 def _make_instance(prediction_yaml: str = "") -> PRDescription:
@@ -55,6 +56,433 @@ def _make_instance(prediction_yaml: str = "") -> PRDescription:
     obj.file_label_dict = {}
     obj.COLLAPSIBLE_FILE_LIST_THRESHOLD = 8
     return obj
+
+
+@pytest.mark.parametrize("provider_class,heading", [(GithubProvider, "PR Type"), (GitLabProvider, "MR Type")])
+@pytest.mark.parametrize("enable_type", [True, False])
+def test_describe_type_uses_the_actual_provider(monkeypatch, provider_class, heading, enable_type):
+    monkeypatch.setitem(get_settings().config, "response_language", "en-US")
+    monkeypatch.setitem(get_settings().pr_description, "enable_pr_type", enable_type)
+    command = _make_instance()
+    provider = provider_class.__new__(provider_class)
+    command.git_provider = provider
+    command.vars = {"title": "Title"}
+    command.data = {"User Description": "Original notes.", "type": ["Enhancement"], "description": "Summary."}
+
+    _, body, _ = command._prepare_pr_answer()
+
+    assert (f"### **{heading}**" in body) is enable_type
+    assert MR_TYPE_HEADING_MARKER not in body
+    body = command._mark_stored_mr_type(body)
+    assert (MR_TYPE_HEADING_MARKER in body) is (enable_type and provider_class is GitLabProvider)
+    body = body.replace("\n\n\n___", "\n\nMore author notes.\n\n___", 1)
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: "<!-- pr-agent-generated -->\n" + body)
+    assert provider.get_user_description() == "Original notes.\n\nMore author notes."
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_gitlab_does_not_treat_author_mr_heading_as_generated(monkeypatch, generated):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    original = "Intro.\n\n### **MR Type**\n\nAuthor context."
+    if generated:
+        body = (
+            f"<!-- pr-agent-generated -->\n### **User description**\n{original}"
+            "\n\n___\n\n### **PR Type**\nEnhancement."
+        )
+    else:
+        body = original
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == original
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_gitlab_keeps_notes_above_a_generated_type_only_description(monkeypatch, compact):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    body = (
+        f"Added notes.\n\n<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n"
+        f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->\nEnhancement."
+    )
+    if compact:
+        body = body.replace("<!-- ", "<!--").replace(" -->", "-->")
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == "Added notes."
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_gitlab_preserves_a_fenced_copy_of_the_selected_type_declaration(monkeypatch, compact):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    marker = f"<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->"
+    original = f"Intro.\n\n```text\n{marker}\n```\n\nKeep this note."
+    heading_marker = (f"<!-- mr-type:{MR_TYPE_TOKEN[:8]} -->" if compact
+                      else f"{MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->")
+    body = f"{original}\n\n{marker}\n### **MR Type** {heading_marker}\nEnhancement."
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == original
+
+
+@pytest.mark.parametrize("indent", ["    ", "\t"])
+def test_gitlab_ignores_indented_copies_of_the_type_declaration(monkeypatch, indent):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    marker = f"<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->"
+    example = "\n".join(indent + line for line in marker.splitlines())
+    heading = f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->"
+    body = f"Intro.\n\n{marker}\n\n{example}\n\nKeep this note.\n\n{heading}\nEnhancement."
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == f"Intro.\n\n\n{example}\n\nKeep this note."
+
+
+def test_gitlab_preserves_setext_heading_across_selected_type_preamble(monkeypatch):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    body = (
+        f"Release validation\n<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n"
+        f"---\n\n___\n\n### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->\nEnhancement."
+    )
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == "Release validation\n---"
+
+
+@pytest.mark.parametrize("cut_in_heading", [-8, -1, 0, 12, len(MR_TYPE_HEADING_MARKER) + len("### **MR Type** ")])
+@pytest.mark.parametrize("indent", ["", "   "])
+def test_gitlab_capping_at_the_type_heading_preserves_author_notes(monkeypatch, cut_in_heading, indent):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    original = "Intro.\n\n___\n\nAuthor context."
+    body = (
+        f"<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n"
+        f"### **User description**\n{original}\n\n\n___\n\n"
+        f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->\n" + "long description " * 30
+    )
+    limit = body.index("### **MR Type**") + cut_in_heading + len(" ... (description truncated due to length limit)")
+
+    capped = provider.limit_description_characters(body, limit)
+    lines = capped.split("\n")
+    lines[-1] = indent + lines[-1]
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: "\n".join(lines))
+
+    assert len(capped) <= limit
+    assert provider.get_user_description() == original
+
+
+def test_gitlab_ignores_a_marked_mr_heading_copied_from_another_body(monkeypatch):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    original = f"Example.\n\n### **MR Type** {MR_TYPE_HEADING_MARKER}{'1' * 24} -->\n\nMore notes."
+    body = (
+        f"<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n"
+        f"### **User description**\n{original}\n\n___\n\n"
+        f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->\nEnhancement."
+    )
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == original
+
+
+def test_gitlab_keeps_type_only_example_inside_notes_when_its_own_type_is_disabled(monkeypatch):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    original = (
+        f"Example:\n\n<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n"
+        f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->\nOld type.\n\nKeep these notes."
+    )
+    body = (
+        f"<!-- pr-agent-generated -->\n### **User description**\n{original}"
+        "\n\n___\n\n### **Description**\nNew."
+    )
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == original
+
+
+@pytest.mark.parametrize("separator", ["___", "---", "***"])
+@pytest.mark.parametrize("author", ["", "Keep this note.\n\n___"])
+def test_gitlab_removed_author_heading_does_not_turn_generated_divider_into_notes(monkeypatch, separator, author):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    body = (
+        f"<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n"
+        f"{author}\n\n{separator}\n\n"
+        f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->\nEnhancement."
+    )
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == author
+
+
+@pytest.mark.parametrize(("heading", "author"), [
+    ("### **User description**\n", "First note.\n\n___\n\nSecond note."),
+    ("### **User description**\n", "Keep this divider.\n\n___"),
+    ("", "Rollout checklist\n---"),
+])
+def test_gitlab_preserves_manual_notes_above_the_generated_document(monkeypatch, heading, author):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    body = (
+        f"{heading}{author}\n\n<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n"
+        f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->\nEnhancement."
+    )
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == author
+
+
+def test_gitlab_preserves_notes_after_a_copied_type_only_description(monkeypatch):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    other_token = "1" * 24
+    pasted = (
+        f"<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{other_token} -->\n"
+        f"### **MR Type** {MR_TYPE_HEADING_MARKER}{other_token} -->\nOld type."
+    )
+    current = (
+        f"<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n"
+        f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->\nCurrent type."
+    )
+    original = f"{pasted}\n\nNotes after the example."
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: f"{original}\n\n{current}")
+
+    assert provider.get_user_description() == original
+
+
+@pytest.mark.parametrize("enable_pr_type", [False, True])
+@pytest.mark.parametrize("pasted_type", [False, True])
+@pytest.mark.parametrize("pasted_author", ["", "### **User description**\nPasted notes.\n\n___\n\n"])
+def test_gitlab_manual_author_heading_keeps_a_pasted_generated_block(
+    monkeypatch, enable_pr_type, pasted_type, pasted_author,
+):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    other_token = "1" * 24
+    pasted_intro = f"{MR_TYPE_DOCUMENT_MARKER}{other_token} -->\n" if pasted_type else ""
+    pasted_section = (
+        f"### **MR Type** {MR_TYPE_HEADING_MARKER}{other_token} -->\nOld type."
+        if pasted_type else "### **Description**\nOld summary."
+    )
+    original = (
+        f"Example:\n\n<!-- pr-agent-generated -->\n{pasted_intro}{pasted_author}{pasted_section}"
+        "\n\nKeep these notes."
+    )
+    generated = "<!-- pr-agent-generated -->\n### **Description**\nCurrent summary."
+    if enable_pr_type:
+        generated = (
+            f"<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n"
+            f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->\nCurrent type."
+        )
+    body = f"### **User description**\n{original}\n\n{generated}"
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == original
+
+
+@pytest.mark.parametrize("type_heading", [False, True])
+def test_gitlab_manual_author_heading_keeps_notes_after_the_document_marker(monkeypatch, type_heading):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    body = (
+        f"### **User description**\nFirst note.\n\n<!-- pr-agent-generated -->\n"
+        f"{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n\nSecond note.\n\n"
+    )
+    if type_heading:
+        body += f"___\n\n### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->\nEnhancement."
+    else:
+        body += "### **Description**\nSummary."
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == "First note.\n\nSecond note."
+
+
+def test_gitlab_manual_author_heading_keeps_the_existing_author_section(monkeypatch):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    body = (
+        f"### **User description**\nNew note.\n\n<!-- pr-agent-generated -->\n"
+        f"{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n### **User description**\nOriginal author text.\n\n___\n\n"
+        f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->\nEnhancement."
+    )
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == "New note.\n\nOriginal author text."
+
+
+@pytest.mark.parametrize("author", [
+    "Original note.",
+    "First note.\n\n___\n\nSecond note with some___identifier.",
+    "First note.\n\n### Diagram Walkthrough notes\nAuthor-owned notes.",
+    "First note.\n\n### Diagram Walkthrough\nAuthor-owned notes.",
+    "First note.\n\n### Diagram Walkthrough\n```mermaid```\nAuthor-owned notes.",
+    "First note.\n\n### Diagram Walkthrough\n```mermaid\ngraph LR\nX-->Y\n```\nAuthor-owned notes.",
+])
+@pytest.mark.parametrize("fence", ["```mermaid", '```mermaid title="Flow"', "````mermaid"])
+def test_gitlab_manual_author_heading_does_not_take_diagram_as_an_author_note(monkeypatch, author, fence):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    closing_fence = fence.partition("mermaid")[0]
+    body = (
+        "### **User description**\nNew note.\n\n<!-- pr-agent-generated -->\n"
+        f"### **User description**\n{author}\n\n___\n\n"
+        f"### Diagram Walkthrough\n\n{fence}\ngraph TD\nA-->B\n{closing_fence}"
+    )
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == f"New note.\n\n{author}"
+
+
+@pytest.mark.parametrize("between_diagrams", ["", "    ___\n\n", "\t___\n\n"])
+@pytest.mark.parametrize("divider_gap", ["\n", "\n\n"])
+def test_gitlab_uses_the_divider_to_find_the_generated_diagram(monkeypatch, between_diagrams, divider_gap):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    diagram = "### Diagram Walkthrough\n\n```mermaid\ngraph TD\nA-->B\n```"
+    body = (
+        "### **User description**\nNew note.\n\n<!-- pr-agent-generated -->\n"
+        f"### **User description**\nOriginal note.{divider_gap}___\n\n{diagram}\n\n"
+        f"{between_diagrams}{diagram.replace('A-->B', 'C-->D')}"
+    )
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == "New note.\n\nOriginal note."
+
+
+def test_gitlab_uses_the_diagram_when_both_walkthroughs_are_generated(monkeypatch):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    file_list = "<details open> <summary><h3> File Walkthrough</h3></summary>\n</details>"
+    original = f"First note.\n\n___\n\n{file_list}\n\nKeep this note."
+    generated = f"### Diagram Walkthrough\n\n```mermaid\ngraph TD\nA-->B\n```\n\n{file_list}"
+    body = (
+        "### **User description**\nNew note.\n\n<!-- pr-agent-generated -->\n"
+        f"### **User description**\n{original}\n\n___\n\n{generated}"
+    )
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == f"New note.\n\n{original}"
+
+
+@pytest.mark.parametrize("trailing", [False, True])
+def test_gitlab_prefers_the_generated_file_walkthrough_over_an_unmarked_diagram(monkeypatch, trailing):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    diagram = "### Diagram Walkthrough\n\n```mermaid\ngraph TD\nA-->B\n```"
+    original = "Original note." if trailing else f"Original note.\n\n{diagram}\n\nKeep this note."
+    file_list = "<details open> <summary><h3> File Walkthrough</h3></summary>\n</details>"
+    body = (
+        "### **User description**\nNew note.\n\n<!-- pr-agent-generated -->\n"
+        f"### **User description**\n{original}\n\n___\n\n{file_list}"
+    )
+    if trailing:
+        body += f"\n\n___\n\n{diagram}"
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == f"New note.\n\n{original}"
+
+
+@pytest.mark.parametrize("diagram_first", [False, True])
+def test_gitlab_prefers_a_walkthrough_immediately_after_the_preamble(monkeypatch, diagram_first):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    diagram = "### Diagram Walkthrough\n\n```mermaid\ngraph TD\nA-->B\n```"
+    files = "<details open> <summary><h3> File Walkthrough</h3></summary>\n</details>"
+    generated, example = (diagram, files) if diagram_first else (files, diagram)
+    body = f"### **User description**\nNew note.\n\n<!-- pr-agent-generated -->\n{generated}\n\n___\n\n{example}"
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == "New note."
+
+
+def test_gitlab_manual_author_heading_keeps_notes_above_the_file_walkthrough(monkeypatch):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    original = (
+        f"<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n"
+        f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->\nOld type.\n\nKeep these notes."
+    )
+    generated = "<!-- pr-agent-generated -->\n<details open> <summary><h3> File Walkthrough</h3></summary>\n</details>"
+    body = f"### **User description**\n{original}\n\n{generated}"
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == original
+
+
+@pytest.mark.parametrize("walkthrough", [
+    "### Diagram Walkthrough\n\n```mermaid\ngraph TD\nA-->B\n```",
+    "<details open> <summary><h3> File Walkthrough</h3></summary>\n</details>",
+])
+def test_gitlab_manual_author_heading_preserves_pasted_walkthroughs(monkeypatch, walkthrough):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    original = (
+        "<!-- pr-agent-generated -->\n### **User description**\nPasted original note.\n\n___\n\n"
+        f"{walkthrough}\n\nMore new notes."
+    )
+    generated = (
+        f"<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n"
+        f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->\nCurrent type."
+    )
+    body = f"### **User description**\n{original}\n\n{generated}"
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == original
+
+
+@pytest.mark.parametrize(("stored_type", "copied_marker"), [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("walkthrough", [
+    "### Diagram Walkthrough\n\n```mermaid\ngraph TD\nA-->B\n```",
+    "<details open> <summary><h3> File Walkthrough</h3></summary>\n</details>",
+])
+def test_gitlab_manual_author_heading_keeps_inner_notes_with_a_copied_walkthrough(
+    monkeypatch, stored_type, copied_marker, walkthrough,
+):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    quote = "\n\n<!-- pr-agent-generated -->" if copied_marker else ""
+    original = f"Original note.\n\n{walkthrough}{quote}\n\nAdditional note."
+    document = (
+        f"{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n" if stored_type else ""
+    )
+    generated = (f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->\nCurrent type."
+                 if stored_type else "### **Description**\nSummary.")
+    body = (
+        "### **User description**\nNew note.\n\n<!-- pr-agent-generated -->\n"
+        f"{document}### **User description**\n{original}\n\n___\n\n{generated}"
+    )
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == f"New note.\n\n{original}"
+
+
+@pytest.mark.parametrize("pasted_section", ["### **Description**\nCopied summary.", ""])
+def test_gitlab_manual_author_heading_keeps_pasted_description_after_its_type_was_deleted(monkeypatch, pasted_section):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    old_token = "1" * 24
+    original = (
+        "First note.\n\n___\n\nSecond note.\n\n<!-- pr-agent-generated -->\n"
+        f"{MR_TYPE_DOCUMENT_MARKER}{old_token} -->\n{pasted_section}\n\nMore author notes."
+    )
+    generated = (
+        f"<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n"
+        f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->\nCurrent type."
+    )
+    body = f"### **User description**\n{original}\n\n{generated}"
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == original
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_gitlab_manual_author_heading_keeps_the_declaration_with_a_matching_type(monkeypatch, compact):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    earlier_notes = "First note.\n\n___\n\nSecond note."
+    copied_marker = f"<!-- pr-agent-generated -->\n{MR_TYPE_DOCUMENT_MARKER}{'1' * 24} -->"
+    heading = (f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->" if not compact
+               else f"### **MR Type** <!-- mr-type:{MR_TYPE_TOKEN[:8]} -->")
+    body = (
+        f"### **User description**\n{earlier_notes}\n\n<!-- pr-agent-generated -->\n"
+        f"{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n{copied_marker}\n{heading}\nCurrent type."
+    )
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == f"{earlier_notes}\n\n{copied_marker}"
+
+
+def test_gitlab_manual_author_heading_ignores_trailing_unpaired_generated_marker(monkeypatch):
+    provider = GitLabProvider.__new__(GitLabProvider)
+    notes = "First note.\n\n___\n\nSecond note."
+    body = (
+        f"### **User description**\n{notes}\n\n<!-- pr-agent-generated -->\n"
+        f"{MR_TYPE_DOCUMENT_MARKER}{MR_TYPE_TOKEN} -->\n"
+        f"### **MR Type** {MR_TYPE_HEADING_MARKER}{MR_TYPE_TOKEN} -->\nEnhancement.\n\n"
+        "<!-- pr-agent-generated -->"
+    )
+    monkeypatch.setattr(provider, "get_pr_description_full", lambda: body)
+
+    assert provider.get_user_description() == notes
 
 
 def _settings(
