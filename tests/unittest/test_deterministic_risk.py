@@ -224,6 +224,43 @@ def test_scan_file_diff_risky_shapes_added(line, expected_cat):
 
 
 @pytest.mark.parametrize(
+    "line",
+    [
+        "+ TRUNCATE TABLE sessions;",
+        "+ truncate table sessions",
+        "+ TRUNCATE sessions;",
+        "+ TRUNCATE sessions",
+        "+ TRUNCATE ONLY audit.events RESTART IDENTITY CASCADE;",
+        "+ truncate sessions;",
+        "+ truncate users, orders restart identity",
+        "+ truncate only events cascade",
+        '+ cursor.execute("TRUNCATE users")',
+        "+ await db.query(`truncate audit_log;`)",
+        '+ TRUNCATE "Sessions";',
+    ],
+)
+def test_scan_file_diff_flags_sql_truncation(line):
+    findings = dr.scan_file_diff(_file("db.py", f"@@ -1,2 +1,2 @@\n context\n{line}"))
+    assert [item["description"] for item in findings] == ["Table truncation"], line
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        '+  it("does not truncate a short label when the tooltip is hidden", () => {',
+        "+ * truncate a value whose prefix is part of its own format, so the same",
+        '+    it("should truncate text that overflows")',
+        "+ # Truncate long names before logging them.",
+        "+ // we truncate it here so the label fits",
+        "+ const shown = truncate(address, 8);",
+    ],
+)
+def test_scan_file_diff_ignores_truncate_in_prose(line):
+    findings = dr.scan_file_diff(_file("Label.test.tsx", f"@@ -1,2 +1,2 @@\n context\n{line}"))
+    assert not findings, line
+
+
+@pytest.mark.parametrize(
     ("line", "expected_cat"),
     [
         ("-def calculate_discount(price, user):", "removed_function"),
