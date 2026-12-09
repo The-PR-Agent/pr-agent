@@ -706,8 +706,10 @@ When no findings are detected, the row is omitted completely so clean reviews st
   infrastructure configs, and database migrations.
 - **Risky change shapes**: Scans added and removed lines in diff hunks for destructive SQL (`DROP TABLE`, `ALTER ... RENAME`,
   `REVOKE ... ON/FROM`, `TRUNCATE`), authentication and secrets keywords, cache invalidations, and any custom patterns
-  configured in `extra_risky_shapes`. Removed lines are also checked for removed function signatures (Python, JS/TS, Go,
-  Rust) and, in `.toml`, `.yaml`, `.yml`, `.json`, `.ini` and `.env` files, removed configuration defaults. Changes to
+  configured in `extra_risky_shapes`. Removed lines are also checked for removed function signatures (Python, Ruby,
+  JS/TS, Go, Rust) and, in `.toml`, `.yaml`, `.yml`, `.json`, `.ini` and `.env` files, removed configuration defaults.
+  When a file adds a definition with the same name as a removed one (including the Go receiver type or Ruby `self.`),
+  the nearest removed definition before it counts as a signature change, not a removal. Changes to
   prompt files (`*prompt*.toml`, `*prompt*.yaml`, or files under a `*prompts*/` directory) are flagged as well.
 - **Deleted files**: Flags removed files.
 
