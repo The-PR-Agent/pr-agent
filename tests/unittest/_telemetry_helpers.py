@@ -28,6 +28,7 @@ def clear_telemetry_caches():
     tracer.get_tracer.cache_clear()
     meter.get_meter.cache_clear()
     meter.get_commands_counter.cache_clear()
+    meter.get_commands_in_flight_counter.cache_clear()
     meter.get_tokens_counter.cache_clear()
     meter.get_ai_calls_counter.cache_clear()
     shutdown.register_shutdown_handler.cache_clear()
