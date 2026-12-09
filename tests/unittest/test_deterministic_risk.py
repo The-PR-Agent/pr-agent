@@ -290,6 +290,53 @@ def test_scan_file_diff_redefinition_must_be_in_the_same_file():
     assert added == []
 
 
+@pytest.mark.parametrize(
+    ("filename", "patch", "expected_line"),
+    [
+        # Same name on a different Go receiver.
+        (
+            "auth.go",
+            "@@ -1,4 +1,2 @@\n-func (a *Admin) Validate() error {\n context\n"
+            "-func (u *User) Validate() error {\n+func (u *User) Validate(ctx context.Context) error {",
+            "func (a *Admin) Validate() error {",
+        ),
+        # Same name in two Python classes: one deleted, one changed.
+        (
+            "auth.py",
+            "@@ -1,6 +1,4 @@\n class Admin:\n-    def validate(self):\n context\n class User:\n"
+            "-    def validate(self):\n+    def validate(self, strict):",
+            "def validate(self):",
+        ),
+        # Ruby singleton method deleted, instance method with the same name changed.
+        (
+            "build.rb",
+            "@@ -1,4 +1,2 @@\n-  def self.lookup(id)\n context\n-  def lookup(id)\n+  def lookup(id, abi)",
+            "def self.lookup(id)",
+        ),
+    ],
+)
+def test_scan_file_diff_same_name_removal_is_not_hidden_by_signature_change(filename, patch, expected_line):
+    findings = dr.scan_file_diff(_file(filename, patch))
+    removed = [item for item in findings if item["category"] == "removed_function"]
+    assert [item["line"] for item in removed] == [expected_line]
+
+
+def test_signature_change_pairs_with_the_nearest_removed_definition():
+    patch = (
+        "@@ -1,8 +1,6 @@\n class Admin:\n-    def validate(self):\n-        return True\n context\n class User:\n"
+        "-    def validate(self):\n+    def validate(self, strict):\n         return strict"
+    )
+    diff_lines = patch.split("\n")
+    replaced = dr._signature_change_lines(diff_lines, dr._function_patterns("auth.py"))
+    assert replaced == {6}
+
+
+def test_scan_file_diff_definition_moved_up_is_not_a_removal():
+    patch = "@@ -1,3 +1,3 @@\n+def helper(a, b):\n context\n-def helper(a):"
+    findings = dr.scan_file_diff(_file("util.py", patch))
+    assert not [item for item in findings if item["category"] == "removed_function"]
+
+
 def test_scan_file_diff_anonymous_removed_function_is_still_flagged():
     patch = "@@ -1,2 +1,2 @@\n-export default function (req) {\n+export default function (req, res) {"
     findings = dr.scan_file_diff(_file("handler.js", patch))
