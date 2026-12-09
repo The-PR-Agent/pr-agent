@@ -140,32 +140,74 @@ _CACHE_LOGIC_PATTERNS: list[tuple[str, str, re.Pattern]] = [
     ),
 ]
 
-# Function signature removal / rewrite (on '-' lines only). Leading whitespace is allowed so methods
-# inside classes and impl blocks count too.
-_REMOVED_FUNCTION_PATTERNS: list[tuple[str, str, re.Pattern]] = [
-    (
+# Function definitions. Each pattern matches a definition on a '+' or '-' line and captures its name, so a
+# definition that is removed and added back under the same name in the same file (a signature change) is not
+# reported as a removal. Leading whitespace is allowed so methods inside classes and impl blocks count too.
+_PYTHON_EXTENSIONS = (".py", ".pyi", ".pyw")
+_RUBY_EXTENSIONS = (".rb", ".rake", ".gemspec")
+_RUBY_FILENAMES = ("Rakefile", "Gemfile")
+
+
+def _def_pattern(description: str) -> tuple[str, str, re.Pattern]:
+    return (
         "removed_function",
-        "Removed Python function",
-        re.compile(r"^-\s*(?:async\s+)?def\s+[A-Za-z_][A-Za-z0-9_]*\s*\("),
-    ),
+        description,
+        re.compile(r"^[-+]\s*(?:async\s+)?def\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\("),
+    )
+
+
+_PYTHON_DEF_PATTERN = _def_pattern("Removed Python function")
+# `def` is also a keyword in Scala, Groovy, Elixir and others, so files that are neither Python nor Ruby get a
+# language-neutral label.
+_GENERIC_DEF_PATTERN = _def_pattern("Removed function")
+# Ruby methods may omit the parentheses, be defined on self, and end in ?, ! or = (setters).
+_RUBY_DEF_PATTERN = (
+    "removed_function",
+    "Removed Ruby method",
+    re.compile(r"^[-+]\s*def\s+(?:self\.)?(?P<name>[A-Za-z_][A-Za-z0-9_]*[?!=]?)(?=[\s(;]|$)"),
+)
+_OTHER_FUNCTION_PATTERNS: list[tuple[str, str, re.Pattern]] = [
     (
         "removed_function",
         "Removed JS/TS function",
         re.compile(
-            r"^-\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function(?:\s+[A-Za-z_$][A-Za-z0-9_$]*)?\s*\("
+            r"^[-+]\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function"
+            r"(?:\s+(?P<name>[A-Za-z_$][A-Za-z0-9_$]*))?\s*\("
         ),
     ),
     (
         "removed_function",
         "Removed Go function",
-        re.compile(r"^-\s*func\s+(?:\([^)]+\)\s+)?[A-Za-z_][A-Za-z0-9_]*\s*\("),
+        re.compile(r"^[-+]\s*func\s+(?:\([^)]+\)\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\("),
     ),
     (
         "removed_function",
         "Removed Rust function",
-        re.compile(r"^-\s*(?:pub\s+)?(?:async\s+)?fn\s+[A-Za-z_][A-Za-z0-9_]*\s*[(<]"),
+        re.compile(r"^[-+]\s*(?:pub\s+)?(?:async\s+)?fn\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*[(<]"),
     ),
 ]
+
+
+def _function_patterns(filename: str) -> list[tuple[str, str, re.Pattern]]:
+    """Return the function definition patterns for a file, with the `def` pattern chosen by its extension."""
+    name = PurePosixPath(filename).name
+    if name.endswith(_PYTHON_EXTENSIONS):
+        def_pattern = _PYTHON_DEF_PATTERN
+    elif name.endswith(_RUBY_EXTENSIONS) or name in _RUBY_FILENAMES:
+        def_pattern = _RUBY_DEF_PATTERN
+    else:
+        def_pattern = _GENERIC_DEF_PATTERN
+    return [def_pattern, *_OTHER_FUNCTION_PATTERNS]
+
+
+def _function_name(line: str, patterns: list[tuple[str, str, re.Pattern]]) -> tuple[str, str | None] | None:
+    """Return (description, name) for the first pattern matching a definition on a diff line, or None."""
+    for _cat, desc, pat in patterns:
+        match = pat.search(line)
+        if match:
+            return desc, match.group("name")
+    return None
+
 
 # Removed configuration defaults (on '-' lines in config files)
 _REMOVED_CONFIG_DEFAULT_PATTERN = re.compile(r"^-[A-Za-z0-9_.-]+\s*[:=]\s*\S+")
@@ -342,7 +384,17 @@ def scan_file_diff(
         filename.endswith(ext) for ext in (".toml", ".yaml", ".yml", ".json", ".ini", ".env")
     )
 
-    for raw_line in split_diff_lines(patch):
+    diff_lines = split_diff_lines(patch)
+    function_patterns = _function_patterns(filename)
+    # Names defined on added lines. A removed definition whose name is added back is a signature change.
+    added_function_names = set()
+    for raw_line in diff_lines:
+        if raw_line.startswith("+"):
+            added = _function_name(raw_line[:MAX_LINE_CHARS], function_patterns)
+            if added and added[1]:
+                added_function_names.add(added[1])
+
+    for raw_line in diff_lines:
         if not raw_line or len(raw_line) < 2:
             continue
         prefix = raw_line[0]
@@ -355,15 +407,14 @@ def scan_file_diff(
 
         # Check removed function signatures on '-' lines
         if prefix == "-":
-            for cat, desc, pat in _REMOVED_FUNCTION_PATTERNS:
-                if pat.search(line_capped):
-                    findings.append({
-                        "category": cat,
-                        "description": desc,
-                        "file": filename,
-                        "line": content_after_prefix,
-                    })
-                    break
+            removed = _function_name(line_capped, function_patterns)
+            if removed and (not removed[1] or removed[1] not in added_function_names):
+                findings.append({
+                    "category": "removed_function",
+                    "description": removed[0],
+                    "file": filename,
+                    "line": content_after_prefix,
+                })
 
             # Check removed config defaults
             if is_config_file and _REMOVED_CONFIG_DEFAULT_PATTERN.search(line_capped):
