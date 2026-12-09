@@ -459,6 +459,12 @@ def test_get_work_items_resolves_html_url_from_links_and_fallback():
     items_fallback = provider.get_work_items([40])
     assert items_fallback[0]["url"] == "https://dev.azure.com/my-org/proj-guid/_apis/wit/workItems/40"
 
+    # Strip userinfo credentials from pr_url when constructing the fallback URL
+    provider.pr_url = "https://user:SECRET@dev.azure.com/my-org/my-project/_git/my-repo/pullrequest/17"
+    provider.azure_devops_board_client.get_work_items.return_value = [item_without_links]
+    items_with_userinfo = provider.get_work_items([30])
+    assert items_with_userinfo[0]["url"] == "https://dev.azure.com/my-org/my-project/_workitems/edit/30"
+
 
 def _language_provider(items):
     provider = AzureDevopsProvider.__new__(AzureDevopsProvider)

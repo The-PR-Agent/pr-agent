@@ -2025,7 +2025,12 @@ class AzureDevopsProvider(GitProvider):
                     elif hasattr(html_link, "href") and html_link.href:
                         return html_link.href
             if getattr(self, "pr_url", None) and "/_git/" in self.pr_url:
-                base_project_url = self.pr_url.split("/_git/")[0]
+                parsed_pr_url = urlparse(self.pr_url)
+                host = parsed_pr_url.netloc.rpartition("@")[2]
+                if parsed_pr_url.scheme and host:
+                    base_project_url = f"{parsed_pr_url.scheme}://{host}{parsed_pr_url.path.split('/_git/')[0]}"
+                else:
+                    base_project_url = self.pr_url.split("/_git/")[0]
                 return f"{base_project_url}/_workitems/edit/{item.id}"
             return getattr(item, "url", "")
 
