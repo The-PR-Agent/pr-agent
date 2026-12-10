@@ -1339,6 +1339,66 @@ def load_yaml(response_text: str, keys_fix_yaml: list[str] | None = None, first_
 
 
 
+_BLOCK_SCALAR_HEADER_RE = re.compile(r":\s*\|[+-]?\s*(?:#.*)?$")
+_MAPPING_KEY_RE = re.compile(r"""^(?:"[^"]*"|'[^']*'|[A-Za-z0-9_][A-Za-z0-9_.\- ]*?)\s*:(\s|$)""")
+
+
+def _reindent_same_indent_block_scalars(lines: list[str]) -> list[str]:
+    """
+    Re-indent block scalar values that sit at the same indent as their key.
+
+    A model may emit the value of a `|` block scalar at the same indentation as
+    its key, which is invalid YAML: the parser then treats the following sibling
+    keys as part of the scalar and the whole document fails to parse. Shift such
+    a scalar's content lines one level deeper than the key, so the document
+    parses again. Only scalars followed by a sibling key at the key indent are
+    repaired: code blocks that run on to the end of the document are left for
+    the code-block fallback, which preserves their relative indentation.
+    Well-formed scalars are left untouched.
+    """
+    fixed_lines = lines.copy()
+    i = 0
+    while i < len(fixed_lines):
+        line = fixed_lines[i]
+        if not _BLOCK_SCALAR_HEADER_RE.search(line):
+            i += 1
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        key_col = indent
+        rest = line[indent:]
+        while rest.startswith("- "):
+            key_col += 2
+            rest = rest[2:]
+        # Collect the scalar's content: blank lines, lines deeper than the key,
+        # and lines at the key indent that are not a sibling key.
+        content_end = i + 1
+        needs_repair = False
+        ends_at_sibling_key = False
+        while content_end < len(fixed_lines):
+            content_line = fixed_lines[content_end]
+            if not content_line.strip():
+                content_end += 1
+                continue
+            content_indent = len(content_line) - len(content_line.lstrip(" "))
+            if content_indent < key_col:
+                break
+            if content_indent == key_col:
+                stripped = content_line.strip()
+                if _MAPPING_KEY_RE.match(stripped):
+                    ends_at_sibling_key = True
+                    break
+                if stripped == "-" or stripped.startswith("- "):
+                    break
+                needs_repair = True
+            content_end += 1
+        if needs_repair and ends_at_sibling_key:
+            for j in range(i + 1, content_end):
+                if fixed_lines[j].strip():
+                    fixed_lines[j] = "  " + fixed_lines[j]
+        i = max(i + 1, content_end)
+    return fixed_lines
+
+
 def try_fix_yaml(response_text: str,
                  keys_fix_yaml: list[str] | None = None,
                  first_key="",
@@ -1427,6 +1487,14 @@ def try_fix_yaml(response_text: str,
             return data
     except Exception:
         get_logger().debug("YAML spacing fallback failed; trying the next recovery method")
+
+    # 1.75 fallback - re-indent block scalar values that sit at the same indent as their key
+    reindented_lines = _reindent_same_indent_block_scalars(response_text_lines)
+    if reindented_lines != response_text_lines:
+        recovered, data = _try_recovery('\n'.join(reindented_lines),
+                                        're-indenting block scalar values to be deeper than their key')
+        if recovered:
+            return data
 
     # second fallback - try to extract only range from first ```yaml to the last ```
     snippet_pattern = (r'(?P<fence>`{3,16}|~{3,16})[ \t]*(?:(?i:yaml|yml)[ \t]*)?\r?\n'

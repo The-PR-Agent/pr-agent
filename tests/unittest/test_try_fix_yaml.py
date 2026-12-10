@@ -358,6 +358,49 @@ code_suggestions:
         }
         assert try_fix_yaml(review_text, first_key='code_suggestions', last_key='existing_code') == expected_output
 
+    def test_block_scalar_value_at_same_indent_as_key(self):
+        """
+            This test case reproduces issue #5256: a model emits the value of a
+            `|` block scalar at the same indent as its key, which is invalid YAML
+            because the parser swallows the following sibling keys into the scalar.
+        """
+        review_text = '''\
+review:
+  key_issues_to_review:
+    - relevant_file: |
+      src/A.java
+      issue_header: |
+        Bug
+'''
+        expected_output = {
+            'review': {
+                'key_issues_to_review': [{
+                    'relevant_file': 'src/A.java\n',
+                    'issue_header': 'Bug\n',
+                }]
+            }
+        }
+        assert try_fix_yaml(review_text) == expected_output
+
+    def test_block_scalar_value_at_same_indent_as_key_load_yaml(self):
+        review_text = '''\
+review:
+  key_issues_to_review:
+    - relevant_file: |
+      src/A.java
+      issue_header: |
+        Bug
+'''
+        expected_output = {
+            'review': {
+                'key_issues_to_review': [{
+                    'relevant_file': 'src/A.java\n',
+                    'issue_header': 'Bug',
+                }]
+            }
+        }
+        assert load_yaml(review_text) == expected_output
+
     def test_stray_closing_brace_is_not_added_to_block_scalar(self):
         review_text = '''\
 code_suggestions:
