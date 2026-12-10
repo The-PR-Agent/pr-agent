@@ -197,17 +197,18 @@ def test_comment_cannot_override_policy_settings_before_enforcement(monkeypatch)
 
 
 def test_comment_ask_with_unmatched_single_quote_reaches_command(monkeypatch):
+    from pr_agent.algo.utils import decode_user_text_args
+
     response, ran, prepare_spy, agent_repo_settings = _post_real_comment_webhook(
         monkeypatch, "/ask Why does 'foo fail?"
     )
 
     assert response.status_code == 200
-    assert ran == [
-        (
-            "https://bitbucket.example.test/projects/PROJ/repos/repo/pull-requests/7",
-            ["Why", "does", "'foo", "fail?"],
-        )
-    ]
+    assert len(ran) == 1
+    assert ran[0][0] == "https://bitbucket.example.test/projects/PROJ/repos/repo/pull-requests/7"
+    # The question reaches the command verbatim (carried as one encoded argument);
+    # the unmatched single quote is literal text, not a quote delimiter.
+    assert decode_user_text_args(ran[0][1]) == "Why does 'foo fail?"
     agent_repo_settings.assert_called_once()
     prepare_spy.assert_not_called()
 

@@ -140,6 +140,140 @@ def test_string_request_preserves_quoted_setting_values(command, expected_args):
     assert args == expected_args
 
 
+def _ask_args_like_string_request(command):
+    """Mirror the string-request path in PRAgent._run_command for /ask."""
+    lexer = shlex.shlex(command, posix=True)
+    lexer.whitespace_split = True
+    lexer.quotes = '"'
+    lexer.commenters = ''
+    action, *raw_args = list(lexer)
+    args = agent_module._reencode_quoted_setting_args(command, raw_args)
+    return action, agent_module._preserve_ask_question(command, action, raw_args, args)
+
+
+def _decode_ask_args(args):
+    from pr_agent.algo.utils import decode_user_text_args, update_settings_from_args
+
+    return decode_user_text_args(update_settings_from_args(args))
+
+
+ASK_SNIPPET_INDENTED = """/ask Is finish() called when ready is false?
+```python
+if ready:
+    process()
+    finish()
+```"""
+
+ASK_SNIPPET_DEDENTED = """/ask Is finish() called when ready is false?
+```python
+if ready:
+    process()
+finish()
+```"""
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_question"),
+    [
+        (
+            ASK_SNIPPET_INDENTED,
+            "Is finish() called when ready is false?\n```python\nif ready:\n    process()\n    finish()\n```",
+        ),
+        (
+            ASK_SNIPPET_DEDENTED,
+            "Is finish() called when ready is false?\n```python\nif ready:\n    process()\nfinish()\n```",
+        ),
+    ],
+)
+def test_ask_preserves_code_block_indentation(command, expected_question):
+    action, args = _ask_args_like_string_request(command)
+    assert action.lstrip("/") == "ask"
+    assert _decode_ask_args(args) == expected_question
+
+
+def test_ask_code_block_indentation_distinguishes_snippets():
+    _, args_a = _ask_args_like_string_request(ASK_SNIPPET_INDENTED)
+    _, args_b = _ask_args_like_string_request(ASK_SNIPPET_DEDENTED)
+    question_a = _decode_ask_args(args_a)
+    question_b = _decode_ask_args(args_b)
+    assert question_a != question_b
+    assert "    finish()" in question_a
+    assert "\nfinish()" in question_b
+    assert "    finish()" not in question_b
+
+
+def test_ask_preserves_quoted_question():
+    _, args = _ask_args_like_string_request('/ask "What changed here?"')
+    assert _decode_ask_args(args) == "What changed here?"
+
+
+def test_ask_preserves_hash_and_code_block():
+    command = """/ask what does #123 do?
+```python
+if ready:
+    process()
+```"""
+    _, args = _ask_args_like_string_request(command)
+    assert _decode_ask_args(args) == "what does #123 do?\n```python\nif ready:\n    process()\n```"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        """/ask Is this ok?
+```python
+if ready:
+    process()
+```
+--config.publish_output=false""",
+        """/ask --config.publish_output=false Is this ok?
+```python
+if ready:
+    process()
+```""",
+    ],
+)
+def test_ask_settings_args_still_apply(command):
+    from pr_agent.config_loader import get_settings
+
+    settings = get_settings()
+    previous = settings.config.get("publish_output", True)
+    try:
+        _, args = _ask_args_like_string_request(command)
+        question = _decode_ask_args(args)
+        assert settings.config.get("publish_output") is False
+        assert question == "Is this ok?\n```python\nif ready:\n    process()\n```"
+    finally:
+        settings.set("config.publish_output", previous)
+
+
+async def test_ask_handle_request_preserves_code_block_indentation(monkeypatch):
+    from pr_agent.algo.utils import decode_user_text_args
+
+    ask = Mock(return_value=AsyncMock())
+
+    async def run_sync(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(agent_module, "apply_repo_settings", lambda pr_url: None)
+    monkeypatch.setattr(agent_module, "enforce_request_policy", lambda pr_url: None)
+    # Keep telemetry cleanup off the thread pool so the test loop can close promptly.
+    monkeypatch.setattr(agent_module, "flush_telemetry", lambda: None)
+    monkeypatch.setattr(agent_module.asyncio, "to_thread", run_sync)
+    monkeypatch.setitem(agent_module.command2class, "ask", ask)
+
+    questions = []
+    for command in (ASK_SNIPPET_INDENTED, ASK_SNIPPET_DEDENTED):
+        assert await agent_module.PRAgent().handle_request("https://github.com/org/repo/pull/1", command) is True
+        passed_args = ask.call_args.kwargs["args"]
+        questions.append(decode_user_text_args(passed_args))
+
+    assert questions[0] != questions[1]
+    assert "    finish()" in questions[0]
+    assert "\nfinish()" in questions[1]
+    assert "    finish()" not in questions[1]
+
+
 @pytest.fixture
 def settings_snapshot():
     from pr_agent.config_loader import get_settings

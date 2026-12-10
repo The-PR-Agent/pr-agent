@@ -24,7 +24,7 @@ from pr_agent.algo.comment_identity import (
 from pr_agent.algo.i18n import t
 from pr_agent.algo.run_details import command_failed, get_run_details, init_run_details
 from pr_agent.algo.setting_utils import _as_bool_setting
-from pr_agent.algo.utils import _fix_key_value, update_settings_from_args
+from pr_agent.algo.utils import _fix_key_value, encode_user_text_arg, update_settings_from_args
 from pr_agent.commands.pr_description import PRDescription
 from pr_agent.commands.pr_questions import PRQuestions
 from pr_agent.commands.pr_reviewer import PRReviewer
@@ -166,6 +166,65 @@ def _reencode_quoted_setting_args(command: str, args: list[str]) -> list[str]:
                     argument = f"{key}={json.dumps(value, ensure_ascii=False)}"
         encoded.append(argument)
     return encoded
+
+
+def _preserve_ask_question(request: str, action: str, raw_args: list[str], args: list[str]) -> list[str]:
+    """Rebuild /ask args so the question keeps its original line breaks and indentation.
+
+    String requests are lexed with shlex, which splits on every whitespace run and
+    drops the newlines and indentation inside a fenced code block; decode_user_text_args
+    then re-joins the tokens with single spaces, so two questions differing only in
+    indentation become identical. For free-text /ask questions, keep the question
+    verbatim from the original request instead: setting arguments (``--key=value``)
+    stay as lexed tokens so update_settings_from_args still applies them, and the
+    remaining text is carried as one encoded argument (see encode_user_text_arg).
+
+    Falls back to the lexed args unchanged whenever the raw text cannot be aligned
+    with the lexed tokens (e.g. exotic escapes), so no request can break on this.
+    """
+    try:
+        tokens = _split_command(request, single_quotes=False)
+        raw_tokens = _split_command(request, single_quotes=False, raw=True)
+    except ValueError:
+        return args
+    if len(tokens) != len(raw_args) + 1 or len(raw_tokens) != len(raw_args) + 1:
+        return args
+    if [value for value, _ in tokens] != [action] + raw_args:
+        return args
+    # Locate each raw token in the request so the gaps between them (newlines and
+    # indentation) can be kept verbatim. Tokens appear in order and are separated
+    # only by whitespace, so a sequential search lands on the true span.
+    spans = []
+    position = 0
+    for raw_token in raw_tokens:
+        start = request.find(raw_token, position)
+        if start < 0:
+            return args
+        spans.append((start, start + len(raw_token)))
+        position = start + len(raw_token)
+    setting_positions = {
+        index for index, argument in enumerate(raw_args, start=1) if argument.startswith("--")
+    }
+    chunks = []
+    previous_end = 0
+    for index, (start, end) in enumerate(spans):
+        if index == 0 or index in setting_positions:
+            previous_end = end
+            continue
+        gap = request[previous_end:start]
+        # Keep line breaks and the indentation after them verbatim, but collapse
+        # a gap without a line break to a single space, matching how the tokens
+        # were previously re-joined. Single-line questions are therefore unchanged.
+        if "\n" not in gap and "\r" not in gap:
+            gap = " " if gap else ""
+        chunks.append(gap)
+        chunks.append(tokens[index][0])
+        previous_end = end
+    question = "".join(chunks).strip()
+    if not question:
+        return args
+    settings = [argument for index, argument in enumerate(args, start=1) if index in setting_positions]
+    return settings + [encode_user_text_arg(question)]
 
 
 def _validation_args(args: list[str]) -> list[str]:
@@ -449,6 +508,8 @@ class PRAgent:
             lexer.commenters = ''
             action, *raw_args = list(lexer)
             args = _reencode_quoted_setting_args(request, raw_args)
+            if action.lstrip("/").lower() in {"ask", "ask_question"}:
+                args = _preserve_ask_question(request, action, raw_args, args)
         else:
             action, *raw_args = request
             args = raw_args
