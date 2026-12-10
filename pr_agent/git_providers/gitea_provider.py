@@ -1398,11 +1398,33 @@ class RepoApi(giteapy.RepositoryApi):
         )
 
     def list_all_comments(self, owner: str, repo: str, index: int):
-        return self.issue.issue_get_comments(
-            owner=owner,
-            repo=repo,
-            index=index
-        )
+        """Return every comment on the issue or pull request as SDK Comment objects.
+
+        The generated IssueApi wrapper exposes no page or limit arguments, so a
+        single issue_get_comments() call only ever returns the first page.
+        Walk the comments endpoint with page/limit instead, until it answers
+        with an empty page. Gitea caps limit at the server's MAX_RESPONSE_ITEMS,
+        so a page shorter than the requested size is not necessarily the last
+        one. Errors propagate: a failure mid-way must not yield a silently
+        truncated list.
+        """
+        comments = []
+        page = 1
+        while True:
+            page_comments = self.api_client.call_api(
+                f'/repos/{owner}/{repo}/issues/{index}/comments',
+                'GET',
+                path_params={},
+                query_params=[('page', page), ('limit', 50)],
+                response_type='list[Comment]',
+                _return_http_data_only=True,
+                _preload_content=True,
+                auth_settings=['AuthorizationHeaderToken']
+            )
+            if not page_comments:
+                return comments
+            comments.extend(page_comments)
+            page += 1
 
     def list_pull_review_comment_bodies(self, owner: str, repo: str, pr_number: int) -> list[str]:
         """Get the body of every review comment on the pull request.

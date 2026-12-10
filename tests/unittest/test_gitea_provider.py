@@ -1,5 +1,8 @@
 import copy
 import json
+import threading
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -630,6 +633,134 @@ def test_gitea_get_issue_comments_returns_comment_list():
     provider.logger = MagicMock()
 
     assert provider.get_issue_comments() == comments
+
+
+def _comment_payload(comment_id):
+    return {
+        "id": comment_id,
+        "body": f"comment {comment_id}",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "html_url": f"http://127.0.0.1/issues/42#issuecomment-{comment_id}",
+        "user": {"id": comment_id, "login": f"user{comment_id}"},
+    }
+
+
+@contextmanager
+def _comment_pages_server(pages):
+    """Serve canned comment pages from a loopback HTTP server.
+
+    `pages` maps a page number to a (status, JSON payload) pair; any other
+    page answers with an empty list. Yields (server, requests), where
+    `requests` records every request path the server saw. No live Gitea,
+    credentials, or remote writes are involved.
+    """
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 - stdlib handler name
+            parsed = urlsplit(self.path)
+            requests.append(self.path)
+            if parsed.path != "/api/v1/repos/owner/repo/issues/42/comments":
+                self.send_response(404)
+                self.end_headers()
+                return
+            query = parse_qs(parsed.query)
+            page = int(query.get("page", ["1"])[0])
+            status, payload = pages.get(page, (200, []))
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server, requests
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _loopback_repo_api(server):
+    configuration = giteapy.Configuration()
+    configuration.host = f"http://127.0.0.1:{server.server_address[1]}/api/v1"
+    return RepoApi(giteapy.ApiClient(configuration))
+
+
+def test_gitea_list_all_comments_collects_every_page():
+    # Page 1 is shorter than the requested limit of 50, as a server with a
+    # low MAX_RESPONSE_ITEMS would answer; the walk must not stop there.
+    pages = {
+        1: (200, [_comment_payload(1), _comment_payload(2)]),
+        2: (200, [_comment_payload(3), _comment_payload(4)]),
+    }
+    with _comment_pages_server(pages) as (server, requests):
+        comments = _loopback_repo_api(server).list_all_comments(owner="owner", repo="repo", index=42)
+
+    assert [comment.id for comment in comments] == [1, 2, 3, 4]
+    assert all(isinstance(comment, giteapy.Comment) for comment in comments)
+    assert [comment.body for comment in comments] == [f"comment {i}" for i in (1, 2, 3, 4)]
+    assert [comment.user.login for comment in comments] == [f"user{i}" for i in (1, 2, 3, 4)]
+    assert all(comment.created_at is not None for comment in comments)
+    assert requests == [
+        "/api/v1/repos/owner/repo/issues/42/comments?page=1&limit=50",
+        "/api/v1/repos/owner/repo/issues/42/comments?page=2&limit=50",
+        "/api/v1/repos/owner/repo/issues/42/comments?page=3&limit=50",
+    ]
+
+
+def test_gitea_get_issue_comments_collects_every_page():
+    pages = {
+        1: (200, [_comment_payload(1), _comment_payload(2)]),
+        2: (200, [_comment_payload(3), _comment_payload(4)]),
+    }
+    with _comment_pages_server(pages) as (server, requests):
+        provider = GiteaProvider.__new__(GiteaProvider)
+        provider.enabled_issue = False
+        provider.pr_number = 42
+        provider.owner = "owner"
+        provider.repo = "repo"
+        provider.repo_api = _loopback_repo_api(server)
+        provider.logger = MagicMock()
+
+        comments = provider.get_issue_comments()
+
+    assert [comment.id for comment in comments] == [1, 2, 3, 4]
+    assert all(isinstance(comment, giteapy.Comment) for comment in comments)
+
+
+def test_gitea_list_all_comments_propagates_later_page_failure():
+    pages = {
+        1: (200, [_comment_payload(1), _comment_payload(2)]),
+        2: (500, {"message": "boom"}),
+    }
+    with _comment_pages_server(pages) as (server, requests):
+        api = _loopback_repo_api(server)
+        with pytest.raises(ApiException) as error:
+            api.list_all_comments(owner="owner", repo="repo", index=42)
+
+    assert error.value.status == 500
+    assert len(requests) == 2
+
+
+def test_gitea_list_all_comments_stops_on_null_page():
+    # Forgejo answers a page past the end with `null` instead of an empty list.
+    pages = {
+        1: (200, [_comment_payload(1), _comment_payload(2)]),
+        2: (200, None),
+    }
+    with _comment_pages_server(pages) as (server, requests):
+        comments = _loopback_repo_api(server).list_all_comments(owner="owner", repo="repo", index=42)
+
+    assert [comment.id for comment in comments] == [1, 2]
+    assert len(requests) == 2
 
 
 @pytest.mark.parametrize(
