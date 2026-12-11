@@ -61,6 +61,30 @@ _FALLBACK_SUGGESTION_PATH_RE = re.compile(
 _SUGGESTIONS_HEADER_PREFIX = "## PR Code Suggestions"
 _FALLBACK_SUGGESTIONS_HEADER = "## Unanchored Code Suggestions"
 
+# Merge recommendation checks.
+AZURE_BUILD_POLICY_TYPE_ID = "0609b952-1397-4640-95ec-e00a01b2c241"  # Build validation
+AZURE_STATUS_POLICY_TYPE_ID = "cbdc66da-9728-4af8-aada-9a5a32e4a226"  # Status check
+_AZURE_POLICY_CI_STATES = {
+    "approved": "passed",
+    "notApplicable": None,
+    "queued": "pending",
+    "running": "pending",
+    "rejected": "failed",
+    "broken": "failed",
+}
+_AZURE_STATUS_CI_STATES = {
+    "succeeded": "passed",
+    "notApplicable": None,
+    "pending": "pending",
+    "notSet": "pending",
+    "failed": "failed",
+    "error": "failed",
+}
+MAX_AZURE_VERDICT_FILES = 300
+MAX_AZURE_PR_COMMITS = 250
+AZURE_COMMIT_DIFFS_PAGE = 1000
+MAX_AZURE_BASE_CHANGES = 5000
+
 
 _NOT_FOUND_MESSAGE_RE = re.compile(
     r"(?i)\b(?:http(?:/\d(?:\.\d)?)?\s+404|"
@@ -96,8 +120,10 @@ try:
         CommentPosition,
         CommentThread,
         CommentThreadContext,
+        GitBaseVersionDescriptor,
         GitClient,
         GitPullRequest,
+        GitTargetVersionDescriptor,
         GitVersionDescriptor,
     )
     from azure.devops.released.work_item_tracking import WorkItemTrackingClient
@@ -195,6 +221,35 @@ def _get_azure_change_type(change):
         if isinstance(value, str) and value.strip():
             return value
     return "Unknown"
+
+
+def _enum_value(value) -> str:
+    """An Azure SDK enum as its wire value, from `"approved"` or `"PolicyEvaluationStatus.approved"`."""
+    return str(getattr(value, "value", value) or "").split(".")[-1]
+
+
+def _is_ci_policy(configuration) -> bool:
+    """An enabled build validation or status check policy, required or optional."""
+    if configuration is None or configuration.is_deleted or configuration.is_enabled is False:
+        return False
+    type_id = str(getattr(getattr(configuration, "type", None), "id", "") or "").lower()
+    return type_id in (AZURE_BUILD_POLICY_TYPE_ID, AZURE_STATUS_POLICY_TYPE_ID)
+
+
+def _azure_identity_is_human(identity) -> bool | None:
+    """True for an Entra or Microsoft account user, False for anything else, None without a descriptor."""
+    if identity is None:
+        return False
+    if getattr(identity, "is_container", False):
+        return False
+    unique_name = (getattr(identity, "unique_name", "") or "").lower()
+    display_name = (getattr(identity, "display_name", "") or "").lower()
+    if unique_name.startswith("build\\") or "build service" in display_name or "[bot]" in display_name:
+        return False
+    descriptor = getattr(identity, "descriptor", None)
+    if not isinstance(descriptor, str) or "." not in descriptor:
+        return None
+    return descriptor.split(".", 1)[0].lower() in ("aad", "msa")
 
 
 class AzureDevopsProvider(GitProvider):
@@ -1242,6 +1297,252 @@ class AzureDevopsProvider(GitProvider):
         except Exception as e:
             get_logger().exception(f"Failed to get diff files, error: {e}")
             raise
+
+    # Merge recommendation checks (pr_agent/algo/merge_verdict.py). A check that Azure DevOps cannot
+    # answer returns None, which the verdict counts as failed.
+
+    def get_verdict_diff_files(self) -> list[FilePatchInfo]:
+        """The complete PR diff for the merge verdict: every changed file with its line counts.
+
+        get_diff_files leaves out files matched by the ignore rules or the file-type filter, and
+        during an incremental review the files already reviewed, so the changed-line cap and the
+        sensitive-path check read this instead. Raises when a file cannot be read: a missing
+        file would undercount the diff.
+        """
+        changes = [change for change in self._get_pr_iteration_changes() if _get_azure_change_path(change)]
+        if len(changes) > MAX_AZURE_VERDICT_FILES:
+            raise ValueError(
+                f"PR changes {len(changes)} files; the merge verdict reads at most {MAX_AZURE_VERDICT_FILES}"
+            )
+        base_sha = getattr(getattr(self.pr, "last_merge_target_commit", None), "commit_id", None)
+        head_sha = getattr(getattr(self.pr, "last_merge_commit", None), "commit_id", None)
+        if changes and (not base_sha or not head_sha):
+            raise ValueError(f"PR {self.pr_num} has no merge commit to diff")
+
+        # get_diff_files' own entries are the same full-PR diff unless it ran incrementally.
+        reusable = {}
+        incremental = getattr(self, "incremental", None)
+        if self.diff_files and not (isinstance(incremental, IncrementalPR) and incremental.is_incremental):
+            reusable = {
+                file.filename: file for file in self.diff_files
+                if not getattr(file, "content_fetch_failed", False)
+            }
+
+        verdict_files = []
+        for change in changes:
+            path = _get_azure_change_path(change)
+            if path in reusable:
+                verdict_files.append(reusable[path])
+                continue
+            change_type = _get_azure_change_type(change)
+            if change_type == "add":
+                edit_type = EDIT_TYPE.ADDED
+            elif change_type == "delete":
+                edit_type = EDIT_TYPE.DELETED
+            elif "rename" in change_type:
+                edit_type = EDIT_TYPE.RENAMED
+            else:
+                edit_type = EDIT_TYPE.MODIFIED
+            old_path = _get_azure_change_old_path(change) if edit_type == EDIT_TYPE.RENAMED else None
+
+            new_content = "" if edit_type == EDIT_TYPE.DELETED else self._read_item_content(path, head_sha)
+            if edit_type == EDIT_TYPE.ADDED or (edit_type == EDIT_TYPE.RENAMED and old_path is None):
+                original_content = ""
+            else:
+                original_content = self._read_item_content(old_path or path, base_sha)
+
+            if "\x00" in new_content or "\x00" in original_content:
+                # Binary: no lines to count, as GitHub reports for a binary file.
+                patch, num_plus_lines, num_minus_lines = "", 0, 0
+            else:
+                patch = load_large_diff(path, new_content, original_content, show_warning=False).rstrip("\r\n")
+                num_plus_lines, num_minus_lines = count_patch_lines(patch)
+            verdict_files.append(FilePatchInfo(
+                original_content,
+                new_content,
+                patch=patch,
+                filename=path,
+                edit_type=edit_type,
+                old_filename=old_path,
+                num_plus_lines=num_plus_lines,
+                num_minus_lines=num_minus_lines,
+            ))
+        return verdict_files
+
+    def _read_item_content(self, path: str, commit_id: str) -> str:
+        item = self.azure_devops_client.get_item(
+            repository_id=self.repo_slug,
+            path=path,
+            project=self.workspace_slug,
+            version_descriptor=GitVersionDescriptor(version=commit_id, version_type="commit"),
+            download=False,
+            include_content=True,
+        )
+        return getattr(item, "content", None) or ""
+
+    def get_head_ci_status(self, sha: str | None = None) -> str | None:
+        """CI for the PR's current merge commit: 'passed', 'failed', 'pending', 'none', or None if unknown.
+
+        CI on Azure DevOps is the PR's build validation and status check policies, required or
+        optional, plus the PR statuses posted for its latest iteration (or for the PR as a whole).
+        A build whose result expired after a target branch update is pending, like a queued one.
+        """
+        try:
+            if sha and sha != self.get_pr_head_sha():
+                return None
+            project_id = getattr(getattr(getattr(self.pr, "repository", None), "project", None), "id", None)
+            connection = getattr(self, "_azure_devops_connection", None)
+            if not project_id or connection is None:
+                return None
+            evaluations = connection.clients.get_policy_client().get_policy_evaluations(
+                project=self.workspace_slug,
+                artifact_id=f"vstfs:///CodeReview/CodeReviewId/{project_id}/{self.pr_num}",
+            )
+            states = [
+                _AZURE_POLICY_CI_STATES.get(_enum_value(evaluation.status), "failed")
+                for evaluation in evaluations or []
+                if _is_ci_policy(getattr(evaluation, "configuration", None))
+            ]
+            states.extend(
+                _AZURE_STATUS_CI_STATES.get(_enum_value(status.state), "failed")
+                for status in self._get_latest_pr_statuses()
+            )
+
+            states = [state for state in states if state is not None]
+            if not states:
+                return "none"
+            if "failed" in states:
+                return "failed"
+            if "pending" in states:
+                return "pending"
+            return "passed"
+        except Exception as e:
+            get_logger().warning(f"Failed to get head CI status: {e}")
+            return None
+
+    def _get_latest_pr_statuses(self) -> list:
+        """The PR's statuses for its latest iteration or the whole PR, latest per context, PR-Agent's own left out."""
+        iterations = self.azure_devops_client.get_pull_request_iterations(
+            repository_id=self.repo_slug, pull_request_id=self.pr_num, project=self.workspace_slug
+        ) or []
+        latest_iteration = max((iteration.id for iteration in iterations if iteration.id is not None), default=None)
+        statuses = self.azure_devops_client.get_pull_request_statuses(
+            repository_id=self.repo_slug, pull_request_id=self.pr_num, project=self.workspace_slug
+        ) or []
+        own_ids = {identity.lower() for identity in self._agent_identities()}
+        latest = {}
+        for status in statuses:
+            if status.iteration_id is not None and status.iteration_id != latest_iteration:
+                continue
+            if str(getattr(status.created_by, "id", "") or "").lower() in own_ids:
+                continue
+            context = getattr(status, "context", None)
+            key = (getattr(context, "genre", None), getattr(context, "name", None))
+            if key not in latest or (status.id or 0) > (latest[key].id or 0):
+                latest[key] = status
+        return list(latest.values())
+
+    def is_head_stale_against_base(self) -> bool | None:
+        """Whether the target branch changed a file of this PR since the merge commit that was reviewed.
+
+        Azure DevOps diffs the PR as a merge into the target branch at `last_merge_target_commit`.
+        Stale means the target branch has moved on from that commit and its new changes touch
+        the PR's files, either path of a rename included.
+        """
+        try:
+            reviewed_base = getattr(getattr(self.pr, "last_merge_target_commit", None), "commit_id", None)
+            target_ref = getattr(self.pr, "target_ref_name", None)
+            if not reviewed_base or not target_ref:
+                return None
+            branch = self.azure_devops_client.get_branch(
+                repository_id=self.repo_slug,
+                name=target_ref.removeprefix("refs/heads/"),
+                project=self.workspace_slug,
+            )
+            target_head = getattr(getattr(branch, "commit", None), "commit_id", None)
+            if not target_head:
+                return None
+            if target_head == reviewed_base:
+                return False
+
+            pr_paths = set()
+            for change in self._get_pr_iteration_changes():
+                for path in (_get_azure_change_path(change), _get_azure_change_old_path(change)):
+                    if path:
+                        pr_paths.add(path)
+            if not pr_paths:
+                return False
+
+            skip = 0
+            while True:
+                diffs = self.azure_devops_client.get_commit_diffs(
+                    repository_id=self.repo_slug,
+                    project=self.workspace_slug,
+                    diff_common_commit=True,
+                    top=AZURE_COMMIT_DIFFS_PAGE,
+                    skip=skip,
+                    base_version_descriptor=GitBaseVersionDescriptor(
+                        base_version=reviewed_base, base_version_type="commit"
+                    ),
+                    target_version_descriptor=GitTargetVersionDescriptor(
+                        target_version=target_head, target_version_type="commit"
+                    ),
+                )
+                page = list(getattr(diffs, "changes", None) or [])
+                for change in page:
+                    if (_get_azure_change_path(change) in pr_paths
+                            or _get_azure_change_old_path(change) in pr_paths):
+                        return True
+                if len(page) < AZURE_COMMIT_DIFFS_PAGE:
+                    break
+                skip += AZURE_COMMIT_DIFFS_PAGE
+                if skip >= MAX_AZURE_BASE_CHANGES:
+                    get_logger().warning(
+                        f"Target branch changed over {MAX_AZURE_BASE_CHANGES} files; failing closed as unknown"
+                    )
+                    return None
+            if getattr(diffs, "all_changes_included", None) is False:
+                return None
+            return False
+        except Exception as e:
+            get_logger().warning(f"Failed to check head staleness: {e}")
+            return None
+
+    def are_all_authors_human(self) -> bool | None:
+        """Whether the PR's creator and every commit author are people, not service accounts or bots.
+
+        The creator is an Azure DevOps identity: people are Entra (`aad.`) or Microsoft account
+        (`msa.`) users; service principals, build services and groups are not. Commits carry only
+        a git name and email, so those fail on bot markers such as `[bot]` or "Build Service".
+        """
+        try:
+            creator = _azure_identity_is_human(getattr(self.pr, "created_by", None))
+            if creator is not True:
+                return creator
+
+            commits = list(self.azure_devops_client.get_pull_request_commits(
+                repository_id=self.repo_slug,
+                pull_request_id=self.pr_num,
+                project=self.workspace_slug,
+                top=MAX_AZURE_PR_COMMITS + 1,
+            ) or [])
+            if len(commits) > MAX_AZURE_PR_COMMITS:
+                get_logger().warning(f"PR has over {MAX_AZURE_PR_COMMITS} commits; failing closed as unknown")
+                return None
+            for commit in commits:
+                author = getattr(commit, "author", None)
+                if author is None:
+                    return False
+                name = (getattr(author, "name", "") or "").lower()
+                email = (getattr(author, "email", "") or "").lower()
+                if not name and not email:
+                    return False
+                if "[bot]" in name or "[bot]" in email or "build service" in name:
+                    return False
+            return True
+        except Exception as e:
+            get_logger().warning(f"Failed to check PR authors: {e}")
+            return None
 
     def publish_comment(self, pr_comment: str, is_temporary: bool = False, thread_context=None) -> Comment:
         if is_temporary and not get_settings().config.publish_output_progress:
