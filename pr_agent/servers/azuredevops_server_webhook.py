@@ -2,6 +2,7 @@
 # The server listens for incoming webhooks from Azure DevOps Server and forwards them to the PR Agent.
 # ADO webhook documentation: https://learn.microsoft.com/en-us/azure/devops/service-hooks/services/webhooks?view=azure-devops
 
+import asyncio
 import copy
 import json
 import os
@@ -21,6 +22,7 @@ from starlette_context.middleware import RawContextMiddleware
 
 from pr_agent.agent.pr_agent import PRAgent, command2class, prepare_command
 from pr_agent.agent.request_policy import RequestOutcome
+from pr_agent.algo.setting_utils import _as_bool_setting, normalize_setting_list
 from pr_agent.algo.utils import encode_user_text_arg
 from pr_agent.config_loader import get_settings, global_settings
 from pr_agent.git_providers import get_git_provider_with_context
@@ -29,11 +31,14 @@ from pr_agent.git_providers.utils import apply_repo_settings
 from pr_agent.log import LoggingFormat, get_logger, setup_logger
 from pr_agent.servers.request_body_limit import create_server_app
 from pr_agent.servers.utils import (
+    DefaultDictWithTimeout,
     auto_feedback_disabled,
     basic_auth_matches,
     dedupe_review_commands,
     get_pr_commands,
     preload_host_settings_for_new_automatic_event,
+    push_trigger_slot,
+    pushed_base_branch_merge,
 )
 from pr_agent.telemetry.prometheus import attach_metrics_endpoint, prometheus_metrics_enabled
 
@@ -223,20 +228,27 @@ def authorize(credentials: HTTPBasicCredentials = Depends(security)):  # noqa: B
         )
 
 
-async def _perform_commands_azure(commands_conf: str, agent: PRAgent, api_url: str, log_context: dict):
+async def _load_settings_for_automatic_event(api_url: str, log_context: dict) -> bool:
     # RawContextMiddleware preserves request context through Starlette BackgroundTasks.
     if not await preload_host_settings_for_new_automatic_event():
         get_logger().warning("Request ignored: host settings could not be loaded", **log_context)
-        return
+        return False
     apply_repo_settings(api_url)
     # auto commands for PR, and auto feedback is disabled
     if auto_feedback_disabled():
         get_logger().info(f"Auto feedback is disabled, skipping auto commands for PR {api_url=}", **log_context)
+        return False
+    return True
+
+
+async def _perform_commands_azure(commands_conf: str, agent: PRAgent, api_url: str, log_context: dict,
+                                  settings_loaded: bool = False):
+    if not settings_loaded and not await _load_settings_for_automatic_event(api_url, log_context):
         return
     commands = (
         get_pr_commands("azure_devops_server")
         if commands_conf == "pr_commands"
-        else get_settings().get(f"azure_devops_server.{commands_conf}")
+        else normalize_setting_list(get_settings().get(f"azure_devops_server.{commands_conf}"))
     )
     if commands:
         commands = dedupe_review_commands(commands)
@@ -296,6 +308,125 @@ def _created_event_pr_url(data):
     return f"{base_url.rstrip('/')}/{quote(project, safe='')}/_git/{quote(repo, safe='')}/pullrequest/{pr_id}"
 
 
+_MERGE_POLL_INTERVAL_SECONDS = 5
+# Last source head each PR's push commands ran for, or were deliberately skipped for. After a push, every
+# later update (a vote, a reviewer, a status) still shows the push in the iterations; this keeps it from
+# running again. Process-local: config.skip_unchanged_diff covers a restart.
+_handled_push_heads = DefaultDictWithTimeout(ttl=24 * 60 * 60)
+
+_MERGED, _MERGE_UNUSABLE, _SUPERSEDED, _TIMED_OUT = "merged", "unusable", "superseded", "timed out"
+
+
+async def _wait_for_merge(provider, source_sha: str, log_context: dict) -> str:
+    """Wait until Azure has merged `source_sha` into the target.
+
+    Returns _MERGED; _MERGE_UNUSABLE on conflicts or a failed merge; _SUPERSEDED once a newer push has
+    replaced `source_sha` (that push's own event runs it); or _TIMED_OUT.
+    """
+    timeout = get_settings().get("azure_devops_server.push_trigger_merge_timeout", 120)
+    try:
+        timeout = max(0, int(timeout))
+    except (TypeError, ValueError):
+        timeout = 120
+    waited = 0
+    while True:
+        merge_status = provider.merge_status_for(source_sha)
+        if merge_status == "succeeded":
+            return _MERGED
+        if merge_status != "pending":
+            get_logger().info(f"Skipping push commands: Azure's merge of {source_sha} is {merge_status!r}",
+                              **log_context)
+            return _MERGE_UNUSABLE
+        if provider.get_push_commits()[1] != source_sha:
+            get_logger().info(f"Skipping push commands for {source_sha}: a newer push replaced it", **log_context)
+            return _SUPERSEDED
+        if waited >= timeout:
+            get_logger().warning(f"Skipping push commands: Azure had not merged {source_sha} after {timeout}s",
+                                 **log_context)
+            return _TIMED_OUT
+        await asyncio.sleep(_MERGE_POLL_INTERVAL_SECONDS)
+        waited += _MERGE_POLL_INTERVAL_SECONDS
+
+
+def _has_previous_review(provider, log_context: dict) -> bool:
+    try:
+        return bool(provider.get_previous_review(full=True, incremental=True))
+    except Exception as e:
+        get_logger().warning(f"Could not look up PR-Agent's previous review; handling the push: {e}", **log_context)
+        return False
+
+
+async def handle_push_trigger_azure(resource: dict, pr_url: str, log_context: dict):
+    """Run `push_commands` when a push updates an open PR's source branch.
+
+    Azure sends one "pull request updated" event for pushes, status, reviewer and vote changes alike, and
+    the payload does not say which. The PR's iterations do: a push adds one, so the event is a push when
+    the latest iteration's source head is new. The diff comes from Azure's merge commit, which Azure
+    computes after the push, so the commands wait for it; a push that leaves conflicts is skipped, like a
+    PR created with conflicts.
+    """
+    if resource.get("status") != "active":
+        get_logger().info("Ignoring updated event for a PR that is not active", **log_context)
+        return
+    if not await _load_settings_for_automatic_event(pr_url, log_context):
+        return
+    if not _as_bool_setting(get_settings().get("azure_devops_server.handle_push_trigger", False),
+                            setting_name="azure_devops_server.handle_push_trigger"):
+        get_logger().info("Ignoring updated event: push trigger is disabled", **log_context)
+        return
+    if not normalize_setting_list(get_settings().get("azure_devops_server.push_commands")):
+        get_logger().info("Ignoring updated event: no push commands", **log_context)
+        return
+
+    provider = get_git_provider_with_context(pr_url=pr_url)
+    if not _unhandled_push(provider, pr_url, log_context):
+        return
+
+    # One run per PR at a time, plus one queued run; later events while a run is queued are dropped. The
+    # queued run doesn't use its own event's push: it reads the PR's latest push once it starts, so a push
+    # whose event was dropped is still handled.
+    async with push_trigger_slot(pr_url, allow_backlog=True, ttl=300) as proceed:
+        if not proceed:
+            return
+        push = _unhandled_push(provider, pr_url, log_context)
+        if not push:
+            return
+        previous_head, head = push
+        outcome = await _wait_for_merge(provider, head, log_context)
+        if outcome in (_SUPERSEDED, _TIMED_OUT):
+            # Not handled: a later event for this push (or the newer one) tries again.
+            return
+        _handled_push_heads[pr_url] = head
+        if outcome == _MERGE_UNUSABLE:
+            return
+        if (_as_bool_setting(get_settings().get("azure_devops_server.push_trigger_ignore_merge_commits", True),
+                             default=True, setting_name="azure_devops_server.push_trigger_ignore_merge_commits")
+                and pushed_base_branch_merge(provider, previous_head, head)
+                and _has_previous_review(provider, log_context)):
+            # Merging the target branch in is also how conflicts are usually resolved. A PR created with
+            # conflicts was never reviewed, so that merge still runs the commands.
+            get_logger().info("Skipping push commands: the push only merged the target branch", **log_context)
+            return
+        get_settings().set("config.is_new_pr", False)
+        get_logger().info(f"Performing push commands for {pr_url=} after a push to {head}", **log_context)
+        await _perform_commands_azure("push_commands", PRAgent(), pr_url, log_context, settings_loaded=True)
+
+
+def _unhandled_push(provider, pr_url: str, log_context: dict) -> tuple[str, str] | None:
+    """The PR's latest push as `(previous_head, head)`, or None if there is none or it was already handled."""
+    previous_head, head = provider.get_push_commits()
+    if not head or not previous_head or head == previous_head:
+        # Not a push: the source head has not moved since the previous iteration. The created event
+        # already handled a PR's first iteration. (The payload's lastMergeSourceCommit can't tell:
+        # until Azure has merged the push it still names the previous one.)
+        get_logger().info("Ignoring updated event: no new push", **log_context)
+        return None
+    if _handled_push_heads.get(pr_url) == head:
+        get_logger().info(f"Ignoring updated event: the push to {head} was already handled", **log_context)
+        return None
+    return previous_head, head
+
+
 async def handle_request_azure(data, log_context):
     if data["eventType"] == "git.pullrequest.created":
         # API V1 (latest)
@@ -309,6 +440,22 @@ async def handle_request_azure(data, log_context):
         log_context["event"] = data["eventType"]
         log_context["api_url"] = pr_url
         await _perform_commands_azure("pr_commands", PRAgent(), pr_url, log_context)
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content=jsonable_encoder({"message": "webhook triggered successfully"})
+        )
+    elif data["eventType"] == "git.pullrequest.updated":
+        # The updated event's resource has the created event's shape.
+        try:
+            pr_url = _created_event_pr_url(data)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pr_url = None
+        if pr_url is None:
+            get_logger().warning("Ignoring Azure updated event with invalid pull request identity")
+            return
+        log_context["event"] = data["eventType"]
+        log_context["api_url"] = pr_url
+        await handle_push_trigger_azure(data["resource"], pr_url, log_context)
         return JSONResponse(
             status_code=status.HTTP_202_ACCEPTED,
             content=jsonable_encoder({"message": "webhook triggered successfully"})

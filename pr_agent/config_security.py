@@ -49,7 +49,8 @@ REPO_HOST_ONLY_KEYS_BY_SECTION = {
     "azure_devops": frozenset({"pat"}),
     # agent_identity decides which Azure DevOps comments PR-Agent treats as its own and may edit,
     # so the reviewed repository must not choose it.
-    "azure_devops_server": frozenset({"agent_identity"}),
+    # push_trigger_merge_timeout bounds how long a push holds the PR's push-trigger slot.
+    "azure_devops_server": frozenset({"agent_identity", "push_trigger_merge_timeout"}),
     "bitbucket": frozenset({"auth_type"}),
     "databricks": frozenset({"api_base"}),
     "gerrit": frozenset({"command_timeout_seconds", "webhook_password", "webhook_username"}),
