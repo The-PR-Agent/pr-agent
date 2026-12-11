@@ -1,14 +1,18 @@
 import copy
 import json
-from unittest.mock import AsyncMock
+from contextlib import contextmanager
+from functools import partial
+from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from starlette_context import request_cycle_context
 
 from pr_agent.agent.pr_agent import PRAgent, parse_command
+from pr_agent.algo.ai_handlers.agent_ai_handler import AgentAIHandler
 from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
 from pr_agent.algo.review_json_output import review_json_output_path
-from pr_agent.algo.run_details import command_failed
+from pr_agent.algo.run_details import command_failed, get_run_details
 from pr_agent.algo.token_budget import AttemptTokenBudget
 from pr_agent.algo.token_handler import TokenHandler
 from pr_agent.commands import ticket_pr_compliance_check as tickets_module
@@ -58,6 +62,35 @@ index 1111111..2222222 100644
 +line2-changed
  line3
 """
+
+
+@contextmanager
+def _local_diff_request(diff, overrides):
+    with request_cycle_context({"settings": copy.deepcopy(get_settings())}):
+        for key, value in {
+            "config.git_provider": "plain-diff",
+            "config.model": "gpt-4o-mini",
+            "config.model_weak": "gpt-4o-mini",
+            "config.fallback_models": [],
+            "config.repo_context_files": [],
+            "config.extra_config_url": "",
+            "plain_diff.content": diff,
+            "plain_diff.output_path": None,
+            "plain_diff.json_output_path": None,
+            "push_outputs.enable": False,
+            **overrides,
+        }.items():
+            get_settings().set(key, value)
+        yield
+
+
+class _StubAiHandler(BaseAiHandler):
+    def __init__(self):
+        pass
+
+    @property
+    def deployment_id(self):
+        return "fake"
 
 
 def test_provider_end_to_end_files_and_output(cfg, capsys):
@@ -233,38 +266,18 @@ async def test_commands_through_diff_provider_mocked_llm(
     monkeypatch.chdir(tmp_path)
     calls = []
 
-    class FakeAiHandler(BaseAiHandler):
-        def __init__(self):
-            pass
-
-        @property
-        def deployment_id(self):
-            return "fake"
-
+    class FakeAiHandler(_StubAiHandler):
         async def chat_completion(self, model: str, system: str, user: str,
                                   temperature: float = 0.2, img_path: str = None):
             calls.append({"system": system, "user": user})
             return response, "stop"
 
-    with request_cycle_context({"settings": copy.deepcopy(get_settings())}):
-        for key, value in {
-            "config.git_provider": "plain-diff",
-            "config.model": "gpt-4o-mini",
-            "config.model_weak": "gpt-4o-mini",
-            "config.fallback_models": [],
-            "config.repo_context_files": [],
-            "config.publish_output": True,
-            "config.extra_config_url": "",
-            "plain_diff.content": DIFF.replace("foo.py", filename),
-            "plain_diff.output_path": None,
-            "plain_diff.json_output_path": None,
-            "pr_reviewer.publish_output_no_suggestions": True,
-            "pr_description.use_description_markers": False,
-            "pr_description.enable_pr_description": True,
-            "push_outputs.enable": False,
-        }.items():
-            get_settings().set(key, value)
-
+    with _local_diff_request(DIFF.replace("foo.py", filename), {
+        "config.publish_output": True,
+        "pr_reviewer.publish_output_no_suggestions": True,
+        "pr_description.use_description_markers": False,
+        "pr_description.enable_pr_description": True,
+    }):
         assert await PRAgent(ai_handler=FakeAiHandler).handle_request("local_diff", command) is True
         assert command_failed() is False
 
@@ -272,6 +285,52 @@ async def test_commands_through_diff_provider_mocked_llm(
     assert filename in calls[0]["user"]
     assert "line2-changed" in calls[0]["user"]
     assert expected_output in capsys.readouterr().out
+
+
+async def test_injected_agent_answers_local_diff(tmp_path, monkeypatch, capsys):
+    pytest.importorskip("langchain.agents")
+    pytest.importorskip("langchain_openai")
+    from langsmith import Client, tracing_context
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LANGSMITH_TRACING_V2", "true")
+    trace_client = Mock(spec=Client)
+    requests = []
+
+    def send(request):
+        requests.append(request)
+        return httpx.Response(200, json={
+            "model": "gpt-4o",
+            "choices": [{"message": {"role": "assistant", "content": "  The second line changed.  "},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
+        })
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(send))
+    factory = partial(
+        AgentAIHandler, model="openai/gpt-4o", base_url="https://agent.invalid/v1", api_key="test-key", timeout=15,
+        http_client_factory=lambda: client,
+    )
+    with _local_diff_request(DIFF, {
+        "config.model": "openai/gpt-4o", "config.model_weak": "openai/gpt-4o",
+        "config.publish_output": True, "config.system_instructions": "Protected test instructions.",
+    }), tracing_context(enabled=True, client=trace_client):
+        assert await PRAgent(ai_handler=factory).handle_request("local_diff", "/ask What changed?") is True
+        run = get_run_details()
+        assert (run.num_ai_calls, run.prompt_tokens, run.completion_tokens, run.total_tokens) == (1, 1, 2, 3)
+
+    request, = requests
+    trace_client.create_run.assert_not_called()
+    trace_client.update_run.assert_not_called()
+    assert str(request.url) == "https://agent.invalid/v1/chat/completions" and client.is_closed
+    assert request.headers.get_list("authorization") == ["Bearer test-key"]
+    assert request.extensions["timeout"]["read"] == 15
+    payload = json.loads(request.content)
+    assert payload["model"] == "gpt-4o"
+    system, user = payload["messages"]
+    assert system["role"] == "system" and "Protected test instructions." in system["content"]
+    assert user["role"] == "user" and "line2-changed" in user["content"]
+    assert "The second line changed." in capsys.readouterr().out
 
 
 @pytest.fixture
@@ -282,14 +341,7 @@ def ask_with_stubbed_ticket_source(tmp_path, monkeypatch):
     source = AsyncMock(return_value=[])
     monkeypatch.setattr(tickets_module, "extract_tickets", source)
 
-    class FakeAiHandler(BaseAiHandler):
-        def __init__(self):
-            pass
-
-        @property
-        def deployment_id(self):
-            return "fake"
-
+    class FakeAiHandler(_StubAiHandler):
         def get_output_token_reserve(self, model, default):
             return 1600
 
@@ -308,24 +360,12 @@ def ask_with_stubbed_ticket_source(tmp_path, monkeypatch):
                 raise TimeoutError("Primary model unavailable")
             return "The change implements the requirement.", "stop"
 
-    with request_cycle_context({"settings": copy.deepcopy(get_settings())}):
-        for key, value in {
-            "config.git_provider": "plain-diff",
-            "config.model": "gpt-4o-mini",
-            "config.model_weak": "gpt-4o-mini",
-            "config.fallback_models": [],
-            "config.repo_context_files": [],
-            "config.publish_output": True,
-            "config.extra_config_url": "",
-            "config.image_input_token_allowance": 4096,
-            "plain_diff.content": DIFF,
-            "plain_diff.output_path": None,
-            "plain_diff.json_output_path": None,
-            "pr_reviewer.require_ticket_analysis_review": False,
-            "related_tickets": [],
-            "push_outputs.enable": False,
-        }.items():
-            get_settings().set(key, value)
+    with _local_diff_request(DIFF, {
+        "config.publish_output": True,
+        "config.image_input_token_allowance": 4096,
+        "pr_reviewer.require_ticket_analysis_review": False,
+        "related_tickets": [],
+    }):
         yield PRAgent(ai_handler=FakeAiHandler), calls, source
 
 
@@ -518,36 +558,18 @@ async def test_plain_diff_cli_context_reaches_command_prompts(tmp_path, monkeypa
     monkeypatch.chdir(tmp_path)
     prompts = []
 
-    class FakeAiHandler(BaseAiHandler):
-        def __init__(self):
-            pass
-
-        @property
-        def deployment_id(self):
-            return "fake"
-
+    class FakeAiHandler(_StubAiHandler):
         async def chat_completion(self, model: str, system: str, user: str,
                                   temperature: float = 0.2, img_path: str = None):
             prompts.append(system + "\n" + user)
             return response, "stop"
 
-    with request_cycle_context({"settings": copy.deepcopy(get_settings())}):
-        for key, value in {
-            "config.git_provider": "plain-diff",
-            "config.model": "gpt-4o-mini",
-            "config.model_weak": "gpt-4o-mini",
-            "config.fallback_models": [],
-            "config.repo_context_files": [],
-            "config.extra_config_url": "",
-            "plain_diff.content": DIFF,
-            "plain_diff.title": None,
-            "plain_diff.description": None,
-            "pr_description.use_description_markers": False,
-            "pr_description.enable_pr_description": True,
-            "push_outputs.enable": False,
-        }.items():
-            get_settings().set(key, value)
-
+    with _local_diff_request(DIFF, {
+        "plain_diff.title": None,
+        "plain_diff.description": None,
+        "pr_description.use_description_markers": False,
+        "pr_description.enable_pr_description": True,
+    }):
         cached_provider = get_git_provider_with_context("local_diff")
         assert cached_provider.pr.title == "Local diff review"
         request = [*parse_command(command),
@@ -620,28 +642,16 @@ async def test_publishing_commands_reject_truncated_responses(
             return (partial if reason == "length" else complete), reason
 
     succeeded = finish_reasons[-1] == "stop"
-    with request_cycle_context({"settings": copy.deepcopy(get_settings())}):
-        for key, value in {
-            "config.git_provider": "plain-diff",
-            "config.model": "gpt-4o-mini",
-            "config.model_weak": "gpt-4o-mini",
-            "config.fallback_models": ["gpt-4o"],
-            "config.repo_context_files": [],
-            "config.publish_output": True,
-            "config.publish_output_progress": False,
-            "config.propagate_command_errors": False,
-            "config.extra_config_url": "",
-            "config.enable_custom_labels": False,
-            "plain_diff.content": diff,
-            "plain_diff.output_path": None,
-            "plain_diff.json_output_path": None,
-            "pr_description.use_description_markers": False,
-            "pr_description.enable_pr_description": True,
-            "pr_description.enable_semantic_files_types": True,
-            "push_outputs.enable": False,
-        }.items():
-            get_settings().set(key, value)
-
+    with _local_diff_request(diff, {
+        "config.fallback_models": ["gpt-4o"],
+        "config.publish_output": True,
+        "config.publish_output_progress": False,
+        "config.propagate_command_errors": False,
+        "config.enable_custom_labels": False,
+        "pr_description.use_description_markers": False,
+        "pr_description.enable_pr_description": True,
+        "pr_description.enable_semantic_files_types": True,
+    }):
         result = await PRAgent(ai_handler=FakeAiHandler).handle_request("local_diff", command)
         if succeeded:
             assert result is True
@@ -697,26 +707,13 @@ async def test_improve_alias_rejects_truncated_responses_through_diff_provider(
             calls.append(user)
             return response, finish_reason
 
-    with request_cycle_context({"settings": copy.deepcopy(get_settings())}):
-        for key, value in {
-            "config.git_provider": "plain-diff",
-            "config.model": "gpt-4o-mini",
-            "config.model_weak": "gpt-4o-mini",
-            "config.fallback_models": [],
-            "config.repo_context_files": [],
-            "config.publish_output": True,
-            "config.publish_output_progress": False,
-            "config.propagate_command_errors": False,
-            "config.extra_config_url": "",
-            "plain_diff.content": DIFF,
-            "plain_diff.output_path": None,
-            "plain_diff.json_output_path": None,
-            "config.is_auto_command": False,
-            "pr_reviewer.publish_review_failure_comment": True,
-            "push_outputs.enable": False,
-        }.items():
-            get_settings().set(key, value)
-
+    with _local_diff_request(DIFF, {
+        "config.publish_output": True,
+        "config.publish_output_progress": False,
+        "config.propagate_command_errors": False,
+        "config.is_auto_command": False,
+        "pr_reviewer.publish_review_failure_comment": True,
+    }):
         assert await PRAgent(ai_handler=FakeAiHandler).handle_request("local_diff", "/improve") is True
         assert command_failed() is expected_failure
 
