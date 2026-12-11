@@ -1,3 +1,4 @@
+import asyncio
 import copy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -10,6 +11,7 @@ from pr_agent.servers import azuredevops_server_webhook as webhook
 from pr_agent.servers import utils as servers_utils
 
 URL = "https://dev.azure.com/org/proj/_git/repo/pullrequest/1"
+_yield = asyncio.sleep  # the fixture replaces asyncio.sleep
 
 
 def updated_event(status="active"):
@@ -338,3 +340,92 @@ def test_merge_status_for_rereads_the_pr_and_drops_cached_diffs():
     assert provider.diff_files is None
     assert provider._diff_path_map is None
     assert provider._pr_iteration_changes_cache is None
+
+
+# Bursts of pushes
+
+
+async def test_queued_run_handles_the_latest_push_not_its_own(push_env):
+    # Push A runs, B's run queues, C's event is dropped (one running, one queued). The queued run must
+    # handle C, the PR's latest push, and B is never run on its own.
+    heads = {"latest": ("base", "A")}
+    push_env.provider.get_push_commits.side_effect = lambda: heads["latest"]
+    a_running, release_a = asyncio.Event(), asyncio.Event()
+    ran = []
+
+    async def perform(*args, **kwargs):
+        ran.append(heads["latest"][1])
+        if len(ran) == 1:
+            a_running.set()
+            await release_a.wait()
+
+    push_env.perform.side_effect = perform
+
+    run_a = asyncio.create_task(webhook.handle_request_azure(updated_event(), {}))
+    async with asyncio.timeout(5):
+        await a_running.wait()
+    heads["latest"] = ("A", "B")
+    run_b = asyncio.create_task(webhook.handle_request_azure(updated_event(), {}))
+    async with asyncio.timeout(5):
+        while servers_utils._active_push_trigger_states[URL].active_tasks < 2:  # B queued behind A
+            await _yield(0)
+    heads["latest"] = ("B", "C")
+    await webhook.handle_request_azure(updated_event(), {})  # dropped: A running, B queued
+    release_a.set()
+    async with asyncio.timeout(5):
+        await asyncio.gather(run_a, run_b)
+
+    assert ran == ["A", "C"]
+    push_env.provider.merge_status_for.assert_called_with("C")
+    assert webhook._handled_push_heads[URL] == "C"
+
+
+async def test_push_replaced_while_waiting_for_its_merge_is_left_to_the_newer_push(push_env):
+    heads = {"latest": ("old-head", "new-head")}
+    push_env.provider.get_push_commits.side_effect = lambda: heads["latest"]
+
+    def merge_status(sha):
+        heads["latest"] = ("new-head", "newer-head")  # pushed again while Azure merges new-head
+        return "pending" if sha == "new-head" else "succeeded"
+
+    push_env.provider.merge_status_for.side_effect = merge_status
+
+    await webhook.handle_request_azure(updated_event(), {})
+
+    push_env.perform.assert_not_awaited()
+    assert URL not in webhook._handled_push_heads
+    assert webhook.asyncio.sleep.await_count == 0  # stopped without waiting out the timeout
+
+    await webhook.handle_request_azure(updated_event(), {})  # newer-head's own event
+
+    push_env.perform.assert_awaited_once()
+    assert webhook._handled_push_heads[URL] == "newer-head"
+
+
+async def test_push_whose_merge_timed_out_runs_on_a_later_event(push_env):
+    push_env.provider.merge_status_for.return_value = "pending"
+
+    await webhook.handle_request_azure(updated_event(), {})
+
+    push_env.perform.assert_not_awaited()
+    assert URL not in webhook._handled_push_heads
+
+    push_env.provider.merge_status_for.return_value = "succeeded"
+    await webhook.handle_request_azure(updated_event(), {})  # e.g. a vote after Azure merged it
+
+    push_env.perform.assert_awaited_once()
+
+
+@pytest.mark.parametrize("skip", ["conflicts", "base_branch_merge"])
+async def test_deliberately_skipped_push_is_not_retried(push_env, skip):
+    if skip == "conflicts":
+        push_env.provider.merge_status_for.return_value = "conflicts"
+    else:
+        push_env.provider.is_base_branch_merge.return_value = True
+
+    await webhook.handle_request_azure(updated_event(), {})
+    await webhook.handle_request_azure(updated_event(), {})
+
+    push_env.perform.assert_not_awaited()
+    assert webhook._handled_push_heads[URL] == "new-head"
+    assert push_env.provider.merge_status_for.call_count == 1

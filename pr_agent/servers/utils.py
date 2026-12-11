@@ -420,6 +420,24 @@ async def push_trigger_slot(key: str, *, allow_backlog: bool, ttl: int | None) -
                 del _active_push_trigger_states[key]
 
 
+def pushed_base_branch_merge(git_provider: Any, before_sha: Any, after_sha: Any) -> bool:
+    """Whether a push only merged the PR's base (target) branch into it, as GitHub's "Update branch" does.
+
+    The pushed head (`after`) must be a merge commit whose first parent is the previous head (`before`) and
+    whose second parent is on the base branch, so the push brought no other commit. The provider decides
+    with `is_base_branch_merge(after, before)`. Without both commits, or when the provider cannot tell, the
+    push is handled as an ordinary one.
+    """
+    is_base_branch_merge = getattr(git_provider, "is_base_branch_merge", None)
+    if not callable(is_base_branch_merge) or not all(isinstance(sha, str) and sha for sha in (before_sha, after_sha)):
+        return False
+    try:
+        return bool(is_base_branch_merge(after_sha, before_sha))
+    except Exception as e:
+        get_logger().warning(f"Could not tell whether {after_sha} only merges the base branch; handling the push: {e}")
+        return False
+
+
 def _extract_pr_metadata(data: dict, provider: str | None = None):
     """Extract standard PR metadata from provider-specific webhook payloads.
 

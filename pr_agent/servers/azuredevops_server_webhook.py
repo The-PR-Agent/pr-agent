@@ -29,7 +29,6 @@ from pr_agent.git_providers import get_git_provider_with_context
 from pr_agent.git_providers.azuredevops_provider import AZURE_AGENT_RESPONSE_MARKER, AzureDevopsProvider
 from pr_agent.git_providers.utils import apply_repo_settings
 from pr_agent.log import LoggingFormat, get_logger, setup_logger
-from pr_agent.servers.github_common import pushed_base_branch_merge
 from pr_agent.servers.request_body_limit import create_server_app
 from pr_agent.servers.utils import (
     DefaultDictWithTimeout,
@@ -39,6 +38,7 @@ from pr_agent.servers.utils import (
     get_pr_commands,
     preload_host_settings_for_new_automatic_event,
     push_trigger_slot,
+    pushed_base_branch_merge,
 )
 from pr_agent.telemetry.prometheus import attach_metrics_endpoint, prometheus_metrics_enabled
 
@@ -309,14 +309,20 @@ def _created_event_pr_url(data):
 
 
 _MERGE_POLL_INTERVAL_SECONDS = 5
-# Last source head each PR's push commands were started for. After a push, every later update (a vote, a
-# reviewer, a status) still shows the push in the iterations; this keeps it from running again. Process-local:
-# config.skip_unchanged_diff covers a restart.
+# Last source head each PR's push commands ran for, or were deliberately skipped for. After a push, every
+# later update (a vote, a reviewer, a status) still shows the push in the iterations; this keeps it from
+# running again. Process-local: config.skip_unchanged_diff covers a restart.
 _handled_push_heads = DefaultDictWithTimeout(ttl=24 * 60 * 60)
 
+_MERGED, _MERGE_UNUSABLE, _SUPERSEDED, _TIMED_OUT = "merged", "unusable", "superseded", "timed out"
 
-async def _wait_for_merge(provider, source_sha: str, log_context: dict) -> bool:
-    """Wait until Azure has merged `source_sha` into the target; False on conflicts, failure or timeout."""
+
+async def _wait_for_merge(provider, source_sha: str, log_context: dict) -> str:
+    """Wait until Azure has merged `source_sha` into the target.
+
+    Returns _MERGED; _MERGE_UNUSABLE on conflicts or a failed merge; _SUPERSEDED once a newer push has
+    replaced `source_sha` (that push's own event runs it); or _TIMED_OUT.
+    """
     timeout = get_settings().get("azure_devops_server.push_trigger_merge_timeout", 120)
     try:
         timeout = max(0, int(timeout))
@@ -326,15 +332,18 @@ async def _wait_for_merge(provider, source_sha: str, log_context: dict) -> bool:
     while True:
         merge_status = provider.merge_status_for(source_sha)
         if merge_status == "succeeded":
-            return True
+            return _MERGED
         if merge_status != "pending":
             get_logger().info(f"Skipping push commands: Azure's merge of {source_sha} is {merge_status!r}",
                               **log_context)
-            return False
+            return _MERGE_UNUSABLE
+        if provider.get_push_commits()[1] != source_sha:
+            get_logger().info(f"Skipping push commands for {source_sha}: a newer push replaced it", **log_context)
+            return _SUPERSEDED
         if waited >= timeout:
             get_logger().warning(f"Skipping push commands: Azure had not merged {source_sha} after {timeout}s",
                                  **log_context)
-            return False
+            return _TIMED_OUT
         await asyncio.sleep(_MERGE_POLL_INTERVAL_SECONDS)
         waited += _MERGE_POLL_INTERVAL_SECONDS
 
@@ -370,34 +379,52 @@ async def handle_push_trigger_azure(resource: dict, pr_url: str, log_context: di
         return
 
     provider = get_git_provider_with_context(pr_url=pr_url)
+    if not _unhandled_push(provider, pr_url, log_context):
+        return
+
+    # One run per PR at a time, plus one queued run; later events while a run is queued are dropped. The
+    # queued run doesn't use its own event's push: it reads the PR's latest push once it starts, so a push
+    # whose event was dropped is still handled.
+    async with push_trigger_slot(pr_url, allow_backlog=True, ttl=300) as proceed:
+        if not proceed:
+            return
+        push = _unhandled_push(provider, pr_url, log_context)
+        if not push:
+            return
+        previous_head, head = push
+        outcome = await _wait_for_merge(provider, head, log_context)
+        if outcome in (_SUPERSEDED, _TIMED_OUT):
+            # Not handled: a later event for this push (or the newer one) tries again.
+            return
+        _handled_push_heads[pr_url] = head
+        if outcome == _MERGE_UNUSABLE:
+            return
+        if (_as_bool_setting(get_settings().get("azure_devops_server.push_trigger_ignore_merge_commits", True),
+                             default=True, setting_name="azure_devops_server.push_trigger_ignore_merge_commits")
+                and pushed_base_branch_merge(provider, previous_head, head)
+                and _has_previous_review(provider, log_context)):
+            # Merging the target branch in is also how conflicts are usually resolved. A PR created with
+            # conflicts was never reviewed, so that merge still runs the commands.
+            get_logger().info("Skipping push commands: the push only merged the target branch", **log_context)
+            return
+        get_settings().set("config.is_new_pr", False)
+        get_logger().info(f"Performing push commands for {pr_url=} after a push to {head}", **log_context)
+        await _perform_commands_azure("push_commands", PRAgent(), pr_url, log_context, settings_loaded=True)
+
+
+def _unhandled_push(provider, pr_url: str, log_context: dict) -> tuple[str, str] | None:
+    """The PR's latest push as `(previous_head, head)`, or None if there is none or it was already handled."""
     previous_head, head = provider.get_push_commits()
     if not head or not previous_head or head == previous_head:
         # Not a push: the source head has not moved since the previous iteration. The created event
         # already handled a PR's first iteration. (The payload's lastMergeSourceCommit can't tell:
         # until Azure has merged the push it still names the previous one.)
         get_logger().info("Ignoring updated event: no new push", **log_context)
-        return
+        return None
     if _handled_push_heads.get(pr_url) == head:
         get_logger().info(f"Ignoring updated event: the push to {head} was already handled", **log_context)
-        return
-    _handled_push_heads[pr_url] = head
-    if (_as_bool_setting(get_settings().get("azure_devops_server.push_trigger_ignore_merge_commits", True),
-                         default=True, setting_name="azure_devops_server.push_trigger_ignore_merge_commits")
-            and pushed_base_branch_merge(provider, previous_head, head)
-            and _has_previous_review(provider, log_context)):
-        # Merging the target branch in is also how conflicts are usually resolved. A PR created with
-        # conflicts was never reviewed, so that merge still runs the commands.
-        get_logger().info("Skipping push commands: the push only merged the target branch", **log_context)
-        return
-
-    async with push_trigger_slot(pr_url, allow_backlog=True, ttl=300) as proceed:
-        if not proceed:
-            return
-        if not await _wait_for_merge(provider, head, log_context):
-            return
-        get_settings().set("config.is_new_pr", False)
-        get_logger().info(f"Performing push commands for {pr_url=} after a push to {head}", **log_context)
-        await _perform_commands_azure("push_commands", PRAgent(), pr_url, log_context, settings_loaded=True)
+        return None
+    return previous_head, head
 
 
 async def handle_request_azure(data, log_context):
