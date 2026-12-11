@@ -5,7 +5,9 @@ import atexit
 import inspect
 import json
 import os
+from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import unquote, urlparse
@@ -19,6 +21,7 @@ from dynaconf import Dynaconf
 import pr_agent.algo.ai_handlers.litellm_ai_handler as litellm_handler
 from pr_agent.algo.ai_handlers import litellm_helpers
 from pr_agent.algo.ai_handlers.litellm_ai_handler import DUMMY_LITELLM_API_KEY, LiteLLMAIHandler
+from pr_agent.algo.run_details import init_run_details
 
 
 def _make_settings(overrides=None):
@@ -1885,15 +1888,28 @@ def test_moved_text_completion_transport_helper_remains_exposed_on_handler():
     assert not helper("gpt-4o", "openai")
 
 
-@pytest.mark.parametrize("provider", ("aleph_alpha", "anyscale"))
-@pytest.mark.parametrize("initial_key", (None, "handler-key"))
-@pytest.mark.asyncio
-async def test_legacy_provider_transport_uses_request_local_credentials(monkeypatch, provider, initial_key):
+@asynccontextmanager
+async def _native_chat_logging_worker(monkeypatch):
     from litellm.litellm_core_utils import logging_worker
 
     worker = logging_worker.LoggingWorker()
     atexit.unregister(worker._flush_on_exit)
     monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
+    try:
+        yield
+    finally:
+        try:
+            # LiteLLM schedules the task that enqueues logging after completion.
+            await asyncio.sleep(0)
+            await worker.flush()
+        finally:
+            await worker.stop()
+
+
+@pytest.mark.parametrize("provider", ("aleph_alpha", "anyscale"))
+@pytest.mark.parametrize("initial_key", (None, "handler-key"))
+@pytest.mark.asyncio
+async def test_legacy_provider_transport_uses_request_local_credentials(monkeypatch, provider, initial_key):
     monkeypatch.setattr(openai, "organization", None)
     settings = _make_settings()
     settings.litellm.custom_llm_provider = provider
@@ -1928,15 +1944,8 @@ async def test_legacy_provider_transport_uses_request_local_credentials(monkeypa
     # Keep PR-Agent and LiteLLM dispatch/authentication real; intercept only HTTP.
     monkeypatch.setattr(litellm.module_level_client, "post", post)
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
-    try:
+    async with _native_chat_logging_worker(monkeypatch):
         content, finish_reason = await handler.chat_completion(model="model", system="sys", user="usr")
-    finally:
-        try:
-            # LiteLLM schedules the task that enqueues logging after completion.
-            await asyncio.sleep(0)
-            await worker.flush()
-        finally:
-            await worker.stop()
 
     assert (content, finish_reason) == ("ok", "stop")
     assert len(captured) == 1
@@ -1949,11 +1958,6 @@ async def test_legacy_provider_transport_uses_request_local_credentials(monkeypa
 @pytest.mark.parametrize("extra_headers", (None, {"X-Request": "handler-value"}))
 @pytest.mark.asyncio
 async def test_together_transport_preserves_request_headers(monkeypatch, entrypoint, extra_headers):
-    from litellm.litellm_core_utils import logging_worker
-
-    worker = logging_worker.LoggingWorker()
-    atexit.unregister(worker._flush_on_exit)
-    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
     settings = _make_settings({"LITELLM.EXTRA_HEADERS": json.dumps(extra_headers) if extra_headers else None})
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
     monkeypatch.setenv("TOGETHERAI_API_KEY", "handler-key")
@@ -1975,17 +1979,11 @@ async def test_together_transport_preserves_request_headers(monkeypatch, entrypo
     # Exercise native header assembly: SDK Omit values must never reach httpx.
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     model = "together_ai/meta-llama/Llama-3.3-70B-Instruct-Turbo"
-    try:
+    async with _native_chat_logging_worker(monkeypatch):
         if entrypoint == "chat":
             assert await handler.chat_completion(model, "sys", "usr") == ("ok", "stop")
         else:
             await handler.probe_completion(model)
-    finally:
-        try:
-            await asyncio.sleep(0)
-            await worker.flush()
-        finally:
-            await worker.stop()
 
     assert len(captured) == 1
     request = captured[0]
@@ -2002,7 +2000,6 @@ async def test_together_transport_preserves_request_headers(monkeypatch, entrypo
 }))
 @pytest.mark.asyncio
 async def test_copilot_transport_preserves_native_headers(monkeypatch, tmp_path, entrypoint, extra_headers):
-    from litellm.litellm_core_utils import logging_worker
     from litellm.llms.github_copilot.authenticator import Authenticator
     from litellm.llms.github_copilot.common_utils import EDITOR_PLUGIN_VERSION
 
@@ -2014,9 +2011,6 @@ async def test_copilot_transport_preserves_native_headers(monkeypatch, tmp_path,
     settings = _make_settings({"LITELLM.EXTRA_HEADERS": json.dumps(extra_headers) if extra_headers else None})
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
     handler = LiteLLMAIHandler()
-    worker = logging_worker.LoggingWorker()
-    atexit.unregister(worker._flush_on_exit)
-    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
     captured = []
 
     async def send(client, request, **kwargs):
@@ -2030,17 +2024,11 @@ async def test_copilot_transport_preserves_native_headers(monkeypatch, tmp_path,
 
     # Keep native Copilot defaults and SDK assembly; stub token acquisition and HTTP only.
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
-    try:
+    async with _native_chat_logging_worker(monkeypatch):
         if entrypoint == "chat":
             assert await handler.chat_completion("github_copilot/gpt-4o", "sys", "usr") == ("ok", "stop")
         else:
             await handler.probe_completion("github_copilot/gpt-4o")
-    finally:
-        try:
-            await asyncio.sleep(0)
-            await worker.flush()
-        finally:
-            await worker.stop()
 
     assert len(captured) == 1
     request = captured[0]
@@ -2066,11 +2054,12 @@ async def test_copilot_transport_preserves_native_headers(monkeypatch, tmp_path,
 )
 @pytest.mark.asyncio
 async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, scenario):
-    from litellm.litellm_core_utils import logging_worker
     from litellm.llms.openai.openai import OpenAIChatCompletion
 
     endpoint = f"https://{provider.replace('_', '-')}-{entrypoint}-{scenario.replace('_', '-')}.example/v1"
-    overrides = {"OPENAI.KEY": "handler-key", "OPENAI.API_BASE": endpoint} if provider == "openai" else {}
+    overrides = {"config.output_run_cost": True}
+    if provider == "openai":
+        overrides.update({"OPENAI.KEY": "handler-key", "OPENAI.API_BASE": endpoint})
     if provider == "vercel_ai_gateway":
         monkeypatch.setenv("VERCEL_AI_GATEWAY_API_KEY", "handler-key")
         monkeypatch.setenv("VERCEL_AI_GATEWAY_API_BASE", endpoint)
@@ -2097,10 +2086,10 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
     if scenario in ("late_accounts", "warm_accounts"):
         monkeypatch.setenv("OPENAI_ORG_ID", "another-org")
         monkeypatch.setenv("OPENAI_PROJECT_ID", "another-project")
-    worker = logging_worker.LoggingWorker()
-    atexit.unregister(worker._flush_on_exit)
-    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
     captured, clients = [], []
+    details = init_run_details()
+    content = "  ok  " if entrypoint == "chat" else ""
+    finish_reason = "length" if entrypoint == "chat" else "stop"
     native_factory = OpenAIChatCompletion._get_openai_client
 
     def observe_client(self, *args, **kwargs):
@@ -2116,32 +2105,43 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
             return httpx.Response(500, request=request, json={"error": {"message": "retry", "type": "server_error"}})
         return httpx.Response(200, request=request, json={
             "id": "test", "object": "chat.completion", "created": 0, "model": "gpt-4o",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
-                         "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": content},
+                         "finish_reason": finish_reason}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
         })
 
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
-    try:
-        for _ in range(2 if scenario in ("warm", "warm_accounts") else 1):
+    model = f"{provider}/gpt-4o"
+    calls = 2 if scenario in ("warm", "warm_accounts") else 1
+    async with _native_chat_logging_worker(monkeypatch):
+        for _ in range(calls):
             if entrypoint == "chat":
-                await handler.chat_completion(f"{provider}/gpt-4o", "sys", "usr")
+                assert await handler.chat_completion(model, "sys", "usr") == ("  ok  ", "length")
             else:
-                await handler.probe_completion(f"{provider}/gpt-4o")
+                assert await handler.probe_completion(model) is None
             if scenario == "warm":
                 monkeypatch.delenv("OPENAI_CUSTOM_HEADERS", raising=False)
             if scenario == "warm_accounts":
                 monkeypatch.delenv("OPENAI_ORG_ID", raising=False)
                 monkeypatch.delenv("OPENAI_PROJECT_ID", raising=False)
-    finally:
-        try:
-            await asyncio.sleep(0)
-            await worker.flush()
-        finally:
-            await worker.stop()
 
-    assert len(captured) == (2 if scenario in ("warm", "warm_accounts", "retry") else 1)
+    assert len(captured) == calls + int(scenario == "retry")
+    completed = calls if entrypoint == "chat" else 0
+    assert details.num_ai_calls == completed
+    assert (details.prompt_tokens, details.completion_tokens, details.total_tokens) == (
+        completed, 2 * completed, 3 * completed,
+    )
+    if provider == "openai":
+        assert details.total_cost_usd == Decimal("0.0000225") * completed
+        assert details.cost_status == ("complete" if completed else "unavailable")
     for request in captured:
+        payload = json.loads(request.content)
+        assert payload["model"] == "gpt-4o"
+        if entrypoint == "chat":
+            assert payload["messages"] == [{"role": "system", "content": "sys"}, {"role": "user", "content": "usr"}]
+        else:
+            assert payload["messages"] == [{"role": "system", "content": "Say ping"}]
+            assert payload["max_tokens"] == 10
         assert str(request.url) == f"{endpoint}/chat/completions"
         assert request.headers.get_list("authorization") == [
             "Bearer explicit-key" if scenario == "explicit_headers"
