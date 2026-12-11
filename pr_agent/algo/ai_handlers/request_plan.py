@@ -1,4 +1,23 @@
-"""Construct chat messages from prepared prompts."""
+"""Plan model routes and chat messages from prepared inputs."""
+
+from collections.abc import Mapping
+
+
+def route_azure_model(
+    model: str,
+    deployment_id: str | None,
+    *,
+    provider_aliases: Mapping[str, str],
+) -> str:
+    """Rewrite model names in Azure mode while preserving other provider routes."""
+    if "/" not in model:
+        return "azure/" + model
+    provider, model_name = model.split("/", 1)
+    if provider not in ("azure_text", "openai") and provider_aliases.get(provider) != "openai":
+        return model
+    if provider in ("text-completion-openai", "azure_text"):
+        return f"azure_text/{deployment_id or model_name}"
+    return f"azure/{model_name}"
 
 
 def build_message_payload(

@@ -146,7 +146,7 @@ from pr_agent.algo.ai_handlers.litellm_helpers import (
     get_repetition_penalty,
 )
 from pr_agent.algo.ai_handlers.openrouter_model_info import MODEL_CONTEXT_TIMEOUT, fetch_model_context
-from pr_agent.algo.ai_handlers.request_plan import build_message_payload
+from pr_agent.algo.ai_handlers.request_plan import build_message_payload, route_azure_model
 from pr_agent.algo.instruction_context import append_protected_system_instructions
 from pr_agent.algo.prompt_fragments import render_skills_prefix
 from pr_agent.algo.run_details import _as_decimal_cost, record_ai_call
@@ -1423,14 +1423,7 @@ class LiteLLMAIHandler(BaseAiHandler):
         if model.startswith("azure_text/") and deployment_id:
             return f"azure_text/{deployment_id}"
         if self.azure:
-            if "/" not in model:
-                return "azure/" + model
-            provider, model_name = model.split("/", 1)
-            if provider == "azure_text" or provider == "openai" or PROVIDER_SETTING_ALIASES.get(provider) == "openai":
-                azure_provider = "azure_text" if provider in ("text-completion-openai", "azure_text") else "azure"
-                if azure_provider == "azure_text" and deployment_id:
-                    model_name = deployment_id
-                return f"{azure_provider}/{model_name}"
+            return route_azure_model(model, deployment_id, provider_aliases=PROVIDER_SETTING_ALIASES)
         return model
 
     def _route_model_for_request(
