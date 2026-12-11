@@ -146,6 +146,7 @@ from pr_agent.algo.ai_handlers.litellm_helpers import (
     get_repetition_penalty,
 )
 from pr_agent.algo.ai_handlers.openrouter_model_info import MODEL_CONTEXT_TIMEOUT, fetch_model_context
+from pr_agent.algo.ai_handlers.request_plan import build_message_payload
 from pr_agent.algo.instruction_context import append_protected_system_instructions
 from pr_agent.algo.prompt_fragments import render_skills_prefix
 from pr_agent.algo.run_details import _as_decimal_cost, record_ai_call
@@ -2724,26 +2725,7 @@ class LiteLLMAIHandler(BaseAiHandler):
             self._uses_user_message_only(model)
             or self._custom_reasoning_model()
         )
-        if combine_prompts:
-            user_prompt = f"{system_prompt}\n\n\n{user_prompt}"
-            content = user_prompt
-            if image_path:
-                content = [
-                    {"type": "text", "text": user_prompt},
-                    {"type": "image_url", "image_url": {"url": image_path}},
-                ]
-            return [{"role": "user", "content": content}]
-
-        user_content = user_prompt
-        if image_path:
-            user_content = [
-                {"type": "text", "text": user_prompt},
-                {"type": "image_url", "image_url": {"url": image_path}},
-            ]
-        return [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_content},
-        ]
+        return build_message_payload(system_prompt, user_prompt, combine_prompts=combine_prompts, image_path=image_path)
 
     def _uses_user_message_only(self, model: str) -> bool:
         """Recognize user-only models through any routed provider prefix."""

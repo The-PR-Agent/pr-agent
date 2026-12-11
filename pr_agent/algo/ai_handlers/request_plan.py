@@ -1,0 +1,25 @@
+"""Construct chat messages from prepared prompts."""
+
+
+def build_message_payload(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    combine_prompts: bool,
+    image_path: str | None = None,
+) -> list[dict]:
+    """Preserve the selected prompt roles and attach any image to the user message."""
+    messages: list[dict] = []
+    if combine_prompts:
+        user_prompt = f"{system_prompt}\n\n\n{user_prompt}"
+    else:
+        messages.append({"role": "system", "content": system_prompt})
+
+    content: str | list[dict] = user_prompt
+    if image_path:
+        content = [
+            {"type": "text", "text": user_prompt},
+            {"type": "image_url", "image_url": {"url": image_path}},
+        ]
+    messages.append({"role": "user", "content": content})
+    return messages
