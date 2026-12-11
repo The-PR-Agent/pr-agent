@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -18,15 +19,53 @@ def build_openai_compatible_model(
     timeout: float | None = None,
     temperature: float | None = None,
     probe_max_tokens: int | None = None,
+    organization: str | None = None,
+    project: str | None = None,
+    default_headers: Mapping[str, str] | None = None,
+    extra_headers: Mapping[str, str] | None = None,
 ) -> ChatOpenAI:
     """Use Chat Completions with the caller's request-scoped HTTP client."""
     from langchain_openai import ChatOpenAI
+    from openai import AsyncOpenAI, Omit
+
+    client = AsyncOpenAI(
+        base_url=base_url,
+        api_key=api_key,
+        admin_api_key="",
+        organization="",
+        project="",
+        webhook_secret="",
+        http_client=http_async_client,
+        timeout=timeout,
+        max_retries=0,
+    )
+    # Even explicit default_headers are merged with OPENAI_CUSTOM_HEADERS by
+    # the SDK constructor. Replace that layer on this request-owned instance.
+    if not hasattr(client, "_custom_headers"):
+        raise RuntimeError("The installed OpenAI SDK cannot isolate request headers")
+    client._custom_headers = {}
+    sdk_names = {name.lower(): name for name in client.default_headers}
+    sdk_names["authorization"] = "Authorization"
+    headers: dict[str, str | Omit] = {
+        "openai-organization": organization if organization is not None else Omit(),
+        "openai-project": project if project is not None else Omit(),
+    }
+    for layer in (default_headers or {}, extra_headers or {}):
+        headers.update((name.lower(), value) for name, value in layer.items())
+    client._custom_headers = {sdk_names.get(name, name): value for name, value in headers.items()}
+
+    # An async credential keeps ChatOpenAI from creating a separate sync client.
+    async def request_api_key() -> str:
+        return api_key
 
     return ChatOpenAI(
         model=model,
         base_url=base_url,
-        api_key=api_key,
+        api_key=request_api_key,
+        openai_proxy=None,
         http_async_client=http_async_client,
+        async_client=client.chat.completions,
+        root_async_client=client,
         timeout=timeout,
         max_retries=0,
         use_responses_api=False,

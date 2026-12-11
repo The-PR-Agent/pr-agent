@@ -2058,24 +2058,29 @@ async def test_copilot_transport_preserves_native_headers(monkeypatch, tmp_path,
 async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, scenario):
     from litellm.llms.openai.openai import OpenAIChatCompletion
 
-    endpoint = f"https://{provider.replace('_', '-')}-{entrypoint}-{scenario.replace('_', '-')}.example/v1"
+    endpoint = f"https://{provider.replace('_', '-')}-{entrypoint}-{scenario.replace('_', '-')}.invalid/v1"
+    shadow = scenario == "langchain_shadow"
+    explicit_headers = scenario == "explicit_headers" or (shadow and entrypoint == "chat")
+    initial_accounts = scenario == "initial_accounts" or (shadow and provider == "openai")
     overrides = {"config.output_run_cost": True}
     if provider == "openai":
         overrides.update({"OPENAI.KEY": "handler-key", "OPENAI.API_BASE": endpoint})
     if provider == "vercel_ai_gateway":
         monkeypatch.setenv("VERCEL_AI_GATEWAY_API_KEY", "handler-key")
         monkeypatch.setenv("VERCEL_AI_GATEWAY_API_BASE", endpoint)
-    if scenario == "explicit_headers":
+    if explicit_headers:
         overrides["LITELLM.EXTRA_HEADERS"] = json.dumps({
             "authorization": "Bearer explicit-key", "openai-organization": "explicit-org",
             "openai-project": "explicit-project", "X-Owned": "explicit-value",
         })
-        monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "Authorization: Bearer native-key\nX-Owned: native-value")
+        monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "Authorization: Bearer native-key\nx-owned: native-value")
         monkeypatch.setenv("OPENAI_ORG_ID", "native-org")
         monkeypatch.setenv("OPENAI_PROJECT_ID", "native-project")
+    if shadow and not explicit_headers:
+        monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "X-Owned: value")
     settings = _make_settings(overrides)
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
-    if scenario in ("initial_accounts", "custom_accounts_over_env"):
+    if initial_accounts or scenario == "custom_accounts_over_env":
         monkeypatch.setenv("OPENAI_ORG_ID", "handler-org")
         monkeypatch.setenv("OPENAI_PROJECT_ID", "handler-project")
     if scenario == "initial_headers":
@@ -2083,9 +2088,9 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
     if scenario in ("custom_accounts", "custom_accounts_over_env"):
         monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "openai-organization: custom-org\nOpenAI-Project: custom-project")
     handler = LiteLLMAIHandler()
-    if scenario in ("late_headers", "warm", "retry"):
+    if scenario in ("late_headers", "warm", "retry") or shadow:
         monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "Authorization: Bearer another-handler\nX-Foreign: value")
-    if scenario in ("late_accounts", "warm_accounts"):
+    if scenario in ("late_accounts", "warm_accounts") or shadow:
         monkeypatch.setenv("OPENAI_ORG_ID", "another-org")
         monkeypatch.setenv("OPENAI_PROJECT_ID", "another-project")
     captured, clients = [], []
@@ -2112,20 +2117,21 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
             "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
         })
 
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
     model = f"{provider}/gpt-4o"
     calls = 2 if scenario in ("warm", "warm_accounts") else 1
-    async with _native_chat_logging_worker(monkeypatch):
-        for _ in range(calls):
-            if entrypoint == "chat":
-                assert await handler.chat_completion(model, "sys", "usr") == ("  ok  ", "length")
-            else:
-                assert await handler.probe_completion(model) is None
-            if scenario == "warm":
-                monkeypatch.delenv("OPENAI_CUSTOM_HEADERS", raising=False)
-            if scenario == "warm_accounts":
-                monkeypatch.delenv("OPENAI_ORG_ID", raising=False)
-                monkeypatch.delenv("OPENAI_PROJECT_ID", raising=False)
+    with monkeypatch.context() as baseline_http:
+        baseline_http.setattr(httpx.AsyncClient, "send", send)
+        async with _native_chat_logging_worker(monkeypatch):
+            for _ in range(calls):
+                if entrypoint == "chat":
+                    assert await handler.chat_completion(model, "sys", "usr") == ("  ok  ", "length")
+                else:
+                    assert await handler.probe_completion(model) is None
+                if scenario == "warm":
+                    monkeypatch.delenv("OPENAI_CUSTOM_HEADERS", raising=False)
+                if scenario == "warm_accounts":
+                    monkeypatch.delenv("OPENAI_ORG_ID", raising=False)
+                    monkeypatch.delenv("OPENAI_PROJECT_ID", raising=False)
 
     assert len(captured) == calls + int(scenario == "retry")
     completed = calls if entrypoint == "chat" else 0
@@ -2146,20 +2152,20 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
             assert payload["max_tokens"] == 10
         assert str(request.url) == f"{endpoint}/chat/completions"
         assert request.headers.get_list("authorization") == [
-            "Bearer explicit-key" if scenario == "explicit_headers"
+            "Bearer explicit-key" if explicit_headers
             else "Bearer handler-header" if scenario == "initial_headers" else "Bearer handler-key"
         ]
         custom_accounts = scenario in ("custom_accounts", "custom_accounts_over_env")
         assert request.headers.get("openai-organization") == (
-            "explicit-org" if scenario == "explicit_headers"
-            else "custom-org" if custom_accounts else "handler-org" if scenario == "initial_accounts" else None
+            "explicit-org" if explicit_headers
+            else "custom-org" if custom_accounts else "handler-org" if initial_accounts else None
         )
         assert request.headers.get("openai-project") == (
-            "explicit-project" if scenario == "explicit_headers"
-            else "custom-project" if custom_accounts else "handler-project" if scenario == "initial_accounts" else None
+            "explicit-project" if explicit_headers
+            else "custom-project" if custom_accounts else "handler-project" if initial_accounts else None
         )
         assert request.headers.get("x-owned") == (
-            "explicit-value" if scenario == "explicit_headers" else "value" if scenario == "initial_headers" else None
+            "explicit-value" if explicit_headers else "value" if scenario == "initial_headers" or shadow else None
         )
         assert "x-foreign" not in request.headers
         assert litellm_handler._SDK_HEADER_MARKER not in request.headers
@@ -2171,7 +2177,7 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         assert clients[0] is clients[1]
         assert clients[0].organization == "another-org"
         assert clients[0].project == "another-project"
-    if scenario == "langchain_shadow":
+    if shadow:
         pytest.importorskip("langchain.agents")
         pytest.importorskip("langchain_openai")
         from langsmith import tracing_context
@@ -2180,17 +2186,22 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         messages = handler.build_request_messages(model, "sys", "usr") if is_chat else [
             {"role": "system", "content": "Say ping"},
         ]
-        async with httpx.AsyncClient() as client:
+        defaults = handler._sdk_header_defaults
+        transport = httpx.MockTransport(lambda request: send(None, request))
+        async with httpx.AsyncClient(transport=transport) as client:
             chat_model = build_openai_compatible_model(
                 model="gpt-4o", api_key="handler-key", base_url=endpoint, http_async_client=client,
                 temperature=0.2 if is_chat else None, probe_max_tokens=None if is_chat else 10,
+                organization=defaults["organization"], project=defaults["project"],
+                default_headers=defaults["custom_headers"], extra_headers=handler._request_headers,
             )
             with tracing_context(enabled=False):
                 agent_messages = await run_agent_attempt(chat_model, messages)
         assert len(captured) == 2
         baseline, candidate = captured
         assert (candidate.method, candidate.url) == (baseline.method, baseline.url)
-        assert candidate.headers.get_list("authorization") == baseline.headers.get_list("authorization")
+        for header in ("authorization", "openai-organization", "openai-project", "x-owned", "x-foreign"):
+            assert candidate.headers.get_list(header) == baseline.headers.get_list(header)
         # The baseline omits the stream flag, and ChatOpenAI sends the default explicitly.
         assert json.loads(candidate.content) == {"stream": False, **json.loads(baseline.content)}
         assert len(agent_messages) == len(messages) + 1
@@ -2582,11 +2593,6 @@ async def test_sdk_snapshot_is_released_after_call_stream_close_and_discard():
 @pytest.mark.parametrize("initial_key", (None, "handler-key"))
 @pytest.mark.asyncio
 async def test_manus_responses_transport_uses_request_local_credentials(monkeypatch, initial_key):
-    from litellm.litellm_core_utils import logging_worker
-
-    worker = logging_worker.LoggingWorker()
-    atexit.unregister(worker._flush_on_exit)
-    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
     monkeypatch.delenv("MANUS_API_KEY", raising=False)
     if initial_key:
         monkeypatch.setenv("MANUS_API_KEY", initial_key)
@@ -2605,18 +2611,12 @@ async def test_manus_responses_transport_uses_request_local_credentials(monkeypa
     # Keep native completion-to-Responses dispatch and authentication intact.
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     model = "manus/responses/manus-1.6"
-    try:
+    async with _native_chat_logging_worker(monkeypatch):
         with pytest.raises(TransportReached):
             await handler._acompletion(
                 model=model, messages=[{"role": "user", "content": "test"}],
                 **handler._get_provider_request_params(model),
             )
-    finally:
-        try:
-            await asyncio.sleep(0)
-            await worker.flush()
-        finally:
-            await worker.stop()
     assert len(captured) == 1
     assert str(captured[0].url) == "https://handler.example/v1/responses"
     assert captured[0].headers["api_key"] == (initial_key or DUMMY_LITELLM_API_KEY)
