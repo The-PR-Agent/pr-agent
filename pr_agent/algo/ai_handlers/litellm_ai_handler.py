@@ -146,7 +146,7 @@ from pr_agent.algo.ai_handlers.litellm_helpers import (
     get_repetition_penalty,
 )
 from pr_agent.algo.ai_handlers.openrouter_model_info import MODEL_CONTEXT_TIMEOUT, fetch_model_context
-from pr_agent.algo.ai_handlers.request_plan import build_message_payload, route_azure_model
+from pr_agent.algo.ai_handlers.request_plan import CompletionRoute, build_message_payload, route_azure_model
 from pr_agent.algo.instruction_context import append_protected_system_instructions
 from pr_agent.algo.prompt_fragments import render_skills_prefix
 from pr_agent.algo.run_details import _as_decimal_cost, record_ai_call
@@ -1417,6 +1417,14 @@ class LiteLLMAIHandler(BaseAiHandler):
         """Resolve the unaliased provider LiteLLM uses to select a transport."""
         self._resolve_request_provider(model)
         return getattr(self, "_request_transport_provider_cache", {}).get(model)
+
+    def _resolve_completion_route(
+        self, model: str | None, custom_llm_provider: str, deployment_id: str | None,
+    ) -> CompletionRoute:
+        """Select the canonical provider, transport, and transport model."""
+        provider = self._resolve_configured_request_provider(model, custom_llm_provider)
+        transport = custom_llm_provider or self._resolve_request_transport_provider(model) or provider
+        return CompletionRoute(provider, transport, deployment_id or model)
 
     def _route_model(self, model: str, deployment_id: str | None) -> str:
         """Apply provider routing shared by regular calls and health probes."""
@@ -3947,13 +3955,8 @@ class LiteLLMAIHandler(BaseAiHandler):
         if getattr(self, "_drop_params", None):
             kwargs.setdefault("drop_params", self._drop_params)
         custom_llm_provider = str(kwargs.get("custom_llm_provider") or "").strip().lower()
-        provider = self._resolve_configured_request_provider(kwargs.get("model"), custom_llm_provider)
-        transport = (
-            custom_llm_provider
-            or self._resolve_request_transport_provider(kwargs.get("model"))
-            or provider
-        )
-        transport_model = kwargs.get("deployment_id") or kwargs.get("model")
+        route = self._resolve_completion_route(kwargs.get("model"), custom_llm_provider, kwargs.get("deployment_id"))
+        provider, transport, transport_model = route.provider, route.transport, route.transport_model
         azure_ad_token = kwargs.get("azure_ad_token")
         oidc_selector = (
             azure_ad_token

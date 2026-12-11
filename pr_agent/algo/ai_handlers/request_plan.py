@@ -1,6 +1,16 @@
 """Plan model routes and chat messages from prepared inputs."""
 
 from collections.abc import Mapping
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class CompletionRoute:
+    """Provider and transport selected for a completion request."""
+
+    provider: str | None
+    transport: str | None
+    transport_model: str | None
 
 
 def route_azure_model(
