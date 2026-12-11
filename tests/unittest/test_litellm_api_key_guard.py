@@ -22,6 +22,7 @@ import pr_agent.algo.ai_handlers.litellm_ai_handler as litellm_handler
 from pr_agent.algo.ai_handlers import litellm_helpers
 from pr_agent.algo.ai_handlers.agent_ai_handler import run_agent_attempt
 from pr_agent.algo.ai_handlers.litellm_ai_handler import DUMMY_LITELLM_API_KEY, LiteLLMAIHandler
+from pr_agent.algo.ai_handlers.providers.openai_compatible import build_openai_compatible_model
 from pr_agent.algo.run_details import init_run_details
 
 
@@ -2172,7 +2173,7 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         assert clients[0].project == "another-project"
     if scenario == "langchain_shadow":
         pytest.importorskip("langchain.agents")
-        chat_openai = pytest.importorskip("langchain_openai").ChatOpenAI
+        pytest.importorskip("langchain_openai")
         from langsmith import tracing_context
 
         is_chat = entrypoint == "chat"
@@ -2180,10 +2181,9 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
             {"role": "system", "content": "Say ping"},
         ]
         async with httpx.AsyncClient() as client:
-            chat_model = chat_openai(
-                model="gpt-4o", api_key="handler-key", base_url=endpoint, http_async_client=client, max_retries=0,
-                use_responses_api=False, temperature=0.2 if is_chat else None,
-                extra_body=None if is_chat else {"max_tokens": 10},
+            chat_model = build_openai_compatible_model(
+                model="gpt-4o", api_key="handler-key", base_url=endpoint, http_async_client=client,
+                temperature=0.2 if is_chat else None, probe_max_tokens=None if is_chat else 10,
             )
             with tracing_context(enabled=False):
                 agent_messages = await run_agent_attempt(chat_model, messages)
