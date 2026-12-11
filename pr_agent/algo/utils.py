@@ -1340,7 +1340,7 @@ def load_yaml(response_text: str, keys_fix_yaml: list[str] | None = None, first_
 
 
 _BLOCK_SCALAR_HEADER_RE = re.compile(r":\s*\|[+-]?\s*(?:#.*)?$")
-_MAPPING_KEY_RE = re.compile(r"""^(?:"[^"]*"|'[^']*'|[A-Za-z0-9_][A-Za-z0-9_.\- ]*?)\s*:(\s|$)""")
+_MAPPING_KEY_RE = re.compile(r"""^(?:"[^"]*"|'[^']*'|[A-Za-z0-9_][A-Za-z0-9_.\- ]*+)\s*:(\s|$)""")
 
 
 def _reindent_same_indent_block_scalars(lines: list[str]) -> list[str]:

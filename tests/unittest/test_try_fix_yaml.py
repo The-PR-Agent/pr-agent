@@ -574,3 +574,27 @@ code_suggestions:
         response = "valid: value\ntruncated: ["
         assert try_fix_yaml(response) is None
         assert sum(call.args[0] == response for call in parse.call_args_list) == 1
+
+    def test_mapping_key_regex_matches_long_space_run_in_linear_time(self):
+        # The-pr-agent-bot review on PR #5300: a lazy repetition followed by
+        # ``\\s*:`` backtracked quadratically on a same-indent content line with
+        # a long internal run of spaces and no colon (4x per doubling, ~0.4s at
+        # 16k spaces). The possessive repetition below must stay linear (~2x).
+        import time
+
+        from pr_agent.algo.utils import _MAPPING_KEY_RE
+
+        timings = []
+        for size in (4000, 8000, 16000):
+            line = "a" + " " * size + "b"
+            start = time.perf_counter()
+            assert _MAPPING_KEY_RE.match(line) is None
+            timings.append(time.perf_counter() - start)
+
+        assert timings[2] < 0.5, f"16k spaces must stay fast, took {timings[2]:.3f}s"
+        if timings[1] > 0.005 and timings[2] > 0.005:
+            ratio = timings[2] / timings[1]
+            assert ratio < 3.0, (
+                f"timing grows super-linearly: {timings[1]:.3f}s -> {timings[2]:.3f}s "
+                f"(ratio {ratio:.2f}; quadratic would be ~4x)"
+            )
