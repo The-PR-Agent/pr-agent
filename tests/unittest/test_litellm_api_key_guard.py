@@ -2049,7 +2049,7 @@ async def test_copilot_transport_preserves_native_headers(monkeypatch, tmp_path,
 @pytest.mark.parametrize(
     "scenario", (
         "initial_accounts", "late_accounts", "initial_headers", "late_headers", "warm", "warm_accounts", "retry",
-        "custom_accounts", "custom_accounts_over_env", "explicit_headers",
+        "custom_accounts", "custom_accounts_over_env", "explicit_headers", "langchain_shadow",
     ),
 )
 @pytest.mark.asyncio
@@ -2169,6 +2169,37 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         assert clients[0] is clients[1]
         assert clients[0].organization == "another-org"
         assert clients[0].project == "another-project"
+    if scenario == "langchain_shadow":
+        agents = pytest.importorskip("langchain.agents")
+        chat_openai = pytest.importorskip("langchain_openai").ChatOpenAI
+        middleware = pytest.importorskip("langchain.agents.middleware")
+        from langsmith import tracing_context
+
+        is_chat = entrypoint == "chat"
+        messages = handler.build_request_messages(model, "sys", "usr") if is_chat else [
+            {"role": "system", "content": "Say ping"},
+        ]
+        async with httpx.AsyncClient() as client:
+            chat_model = chat_openai(
+                model="gpt-4o", api_key="handler-key", base_url=endpoint, http_async_client=client, max_retries=0,
+                use_responses_api=False, temperature=0.2 if is_chat else None,
+                extra_body=None if is_chat else {"max_tokens": 10},
+            )
+            model_limit = middleware.ModelCallLimitMiddleware(run_limit=1, exit_behavior="error")
+            agent = agents.create_agent(chat_model, tools=[], middleware=[model_limit])
+            with tracing_context(enabled=False):
+                state = await agent.ainvoke({"messages": messages})
+        assert len(captured) == 2
+        baseline, candidate = captured
+        assert (candidate.method, candidate.url) == (baseline.method, baseline.url)
+        assert candidate.headers.get_list("authorization") == baseline.headers.get_list("authorization")
+        # The baseline omits the stream flag, and ChatOpenAI sends the default explicitly.
+        assert json.loads(candidate.content) == {"stream": False, **json.loads(baseline.content)}
+        assert len(state["messages"]) == len(messages) + 1
+        response = state["messages"][-1]
+        assert (response.content, response.response_metadata["finish_reason"]) == (content, finish_reason)
+        usage = response.usage_metadata
+        assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (1, 2, 3)
 
 
 @pytest.mark.parametrize("azure", (False, True))
@@ -2176,8 +2207,6 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
 @pytest.mark.parametrize("experimental", (False, True))
 @pytest.mark.asyncio
 async def test_native_text_sdk_headers_survive_delayed_stream(monkeypatch, azure, stream, experimental):
-    from litellm.litellm_core_utils import logging_worker
-
     settings = _make_settings({
         "OPENAI.KEY": "handler-key", "OPENAI.API_BASE": "https://text-handler.example/v1",
         "OPENAI.API_TYPE": "azure" if azure else None, "OPENAI.API_VERSION": "2024-02-15-preview",
@@ -2191,9 +2220,6 @@ async def test_native_text_sdk_headers_survive_delayed_stream(monkeypatch, azure
     handler = LiteLLMAIHandler()
     monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "Authorization: Bearer foreign-token\nX-Foreign: value")
     monkeypatch.setenv("OPENAI_ORG_ID", "foreign-org")
-    worker = logging_worker.LoggingWorker()
-    atexit.unregister(worker._flush_on_exit)
-    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
     captured = []
 
     async def send(client, request, **kwargs):
@@ -2212,7 +2238,7 @@ async def test_native_text_sdk_headers_survive_delayed_stream(monkeypatch, azure
 
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     model = ("azure_text/" if azure else "text-completion-openai/") + "gpt-3.5-turbo-instruct"
-    try:
+    async with _native_chat_logging_worker(monkeypatch):
         params = handler._get_provider_request_params(model)
         request_model = params.pop("model", model)
         response = await handler._acompletion(
@@ -2223,12 +2249,6 @@ async def test_native_text_sdk_headers_survive_delayed_stream(monkeypatch, azure
             monkeypatch.setenv("OPENAI_PROJECT_ID", "foreign-project-after-return")
             chunks = [chunk async for chunk in response]
             assert chunks
-    finally:
-        try:
-            await asyncio.sleep(0)
-            await worker.flush()
-        finally:
-            await worker.stop()
 
     assert len(captured) == 1
     request = captured[0]
@@ -2246,7 +2266,6 @@ async def test_native_text_sdk_headers_survive_delayed_stream(monkeypatch, azure
 
 @pytest.mark.asyncio
 async def test_concurrent_sdk_requests_isolate_cached_default_headers(monkeypatch):
-    from litellm.litellm_core_utils import logging_worker
     from litellm.llms.openai.openai import OpenAIChatCompletion
 
     settings = _make_settings({
@@ -2258,9 +2277,6 @@ async def test_concurrent_sdk_requests_isolate_cached_default_headers(monkeypatc
         monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", f"authorization: Bearer {identity}\nX-Owner: {identity}")
         handlers.append(LiteLLMAIHandler())
     monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "Authorization: Bearer foreign\nX-Owner: foreign")
-    worker = logging_worker.LoggingWorker()
-    atexit.unregister(worker._flush_on_exit)
-    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
     captured, clients = [], []
     entered = asyncio.Event()
     native_factory = OpenAIChatCompletion._get_openai_client
@@ -2284,14 +2300,8 @@ async def test_concurrent_sdk_requests_isolate_cached_default_headers(monkeypatc
 
     monkeypatch.setattr(OpenAIChatCompletion, "_get_openai_client", observe_client)
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
-    try:
+    async with _native_chat_logging_worker(monkeypatch):
         await asyncio.gather(*(handler.probe_completion("openai/gpt-4o") for handler in handlers))
-    finally:
-        try:
-            await asyncio.sleep(0)
-            await worker.flush()
-        finally:
-            await worker.stop()
     assert len(captured) == 2
     assert {tuple(request.headers.get_list("authorization")) for request in captured} == {
         ("Bearer one",), ("Bearer two",),
@@ -2308,8 +2318,6 @@ async def test_concurrent_sdk_requests_isolate_cached_default_headers(monkeypatc
 @pytest.mark.parametrize("ad_auth", (False, True))
 @pytest.mark.asyncio
 async def test_azure_deployment_selects_sdk_header_boundary(monkeypatch, entrypoint, api_version, ad_auth):
-    from litellm.litellm_core_utils import logging_worker
-
     settings = _make_settings({
         "OPENAI.KEY": None if ad_auth else "handler-key", "OPENAI.API_TYPE": "azure",
         "OPENAI.API_BASE": "https://deployment-handler.example", "OPENAI.API_VERSION": api_version,
@@ -2320,9 +2328,6 @@ async def test_azure_deployment_selects_sdk_header_boundary(monkeypatch, entrypo
         monkeypatch.setenv("AZURE_AD_TOKEN", "handler-ad-token")
     handler = LiteLLMAIHandler()
     monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "Authorization: Bearer foreign\nX-Foreign: value")
-    worker = logging_worker.LoggingWorker()
-    atexit.unregister(worker._flush_on_exit)
-    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
     captured = []
 
     async def send(client, request, **kwargs):
@@ -2335,17 +2340,11 @@ async def test_azure_deployment_selects_sdk_header_boundary(monkeypatch, entrypo
         })
 
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
-    try:
+    async with _native_chat_logging_worker(monkeypatch):
         if entrypoint == "chat":
             await handler.chat_completion("azure/gpt-5-pro", "sys", "usr")
         else:
             await handler.probe_completion("azure/gpt-5-pro")
-    finally:
-        try:
-            await asyncio.sleep(0)
-            await worker.flush()
-        finally:
-            await worker.stop()
     assert len(captured) == 1
     request = captured[0]
     assert request.url.host == "deployment-handler.example"
