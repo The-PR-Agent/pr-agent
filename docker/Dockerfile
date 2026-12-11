@@ -85,6 +85,7 @@ COPY .github/workflows/pr-agent-review.yaml .github/workflows/pr-agent-review.ya
 COPY docker/Dockerfile docker/Dockerfile
 COPY docker/Dockerfile.lambda docker/Dockerfile.lambda
 COPY docker/mosaico docker/mosaico
+COPY github_action/entrypoint.sh github_action/entrypoint.sh
 # Loaded by its unit test.
 COPY scripts/structural_reach_producer.py scripts/structural_reach_producer.py
 # Read by the docs guards: the URL checker, the pages that link into the docs site,
