@@ -1,0 +1,10 @@
+"""Errors shared by model completion handlers."""
+
+import openai
+
+
+class EmptyTruncatedResponseError(openai.APIError):
+    """The model exhausted its output budget without returning visible content.
+
+    The handler skips a same-model retry unless config.retry_same_model_on_length is enabled.
+    """

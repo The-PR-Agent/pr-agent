@@ -7,15 +7,49 @@ from math import isfinite
 from typing import TYPE_CHECKING
 
 import httpx
+import openai
+from pydantic import BaseModel
 
 from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
+from pr_agent.algo.ai_handlers.completion_errors import EmptyTruncatedResponseError
 from pr_agent.algo.ai_handlers.providers.openai_compatible import build_openai_compatible_model
 from pr_agent.algo.run_details import record_ai_call
-from pr_agent.algo.token_budget import FallbackEligibleError
 
 if TYPE_CHECKING:
     from langchain_core.language_models import BaseChatModel
-    from langchain_core.messages import AnyMessage
+    from langchain_core.messages import AIMessage, AnyMessage
+
+
+_FINISH_REASON_ALIASES = {
+    "STOP": "stop",
+    "end_turn": "stop",
+    "stop_sequence": "stop",
+    "max_tokens": "length",
+    "MAX_TOKENS": "length",
+    "model_context_window_exceeded": "length",
+    "pause_turn": "length",
+    "CONTINUATION": "length",
+    "compaction": "length",
+    "guardrail_intervened": "content_filter",
+    "SAFETY": "content_filter",
+    "tool_use": "tool_calls",
+}
+
+
+class CompletionResult(BaseModel):
+    """Visible text and finish reason from one model response."""
+
+    text: str
+    finish_reason: str | None = None
+
+    @classmethod
+    def from_message(cls, message: AIMessage) -> CompletionResult:
+        reason = message.response_metadata.get("finish_reason")
+        if isinstance(reason, str):
+            reason = _FINISH_REASON_ALIASES.get(reason, reason)
+        else:
+            reason = None
+        return cls(text=str(message.text), finish_reason=reason)
 
 
 async def run_agent_attempt(model: BaseChatModel, messages: list[dict]) -> list[AnyMessage]:
@@ -78,9 +112,14 @@ class AgentAIHandler(BaseAiHandler):
             )
             response = (await run_agent_attempt(chat_model, messages))[-1]
 
-        text = response.content
-        if not isinstance(text, str) or not text.strip():
-            raise FallbackEligibleError(f"Empty or non-text chat response from {model}")
+        result = CompletionResult.from_message(response)
+        if not result.text or result.text.isspace():
+            error_type = EmptyTruncatedResponseError if result.finish_reason == "length" else openai.APIError
+            raise error_type(
+                f"Empty content in model response (finish_reason: {result.finish_reason})",
+                request=httpx.Request("POST", model),
+                body=None,
+            )
         usage = response.usage_metadata
         record_ai_call(
             {
@@ -90,4 +129,4 @@ class AgentAIHandler(BaseAiHandler):
             } if usage is not None else None,
             model=model,
         )
-        return text, response.response_metadata.get("finish_reason")
+        return result.text, result.finish_reason

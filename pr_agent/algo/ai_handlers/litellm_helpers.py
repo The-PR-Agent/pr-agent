@@ -8,6 +8,7 @@ import httpx
 import litellm
 import openai
 
+from pr_agent.algo.ai_handlers.completion_errors import EmptyTruncatedResponseError
 from pr_agent.algo.setting_utils import _as_bool_setting
 from pr_agent.config_loader import get_settings
 from pr_agent.log import get_logger
@@ -62,17 +63,6 @@ def _stream_usage(chunk):
     if isinstance(hidden_params, dict):
         return hidden_params.get("usage")
     return None
-
-
-class EmptyTruncatedResponseError(openai.APIError):
-    """The model returned no content because it exhausted the output budget.
-
-    Raised when an empty response carries ``finish_reason == "length"``, for both streaming and
-    non-streaming calls. Replaying the identical request on the same model reproduces the
-    truncation, so by default the handler hands this straight to the fallback-models loop
-    instead of paying for a second identical, empty call. Set config.retry_same_model_on_length
-    to retry anyway.
-    """
 
 
 def _warn_stream_cleanup(message):

@@ -20,7 +20,8 @@ from dynaconf import Dynaconf
 
 import pr_agent.algo.ai_handlers.litellm_ai_handler as litellm_handler
 from pr_agent.algo.ai_handlers import litellm_helpers
-from pr_agent.algo.ai_handlers.agent_ai_handler import run_agent_attempt
+from pr_agent.algo.ai_handlers.agent_ai_handler import AgentAIHandler, CompletionResult, run_agent_attempt
+from pr_agent.algo.ai_handlers.completion_errors import EmptyTruncatedResponseError
 from pr_agent.algo.ai_handlers.litellm_ai_handler import DUMMY_LITELLM_API_KEY, LiteLLMAIHandler
 from pr_agent.algo.ai_handlers.providers.openai_compatible import build_openai_compatible_model
 from pr_agent.algo.run_details import init_run_details
@@ -2180,8 +2181,6 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
     if shadow:
         pytest.importorskip("langchain.agents")
         pytest.importorskip("langchain_openai")
-        from langsmith import tracing_context
-
         is_chat = entrypoint == "chat"
         messages = handler.build_request_messages(model, "sys", "usr") if is_chat else [
             {"role": "system", "content": "Say ping"},
@@ -2195,8 +2194,7 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
                 organization=defaults["organization"], project=defaults["project"],
                 default_headers=defaults["custom_headers"], extra_headers=handler._request_headers,
             )
-            with tracing_context(enabled=False):
-                agent_messages = await run_agent_attempt(chat_model, messages)
+            agent_messages = await run_agent_attempt(chat_model, messages)
         assert len(captured) == 2
         baseline, candidate = captured
         assert (candidate.method, candidate.url) == (baseline.method, baseline.url)
@@ -2209,6 +2207,54 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         assert (response.content, response.response_metadata["finish_reason"]) == (content, finish_reason)
         usage = response.usage_metadata
         assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (1, 2, 3)
+
+
+@pytest.mark.parametrize(("wire_reason", "finish_reason"), (
+    ("STOP", "stop"), ("end_turn", "stop"), ("stop_sequence", "stop"),
+    ("MAX_TOKENS", "length"), ("max_tokens", "length"), ("model_context_window_exceeded", "length"),
+    ("pause_turn", "length"), ("CONTINUATION", "length"), ("compaction", "length"),
+    ("guardrail_intervened", "content_filter"), ("SAFETY", "content_filter"), ("tool_use", "tool_calls"),
+    ("incomplete", "incomplete"), ("ProviderSpecific", "ProviderSpecific"), ("", ""),
+))
+def test_agent_result_uses_visible_text_and_native_finish_reason(wire_reason, finish_reason):
+    ai_message = pytest.importorskip("langchain_core.messages").AIMessage
+    response = ai_message(content=[
+        {"type": "text", "text": "  first\n"},
+        {"type": "thinking", "thinking": "hidden reasoning"},
+        {"type": "text", "text": "second  "},
+    ], response_metadata={"finish_reason": wire_reason})
+    result = CompletionResult.from_message(response)
+    assert (result.text, result.finish_reason) == ("  first\nsecond  ", finish_reason)
+
+
+@pytest.mark.parametrize(("content", "reason", "error"), (
+    (None, "length", EmptyTruncatedResponseError),
+    ("", "stop", openai.APIError),
+    (" \t ", "content_filter", openai.APIError),
+    ("  answer  ", None, None),
+    ("  answer  ", "", None),
+    ("  blocked  ", "content_filter", None),
+))
+async def test_agent_chat_result_preserves_openai_finish_and_empty_handling(content, reason, error):
+    pytest.importorskip("langchain.agents")
+    pytest.importorskip("langchain_openai")
+
+    def send(request):
+        return httpx.Response(200, request=request, json={
+            "model": "gpt-4o",
+            "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": reason}],
+        })
+
+    handler = AgentAIHandler(
+        model="gpt-4o", base_url="https://completion.invalid/v1", api_key="test-key", timeout=10,
+        http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(send)),
+    )
+    if error is None:
+        assert await handler.chat_completion("gpt-4o", "sys", "usr") == (content, reason)
+    else:
+        with pytest.raises(error) as raised:
+            await handler.chat_completion("gpt-4o", "sys", "usr")
+        assert type(raised.value) is error
 
 
 @pytest.mark.parametrize("azure", (False, True))
@@ -2625,11 +2671,6 @@ async def test_manus_responses_transport_uses_request_local_credentials(monkeypa
 @pytest.mark.parametrize("initial_key", (None, "handler-palm-key"))
 @pytest.mark.asyncio
 async def test_gemini_palm_transport_uses_request_local_credentials(monkeypatch, initial_key):
-    from litellm.litellm_core_utils import logging_worker
-
-    worker = logging_worker.LoggingWorker()
-    atexit.unregister(worker._flush_on_exit)
-    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
     for variable in ("GOOGLE_API_KEY", "GEMINI_API_KEY", "PALM_API_KEY"):
         monkeypatch.delenv(variable, raising=False)
     monkeypatch.setattr(litellm, "api_key", None)
@@ -2652,14 +2693,8 @@ async def test_gemini_palm_transport_uses_request_local_credentials(monkeypatch,
 
     # Keep native Gemini dispatch and authentication; intercept only HTTP.
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
-    try:
+    async with _native_chat_logging_worker(monkeypatch):
         result = await handler.chat_completion(model="gemini/gemini-2.5-pro", system="sys", user="usr")
-    finally:
-        try:
-            await asyncio.sleep(0)
-            await worker.flush()
-        finally:
-            await worker.stop()
 
     assert result == ("ok", "stop")
     assert len(captured) == 1
@@ -2677,11 +2712,6 @@ async def test_gemini_palm_transport_uses_request_local_credentials(monkeypatch,
 async def test_native_gemini_executor_boundary(
     monkeypatch, model, entrypoint, initial_key, initial_base, source, header_key,
 ):
-    from litellm.litellm_core_utils import logging_worker
-
-    worker = logging_worker.LoggingWorker()
-    atexit.unregister(worker._flush_on_exit)
-    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
     if initial_key:
         monkeypatch.setenv("GEMINI_API_KEY", initial_key)
     if initial_base:
@@ -2718,18 +2748,12 @@ async def test_native_gemini_executor_boundary(
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     if entrypoint == "stream":
         monkeypatch.setattr(handler, "_requires_streaming", lambda model: True)
-    try:
+    async with _native_chat_logging_worker(monkeypatch):
         with pytest.raises(TransportReached):
             if entrypoint == "probe":
                 await handler.probe_completion(f"gemini/{model}")
             else:
                 await handler.chat_completion(f"gemini/{model}", "sys", "usr")
-    finally:
-        try:
-            await asyncio.sleep(0)
-            await worker.flush()
-        finally:
-            await worker.stop()
     assert len(boundaries) == len(captured) == 1
     version = "v1alpha" if "gemini-3" in model else "v1beta"
     base = initial_base or f"https://generativelanguage.googleapis.com/{version}"
@@ -2754,11 +2778,6 @@ async def test_native_gemini_executor_boundary(
 async def test_snowflake_transport_keeps_credential_and_account_sources(
     monkeypatch, initial_key, initial_account, api_base, timing, model_name,
 ):
-    from litellm.litellm_core_utils import logging_worker
-
-    worker = logging_worker.LoggingWorker()
-    atexit.unregister(worker._flush_on_exit)
-    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
     if initial_key is not None:
         monkeypatch.setenv("SNOWFLAKE_JWT", initial_key)
     if initial_account is not None:
@@ -2799,7 +2818,7 @@ async def test_snowflake_transport_keeps_credential_and_account_sources(
 
     monkeypatch.setattr(handler, "_get_provider_request_params", request_params)
     valid_request = initial_key and (api_base or initial_account == "handler-account")
-    try:
+    async with _native_chat_logging_worker(monkeypatch):
         if not initial_key:
             error, match = ValueError, "Snowflake JWT was not resolved for this request"
         elif not api_base and not initial_account:
@@ -2809,12 +2828,6 @@ async def test_snowflake_transport_keeps_credential_and_account_sources(
             match = None if valid_request else "Invalid account_id format"
         with pytest.raises(error, match=match):
             await handler.chat_completion(model=model, system="system", user="test")
-    finally:
-        try:
-            await asyncio.sleep(0)
-            await worker.flush()
-        finally:
-            await worker.stop()
     if not valid_request:
         assert not captured
         return
@@ -3174,8 +3187,6 @@ async def test_request_setting_overrides_native_provider_key(monkeypatch):
 ))
 @pytest.mark.asyncio
 async def test_native_anthropic_captured_literal_key(monkeypatch, entrypoint, source, api_key, bearer):
-    from litellm.litellm_core_utils import logging_worker
-
     if entrypoint == "probe":
         # The minimal probe is system-only; let native LiteLLM add its user message
         # so this test reaches authentication/HTTP without changing probe production code.
@@ -3200,10 +3211,7 @@ async def test_native_anthropic_captured_literal_key(monkeypatch, entrypoint, so
         })
 
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
-    worker = logging_worker.LoggingWorker()
-    atexit.unregister(worker._flush_on_exit)
-    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
-    try:
+    async with _native_chat_logging_worker(monkeypatch):
         async def invoke():
             if entrypoint == "chat":
                 await handler.chat_completion("anthropic/claude-sonnet-4", "sys", "usr")
@@ -3220,12 +3228,6 @@ async def test_native_anthropic_captured_literal_key(monkeypatch, entrypoint, so
             assert str(captured[0].url) == "https://api.anthropic.com/v1/messages"
             assert captured[0].headers.get_list("x-api-key") == ([api_key] if api_key else [])
             assert captured[0].headers.get_list("authorization") == ([] if api_key else [f"Bearer {bearer}"])
-    finally:
-        try:
-            await asyncio.sleep(0)
-            await worker.flush()
-        finally:
-            await worker.stop()
     assert litellm_handler._anthropic_request_auth_token.get() is None
     assert litellm_handler.AnthropicModelInfo.get_api_key() == "foreign-key"
     assert litellm_handler.AnthropicModelInfo.get_auth_token() == "foreign-bearer"
@@ -3237,8 +3239,6 @@ async def test_native_anthropic_captured_literal_key(monkeypatch, entrypoint, so
 ))
 @pytest.mark.asyncio
 async def test_native_azure_endpoint_alias_snapshot(monkeypatch, entrypoint, scenario):
-    from litellm.litellm_core_utils import logging_worker
-
     endpoint = f"https://owned-{entrypoint}-{scenario.replace('_', '-')}.openai.azure.com"
     overrides = {"OPENAI.API_VERSION": "2024-06-01"}
     monkeypatch.setenv("AZURE_API_KEY", "owned-key")
@@ -3270,10 +3270,7 @@ async def test_native_azure_endpoint_alias_snapshot(monkeypatch, entrypoint, sce
         })
 
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
-    worker = logging_worker.LoggingWorker()
-    atexit.unregister(worker._flush_on_exit)
-    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
-    try:
+    async with _native_chat_logging_worker(monkeypatch):
         async def invoke():
             if entrypoint == "chat":
                 await handler.chat_completion("azure/gpt-4o", "sys", "usr")
@@ -3296,12 +3293,6 @@ async def test_native_azure_endpoint_alias_snapshot(monkeypatch, entrypoint, sce
             )
             assert captured[0].headers.get_list("api-key") == ["owned-key"]
             assert "authorization" not in captured[0].headers
-    finally:
-        try:
-            await asyncio.sleep(0)
-            await worker.flush()
-        finally:
-            await worker.stop()
 
 
 @pytest.mark.asyncio
