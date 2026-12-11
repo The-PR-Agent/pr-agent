@@ -468,6 +468,34 @@ def test_get_repo_settings_resolves_parent_segments_after_linked_directories(tmp
     assert provider.get_repo_settings() == expected
 
 
+@pytest.mark.parametrize("has_default_branch", [True, False])
+def test_initial_patchset_is_reviewable(tmp_path, monkeypatch, has_default_branch):
+    repo = git.Repo.init(tmp_path)
+    (tmp_path / "app.py").write_text("print('hello')\n", encoding="utf-8")
+    repo.index.add(["app.py"])
+    initial_commit = repo.index.commit("Add application", head=has_default_branch)
+    expected_title = repo.active_branch.name if has_default_branch else "Add application"
+    repo.git.checkout("--detach", initial_commit.hexsha)
+
+    monkeypatch.setattr(gerrit_provider, "prepare_repo", lambda *_: tmp_path)
+    monkeypatch.setattr(gerrit_provider, "get_settings", lambda: {
+        "gerrit.url": "ssh://gerrit.example:29418",
+        "gerrit.user": "bot",
+    })
+
+    provider = GerritProvider("sample:refs/changes/01/1/1")
+
+    assert provider.pr.title == expected_title
+    assert provider.get_files() == ["app.py"]
+    (file,) = provider.pr.diff_files
+    assert file.filename == "app.py"
+    assert file.base_file == ""
+    assert file.head_file == "print('hello')\n"
+    assert file.edit_type == EDIT_TYPE.ADDED
+    assert (file.num_plus_lines, file.num_minus_lines) == (1, 0)
+    assert "+print('hello')" in file.patch
+
+
 def test_get_diff_files_preserves_deleted_filename(tmp_path):
     repo = _make_repo(tmp_path, ["keep.py", "gone.py"])
     (tmp_path / "gone.py").unlink()
