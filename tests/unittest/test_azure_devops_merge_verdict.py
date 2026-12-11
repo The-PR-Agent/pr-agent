@@ -320,6 +320,18 @@ def test_verdict_diff_reads_a_renamed_files_old_path_at_the_base():
     assert (renamed.edit_type, renamed.old_filename, renamed.num_plus_lines) == (EDIT_TYPE.RENAMED, "/old.py", 1)
 
 
+def test_verdict_diff_fails_closed_on_a_rename_without_its_old_path():
+    # A large file renamed and cut down would otherwise count none of its deleted lines.
+    files = {("/new.py", "head"): "a\n"}
+    provider = _provider([_change("/new.py", "edit, rename")], files)
+    provider.diff_files = [FilePatchInfo("", "a\n", patch="@@ +1 @@\n+a", filename="/new.py",
+                                         edit_type=EDIT_TYPE.RENAMED, num_plus_lines=1, num_minus_lines=0)]
+
+    with pytest.raises(ValueError, match="no usable old path"):
+        provider.get_verdict_diff_files()
+    provider.azure_devops_client.get_item.assert_not_called()
+
+
 def test_verdict_diff_counts_no_lines_in_a_binary_file():
     files = {("/logo.png", "head"): "\x89PNG\x00\x01", ("/logo.png", "base"): "\x89PNG\x00\x02"}
     [binary] = _provider([_change("/logo.png")], files).get_verdict_diff_files()

@@ -1331,10 +1331,14 @@ class AzureDevopsProvider(GitProvider):
         verdict_files = []
         for change in changes:
             path = _get_azure_change_path(change)
+            change_type = _get_azure_change_type(change)
+            if "rename" in change_type and not _get_azure_change_old_path(change):
+                # get_diff_files diffs such a file against an empty base, which would drop its
+                # deleted lines from the cap and its old path from the sensitive-path check.
+                raise ValueError(f"Azure rename entry for {path} has no usable old path")
             if path in reusable:
                 verdict_files.append(reusable[path])
                 continue
-            change_type = _get_azure_change_type(change)
             if change_type == "add":
                 edit_type = EDIT_TYPE.ADDED
             elif change_type == "delete":
@@ -1346,7 +1350,7 @@ class AzureDevopsProvider(GitProvider):
             old_path = _get_azure_change_old_path(change) if edit_type == EDIT_TYPE.RENAMED else None
 
             new_content = "" if edit_type == EDIT_TYPE.DELETED else self._read_item_content(path, head_sha)
-            if edit_type == EDIT_TYPE.ADDED or (edit_type == EDIT_TYPE.RENAMED and old_path is None):
+            if edit_type == EDIT_TYPE.ADDED:
                 original_content = ""
             else:
                 original_content = self._read_item_content(old_path or path, base_sha)
