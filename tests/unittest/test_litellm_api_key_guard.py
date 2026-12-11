@@ -20,6 +20,7 @@ from dynaconf import Dynaconf
 
 import pr_agent.algo.ai_handlers.litellm_ai_handler as litellm_handler
 from pr_agent.algo.ai_handlers import litellm_helpers
+from pr_agent.algo.ai_handlers.agent_ai_handler import run_agent_attempt
 from pr_agent.algo.ai_handlers.litellm_ai_handler import DUMMY_LITELLM_API_KEY, LiteLLMAIHandler
 from pr_agent.algo.run_details import init_run_details
 
@@ -2170,9 +2171,8 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         assert clients[0].organization == "another-org"
         assert clients[0].project == "another-project"
     if scenario == "langchain_shadow":
-        agents = pytest.importorskip("langchain.agents")
+        pytest.importorskip("langchain.agents")
         chat_openai = pytest.importorskip("langchain_openai").ChatOpenAI
-        middleware = pytest.importorskip("langchain.agents.middleware")
         from langsmith import tracing_context
 
         is_chat = entrypoint == "chat"
@@ -2185,18 +2185,16 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
                 use_responses_api=False, temperature=0.2 if is_chat else None,
                 extra_body=None if is_chat else {"max_tokens": 10},
             )
-            model_limit = middleware.ModelCallLimitMiddleware(run_limit=1, exit_behavior="error")
-            agent = agents.create_agent(chat_model, tools=[], middleware=[model_limit])
             with tracing_context(enabled=False):
-                state = await agent.ainvoke({"messages": messages})
+                agent_messages = await run_agent_attempt(chat_model, messages)
         assert len(captured) == 2
         baseline, candidate = captured
         assert (candidate.method, candidate.url) == (baseline.method, baseline.url)
         assert candidate.headers.get_list("authorization") == baseline.headers.get_list("authorization")
         # The baseline omits the stream flag, and ChatOpenAI sends the default explicitly.
         assert json.loads(candidate.content) == {"stream": False, **json.loads(baseline.content)}
-        assert len(state["messages"]) == len(messages) + 1
-        response = state["messages"][-1]
+        assert len(agent_messages) == len(messages) + 1
+        response = agent_messages[-1]
         assert (response.content, response.response_metadata["finish_reason"]) == (content, finish_reason)
         usage = response.usage_metadata
         assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (1, 2, 3)
