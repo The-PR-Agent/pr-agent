@@ -202,8 +202,14 @@ def _preserve_ask_question(request: str, action: str, raw_args: list[str], args:
             return args
         spans.append((start, start + len(raw_token)))
         position = start + len(raw_token)
+    # Only ``--key=value`` counts as a setting: a bare ``--word`` (e.g. ``--force`` in
+    # "Why use --force here?") is question text, not a setting, and must stay in
+    # the question. This matches update_settings_from_args, which only applies
+    # ``--`` args containing ``=``.
     setting_positions = {
-        index for index, argument in enumerate(raw_args, start=1) if argument.startswith("--")
+        index
+        for index, argument in enumerate(raw_args, start=1)
+        if argument.startswith("--") and "=" in argument
     }
     chunks = []
     previous_end = 0

@@ -247,6 +247,27 @@ def test_ask_settings_args_still_apply(command):
         settings.set("config.publish_output", previous)
 
 
+def test_ask_keeps_bare_dash_dash_word_in_question():
+    # A bare --word is question text, not a setting: it used to be stripped
+    # from the question entirely (the-pr-agent-bot review on PR #5301).
+    _, args = _ask_args_like_string_request("/ask Why use --force here?")
+    assert _decode_ask_args(args) == "Why use --force here?"
+
+
+def test_ask_bare_dash_dash_word_with_setting():
+    from pr_agent.config_loader import get_settings
+
+    settings = get_settings()
+    previous = settings.config.get("publish_output", True)
+    try:
+        _, args = _ask_args_like_string_request("/ask --config.publish_output=false Why use --force here?")
+        question = _decode_ask_args(args)
+        assert settings.config.get("publish_output") is False
+        assert question == "Why use --force here?"
+    finally:
+        settings.set("config.publish_output", previous)
+
+
 async def test_ask_handle_request_preserves_code_block_indentation(monkeypatch):
     from pr_agent.algo.utils import decode_user_text_args
 
