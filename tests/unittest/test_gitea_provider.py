@@ -15,6 +15,7 @@ from urllib3.response import HTTPResponse
 from pr_agent.algo.git_patch_processing import extend_patch
 from pr_agent.algo.types import EDIT_TYPE, FilePatchInfo
 from pr_agent.config_loader import global_settings
+from pr_agent.git_providers import get_git_provider_with_context
 from pr_agent.git_providers.git_provider import GitProvider
 from pr_agent.git_providers.gitea_provider import GiteaProvider, IncompleteGiteaPullRequestFilesError, RepoApi
 
@@ -1724,6 +1725,45 @@ class TestGiteaProviderUrlParsing:
 
         assert (provider.enabled_pr, provider.enabled_issue) == (True, False)
         repo_api.get_pull_request.assert_called_once_with(owner="owner", repo="issues-tracker", pr_number=3)
+
+    @pytest.mark.parametrize("through_factory", [False, True])
+    @pytest.mark.parametrize(
+        ("target", "message"),
+        [
+            ("gitea.example.com/owner/repo/pulls", "The provided URL does not appear to be a Gitea PR URL"),
+            ("gitea.example.com/owner//pulls/1", "The provided URL does not appear to be a Gitea PR URL"),
+            ("gitea.example.com/owner/repo/pulls/not-a-number", "Unable to convert PR number to integer"),
+            ("gitea.example.com/owner/repo/issues", "The provided URL does not appear to be a Gitea issue URL"),
+            ("gitea.example.com/owner//issues/1", "The provided URL does not appear to be a Gitea issue URL"),
+            ("gitea.example.com/owner/repo/issues/not-a-number", "Unable to convert issue number to integer"),
+            ("[gitea.example.com/owner/repo/pulls/1", "The provided URL is not a valid Gitea URL"),
+            ("[gitea.example.com/owner/repo/issues/1", "The provided URL is not a valid Gitea URL"),
+        ],
+    )
+    @patch("pr_agent.git_providers.gitea_provider.RepoApi")
+    @patch("pr_agent.git_providers.gitea_provider.giteapy.ApiClient")
+    @patch("pr_agent.git_providers.gitea_provider.get_settings")
+    def test_constructor_rejects_invalid_target_before_api_request(
+        self, mock_get_settings, _mock_api_client, mock_repo_api, target, message, through_factory
+    ):
+        settings = {
+            "GITEA.URL": "https://gitea.example.com",
+            "GITEA.PERSONAL_ACCESS_TOKEN": "synthetic-auth-token",
+        }
+        mock_get_settings.return_value.get.side_effect = lambda key, default=None: settings.get(key, default)
+        mock_get_settings.return_value.config.git_provider = "gitea"
+        constructor = get_git_provider_with_context if through_factory else GiteaProvider
+        url = f"https://{target}?token=synthetic-query-token"
+
+        with request_cycle_context({"settings": settings}), \
+                patch("pr_agent.git_providers.get_settings", return_value=mock_get_settings.return_value):
+            with pytest.raises(ValueError, match=message) as error:
+                constructor(url)
+            assert "git_provider" not in context
+
+        assert "synthetic-auth-token" not in str(error.value)
+        assert "synthetic-query-token" not in str(error.value)
+        mock_repo_api.return_value.get_pull_request.assert_not_called()
 
 
 class TestGiteaProviderInlineCommentStatus:
