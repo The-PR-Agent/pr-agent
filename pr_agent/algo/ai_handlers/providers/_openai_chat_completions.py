@@ -1,0 +1,71 @@
+"""Preserve the legacy non-stream Chat Completions response contract."""
+
+from typing import TypeVar
+
+import httpx
+from openai import APIError, AsyncOpenAI, BadRequestError, InternalServerError
+from openai.types.chat import ChatCompletion
+
+from pr_agent.algo.ai_handlers.completion_results import normalize_finish_reason
+
+_ResponseT = TypeVar("_ResponseT")
+_CANONICAL_FINISH_REASONS = {"stop", "length", "tool_calls", "function_call", "content_filter"}
+_FILTER_FINISH_REASONS = {
+    "refusal", "ERROR_TOXIC", "RECITATION", "LANGUAGE", "OTHER", "BLOCKLIST", "PROHIBITED_CONTENT",
+    "SPII", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "NO_IMAGE", "IMAGE_RECITATION", "IMAGE_OTHER",
+    "ESCALATION", "sensitive", "content_filtered",
+}
+
+
+def _chat_finish_reason(reason: object) -> str:
+    if isinstance(reason, str):
+        if reason in _FILTER_FINISH_REASONS:
+            return "content_filter"
+        if reason == "TOOL_CALL":
+            return "tool_calls"
+        normalized = normalize_finish_reason(reason)
+        if normalized in _CANONICAL_FINISH_REASONS:
+            return normalized
+    return "stop"
+
+
+class OpenAIChatCompletionsClient(AsyncOpenAI):
+    """Inspect complete Chat Completions before LangChain converts the choices."""
+
+    def _process_response_data(
+        self, *, data: object, cast_to: type[_ResponseT], response: httpx.Response,
+    ) -> _ResponseT:
+        # Streaming uses the SDK's ChatCompletionChunk type.
+        if (
+            cast_to is ChatCompletion
+            and response.request.method == "POST"
+            and response.request.url.path.endswith("/chat/completions")
+        ):
+            data = self._normalize_chat_completion(data, response)
+        return super()._process_response_data(data=data, cast_to=cast_to, response=response)
+
+    @staticmethod
+    def _normalize_chat_completion(data: object, response: httpx.Response) -> object:
+        if not isinstance(data, dict):
+            raise InternalServerError("Invalid Chat Completions response", response=response, body=None)
+        error = data.get("error")
+        if isinstance(error, dict):
+            code = error.get("code")
+            if error.get("message") or code is not None:
+                error_type = InternalServerError if type(code) is int and code >= 500 else BadRequestError
+                raise error_type("Error in Chat Completions response", response=response, body=None)
+            data = {key: value for key, value in data.items() if key != "error"}
+        elif error is not None and error != "":
+            raise BadRequestError("Error in Chat Completions response", response=response, body=None)
+        choices = data.get("choices")
+        if not isinstance(choices, list):
+            raise InternalServerError("Invalid choices in Chat Completions response", response=response, body=None)
+        if not choices:
+            raise APIError("No choices in model response", request=response.request, body=None)
+        if any(not isinstance(choice, dict) or not isinstance(choice.get("message"), dict) for choice in choices):
+            raise InternalServerError("Invalid message in Chat Completions response", response=response, body=None)
+        return {
+            **data,
+            "choices": [{**choice, "finish_reason": _chat_finish_reason(choice.get("finish_reason"))}
+                        for choice in choices],
+        }

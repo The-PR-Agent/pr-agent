@@ -17,6 +17,7 @@ import litellm
 import openai
 import pytest
 from dynaconf import Dynaconf
+from litellm.litellm_core_utils.core_helpers import _FINISH_REASON_MAP
 
 import pr_agent.algo.ai_handlers.litellm_ai_handler as litellm_handler
 from pr_agent.algo.ai_handlers import litellm_helpers
@@ -2214,7 +2215,7 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
     ("MAX_TOKENS", "length"), ("max_tokens", "length"), ("model_context_window_exceeded", "length"),
     ("pause_turn", "length"), ("CONTINUATION", "length"), ("compaction", "length"),
     ("guardrail_intervened", "content_filter"), ("SAFETY", "content_filter"), ("tool_use", "tool_calls"),
-    ("incomplete", "incomplete"), ("ProviderSpecific", "ProviderSpecific"), ("", ""),
+    ("incomplete", "incomplete"), ("ProviderSpecific", "ProviderSpecific"), ("", ""), (None, None),
 ))
 def test_agent_result_uses_visible_text_and_native_finish_reason(wire_reason, finish_reason):
     ai_message = pytest.importorskip("langchain_core.messages").AIMessage
@@ -2227,34 +2228,87 @@ def test_agent_result_uses_visible_text_and_native_finish_reason(wire_reason, fi
     assert (result.text, result.finish_reason) == ("  first\nsecond  ", finish_reason)
 
 
+@pytest.mark.usefixtures("native_endpoint_runtime")
 @pytest.mark.parametrize(("content", "reason", "error"), (
+    *(("  answer  ", reason, None) for reason in (None, "", "ProviderSpecific", *_FINISH_REASON_MAP)),
     (None, "length", EmptyTruncatedResponseError),
     ("", "stop", openai.APIError),
     (" \t ", "content_filter", openai.APIError),
-    ("  answer  ", None, None),
-    ("  answer  ", "", None),
     ("  blocked  ", "content_filter", None),
+    ({"choices": []}, None, openai.APIError),
+    *((body, None, openai.InternalServerError) for body in (
+        {}, {"choices": None}, {"choices": ["invalid"]}, {"choices": [{}]}, {"error": {"code": 500}},
+    )),
+    ({"choices": [], "error": {"message": "fixture"}}, None, openai.BadRequestError),
 ))
-async def test_agent_chat_result_preserves_openai_finish_and_empty_handling(content, reason, error):
+async def test_agent_chat_result_preserves_openai_finish_and_empty_handling(monkeypatch, content, reason, error):
     pytest.importorskip("langchain.agents")
     pytest.importorskip("langchain_openai")
+    from litellm.llms.openai.openai import OpenAIChatCompletion
+
+    endpoint = "https://completion.invalid/v1"
+    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings({
+        "OPENAI.KEY": "test-key", "OPENAI.API_BASE": endpoint,
+    }))
+    requests = []
 
     def send(request):
+        requests.append(request)
+        body = content if isinstance(content, dict) else {
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": reason}],
+        }
         return httpx.Response(200, request=request, json={
-            "model": "gpt-4o",
-            "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": reason}],
+            "id": "fixture", "object": "chat.completion", "created": 0, "model": "gpt-4o", **body,
+            "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
         })
 
-    handler = AgentAIHandler(
-        model="gpt-4o", base_url="https://completion.invalid/v1", api_key="test-key", timeout=10,
-        http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(send)),
-    )
-    if error is None:
-        assert await handler.chat_completion("gpt-4o", "sys", "usr") == (content, reason)
-    else:
+    async def attempt(handler):
+        run = init_run_details()
+        if error is None:
+            result = await handler.chat_completion("gpt-4o", "sys", "usr")
+            assert (run.num_ai_calls, run.prompt_tokens, run.completion_tokens, run.total_tokens) == (1, 1, 2, 3)
+            return result
         with pytest.raises(error) as raised:
             await handler.chat_completion("gpt-4o", "sys", "usr")
-        assert type(raised.value) is error
+        assert run.num_ai_calls == 0
+        assert raised.value.body is None
+        assert not litellm_handler._is_rejected_request(raised.value)
+        if error not in (openai.InternalServerError, openai.BadRequestError):
+            assert type(raised.value) is error
+        return getattr(raised.value, "status_code", None)
+
+    def client():
+        return httpx.AsyncClient(transport=httpx.MockTransport(send))
+
+    async with client() as legacy_client:
+        monkeypatch.setattr(OpenAIChatCompletion, "_get_async_http_client", staticmethod(lambda **_: legacy_client))
+        legacy = LiteLLMAIHandler()
+        expected = await attempt(legacy)
+        before_candidate = len(requests)
+        candidate = AgentAIHandler(
+            model="gpt-4o", base_url=endpoint, api_key="test-key", timeout=10, http_client_factory=client,
+        )
+        actual = await attempt(candidate)
+        if error in (openai.InternalServerError, openai.BadRequestError):
+            assert (expected, actual) == (500 if error is openai.InternalServerError else 422, 200)
+        else:
+            assert actual == expected
+        if error is None:
+            assert actual == (content, _FINISH_REASON_MAP.get(reason, "stop"))
+        assert before_candidate == (2 if error in (openai.APIError, openai.InternalServerError) else 1)
+        assert len(requests) == before_candidate + 1
+        assert requests[0].url == requests[-1].url
+        if content == {"choices": []}:
+            assert await legacy.probe_completion("gpt-4o") is None
+            async with client() as probe_client:
+                probe = build_openai_compatible_model(
+                    model="gpt-4o", base_url=endpoint, api_key="test-key", http_async_client=probe_client,
+                    probe_max_tokens=10,
+                )
+                response = await probe.root_async_client.chat.completions.create(
+                    model="gpt-4o", messages=[{"role": "system", "content": "Say ping"}], max_tokens=10,
+                )
+            assert response.choices == [] and len(requests) == before_candidate + 3
 
 
 @pytest.mark.parametrize("azure", (False, True))
@@ -7126,11 +7180,6 @@ async def test_health_probe_normalizes_gpt5_thinking_model(monkeypatch, model):
 @pytest.mark.parametrize("initial_base", (None, "https://handler.example/v1"))
 @pytest.mark.asyncio
 async def test_image_wait_preserves_native_endpoint_isolation(monkeypatch, initial_base):
-    from litellm.litellm_core_utils import logging_worker
-
-    worker = logging_worker.LoggingWorker()
-    atexit.unregister(worker._flush_on_exit)
-    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings({"GROQ.KEY": "handler-key"}))
     if initial_base:
         monkeypatch.setenv("GROQ_API_BASE", initial_base)
@@ -7151,7 +7200,7 @@ async def test_image_wait_preserves_native_endpoint_isolation(monkeypatch, initi
     monkeypatch.setattr(litellm_handler, "with_safe_redirects", image_wait)
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     handler = LiteLLMAIHandler()
-    try:
+    async with _native_chat_logging_worker(monkeypatch):
         if initial_base:
             with pytest.raises(TransportReached):
                 await handler.chat_completion(
@@ -7171,12 +7220,6 @@ async def test_image_wait_preserves_native_endpoint_isolation(monkeypatch, initi
                     img_path="https://image.example/test.png",
                 )
             assert not captured
-    finally:
-        try:
-            await asyncio.sleep(0)
-            await worker.flush()
-        finally:
-            await worker.stop()
 
 
 @pytest.mark.asyncio
@@ -7203,8 +7246,6 @@ async def test_azure_ad_token_is_not_resolved_for_explicit_non_azure_provider(mo
 @pytest.mark.parametrize("timing", ("before", "after"))
 @pytest.mark.asyncio
 async def test_native_gdc_rejects_uncaptured_routing(monkeypatch, entrypoint, route, timing):
-    from litellm.litellm_core_utils import logging_worker
-
     endpoint = "https://owned.example/v1/projects/owned/locations/local/chat/completions"
     monkeypatch.setenv("GDC_API_KEY", "owned-gdc-token")
     if route == "captured":
@@ -7238,10 +7279,7 @@ async def test_native_gdc_rejects_uncaptured_routing(monkeypatch, entrypoint, ro
         })
 
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
-    worker = logging_worker.LoggingWorker()
-    atexit.unregister(worker._flush_on_exit)
-    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
-    try:
+    async with _native_chat_logging_worker(monkeypatch):
         async def invoke():
             if entrypoint == "chat":
                 await handler.chat_completion("gdc/gemini", "sys", "usr")
@@ -7258,12 +7296,6 @@ async def test_native_gdc_rejects_uncaptured_routing(monkeypatch, entrypoint, ro
             with pytest.raises(ValueError, match="(?i)gdc|routing|process-wide"):
                 await invoke()
             assert sent == []
-    finally:
-        await asyncio.sleep(0)
-        try:
-            await worker.flush()
-        finally:
-            await worker.stop()
 
 
 @pytest.mark.parametrize("provider", ("mistral", "deepseek", "groq"))
@@ -7276,8 +7308,6 @@ async def test_native_gdc_rejects_uncaptured_routing(monkeypatch, entrypoint, ro
 async def test_native_raw_guard_preserves_explicit_authorization(
     monkeypatch, provider, entrypoint, captured_key, header_name, authorization,
 ):
-    from litellm.litellm_core_utils import logging_worker
-
     settings = _make_settings({
         f"{provider.upper()}.KEY": captured_key,
         "LITELLM.EXTRA_HEADERS": json.dumps({header_name: authorization}),
@@ -7295,21 +7325,12 @@ async def test_native_raw_guard_preserves_explicit_authorization(
         raise TransportReached
 
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
-    worker = logging_worker.LoggingWorker()
-    atexit.unregister(worker._flush_on_exit)
-    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
-    try:
+    async with _native_chat_logging_worker(monkeypatch):
         with pytest.raises(TransportReached):
             if entrypoint == "chat":
                 await handler.chat_completion(f"{provider}/test-model", "sys", "usr")
             else:
                 await handler.probe_completion(f"{provider}/test-model")
-    finally:
-        try:
-            await asyncio.sleep(0)
-            await worker.flush()
-        finally:
-            await worker.stop()
     assert len(sent) == 1
     if captured_key:
         # A real key retains native precedence, including a literal dummy key.
@@ -7404,8 +7425,6 @@ async def test_raw_guard_nested_and_concurrent_contexts(monkeypatch):
 @pytest.mark.parametrize("complete_url", (False, True))
 @pytest.mark.asyncio
 async def test_native_gdc_captured_host_routing(monkeypatch, entrypoint, source, complete_url):
-    from litellm.litellm_core_utils import logging_worker
-
     endpoint = "https://owned.example/v1/projects/owned/locations/local/chat/completions"
     monkeypatch.setenv("GDC_API_BASE", endpoint if complete_url else "https://owned.example")
     monkeypatch.setenv("GDC_API_KEY", "owned-token")
@@ -7440,21 +7459,12 @@ async def test_native_gdc_captured_host_routing(monkeypatch, entrypoint, source,
 
     monkeypatch.setattr(loop, "run_in_executor", dispatch)
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
-    worker = logging_worker.LoggingWorker()
-    atexit.unregister(worker._flush_on_exit)
-    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
-    try:
+    async with _native_chat_logging_worker(monkeypatch):
         with pytest.raises(TransportReached):
             if entrypoint == "chat":
                 await handler.chat_completion("gdc/gemini", "sys", "usr")
             else:
                 await handler.probe_completion("gdc/gemini")
-    finally:
-        try:
-            await asyncio.sleep(0)
-            await worker.flush()
-        finally:
-            await worker.stop()
     assert len(boundaries) == len(sent) == 1
     assert str(sent[0].url) == endpoint
     assert sent[0].headers["authorization"] == "Bearer owned-token"
@@ -7528,7 +7538,6 @@ async def test_native_gdc_service_account_host_routing(monkeypatch, complete_url
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import ec
     from google.auth import jwt
-    from litellm.litellm_core_utils import logging_worker
 
     private_key = ec.generate_private_key(ec.SECP256R1()).private_bytes(
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
@@ -7569,18 +7578,9 @@ async def test_native_gdc_service_account_host_routing(monkeypatch, complete_url
 
     monkeypatch.setattr(requests.Session, "send", token_send)
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
-    worker = logging_worker.LoggingWorker()
-    atexit.unregister(worker._flush_on_exit)
-    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
-    try:
+    async with _native_chat_logging_worker(monkeypatch):
         with pytest.raises(TransportReached):
             await handler.probe_completion("gdc/gemini")
-    finally:
-        try:
-            await asyncio.sleep(0)
-            await worker.flush()
-        finally:
-            await worker.stop()
     assert len(exchanged) == len(sent) == 1
     assert str(sent[0].url) == endpoint
     assert sent[0].headers["authorization"] == "Bearer exchanged-token"

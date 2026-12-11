@@ -28,7 +28,10 @@ def build_openai_compatible_model(
     from langchain_openai import ChatOpenAI
     from openai import AsyncOpenAI, Omit
 
-    client = AsyncOpenAI(
+    from pr_agent.algo.ai_handlers.providers._openai_chat_completions import OpenAIChatCompletionsClient
+
+    client_class = OpenAIChatCompletionsClient if probe_max_tokens is None else AsyncOpenAI
+    client = client_class(
         base_url=base_url,
         api_key=api_key,
         admin_api_key="",
