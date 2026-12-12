@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import aclosing
-from typing import TypeVar
+from json import JSONDecodeError
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import httpx
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
@@ -12,10 +13,15 @@ from langchain_core.messages import AIMessageChunk, BaseMessage
 from langchain_core.outputs import ChatGenerationChunk
 from langchain_openai import ChatOpenAI
 from openai import APIError, AsyncOpenAI, BadRequestError, InternalServerError
+from openai._legacy_response import LegacyAPIResponse
 from openai.types.chat import ChatCompletion
 
 from pr_agent.algo.ai_handlers.completion_errors import InterruptedStreamError
 from pr_agent.algo.ai_handlers.completion_results import normalize_finish_reason
+
+if TYPE_CHECKING:
+    from openai import AsyncStream, Stream
+    from openai._models import FinalRequestOptions
 
 _ResponseT = TypeVar("_ResponseT")
 _CANONICAL_FINISH_REASONS = {"stop", "length", "tool_calls", "function_call", "content_filter"}
@@ -41,15 +47,39 @@ def _chat_finish_reason(reason: object) -> str:
 class OpenAIChatCompletionsClient(AsyncOpenAI):
     """Inspect complete Chat Completions before LangChain converts the choices."""
 
+    @staticmethod
+    def _is_chat_completion(cast_to: type, response: httpx.Response) -> bool:
+        return (
+            cast_to is ChatCompletion and response.request.method == "POST"
+            and response.request.url.path.endswith("/chat/completions")
+        )
+
+    async def _process_response(
+        self, *, cast_to: type[_ResponseT], options: FinalRequestOptions, response: httpx.Response,
+        stream: bool, stream_cls: type[Stream[Any]] | type[AsyncStream[Any]] | None, retries_taken: int = 0,
+    ) -> _ResponseT:
+        validate = not stream and response.is_success and self._is_chat_completion(cast_to, response)
+        try:
+            result = await super()._process_response(
+                cast_to=cast_to, options=options, response=response, stream=stream,
+                stream_cls=stream_cls, retries_taken=retries_taken,
+            )
+            if not validate:
+                return result
+            # ChatOpenAI uses the raw wrapper. Parse once here and leave its cached result and headers intact.
+            parsed = result.parse() if isinstance(result, LegacyAPIResponse) else result
+            if not isinstance(parsed, str):
+                return result
+        except (JSONDecodeError, UnicodeDecodeError):
+            if not validate:
+                raise
+        raise APIError("Invalid Chat Completions response", request=response.request, body=None) from None
+
     def _process_response_data(
         self, *, data: object, cast_to: type[_ResponseT], response: httpx.Response,
     ) -> _ResponseT:
         # Streaming uses the SDK's ChatCompletionChunk type.
-        if (
-            cast_to is ChatCompletion
-            and response.request.method == "POST"
-            and response.request.url.path.endswith("/chat/completions")
-        ):
+        if self._is_chat_completion(cast_to, response):
             data = self._normalize_chat_completion(data, response)
         return super()._process_response_data(data=data, cast_to=cast_to, response=response)
 

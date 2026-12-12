@@ -2451,6 +2451,57 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeyp
             assert response.choices == [] and len(requests) == 2 * attempts + 2
 
 
+@pytest.mark.parametrize(("content_type", "invalid_body"), (
+    ("application/json", b'{"private provider response":'),
+    ("application/json", b"\xff"),
+    ("text/html", b"<html>private provider response</html>"),
+    ("application/json", None), ("text/plain", None), (None, None),
+))
+async def test_agent_chat_raw_body_preserves_model_fallback(monkeypatch, content_type, invalid_body):
+    pytest.importorskip("langchain.agents")
+    pytest.importorskip("langchain_openai")
+    from pr_agent.algo import pr_processing
+
+    models = {"gpt-4o": "primary.invalid", "openai/gpt-4o": "fallback.invalid"}
+    settings = Dynaconf(settings_files=[], config=dict(model="gpt-4o", fallback_models=list(models)[1:], num_retries=0))
+    for module in (agent_ai_handler, pr_processing):
+        monkeypatch.setattr(module, "get_settings", lambda: settings)
+    monkeypatch.setattr(pr_processing, "route_primary_model", lambda *_: None)
+    sleep = AsyncMock()
+    monkeypatch.setattr(AgentAIHandler._chat_completion_with_retry.retry, "sleep", sleep)
+    requests = []
+
+    def send(request):
+        assert request.url.host in models.values() and request.url.path == "/v1/chat/completions"
+        requests.append(request)
+        if invalid_body is not None and request.url.host == "primary.invalid":
+            return httpx.Response(200, headers={"content-type": content_type}, content=invalid_body)
+        body = _sdk_chat_response(request, content="  answer  ").content
+        return httpx.Response(200, headers={"content-type": content_type} if content_type else {}, content=body)
+
+    async def invoke(model):
+        handler = AgentAIHandler(
+            model=model, base_url=f"https://{models[model]}/v1", api_key="test-key", timeout=10,
+            http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(send)),
+        )
+        try:
+            return await handler.chat_completion(model, "sys", "usr")
+        except openai.APIError as error:
+            assert type(error) is openai.APIError and error.body is None
+            assert (error.request.method, str(error.request.url)) == (requests[-1].method, str(requests[-1].url))
+            assert str(error) == "Invalid Chat Completions response" and error.__cause__ is None
+            assert not completion_retry.is_rejected_request(error)
+            raise
+
+    details = init_run_details()
+    result = await pr_processing.retry_with_fallback_models(invoke)
+    assert result == ("  answer  ", "stop") and details.num_ai_calls == 1
+    assert [request.url.host for request in requests] == (
+        ["primary.invalid", "primary.invalid", "fallback.invalid"] if invalid_body else ["primary.invalid"]
+    )
+    assert [call.args for call in sleep.await_args_list] == ([(0.0,)] if invalid_body else [])
+
+
 @pytest.mark.parametrize("azure", (False, True))
 @pytest.mark.parametrize("stream", (False, True))
 @pytest.mark.parametrize("experimental", (False, True))
@@ -2829,20 +2880,11 @@ async def test_manus_responses_transport_uses_request_local_credentials(monkeypa
     monkeypatch.setenv("MANUS_API_BASE", "https://handler.example/v1")
     handler = LiteLLMAIHandler()
     monkeypatch.setenv("MANUS_API_KEY", "another-handler-key")
-    captured = []
-
-    class TransportReached(BaseException):
-        pass
-
-    async def send(client, request, **kwargs):
-        captured.append(request)
-        raise TransportReached
-
     # Keep native completion-to-Responses dispatch and authentication intact.
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    captured = _intercept_native_send(monkeypatch)
     model = "manus/responses/manus-1.6"
     async with _native_chat_logging_worker(monkeypatch):
-        with pytest.raises(TransportReached):
+        with pytest.raises(_TransportReached):
             await handler._acompletion(
                 model=model, messages=[{"role": "user", "content": "test"}],
                 **handler._get_provider_request_params(model),
@@ -2904,7 +2946,7 @@ async def test_native_gemini_executor_boundary(
         settings = _make_settings({"LITELLM.EXTRA_HEADERS": json.dumps({"x-goog-api-key": header_key})})
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
     handler = LiteLLMAIHandler()
-    captured, boundaries = [], []
+    boundaries = []
     loop = asyncio.get_running_loop()
     run_in_executor = loop.run_in_executor
 
@@ -2919,21 +2961,14 @@ async def test_native_gemini_executor_boundary(
                 monkeypatch.setattr(litellm, "api_base", "https://foreign.example/v1")
         return run_in_executor(executor, function, *args)
 
-    class TransportReached(BaseException):
-        pass
-
-    async def send(client, request, **kwargs):
-        captured.append(request)
-        raise TransportReached
-
     # Mutate only after the adapter's guards; retain native dispatch and URL/auth
     # selection and stop at HTTP before response parsing or streaming cleanup.
     monkeypatch.setattr(loop, "run_in_executor", mutate_then_dispatch)
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    captured = _intercept_native_send(monkeypatch)
     if entrypoint == "stream":
         monkeypatch.setattr(handler, "_requires_streaming", lambda model: True)
     async with _native_chat_logging_worker(monkeypatch):
-        with pytest.raises(TransportReached):
+        with pytest.raises(_TransportReached):
             if entrypoint == "probe":
                 await handler.probe_completion(f"gemini/{model}")
             else:
@@ -2973,12 +3008,9 @@ async def test_snowflake_transport_keeps_credential_and_account_sources(
     model = f"snowflake/{model_name}"
     captured = []
 
-    class TransportReached(BaseException):
-        pass
-
     def send(client, request, **kwargs):
         captured.append(request)
-        raise TransportReached
+        raise _TransportReached
 
     async def async_send(client, request, **kwargs):
         return send(client, request, **kwargs)
@@ -3008,7 +3040,7 @@ async def test_snowflake_transport_keeps_credential_and_account_sources(
         elif not api_base and not initial_account:
             error, match = ValueError, "Snowflake account was not resolved for this request"
         else:
-            error = TransportReached if valid_request else litellm.APIConnectionError
+            error = _TransportReached if valid_request else litellm.APIConnectionError
             match = None if valid_request else "Invalid account_id format"
         with pytest.raises(error, match=match):
             await handler.chat_completion(model=model, system="system", user="test")
@@ -7308,26 +7340,17 @@ async def test_image_wait_preserves_native_endpoint_isolation(monkeypatch, initi
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings({"GROQ.KEY": "handler-key"}))
     if initial_base:
         monkeypatch.setenv("GROQ_API_BASE", initial_base)
-    captured = []
-
     async def image_wait(*args, **kwargs):
         monkeypatch.setenv("GROQ_API_BASE", "https://another-handler.example/v1")
         return 200
 
-    class TransportReached(BaseException):
-        pass
-
-    async def send(client, request, **kwargs):
-        captured.append(request)
-        raise TransportReached
-
     # Run real LiteLLM dispatch/authentication; intercept only image I/O and HTTP transport.
     monkeypatch.setattr(litellm_handler, "with_safe_redirects", image_wait)
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    captured = _intercept_native_send(monkeypatch)
     handler = LiteLLMAIHandler()
     async with _native_chat_logging_worker(monkeypatch):
         if initial_base:
-            with pytest.raises(TransportReached):
+            with pytest.raises(_TransportReached):
                 await handler.chat_completion(
                     model="groq/llama-3.3-70b-versatile", system="sys", user="usr",
                     img_path="https://image.example/test.png",
@@ -7549,7 +7572,7 @@ async def test_native_gdc_captured_host_routing(monkeypatch, entrypoint, source,
         monkeypatch.setenv("VERTEXAI_PROJECT", project)
         monkeypatch.setenv("VERTEX_LOCATION", "local")
     handler = LiteLLMAIHandler()
-    sent, boundaries = [], []
+    boundaries = []
     loop = asyncio.get_running_loop()
     executor = loop.run_in_executor
 
@@ -7561,17 +7584,10 @@ async def test_native_gdc_captured_host_routing(monkeypatch, entrypoint, source,
             monkeypatch.setattr(litellm, "gdc_api_base", "https://foreign.example")
         return executor(pool, function, *args)
 
-    class TransportReached(BaseException):
-        pass
-
-    async def send(client, request, **kwargs):
-        sent.append(request)
-        raise TransportReached
-
     monkeypatch.setattr(loop, "run_in_executor", dispatch)
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    sent = _intercept_native_send(monkeypatch)
     async with _native_chat_logging_worker(monkeypatch):
-        with pytest.raises(TransportReached):
+        with pytest.raises(_TransportReached):
             if entrypoint == "chat":
                 await handler.chat_completion("gdc/gemini", "sys", "usr")
             else:
@@ -7665,7 +7681,7 @@ async def test_native_gdc_service_account_host_routing(monkeypatch, complete_url
     })
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
     handler = LiteLLMAIHandler()
-    exchanged, sent = [], []
+    exchanged = []
 
     def token_send(session, request, **kwargs):
         assert request.url == "https://identity.example/authenticate"
@@ -7680,17 +7696,10 @@ async def test_native_gdc_service_account_host_routing(monkeypatch, complete_url
         response._content = json.dumps({"access_token": "exchanged-token", "expires_in": 3600}).encode()
         return response
 
-    class TransportReached(BaseException):
-        pass
-
-    async def send(client, request, **kwargs):
-        sent.append(request)
-        raise TransportReached
-
     monkeypatch.setattr(requests.Session, "send", token_send)
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    sent = _intercept_native_send(monkeypatch)
     async with _native_chat_logging_worker(monkeypatch):
-        with pytest.raises(TransportReached):
+        with pytest.raises(_TransportReached):
             await handler.probe_completion("gdc/gemini")
     assert len(exchanged) == len(sent) == 1
     assert str(sent[0].url) == endpoint
@@ -7757,24 +7766,15 @@ async def test_native_guard_header_only_equivalence(
     snapshot = dict(handler._request_headers)
     # Unlike api_key, the base handler did not forward this unrelated key.
     monkeypatch.setattr(litellm, "openai_key", "foreign-key")
-    sent = []
-
-    class TransportReached(BaseException):
-        pass
-
-    async def send(client, request, **kwargs):
-        sent.append(request)
-        raise TransportReached
-
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    sent = _intercept_native_send(monkeypatch)
     async with _native_chat_logging_worker(monkeypatch):
         # Keep native dispatch/authentication as the oracle; stop only at HTTP.
-        with pytest.raises(TransportReached):
+        with pytest.raises(_TransportReached):
             await litellm.acompletion(
                 model=model, messages=[{"role": "user", "content": "usr"}],
                 extra_headers={header_name: authorization},
             )
-        with pytest.raises(TransportReached):
+        with pytest.raises(_TransportReached):
             if entrypoint == "chat":
                 await handler.chat_completion(model, "sys", "usr")
             else:
