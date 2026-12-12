@@ -25,6 +25,16 @@ COMPATIBLE_CHAT_BASE_URLS = {
     "perplexity": "https://api.perplexity.ai",
     "cerebras": "https://api.cerebras.ai/v1",
     "volcengine": "https://ark.cn-beijing.volces.com/api/v3",
+    # Hosted and Studio routes need explicit endpoints. Local engines have fixed loopback defaults.
+    "hosted_vllm": "",
+    "lm_studio": "",
+    "llamafile": "http://127.0.0.1:8080/v1",
+    "docker_model_runner": "http://localhost:22088/engines/llama.cpp",
+}
+# Legacy keyless Authorization values: the captured-endpoint guard placeholder or LiteLLM's per-provider default.
+_KEYLESS_API_KEYS = {
+    "hosted_vllm": "dummy_key", "lm_studio": "dummy_key", "llamafile": "fake-api-key",
+    "docker_model_runner": "dummy-key",
 }
 
 
@@ -35,12 +45,14 @@ def _build_named_compatible_chat(
     from openai import Omit
 
     provider, _, model = request.transport_model.partition("/")
+    api_key = api_key or _KEYLESS_API_KEYS.get(provider, api_key)
     if (
         provider != route.provider or provider != route.transport or route.transport_model != request.transport_model
         or not model.strip() or model.startswith(("responses/", "messages/", "text-completion/", "text/"))
         or (provider == "fireworks_ai" and not model.startswith("accounts/"))
         or (provider == "mistral" and "magistral" in model.lower())
-        or not api_key.strip() or api_key == "dummy_key"  # Missing-key sentinel from the legacy request snapshot.
+        or not api_key.strip()
+        or (api_key == "dummy_key" and provider not in _KEYLESS_API_KEYS)  # Legacy missing-key sentinel.
     ):
         raise ValueError("Expected a resolved OpenAI-compatible Chat Completions route and API key")
     if request.streaming or not request.messages or any(
@@ -70,7 +82,9 @@ def _build_named_compatible_chat(
         # This Mistral model accepts only none and high.
         reasoning_effort = "none" if reasoning_effort == "none" else "high"
 
-    base_url = (base_url or COMPATIBLE_CHAT_BASE_URLS[provider]).rstrip("/")
+    base_url = base_url or COMPATIBLE_CHAT_BASE_URLS[provider]
+    if provider not in ("lm_studio", "llamafile", "docker_model_runner"):
+        base_url = base_url.rstrip("/")
     try:
         endpoint = urlsplit(base_url)
     except ValueError:
@@ -86,8 +100,8 @@ def _build_named_compatible_chat(
             raise ValueError("Mistral Chat Completions requires a base endpoint")
         if not endpoint.path.endswith("/v1"):
             base_url += "/v1"
-    elif provider in ("deepseek", "together_ai", "fireworks_ai", "xai"):
-        # These three legacy transports also recognize chat/completions embedded in the path.
+    elif provider in ("deepseek", "together_ai", "fireworks_ai", "xai", "hosted_vllm"):
+        # These legacy transports also recognize chat/completions embedded in the path.
         terminal_path = endpoint.path.endswith(chat_path)
         if provider != "deepseek" and chat_path.removeprefix("/") in endpoint.path and not terminal_path:
             raise ValueError("Unsupported OpenAI-compatible Chat Completions endpoint path")

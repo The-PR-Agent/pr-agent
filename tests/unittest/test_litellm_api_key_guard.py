@@ -2259,6 +2259,11 @@ _TOGETHER_CHAT = ("together_ai/meta-llama/Llama-3.3-70B-Instruct-Turbo", "TOGETH
         ("cerebras/llama-3.3-70b", "CEREBRAS", "CEREBRAS_API_BASE"),
         ("volcengine/doubao-pro-32k", "VOLCENGINE", "VOLCENGINE_API_BASE"),
     ), ("default", "override", "full")) if not (case[1] == "MISTRAL" and variant == "full")),
+    *((f"{name}/model", name.upper(), f"{name.upper()}_API_BASE", variant, "chat", True) for name, variant in product(
+        ("hosted_vllm", "lm_studio", "llamafile", "docker_model_runner"),
+        ("override", "full", "keyless", "guarded", "default", "double_slash"),
+    ) if (variant != "default" or name in ("llamafile", "docker_model_runner"))
+       and (variant != "double_slash" or name != "hosted_vllm")),
     *((*_TOGETHER_CHAT, "together", entrypoint, with_headers)
       for entrypoint, with_headers in product(("chat", "probe"), (False, True))),
 ))
@@ -2270,15 +2275,18 @@ async def test_named_compatible_chat_wire(monkeypatch, model, key_prefix, base_e
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
     monkeypatch.setattr(litellm_helpers, "get_settings", lambda: settings)
     monkeypatch.setattr(litellm_handler, "fetch_model_context", AsyncMock(return_value=None))
-    base_url = {"override": "https://owned.invalid/gateway/v2", "full": "https://owned.invalid/relay/chat/completions/",
-                "together": "https://owned.invalid/v1"}.get(variant)
+    base_url = {"default": None, "full": "https://owned.invalid/relay/chat/completions/",
+                "together": "https://owned.invalid/v1", "double_slash": "https://owned.invalid/v1//"
+                }.get(variant, "https://owned.invalid/gateway/v2")
     key_env = f"{key_prefix}_API_KEY"
-    monkeypatch.setenv(key_env, "handler-key")
+    if variant not in ("keyless", "guarded"):
+        monkeypatch.setenv(key_env, "handler-key")
     if base_url is not None:
         monkeypatch.setenv(base_env, base_url)
     handler = LiteLLMAIHandler()
     plans, routes = _record_prepared_chat(monkeypatch, handler)
-    monkeypatch.setenv(key_env, "another-handler-key")
+    if variant != "keyless":
+        monkeypatch.setenv(key_env, "another-handler-key")
     if base_url is not None:
         monkeypatch.setenv(base_env, "https://another-handler.invalid/v1")
     sent = []
@@ -2302,7 +2310,9 @@ async def test_named_compatible_chat_wire(monkeypatch, model, key_prefix, base_e
     legacy = (await handler.probe_completion(model) if entrypoint == "probe"
               else await handler.chat_completion(model, "sys", "usr"))
     assert len(sent) == 1
-    assert sent[0][-1] == [["Bearer handler-key"], ["handler-value"] if with_headers else [], [], [], []]
+    bearer = {"keyless": {"llamafile": "fake-api-key", "docker_model_runner": "dummy-key"}.get(
+        model.partition("/")[0], "dummy_key"), "guarded": "dummy_key"}.get(variant, "handler-key")
+    assert sent[0][-1] == [[f"Bearer {bearer}"], ["handler-value"] if with_headers else [], [], [], []]
     if variant == "together":
         assert sent[0][0] == "https://owned.invalid/v1/chat/completions"
     if entrypoint == "probe":
@@ -2312,23 +2322,29 @@ async def test_named_compatible_chat_wire(monkeypatch, model, key_prefix, base_e
     monkeypatch.setenv("OPENAI_BASE_URL", "https://foreign.invalid")
     kwargs = handler._get_provider_request_params(model)
     result, usage = await complete_prepared_chat(
-        plans[0], routes[0], base_url=kwargs.get("api_base") or "", api_key=kwargs["api_key"],
-        extra_headers=_prepared_sdk_headers(kwargs), http_client_factory=lambda: httpx.AsyncClient(transport=transport),
+        plans[0], routes[0], base_url=kwargs.get("api_base") or "",
+        api_key="" if variant == "keyless" else kwargs["api_key"], extra_headers=_prepared_sdk_headers(kwargs),
+        http_client_factory=lambda: httpx.AsyncClient(transport=transport),
     )
     assert len(sent) == 2 and sent[0] == sent[1]
     assert (result.text, result.finish_reason) == legacy
     assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (1, 2, 3)
 
 
-@pytest.mark.parametrize(("slug", "options"), (
-    ("responses/doubao-pro-32k", {}), ("doubao-pro-32k", {"seed": 1}), ("doubao-pro-32k", {"streaming": True}),
+@pytest.mark.parametrize(("model", "base_url", "options"), (
+    ("volcengine/responses/doubao-pro-32k", "", {}), ("volcengine/doubao-pro-32k", "", {"seed": 1}),
+    ("volcengine/doubao-pro-32k", "", {"streaming": True}),
+    *((f"{name}/model", "", {}) for name in ("hosted_vllm", "lm_studio")),
+    ("hosted_vllm/model", "https://owned.invalid/chat/completions/v1", {}),
 ))
-async def test_named_compatible_chat_rejects_unverified_requests(slug, options):
-    model = f"volcengine/{slug}"
+async def test_named_compatible_chat_rejects_unverified_requests(model, base_url, options):
     request = replace(CompletionRequest(model, model, [{"role": "user", "content": "usr"}], 30, False), **options)
-    route = CompletionRoute("volcengine", "volcengine", model)
+    provider, _, _ = model.partition("/")
+    route = CompletionRoute(provider, provider, model)
     with pytest.raises(ValueError, match="OpenAI-compatible Chat Completions"):
-        await build_openai_chat_model(request, route, base_url="", api_key="handler-key", http_async_client=MagicMock())
+        await build_openai_chat_model(
+            request, route, base_url=base_url, api_key="handler-key", http_async_client=MagicMock(),
+        )
 
 
 @pytest.mark.parametrize("entrypoint", ("chat", "probe"))
@@ -4275,71 +4291,31 @@ async def test_gateway_uses_request_local_openai_key_or_placeholder(monkeypatch,
     assert kwargs["api_key"] == (api_key or DUMMY_LITELLM_API_KEY)
 
 
-@pytest.mark.parametrize(("model", "environment_variable"), (
-    ("hosted_vllm/model", "HOSTED_VLLM_API_BASE"),
-    ("lm_studio/model", "LM_STUDIO_API_BASE"),
-))
-@pytest.mark.asyncio
-async def test_compatible_native_endpoint_is_frozen_with_keyless_placeholder(monkeypatch, model, environment_variable):
-    monkeypatch.setenv(environment_variable, "https://tenant-a.example/v1")
-    handler = LiteLLMAIHandler()
-    monkeypatch.setenv(environment_variable, "https://tenant-b.example/v1")
-
-    kwargs = await _call(handler, model)
-
-    assert kwargs["api_base"] == "https://tenant-a.example/v1"
-    assert kwargs["api_key"] == DUMMY_LITELLM_API_KEY
-
-
 @pytest.mark.parametrize(("model", "api_base_variable", "api_key_variable"), (
     ("hosted_vllm/model", "HOSTED_VLLM_API_BASE", "HOSTED_VLLM_API_KEY"),
     ("lm_studio/model", "LM_STUDIO_API_BASE", "LM_STUDIO_API_KEY"),
 ))
-@pytest.mark.asyncio
-async def test_compatible_native_endpoint_preserves_native_key(
-    monkeypatch,
-    model,
-    api_base_variable,
-    api_key_variable,
+@pytest.mark.parametrize("scenario", ("keyless", "native_key", "gateway", "late"))
+async def test_compatible_native_endpoint_is_captured(
+    monkeypatch, model, api_base_variable, api_key_variable, scenario,
 ):
-    monkeypatch.setenv(api_base_variable, "https://native.example/v1")
-    monkeypatch.setenv(api_key_variable, "native-key")
-
-    kwargs = await _call(LiteLLMAIHandler(), model)
-
-    assert kwargs["api_base"] == "https://native.example/v1"
-    assert kwargs["api_key"] == "native-key"
-
-
-@pytest.mark.parametrize(("model", "environment_variable"), (
-    ("hosted_vllm/model", "HOSTED_VLLM_API_BASE"),
-    ("lm_studio/model", "LM_STUDIO_API_BASE"),
-))
-@pytest.mark.asyncio
-async def test_compatible_native_endpoint_overrides_openai_gateway(monkeypatch, model, environment_variable):
-    monkeypatch.setenv(environment_variable, "https://native.example/v1")
-    monkeypatch.setattr(
-        litellm_handler,
-        "get_settings",
-        lambda: _make_settings({"OPENAI.API_BASE": "https://gateway.example/v1"}),
-    )
-
-    kwargs = await _call(LiteLLMAIHandler(), model)
-
-    assert kwargs["api_base"] == "https://native.example/v1"
-
-
-@pytest.mark.parametrize(("model", "environment_variable"), (
-    ("hosted_vllm/model", "HOSTED_VLLM_API_BASE"),
-    ("lm_studio/model", "LM_STUDIO_API_BASE"),
-))
-@pytest.mark.asyncio
-async def test_late_compatible_native_endpoint_is_rejected(monkeypatch, model, environment_variable):
+    gateway = {"OPENAI.API_BASE": "https://gateway.example/v1"} if scenario == "gateway" else {}
+    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(gateway))
+    if scenario != "late":
+        monkeypatch.setenv(api_base_variable, "https://native.example/v1")
+    if scenario == "native_key":
+        monkeypatch.setenv(api_key_variable, "native-key")
     handler = LiteLLMAIHandler()
-    monkeypatch.setenv(environment_variable, "https://another-request.example/v1")
+    monkeypatch.setenv(api_base_variable, "https://another-request.example/v1")
 
-    with pytest.raises(ValueError, match="Refusing live api_base environment fallback"):
-        await _call(handler, model)
+    if scenario == "late":
+        with pytest.raises(ValueError, match="Refusing live api_base environment fallback"):
+            await _call(handler, model)
+        return
+    kwargs = await _call(handler, model)
+
+    assert kwargs["api_base"] == "https://native.example/v1"
+    assert kwargs["api_key"] == ("native-key" if scenario == "native_key" else DUMMY_LITELLM_API_KEY)
 
 
 @pytest.mark.asyncio
