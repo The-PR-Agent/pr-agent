@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     from httpx import AsyncClient
     from langchain_openai import ChatOpenAI
-    from openai import Omit
+    from openai import AsyncOpenAI, Omit
 
     from pr_agent.algo.ai_handlers.providers.azure_oidc import AzureOIDCExchange
     from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
@@ -119,7 +119,6 @@ def build_openai_compatible_model(
 ) -> ChatOpenAI:
     """Use Chat Completions with the caller's request-scoped HTTP client."""
     from langchain_openai import ChatOpenAI
-    from openai import Omit
 
     from pr_agent.algo.ai_handlers.providers._openai_chat_completions import (
         AzureChatCompletionsClient,
@@ -150,24 +149,10 @@ def build_openai_compatible_model(
         # Restore only the selected credential on this request-owned client.
         client._azure_ad_token = azure_ad_token
         client.api_key = api_key if azure_ad_token is None else API_KEY_SENTINEL
-    # Even explicit default_headers are merged with OPENAI_CUSTOM_HEADERS by
-    # the SDK constructor. Replace that layer on this request-owned instance.
-    if not hasattr(client, "_custom_headers"):
-        raise RuntimeError("The installed OpenAI SDK cannot isolate request headers")
-    client._custom_headers = {}
-    sdk_names = {name.lower(): name for name in client.default_headers}
-    sdk_names["authorization"] = "Authorization"
-    sdk_names["api-key"] = "api-key"
-    headers: dict[str, str | Omit] = {
-        "openai-organization": organization if organization is not None else Omit(),
-        "openai-project": project if project is not None else Omit(),
-    }
     # Classic Azure adds auth per call. Azure v1 also needs explicit auth
     # omissions in this layer for the SDK to recognize them.
     layers = (default_headers or {},) if azure_api_version is not None else (default_headers or {}, extra_headers or {})
-    for layer in layers:
-        headers.update((name.lower(), value) for name, value in layer.items())
-    client._custom_headers = {sdk_names.get(name, name): value for name, value in headers.items()}
+    sdk_names = _set_request_headers(client, organization, project, *layers)
     if use_responses_api:
         from pr_agent.algo.ai_handlers.providers.openai_responses import OpenAIResponsesChatModel as ChatOpenAI
 
@@ -202,3 +187,59 @@ def build_openai_compatible_model(
         extra_body=extra_body,
         **({"streaming": True, "stream_usage": True} if streaming else {}),
     )
+
+
+def _set_request_headers(
+    client: AsyncOpenAI, organization: str | None, project: str | None,
+    *header_layers: Mapping[str, str | Omit],
+) -> dict[str, str]:
+    from openai import Omit
+
+    # Even explicit default_headers are merged with OPENAI_CUSTOM_HEADERS by
+    # the SDK constructor. Replace that layer on this request-owned instance.
+    if not hasattr(client, "_custom_headers"):
+        raise RuntimeError("The installed OpenAI SDK cannot isolate request headers")
+    client._custom_headers = {}
+    sdk_names = {name.lower(): name for name in client.default_headers}
+    sdk_names["authorization"] = "Authorization"
+    sdk_names["api-key"] = "api-key"
+    headers: dict[str, str | Omit] = {
+        "openai-organization": organization if organization is not None else Omit(),
+        "openai-project": project if project is not None else Omit(),
+    }
+    for layer in header_layers:
+        headers.update((name.lower(), value) for name, value in layer.items())
+    client._custom_headers = {sdk_names.get(name, name): value for name, value in headers.items()}
+    return sdk_names
+
+
+async def count_openai_input_tokens(
+    model: str, patch: str, *, base_url: str, api_key: str, timeout: float,
+    http_client_factory: Callable[[], AsyncClient],
+) -> int:
+    """Use the Responses input count without invoking a generation API."""
+    import httpx
+    import openai
+    from pydantic import TypeAdapter
+
+    async def count_once() -> int:
+        async with http_client_factory() as http_client:
+            client = openai.AsyncOpenAI(
+                base_url=base_url, api_key=api_key, admin_api_key="", organization="", project="", webhook_secret="",
+                http_client=http_client, timeout=timeout, max_retries=0,
+            )
+            _set_request_headers(client, None, None)
+            response = await client.responses.input_tokens.with_raw_response.count(
+                model=model, input=[{"role": "user", "content": patch}], instructions="system",
+            )
+            if response.status_code != 200:
+                return 0
+            return TypeAdapter(int).validate_python(response.http_response.json().get("input_tokens", 0))
+
+    try:
+        return await count_once()
+    except openai.APIConnectionError as error:
+        # The legacy HTTP client opens a fresh connection on this error alone.
+        if not isinstance(error.__cause__, httpx.ConnectError):
+            raise
+    return await count_once()

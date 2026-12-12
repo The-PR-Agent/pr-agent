@@ -13,7 +13,7 @@ from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
 from pr_agent.algo.ai_handlers.completion_errors import EmptyTruncatedResponseError
 from pr_agent.algo.ai_handlers.completion_results import CompletionResult
 from pr_agent.algo.ai_handlers.completion_retry import retry_sdk_completion
-from pr_agent.algo.ai_handlers.providers.openai_compatible import build_openai_chat_model
+from pr_agent.algo.ai_handlers.providers.openai_compatible import build_openai_chat_model, count_openai_input_tokens
 from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
 from pr_agent.algo.run_details import read_positive_response_cost, record_ai_call
 from pr_agent.config_loader import get_settings
@@ -204,6 +204,15 @@ class AgentAIHandler(BaseAiHandler):
 
         messages = self.build_request_messages(model, system, user)
         return await self._chat_completion_with_retry(model, messages, temperature)
+
+    async def count_input_tokens(self, model: str, patch: str) -> int | None:
+        """Count input for the configured direct OpenAI model, if supported."""
+        if model != self._model:
+            return None
+        return await count_openai_input_tokens(
+            model.removeprefix("openai/"), patch, base_url=self._base_url, api_key=self._api_key,
+            timeout=self._timeout, http_client_factory=self._http_client_factory,
+        )
 
     async def probe_completion(self, model: str, *, max_tokens: int = 10, timeout: float = 10) -> None:
         """Check the configured model using the handler's request-owned client."""

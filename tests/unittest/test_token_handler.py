@@ -1,13 +1,18 @@
 import asyncio
+import json
 import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
+import pytest
+
 from pr_agent.algo import token_handler
+from pr_agent.algo.ai_handlers.agent_ai_handler import AgentAIHandler
 
 
 def _settings(model="primary-model", estimate_factor=0, openai_key=None, anthropic_key=None,
-              gemini_key=None, ai_timeout=None, azure_api_type=None, azure_api_base=None,
+              gemini_key=None, ai_timeout=None, azure_api_type=None, openai_api_base=None,
               deployment_id=None):
     return SimpleNamespace(
         config=SimpleNamespace(model=model),
@@ -16,7 +21,7 @@ def _settings(model="primary-model", estimate_factor=0, openai_key=None, anthrop
             "ANTHROPIC.KEY": anthropic_key,
             "GOOGLE_AI_STUDIO.GEMINI_API_KEY": gemini_key,
             "OPENAI.API_TYPE": azure_api_type,
-            "OPENAI.API_BASE": azure_api_base,
+            "OPENAI.API_BASE": openai_api_base,
             "openai.deployment_id": deployment_id,
             "config.model_token_count_estimate_factor": estimate_factor,
             "config.ai_timeout": ai_timeout,
@@ -229,144 +234,120 @@ def test_concurrent_model_swap_after_unlock_does_not_replace_returned_encoder(mo
     assert token_handler.TokenEncoder.get_token_encoder("model-a") is encoder_a
 
 
-def test_force_accurate_openai_uses_litellm_acount_tokens(monkeypatch):
+@pytest.mark.parametrize(
+    ("model", "configured_model", "key_setting", "azure_deployment", "routed_model", "kind", "count"),
+    [
+        ("gpt-4o", "claude-sonnet-4-6", "openai_key", None, "gpt-4o", "openai_api", 42),
+        ("gpt-4o", "gpt-4o", "openai_key", None, "azure/gpt-4o", "azure_tokenizer", 42),
+        ("gpt-4o", "gpt-4o", "openai_key", "my-deployment", "azure/my-deployment", "azure_tokenizer", 42),
+        ("claude-opus-4-8", "claude-opus-4-8", "anthropic_key", None, "claude-opus-4-8", "anthropic_api", 99),
+        ("gemini/gemini-2.5-pro", "gemini/gemini-2.5-pro", "gemini_key", None,
+         "gemini/gemini-2.5-pro", "gemini_tokenizer", 77),
+    ],
+)
+def test_force_accurate_routes_to_litellm_acount_tokens(
+    monkeypatch, model, configured_model, key_setting, azure_deployment, routed_model, kind, count,
+):
+    api_base = "https://acme.openai.azure.com/" if routed_model.startswith("azure/") else None
+    key = ("azure" if api_base else key_setting.removesuffix("_key")) + "-settings-key"
     settings = _settings(
-        model="claude-sonnet-4-6",
-        estimate_factor=0.3,
-        openai_key="openai-settings-key",
+        model=configured_model, estimate_factor=0.3, openai_api_base=api_base,
+        azure_api_type="azure" if api_base else None, deployment_id=azure_deployment, **{key_setting: key},
     )
     monkeypatch.setattr(token_handler, "get_settings", lambda use_context=True: settings)
-    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
-    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
-    mock = _patch_acount_tokens(
-        monkeypatch,
-        acount_tokens=AsyncMock(
-            return_value=SimpleNamespace(tokenizer_type="openai_api", total_tokens=42)
-        ),
-    )
-    handler = _handler("gpt-4o")
+    for name in ("AZURE_API_BASE", "AZURE_OPENAI_ENDPOINT", "OPENAI_BASE_URL", "OPENAI_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
+    mock = _patch_acount_tokens(monkeypatch, AsyncMock(return_value=SimpleNamespace(
+        tokenizer_type=kind, total_tokens=count,
+    )))
+    handler = _handler(model)
+    count_args = {"model": routed_model, "messages": [{"role": "user", "content": "patch"}],
+                  "system": "system", "api_key": key, "api_base": api_base}
+    assert handler.count_tokens("patch", force_accurate=True) == count
+    mock.assert_awaited_once_with(**count_args)
+    if api_base or model != "gpt-4o":
+        mock.reset_mock()
+        factory = MagicMock(side_effect=AssertionError("unexpected direct OpenAI client"))
+        handler.ai_handler = AgentAIHandler(
+            model="gpt-4o", base_url="https://openai-count.invalid/v1", api_key="owned-key",
+            timeout=2, http_client_factory=factory,
+        )
+        assert handler.count_tokens("patch", force_accurate=True) == count
+        mock.assert_awaited_once_with(**count_args)
+        factory.assert_not_called()
 
-    assert handler.count_tokens("patch", force_accurate=True) == 42
-    mock.assert_awaited_once_with(
-        model="gpt-4o",
-        messages=[{"role": "user", "content": "patch"}],
-        system="system",
-        api_key="openai-settings-key",
-        api_base=None,
-    )
 
+@pytest.mark.parametrize(("model", "outcome"), [
+    ("gpt-4o", 200), ("openai/gpt-4o", 200), ("gpt-4o", 201), ("gpt-4o", 401), ("gpt-4o", 429), ("gpt-4o", 500),
+    ("gpt-4o", "bad-json"), ("gpt-4o", "missing"), ("gpt-4o", "no-content-type"),
+    ("gpt-4o", "read-timeout"), ("gpt-4o", "deadline"), ("gpt-4o", "reconnect"),
+])
+def test_programmatic_openai_token_count_matches_legacy_wire_and_fallback(monkeypatch, model, outcome):
+    import litellm
 
-def test_force_accurate_routes_bare_azure_model_without_deployment(monkeypatch):
+    patch, endpoint, timeout = "  synthetic patch—text\n", "https://openai-count.invalid/custom/v1", 3.5
     settings = _settings(
-        model="gpt-4o",
-        estimate_factor=0.3,
-        openai_key="azure-settings-key",
-        azure_api_type="azure",
-        azure_api_base="https://acme.openai.azure.com/",
+        model=model, openai_key="owned-key", openai_api_base=endpoint, estimate_factor=0.3,
+        ai_timeout=0.02 if outcome == "deadline" else 2,
     )
-    monkeypatch.setattr(token_handler, "get_settings", lambda use_context=False: settings)
-    monkeypatch.delenv("AZURE_API_BASE", raising=False)
-    monkeypatch.delenv("AZURE_OPENAI_ENDPOINT", raising=False)
-    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
-    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
-    mock = _patch_acount_tokens(
-        monkeypatch,
-        acount_tokens=AsyncMock(
-            return_value=SimpleNamespace(tokenizer_type="azure_tokenizer", total_tokens=42)
-        ),
-    )
-    handler = _handler("gpt-4o")
+    monkeypatch.setattr(token_handler, "get_settings", lambda: settings)
+    monkeypatch.setattr(litellm, "request_timeout", timeout)
+    requests, clients = [], []
+    sends = 2 if outcome == "reconnect" else 1
 
-    assert handler.count_tokens("patch", force_accurate=True) == 42
-    mock.assert_awaited_once_with(
-        model="azure/gpt-4o",
-        messages=[{"role": "user", "content": "patch"}],
-        system="system",
-        api_key="azure-settings-key",
-        api_base="https://acme.openai.azure.com/",
-    )
+    async def send(request):
+        requests.append((
+            request.method, str(request.url), json.loads(request.content), request.extensions["timeout"],
+            tuple(request.headers.get(name) for name in (
+                "authorization", "content-type", "openai-organization", "openai-project", "x-foreign",
+            )),
+        ))
+        if outcome == "deadline":
+            await asyncio.sleep(1)
+        if outcome == "reconnect" and len(requests) % 2:
+            raise httpx.ConnectError("synthetic first connection failed", request=request)
+        if outcome == "read-timeout":
+            raise httpx.ReadTimeout("synthetic read timeout", request=request)
+        if outcome == "bad-json":
+            return httpx.Response(200, content=b"malformed")
+        if outcome == "missing":
+            return httpx.Response(200, json={})
+        if outcome == "no-content-type":
+            return httpx.Response(200, content=b'{"input_tokens": 42}')
+        return httpx.Response(outcome if isinstance(outcome, int) else 200, json={"input_tokens": "42"})
 
+    transport = httpx.MockTransport(send)
 
-def test_force_accurate_routes_azure_deployment_id(monkeypatch):
-    settings = _settings(
-        model="gpt-4o",
-        estimate_factor=0.3,
-        openai_key="azure-settings-key",
-        azure_api_type="azure",
-        azure_api_base="https://acme.openai.azure.com/",
-        deployment_id="my-deployment",
-    )
-    monkeypatch.setattr(token_handler, "get_settings", lambda use_context=False: settings)
-    monkeypatch.delenv("AZURE_API_BASE", raising=False)
-    monkeypatch.delenv("AZURE_OPENAI_ENDPOINT", raising=False)
-    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
-    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
-    mock = _patch_acount_tokens(
-        monkeypatch,
-        acount_tokens=AsyncMock(
-            return_value=SimpleNamespace(tokenizer_type="azure_tokenizer", total_tokens=42)
-        ),
-    )
-    handler = _handler("gpt-4o")
+    def make_client():
+        clients.append(httpx.AsyncClient(transport=transport))
+        return clients[-1]
 
-    assert handler.count_tokens("patch", force_accurate=True) == 42
-    mock.assert_awaited_once_with(
-        model="azure/my-deployment",
-        messages=[{"role": "user", "content": "patch"}],
-        system="system",
-        api_key="azure-settings-key",
-        api_base="https://acme.openai.azure.com/",
+    with monkeypatch.context() as legacy:
+        legacy.setattr(httpx.AsyncClient, "_transport_for_url", lambda client, url: transport)
+        handler = token_handler.TokenHandler(model=model)
+        local = handler.count_tokens(patch)
+        expected = 42 if outcome in (200, "no-content-type", "reconnect") else local
+        assert handler.count_tokens(patch, force_accurate=True) == expected
+    for name, value in {
+        "API_KEY": "foreign-key", "BASE_URL": "https://foreign.invalid/v1",
+        "ORG_ID": "foreign-org", "PROJECT_ID": "foreign-project",
+        "CUSTOM_HEADERS": "Authorization: Bearer foreign\nX-Foreign: foreign",
+    }.items():
+        monkeypatch.setenv(f"OPENAI_{name}", value)
+    unused = _patch_acount_tokens(monkeypatch, AsyncMock(side_effect=AssertionError("unexpected legacy count")))
+    agent = AgentAIHandler(
+        model=model, base_url=endpoint, api_key="owned-key", timeout=timeout, http_client_factory=make_client,
     )
-
-
-def test_force_accurate_uses_litellm_acount_tokens_for_configured_model(monkeypatch):
-    settings = _settings(
-        model="claude-opus-4-8",
-        estimate_factor=0.3,
-        anthropic_key="anthropic-settings-key",
-    )
-    monkeypatch.setattr(token_handler, "get_settings", lambda use_context=True: settings)
-    mock = _patch_acount_tokens(
-        monkeypatch,
-        acount_tokens=AsyncMock(
-            return_value=SimpleNamespace(tokenizer_type="anthropic_api", total_tokens=99)
-        ),
-    )
-    handler = _handler("claude-opus-4-8")
-
-    assert handler.count_tokens("patch", force_accurate=True) == 99
-    mock.assert_awaited_once_with(
-        model="claude-opus-4-8",
-        messages=[{"role": "user", "content": "patch"}],
-        system="system",
-        api_key="anthropic-settings-key",
-        api_base=None,
-    )
-
-
-def test_force_accurate_routes_non_claude_provider_to_acount_tokens(monkeypatch):
-    settings = _settings(
-        model="gemini/gemini-2.5-pro",
-        estimate_factor=0.3,
-        gemini_key="gemini-settings-key",
-    )
-    monkeypatch.setattr(token_handler, "get_settings", lambda use_context=True: settings)
-    mock = _patch_acount_tokens(
-        monkeypatch,
-        acount_tokens=AsyncMock(
-            return_value=SimpleNamespace(tokenizer_type="gemini_tokenizer", total_tokens=77)
-        ),
-    )
-    handler = _handler("gemini/gemini-2.5-pro")
-
-    assert handler.count_tokens("patch", force_accurate=True) == 77
-    mock.assert_awaited_once_with(
-        model="gemini/gemini-2.5-pro",
-        messages=[{"role": "user", "content": "patch"}],
-        system="system",
-        api_key="gemini-settings-key",
-        api_base=None,
-    )
+    handler = token_handler.TokenHandler(model=model, ai_handler=agent)
+    assert handler.count_tokens(patch, force_accurate=True) == expected
+    unused.assert_not_awaited()
+    assert len(clients) == sends and all(client.is_closed for client in clients)
+    assert requests == [(
+        "POST", f"{endpoint}/responses/input_tokens",
+        {"model": "gpt-4o", "input": [{"role": "user", "content": patch}], "instructions": "system"},
+        dict.fromkeys(("connect", "read", "write", "pool"), timeout),
+        ("Bearer owned-key", "application/json", None, None, None),
+    )] * (2 * sends)
 
 
 def test_force_accurate_local_tokenizer_estimate_applies_factor(monkeypatch):

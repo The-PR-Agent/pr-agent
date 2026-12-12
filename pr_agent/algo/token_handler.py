@@ -262,19 +262,31 @@ class TokenHandler:
         return f"azure/{model_name}"
 
     async def _acount_tokens(self, patch: str) -> int:
-        """Count tokens through LiteLLM's provider-native counter.
+        """Count through a native operation for the configured model, if available.
 
-        Uses the configured model (self.model) instead of a hardcoded id, routes
-        to the provider-native counter for Anthropic, Azure/Bedrock/Vertex
-        Claude, Gemini, OpenAI and other keyed providers, and returns 0 when only
-        a local estimate would be produced (tokenizer_type == "local_tokenizer")
-        or on any error; the caller then applies the estimate factor.
+        The injected handler can supply the count. Other routes use the legacy
+        provider counter. Return 0 on failure or local-only estimates so the
+        caller can apply its existing fallback policy.
         """
         if len(patch.encode('utf-8')) > self.CLAUDE_MAX_CONTENT_SIZE:
             get_logger().warning(
                 "Content too large for provider token counting API, falling back to local estimate"
             )
             return 0
+
+        ai_handler = getattr(self, "ai_handler", None)
+        count_input_tokens = getattr(type(ai_handler), "count_input_tokens", None)
+        if callable(count_input_tokens):
+            try:
+                count = await asyncio.wait_for(
+                    count_input_tokens(ai_handler, self._routed_count_model(), patch),
+                    timeout=get_settings().get("config.ai_timeout", 120),
+                )
+            except Exception:
+                get_logger().debug("Provider token counting failed, falling back to local estimate")
+                return 0
+            if count is not None:
+                return count
 
         try:
             import litellm
