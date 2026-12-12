@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from math import isfinite
 from typing import TYPE_CHECKING
 
@@ -19,6 +19,7 @@ from pr_agent.algo.run_details import record_ai_call
 from pr_agent.config_loader import get_settings
 
 if TYPE_CHECKING:
+    from httpx2 import AsyncClient as AsyncClient2
     from langchain_core.language_models import BaseChatModel
     from langchain_core.messages import AnyMessage, UsageMetadata
 
@@ -39,12 +40,12 @@ async def run_agent_attempt(model: BaseChatModel, messages: list[dict]) -> list[
     return state["messages"]
 
 
-async def complete_agent_attempt(
+async def complete_agent_attempt[ClientT: "httpx.AsyncClient | AsyncClient2"](
     model: str,
     messages: list[dict],
     *,
-    http_client_factory: Callable[[], httpx.AsyncClient],
-    build_model: Callable[[httpx.AsyncClient], Awaitable[BaseChatModel]],
+    http_client_factory: Callable[[], ClientT],
+    build_model: Callable[[ClientT], Awaitable[BaseChatModel]],
 ) -> tuple[CompletionResult, UsageMetadata | None]:
     """Run one attempt and return its validated result and reported usage."""
     async with http_client_factory() as http_client:
@@ -60,6 +61,38 @@ async def complete_agent_attempt(
             body=None,
         )
     return result, response.usage_metadata
+
+
+async def complete_prepared_chat(
+    request: CompletionRequest,
+    route: CompletionRoute,
+    *,
+    base_url: str,
+    api_key: str,
+    http_client_factory: Callable[[], httpx.AsyncClient | AsyncClient2],
+    auth_token: str | None = None,
+    extra_headers: Mapping[str, str] | None = None,
+) -> tuple[CompletionResult, UsageMetadata | None]:
+    """Run the prepared route with request-owned endpoint and authentication."""
+    if route.transport == "anthropic":
+        from pr_agent.algo.ai_handlers.providers.anthropic_messages import complete_anthropic_messages
+
+        return await complete_anthropic_messages(
+            request, route, base_url=base_url, api_key=api_key, auth_token=auth_token,
+            extra_headers=extra_headers, http_client_factory=http_client_factory,
+        )
+    if route.transport not in ("openai", "vercel_ai_gateway"):
+        raise ValueError("Expected a prepared OpenAI, Vercel, or native Anthropic route")
+
+    async def build_model(http_client):
+        return await build_openai_chat_model(
+            request, route, base_url=base_url, api_key=api_key,
+            http_async_client=http_client, extra_headers=extra_headers,
+        )
+
+    return await complete_agent_attempt(
+        request.model, request.messages or [], http_client_factory=http_client_factory, build_model=build_model,
+    )
 
 
 class AgentAIHandler(BaseAiHandler):
@@ -111,13 +144,9 @@ class AgentAIHandler(BaseAiHandler):
         )
         route = CompletionRoute("openai", "openai", model)
 
-        async def build_model(http_client):
-            return await build_openai_chat_model(
-                request, route, base_url=self._base_url, api_key=self._api_key, http_async_client=http_client,
-            )
-
-        result, usage = await complete_agent_attempt(
-            model, messages, http_client_factory=self._http_client_factory, build_model=build_model,
+        result, usage = await complete_prepared_chat(
+            request, route, base_url=self._base_url, api_key=self._api_key,
+            http_client_factory=self._http_client_factory,
         )
         record_ai_call(
             {

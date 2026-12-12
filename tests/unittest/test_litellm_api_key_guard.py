@@ -29,6 +29,7 @@ from pr_agent.algo.ai_handlers.agent_ai_handler import (
     AgentAIHandler,
     CompletionResult,
     complete_agent_attempt,
+    complete_prepared_chat,
     run_agent_attempt,
 )
 from pr_agent.algo.ai_handlers.cloud_auth import _CapturedSDKHeader
@@ -2600,7 +2601,8 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
     ("MAX_TOKENS", "length"), ("max_tokens", "length"), ("model_context_window_exceeded", "length"),
     ("pause_turn", "length"), ("CONTINUATION", "length"), ("compaction", "length"),
     ("guardrail_intervened", "content_filter"), ("SAFETY", "content_filter"), ("tool_use", "tool_calls"),
-    ("incomplete", "incomplete"), ("ProviderSpecific", "ProviderSpecific"), ("", ""), (None, None),
+    ("refusal", "content_filter"), ("incomplete", "incomplete"), ("ProviderSpecific", "ProviderSpecific"),
+    ("", ""), (None, None),
 ))
 def test_agent_result_uses_visible_text_and_native_finish_reason(wire_reason, finish_reason):
     ai_message = pytest.importorskip("langchain_core.messages").AIMessage
@@ -3595,23 +3597,15 @@ async def test_compatible_provider_key_shadows_residual_global(monkeypatch):
     resolve_provider.assert_not_called()
 
 
+@pytest.mark.parametrize(("variable", "key", "model"), (
+    ("GROQ_API_KEY", "later-provider-key", "groq/model"),
+    ("OPENAI_API_KEY", "later-openai-key", "openai_like/model"),
+))
 @pytest.mark.asyncio
-async def test_keyless_compatible_provider_blocks_residual_global(monkeypatch):
-    monkeypatch.setattr(litellm, "api_key", "another-request-key")
-
-    kwargs = await _call(LiteLLMAIHandler(), "together_ai/model")
-
-    assert kwargs["api_key"] == DUMMY_LITELLM_API_KEY
-    assert litellm.api_key == "another-request-key"
-
-
-@pytest.mark.asyncio
-async def test_late_native_provider_key_does_not_bypass_handler_snapshot(monkeypatch):
+async def test_late_native_key_does_not_bypass_handler_snapshot(monkeypatch, variable, key, model):
     handler = LiteLLMAIHandler()
-    monkeypatch.setenv("GROQ_API_KEY", "later-provider-key")
-
-    kwargs = await _call(handler, "groq/model")
-
+    monkeypatch.setenv(variable, key)
+    kwargs = await _call(handler, model)
     assert kwargs["api_key"] == DUMMY_LITELLM_API_KEY
 
 
@@ -3627,16 +3621,6 @@ async def test_native_endpoint_is_frozen_with_its_key(monkeypatch, provider, pat
     kwargs = await _call(handler, f"{provider}/model")
     assert kwargs["api_key"] == f"native-{provider}-key"
     assert kwargs["api_base"] == f"https://tenant-a.example{path}"
-
-
-@pytest.mark.asyncio
-async def test_late_openai_key_does_not_bypass_openai_like_guard(monkeypatch):
-    handler = LiteLLMAIHandler()
-    monkeypatch.setenv("OPENAI_API_KEY", "later-openai-key")
-
-    kwargs = await _call(handler, "openai_like/model")
-
-    assert kwargs["api_key"] == DUMMY_LITELLM_API_KEY
 
 
 @pytest.mark.parametrize(("model", "preferred_variable", "fallback_variable"), (
@@ -3674,24 +3658,16 @@ async def test_native_provider_environment_precedence(monkeypatch, model, prefer
     assert kwargs["api_key"] == "preferred-provider-key"
 
 
-@pytest.mark.parametrize("model", ("watsonx/model", "watsonx_text/model"))
+@pytest.mark.parametrize(("model", "iam_key"), (
+    ("watsonx/model", "iam-api-key"), ("watsonx_text/model", "iam-api-key"), ("watsonx_text/model", None),
+))
 @pytest.mark.asyncio
-async def test_watsonx_zen_auth_overrides_generic_api_key(monkeypatch, model):
-    monkeypatch.setenv("WX_API_KEY", "iam-api-key")
+async def test_watsonx_zen_auth_blocks_generic_api_key(monkeypatch, model, iam_key):
+    if iam_key:
+        monkeypatch.setenv("WX_API_KEY", iam_key)
     monkeypatch.setenv("WATSONX_ZENAPIKEY", "zen-api-key")
 
     kwargs = await _call(LiteLLMAIHandler(), model)
-
-    assert kwargs["api_key"] == litellm_handler.DUMMY_LITELLM_API_KEY
-    assert kwargs["zen_api_key"] == "zen-api-key"
-
-
-@pytest.mark.asyncio
-async def test_watsonx_text_zen_auth_blocks_live_api_key_fallback(monkeypatch):
-    monkeypatch.setenv("WATSONX_ZENAPIKEY", "zen-api-key")
-
-    kwargs = await _call(LiteLLMAIHandler(), "watsonx_text/model")
-
     assert kwargs["api_key"] == litellm_handler.DUMMY_LITELLM_API_KEY
     assert kwargs["zen_api_key"] == "zen-api-key"
 
@@ -3710,25 +3686,37 @@ async def test_request_setting_overrides_native_provider_key(monkeypatch):
     assert kwargs["api_key"] == "request-anthropic-key"
 
 
-@pytest.mark.parametrize("entrypoint", ("chat", "probe"))
-@pytest.mark.parametrize(("source", "api_key", "bearer"), (
-    ("settings", DUMMY_LITELLM_API_KEY, None),
-    ("environment", DUMMY_LITELLM_API_KEY, None),
-    ("settings", DUMMY_LITELLM_API_KEY, "owned-bearer"),
-    ("environment", DUMMY_LITELLM_API_KEY, "owned-bearer"),
-    ("settings", "ordinary-key", "owned-bearer"),
-    ("environment", "ordinary-key", None),
-    ("keyless", None, None),
-    ("keyless", None, "owned-bearer"),
+@pytest.mark.parametrize(("entrypoint", "source", "api_key", "bearer"), (
+    *((entrypoint, *auth) for entrypoint, auth in product(("chat", "probe"), (
+        ("settings", DUMMY_LITELLM_API_KEY, None),
+        ("environment", DUMMY_LITELLM_API_KEY, None),
+        ("settings", DUMMY_LITELLM_API_KEY, "owned-bearer"),
+        ("environment", DUMMY_LITELLM_API_KEY, "owned-bearer"),
+        ("settings", "ordinary-key", "owned-bearer"),
+        ("environment", "ordinary-key", None),
+        ("keyless", None, None),
+        ("keyless", None, "owned-bearer"),
+    ))),
+    ("paired", "settings", "ordinary-key", "owned-bearer"),
+    ("paired", "keyless", None, "owned-bearer"),
 ))
 @pytest.mark.asyncio
 async def test_native_anthropic_captured_literal_key(monkeypatch, entrypoint, source, api_key, bearer):
+    paired = entrypoint == "paired"
     if entrypoint == "probe":
         # The minimal probe is system-only; let native LiteLLM add its user message
         # so this test reaches authentication/HTTP without changing probe production code.
         monkeypatch.setattr(litellm, "modify_params", True)
     overrides = {"ANTHROPIC.KEY": api_key} if source == "settings" else {}
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
+    endpoint = "https://anthropic-fixture.invalid" if paired else "https://api.anthropic.com"
+    if paired:
+        monkeypatch.setenv("ANTHROPIC_API_BASE", endpoint)
+        overrides["LITELLM.EXTRA_HEADERS"] = '{"X-Owned":"mine"}'
+    settings = _make_settings(overrides)
+    if paired:
+        settings.config.get = {"max_output_tokens": 0 if api_key else 2048}.get
+        monkeypatch.setattr(litellm_helpers, "get_settings", lambda: settings)
+    monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings if paired else _make_settings(overrides))
     if source == "environment":
         monkeypatch.setenv("ANTHROPIC_API_KEY", api_key)
     if bearer:
@@ -3736,34 +3724,83 @@ async def test_native_anthropic_captured_literal_key(monkeypatch, entrypoint, so
     handler = LiteLLMAIHandler()
     monkeypatch.setenv("ANTHROPIC_API_KEY", "foreign-key")
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "foreign-bearer")
-    captured = []
+    prepared = {}
+    if paired:
+        plans, routes = _record_prepared_chat(monkeypatch, handler)
+        dispatch = handler._acompletion
 
-    async def send(client, request, **kwargs):
+        async def observe(**kwargs):
+            prepared.update(kwargs)
+            return await dispatch(**kwargs)
+
+        monkeypatch.setattr(handler, "_acompletion", observe)
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://foreign.invalid")
+        monkeypatch.setenv(
+            "ANTHROPIC_CUSTOM_HEADERS", "Authorization: Bearer foreign\nX-API-Key: foreign\nX-Foreign: x",
+        )
+    captured = []
+    model = "anthropic/claude-sonnet-4"
+    content = "  ok  " if paired else "ok"
+    reason = "max_tokens" if paired and not api_key else "end_turn"
+
+    def response(request, http=httpx):
         captured.append(request)
-        return httpx.Response(200, request=request, json={
-            "id": "test", "type": "message", "role": "assistant", "model": "claude-sonnet-4",
-            "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", "stop_sequence": None,
+        return http.Response(200, request=request, json={
+            "id": "test", "type": "message", "role": "assistant", "model": model.removeprefix("anthropic/"),
+            "content": [{"type": "text", "text": content}], "stop_reason": reason, "stop_sequence": None,
             "usage": {"input_tokens": 1, "output_tokens": 1},
         })
 
+    async def send(client, request, **kwargs):
+        return response(request)
+
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     async with _native_chat_logging_worker(monkeypatch):
-        async def invoke():
-            await _invoke_chat_or_probe(handler, "anthropic/claude-sonnet-4", entrypoint)
-
         if api_key is None and bearer is None:
             with pytest.raises(litellm.AuthenticationError):
-                await invoke()
+                await _invoke_chat_or_probe(handler, model, entrypoint)
             assert not captured
         else:
-            await invoke()
+            if paired:
+                legacy_result = await handler.chat_completion(model, "sys", "usr")
+            else:
+                await _invoke_chat_or_probe(handler, model, entrypoint)
             assert len(captured) == 1
-            assert str(captured[0].url) == "https://api.anthropic.com/v1/messages"
+            assert str(captured[0].url) == f"{endpoint}/v1/messages"
             assert captured[0].headers.get_list("x-api-key") == ([api_key] if api_key else [])
             assert captured[0].headers.get_list("authorization") == ([] if api_key else [f"Bearer {bearer}"])
     assert litellm_handler._anthropic_request_auth_token.get() is None
     assert litellm_handler.AnthropicModelInfo.get_api_key() == "foreign-key"
     assert litellm_handler.AnthropicModelInfo.get_auth_token() == "foreign-bearer"
+    if paired:
+        pytest.importorskip("langchain.agents")
+        pytest.importorskip("langchain_anthropic")
+        import httpx2
+
+        monkeypatch.setenv("ANTHROPIC_OPEN_TELEMETRY_TRACES_CONTENT_MODE", "content")
+        run_attempt = AsyncMock(wraps=agent_ai_handler.run_agent_attempt)
+        monkeypatch.setattr(agent_ai_handler, "run_agent_attempt", run_attempt)
+        transport = httpx2.MockTransport(lambda request: response(request, httpx2))
+        assert len(plans) == len(routes) == 1
+        result, usage = await complete_prepared_chat(
+            plans[0], routes[0], base_url=prepared["api_base"], api_key=handler._captured_api_key("anthropic") or "",
+            auth_token=handler._anthropic_auth_token, extra_headers=prepared["headers"],
+            http_client_factory=lambda: httpx2.AsyncClient(transport=transport),
+        )
+        with pytest.raises(ValueError, match="Unsupported prepared Anthropic options"):
+            await complete_prepared_chat(replace(plans[0], user="synthetic"), routes[0], base_url=endpoint,
+                                         api_key="test-key", http_client_factory=MagicMock(side_effect=AssertionError))
+        telemetry = run_attempt.await_args.args[0]._async_client.open_telemetry
+        assert telemetry["propagation"] is False and telemetry["traces"]["enabled"] is False
+        baseline, candidate = captured
+        assert candidate.method == baseline.method and str(candidate.url) == str(baseline.url)
+        assert json.loads(candidate.content) == json.loads(baseline.content)
+        assert json.loads(candidate.content)["max_tokens"] == (128_000 if api_key else 4096)
+        for header in ("x-api-key", "authorization", "x-owned", "anthropic-version", "x-foreign"):
+            assert candidate.headers.get_list(header) == baseline.headers.get_list(header)
+        assert candidate.headers.get_list("x-stainless-retry-count") == ["0"]
+        assert (result.text, result.finish_reason) == legacy_result == (content, "stop" if api_key else "length")
+        assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (1, 1, 2)
 
 
 @pytest.mark.parametrize("entrypoint", ("chat", "probe"))
@@ -3820,37 +3857,26 @@ async def test_native_azure_endpoint_alias_snapshot(monkeypatch, entrypoint, sce
             assert "authorization" not in captured[0].headers
 
 
+@pytest.mark.parametrize("captured", ("request-auth-token", None))
 @pytest.mark.asyncio
-async def test_anthropic_auth_token_is_request_local(monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "request-auth-token")
+async def test_anthropic_auth_token_is_request_local(monkeypatch, captured):
+    if captured:
+        monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", captured)
     handler = LiteLLMAIHandler()
+    if not captured:
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "another-request-key")
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "another-request-token")
 
     async def completion(**kwargs):
         assert kwargs["api_key"] == DUMMY_LITELLM_API_KEY
         assert litellm_handler.AnthropicModelInfo.get_api_key(kwargs["api_key"]) is None
-        assert litellm_handler.AnthropicModelInfo.get_auth_token("another-request-token") == "request-auth-token"
+        assert litellm_handler.AnthropicModelInfo.get_auth_token("another-request-token") == captured
         return _mock_response()
 
     with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", side_effect=completion):
         await handler.chat_completion(model="anthropic/claude-x", system="sys", user="usr")
 
     assert litellm_handler.AnthropicModelInfo.get_auth_token() == "another-request-token"
-
-
-@pytest.mark.asyncio
-async def test_keyless_anthropic_does_not_borrow_later_environment_credentials(monkeypatch):
-    handler = LiteLLMAIHandler()
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "another-request-key")
-    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "another-request-token")
-
-    async def completion(**kwargs):
-        assert litellm_handler.AnthropicModelInfo.get_api_key(kwargs["api_key"]) is None
-        assert litellm_handler.AnthropicModelInfo.get_auth_token("another-request-token") is None
-        return _mock_response()
-
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", side_effect=completion):
-        await handler.chat_completion(model="anthropic/claude-x", system="sys", user="usr")
 
 
 @pytest.mark.asyncio
@@ -3879,12 +3905,14 @@ async def test_concurrent_anthropic_auth_tokens_stay_request_local(monkeypatch):
     }
 
 
+@pytest.mark.parametrize(("model", "variable", "key"), (
+    ("gpt-4o", "ANTHROPIC_API_KEY", "native-anthropic-key"),
+    ("xiaomi_mimo/mimo-v2-flash", "OPENAI_API_KEY", "unrelated-openai-key"),
+))
 @pytest.mark.asyncio
-async def test_unrelated_native_provider_key_is_not_forwarded(monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "native-anthropic-key")
-
-    kwargs = await _call(LiteLLMAIHandler(), "gpt-4o")
-
+async def test_unrelated_native_provider_key_is_not_forwarded(monkeypatch, model, variable, key):
+    monkeypatch.setenv(variable, key)
+    kwargs = await _call(LiteLLMAIHandler(), model)
     assert kwargs["api_key"] == DUMMY_LITELLM_API_KEY
 
 
@@ -3893,6 +3921,7 @@ async def test_unrelated_native_provider_key_is_not_forwarded(monkeypatch):
     "azure/gpt-4o",
     "bedrock_mantle/openai.gpt-oss-120b",
     "veniceai/model",
+    "together_ai/model",
 ))
 @pytest.mark.asyncio
 async def test_provider_without_key_blocks_residual_generic_global(monkeypatch, model):
@@ -3905,6 +3934,7 @@ async def test_provider_without_key_blocks_residual_generic_global(monkeypatch, 
     kwargs = await _call(LiteLLMAIHandler(), model)
 
     assert kwargs["api_key"] == DUMMY_LITELLM_API_KEY
+    assert litellm.api_key == "another-request-key"
 
 
 @pytest.mark.parametrize(("provider", "global_name"), [
@@ -4279,23 +4309,11 @@ def test_gemini_default_url_interface_fails_closed(monkeypatch):
         LiteLLMAIHandler()._get_provider_request_params("gemini/gemini-2.5-pro")
 
 
-@pytest.mark.parametrize("environment_variable", ("ANTHROPIC_API_BASE", "ANTHROPIC_BASE_URL"))
-@pytest.mark.asyncio
-async def test_anthropic_endpoint_is_snapshotted_with_its_api_key(monkeypatch, environment_variable):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "tenant-a-key")
-    monkeypatch.setenv(environment_variable, "https://tenant-a.example")
-    handler = LiteLLMAIHandler()
-    monkeypatch.setenv(environment_variable, "https://tenant-b.example")
-
-    kwargs = await _call(handler, "anthropic/claude-x")
-
-    assert kwargs["api_key"] == "tenant-a-key"
-    assert kwargs["api_base"] == "https://tenant-a.example"
-
-
 @pytest.mark.parametrize(
     ("model", "api_key_environment", "api_base_environment"),
     (
+        ("anthropic/claude-x", "ANTHROPIC_API_KEY", "ANTHROPIC_API_BASE"),
+        ("anthropic/claude-x", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"),
         ("azure_ai/model", "AZURE_AI_API_KEY", "AZURE_AI_API_BASE"),
         ("cohere_chat/model", "COHERE_API_KEY", "COHERE_API_BASE"),
         ("gemini/model", "GEMINI_API_KEY", "GEMINI_API_BASE"),
@@ -4315,42 +4333,34 @@ async def test_native_provider_endpoint_is_snapshotted_with_its_api_key(
     api_key_environment,
     api_base_environment,
 ):
+    suffix = "" if model.startswith("anthropic/") else "/v1"
     monkeypatch.setenv(api_key_environment, "tenant-a-key")
-    monkeypatch.setenv(api_base_environment, "https://tenant-a.example/v1")
+    monkeypatch.setenv(api_base_environment, f"https://tenant-a.example{suffix}")
     handler = LiteLLMAIHandler()
-    monkeypatch.setenv(api_base_environment, "https://tenant-b.example/v1")
+    monkeypatch.setenv(api_base_environment, f"https://tenant-b.example{suffix}")
 
     kwargs = await _call(handler, model)
 
     assert kwargs["api_key"] == "tenant-a-key"
-    assert kwargs["api_base"] == "https://tenant-a.example/v1"
+    assert kwargs["api_base"] == f"https://tenant-a.example{suffix}"
 
 
 @pytest.mark.parametrize(
-    ("model", "api_base_environment"),
+    ("model", "api_base_environment", "changes_after_capture"),
     (
-        ("github_copilot/gpt-4o", "GITHUB_COPILOT_API_BASE"),
+        ("github_copilot/gpt-4o", "GITHUB_COPILOT_API_BASE", True),
+        ("chatgpt/gpt-5", "CHATGPT_API_BASE", False),
+        ("chatgpt/gpt-5", "OPENAI_CHATGPT_API_BASE", False),
     ),
 )
 @pytest.mark.asyncio
-async def test_managed_auth_endpoint_is_snapshotted(monkeypatch, model, api_base_environment):
+async def test_managed_auth_endpoint_uses_capture(monkeypatch, model, api_base_environment, changes_after_capture):
     monkeypatch.setenv(api_base_environment, "https://tenant-a.example/v1")
     handler = LiteLLMAIHandler()
-    monkeypatch.setenv(api_base_environment, "https://tenant-b.example/v1")
+    if changes_after_capture:
+        monkeypatch.setenv(api_base_environment, "https://tenant-b.example/v1")
 
     kwargs = await _call(handler, model)
-
-    assert kwargs["api_key"] == DUMMY_LITELLM_API_KEY
-    assert kwargs["api_base"] == "https://tenant-a.example/v1"
-
-
-@pytest.mark.parametrize("api_base_environment", ("CHATGPT_API_BASE", "OPENAI_CHATGPT_API_BASE"))
-@pytest.mark.asyncio
-async def test_chatgpt_endpoint_must_remain_unchanged(monkeypatch, api_base_environment):
-    monkeypatch.setenv(api_base_environment, "https://tenant-a.example/v1")
-    handler = LiteLLMAIHandler()
-
-    kwargs = await _call(handler, "chatgpt/gpt-5")
 
     assert kwargs["api_key"] == DUMMY_LITELLM_API_KEY
     assert kwargs["api_base"] == "https://tenant-a.example/v1"
@@ -4457,12 +4467,11 @@ async def test_watsonx_auth_environment_is_snapshotted(monkeypatch, model, envir
 
     kwargs = await _call(handler, model)
 
+    assert kwargs["api_key"] == litellm_handler.DUMMY_LITELLM_API_KEY
     if environment_variable == "WATSONX_TOKEN":
-        assert kwargs["api_key"] == litellm_handler.DUMMY_LITELLM_API_KEY
         assert kwargs["headers"]["Authorization"] == "Bearer tenant-a-credential"
         assert "token" not in kwargs
     else:
-        assert kwargs["api_key"] == litellm_handler.DUMMY_LITELLM_API_KEY
         assert kwargs[parameter] == "tenant-a-credential"
 
 
@@ -6738,15 +6747,6 @@ async def test_json_provider_environment_base_is_request_local(monkeypatch):
     kwargs = await _call(handler, "publicai/model")
 
     assert kwargs["api_base"] == "https://request.example/v1"
-
-
-@pytest.mark.asyncio
-async def test_json_provider_blocks_unrelated_openai_environment(monkeypatch):
-    monkeypatch.setenv("OPENAI_API_KEY", "unrelated-openai-key")
-
-    kwargs = await _call(LiteLLMAIHandler(), "xiaomi_mimo/mimo-v2-flash")
-
-    assert kwargs["api_key"] == DUMMY_LITELLM_API_KEY
 
 
 @pytest.mark.asyncio
