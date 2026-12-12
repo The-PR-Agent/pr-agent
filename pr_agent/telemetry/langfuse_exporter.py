@@ -6,6 +6,7 @@ import ssl
 from collections.abc import Mapping, Sequence
 from functools import partial
 from http.client import HTTP_PORT, HTTPS_PORT, HTTPConnection, HTTPSConnection
+from time import monotonic
 from typing import Self
 from urllib.parse import urlsplit
 
@@ -67,18 +68,32 @@ class LangfuseSpanExporter(SpanExporter):
             "x-langfuse-ingestion-version": "4",
         }
         self._closed = False
+        self._shutdown_deadline = math.inf
+
+    def stop_after(self, deadline: float) -> None:
+        """Stop new sends when the host's monotonic drain deadline elapses."""
+        self._shutdown_deadline = min(self._shutdown_deadline, deadline)
+
+    def _can_export(self) -> bool:
+        return not self._closed and monotonic() < self._shutdown_deadline
 
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
-        if self._closed:
+        if not self._can_export():
             return SpanExportResult.FAILURE
         if not spans:
             return SpanExportResult.SUCCESS
 
         try:
             payload = encode_spans(spans).SerializeToString()
+            if not self._can_export():
+                return SpanExportResult.FAILURE
             connection = self._connect()
             try:
                 connection.set_debuglevel(0)
+                connection.connect()
+                # DNS or TLS may have completed after the host's drain deadline.
+                if not self._can_export():
+                    return SpanExportResult.FAILURE
                 connection.request("POST", self._path, body=payload, headers=self._headers)
                 with connection.getresponse() as response:
                     status = response.status

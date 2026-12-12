@@ -1,29 +1,22 @@
-"""Lifecycle tests for pr_agent.telemetry.shutdown.
-
-These harden the teardown contract: ``shutdown_telemetry()`` must flush any
-spans still queued in the batch processor, cascade shutdown through
-provider -> span processor -> exporter (freeing outbound exporter
-connections), release the provider object graph so memory is reclaimable,
-never raise, and be registered with atexit exactly once. ``flush_telemetry()``
-is the per-request export used by serverless deployments.
-
-pr-agent hands every provider it creates to the ``registry.provider_registry``
-singleton and must never touch OpenTelemetry's process-global provider, which
-may belong to a host application embedding pr-agent.
-"""
+"""Verify request flush and shutdown for generic and private telemetry providers."""
 
 import gc
 import weakref
+from time import monotonic
+from unittest.mock import MagicMock, Mock
 
 import pytest
 from opentelemetry import trace
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor
+from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor, SpanExportResult
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.sdk.trace.sampling import ALWAYS_ON
 
+from pr_agent.telemetry import langfuse_exporter
 from pr_agent.telemetry import shutdown as shutdown_module
+from pr_agent.telemetry.langfuse_lifecycle import LangfuseTracerOwner
 from pr_agent.telemetry.registry import provider_registry
 from pr_agent.telemetry.shutdown import (
     flush_telemetry,
@@ -70,8 +63,6 @@ def _batched_provider(events):
 
 
 def test_shutdown_flushes_pending_spans_then_shuts_down_exporter():
-    """Spans still queued in the batch processor must be exported (not lost)
-    during shutdown, and the exporter must be shut down afterwards."""
     events = []
     provider, exporter = _batched_provider(events)
 
@@ -141,15 +132,8 @@ def test_shutdown_never_touches_process_global_provider(monkeypatch):
 
 
 def test_shutdown_swallows_exception_and_still_shuts_down_other_provider():
-    """A failing provider shutdown must not propagate — and must not prevent
-    later-registered providers from being shut down."""
-
-    class ExplodingProvider:
-        def shutdown(self):
-            raise RuntimeError("exporter connection reset")
-
     meter_provider = MeterProvider()
-    provider_registry.register(ExplodingProvider())
+    provider_registry.register(Mock(shutdown=Mock(side_effect=RuntimeError("exporter connection reset"))))
     provider_registry.register(meter_provider)
 
     with capture_loguru(level="WARNING") as captured:
@@ -186,68 +170,28 @@ def test_flush_exports_queued_spans_without_shutting_down(monkeypatch):
 
 
 def test_flush_swallows_errors_and_flushes_remaining_provider():
-    class ExplodingProvider:
-        def force_flush(self, timeout_millis=3000):
-            raise RuntimeError("collector unreachable")
-
-    class RecordingProvider:
-        def __init__(self):
-            self.flushed = False
-
-        def force_flush(self, timeout_millis=3000):
-            self.flushed = True
-            return True
-
-    meter_provider = RecordingProvider()
-    provider_registry.register(ExplodingProvider())
-    provider_registry.register(meter_provider)
-
+    provider_registry.register(Mock(force_flush=Mock(side_effect=RuntimeError("collector unreachable"))))
+    provider = Mock()
+    provider_registry.register(provider)
     with capture_loguru(level="WARNING") as captured:
-        flush_telemetry()  # must not raise
-
+        flush_telemetry()
     assert "Error flushing telemetry" in "\n".join(captured)
-    assert meter_provider.flushed is True, "meter must still flush when the tracer flush fails"
+    provider.force_flush.assert_called_once()
 
 
-class _DeadlineRecordingProvider:
-    """Records the force_flush deadline it was handed."""
-
-    def __init__(self):
-        self.timeout_millis = None
-
-    def force_flush(self, timeout_millis=3000):
-        self.timeout_millis = timeout_millis
-        return True
-
-
-def test_flush_deadline_follows_configured_otlp_timeout(monkeypatch):
-    """The request-boundary flush must honor OTEL.OTLP_TIMEOUT — raising the
-    export deadline must extend the flush wait too, not stop it at 3 s."""
-    monkeypatch.setattr(shutdown_module, "get_otel_config", lambda: make_config(otlp_timeout=10))
-    provider = _DeadlineRecordingProvider()
+@pytest.mark.parametrize("invalid_config", [False, True])
+def test_flush_deadline_follows_otel_configuration(monkeypatch, invalid_config):
+    config = Mock(return_value=make_config(otlp_timeout=10),
+                  side_effect=ValueError("Invalid OTEL.EXPORTER_TYPE 'bogus'") if invalid_config else None)
+    monkeypatch.setattr(shutdown_module, "get_otel_config", config)
+    provider = Mock()
     provider_registry.register(provider)
 
     flush_telemetry()
-    assert provider.timeout_millis == 10_000, "flush deadline must be OTEL.OTLP_TIMEOUT in ms"
-
-    flush_telemetry(timeout_millis=500)
-    assert provider.timeout_millis == 500, "an explicit deadline must override the configuration"
-
-
-def test_flush_falls_back_to_default_deadline_when_config_raises(monkeypatch):
-    """get_otel_config raises on an invalid OTEL.EXPORTER_TYPE; the flush runs
-    in handle_request's finally, so it must still export with the default
-    deadline instead of propagating."""
-    def _invalid_config():
-        raise ValueError("Invalid OTEL.EXPORTER_TYPE 'bogus'")
-
-    monkeypatch.setattr(shutdown_module, "get_otel_config", _invalid_config)
-    provider = _DeadlineRecordingProvider()
-    provider_registry.register(provider)
-
-    flush_telemetry()  # must not raise
-
-    assert provider.timeout_millis == 3000, "config errors must fall back to the 3 s default"
+    provider.force_flush.assert_called_once_with(3000 if invalid_config else 10_000)
+    if not invalid_config:
+        flush_telemetry(timeout_millis=500)
+        assert provider.force_flush.call_args.args == (500,)
 
 
 def test_register_shutdown_handler_registers_atexit_exactly_once(monkeypatch):
@@ -270,3 +214,58 @@ def test_register_shutdown_handler_registers_atexit_exactly_once(monkeypatch):
 
     assert registered == [shutdown_telemetry], \
         "atexit must receive shutdown_telemetry exactly once despite repeated calls"
+
+
+@pytest.mark.parametrize("shutdown_fails", [False, True])
+def test_private_langfuse_owner_closes_once_and_drains_in_isolation(monkeypatch, shutdown_fails):
+    monkeypatch.setenv("OTEL_TRACES_SAMPLER", "always_off")
+    monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "host.secret=private-resource")
+    global_provider = trace.get_tracer_provider()
+    connection = MagicMock()
+    connection.getresponse.return_value.__enter__.return_value.status = 200
+    monkeypatch.setattr(langfuse_exporter, "HTTPSConnection", Mock(return_value=connection))
+    exporter = langfuse_exporter.LangfuseSpanExporter("sink.invalid", "pk-test", "sk-test", timeout=1)
+    owner = LangfuseTracerOwner(exporter)
+    real_shutdown = owner._provider.shutdown
+
+    def shutdown():
+        real_shutdown()
+        if shutdown_fails:
+            raise OSError("private shutdown detail")
+
+    close_provider = Mock(side_effect=shutdown)
+    monkeypatch.setattr(owner._provider, "shutdown", close_provider)
+    with owner.tracer.start_as_current_span("pending"):
+        pass
+    flush_telemetry()
+    assert not connection.request.called
+    with capture_loguru(level="WARNING") as logs:
+        assert owner.close(monotonic() + 1) is not shutdown_fails
+        assert owner.close(monotonic() + 1) is not shutdown_fails
+    assert "private shutdown detail" not in "".join(logs)
+    assert bool(logs) is shutdown_fails
+    with owner.tracer.start_as_current_span("after-close"):
+        pass
+    close_provider.assert_called_once_with()
+    connection.request.assert_called_once()
+    payload = ExportTraceServiceRequest.FromString(connection.request.call_args.kwargs["body"])
+    assert [span.name for span in payload.resource_spans[0].scope_spans[0].spans] == ["pending"]
+    assert "private-resource" not in str(payload)
+    assert trace.get_tracer_provider() is global_provider and len(provider_registry) == 0
+
+
+def test_private_langfuse_owner_handles_daemon_start_failure(monkeypatch):
+    exporter = langfuse_exporter.LangfuseSpanExporter("sink.invalid", "pk-test", "sk-test", timeout=1)
+    owner = LangfuseTracerOwner(exporter)
+    closer = Mock()
+    closer.start.side_effect = RuntimeError("private thread detail")
+    monkeypatch.setattr("pr_agent.telemetry.langfuse_lifecycle.Thread", Mock(return_value=closer))
+    try:
+        with capture_loguru(level="WARNING") as logs:
+            assert not owner.close(monotonic() + 1)
+            assert not owner.close(monotonic() + 1)
+        closer.start.assert_called_once()
+        assert exporter.export([]) is SpanExportResult.FAILURE
+        assert len(logs) == 1 and "private thread detail" not in logs[0]
+    finally:
+        owner._provider.shutdown()
