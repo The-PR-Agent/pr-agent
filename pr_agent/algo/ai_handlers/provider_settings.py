@@ -1,5 +1,6 @@
 """Provider configuration paths and ordered environment aliases for model requests."""
 
+import json
 from collections.abc import Callable, Mapping
 
 from pr_agent.algo.ai_handlers.base_ai_handler import api_version_text
@@ -395,3 +396,36 @@ def capture_streaming_settings(
     if raw:
         warn("LITELLM.FORCE_STREAMING_API_BASE_SUBSTRINGS must be a list, tuple, or set. Ignoring invalid value.")
     return provider, []
+
+
+def capture_request_headers(settings) -> dict:
+    """Capture explicitly configured headers for every request from this handler."""
+    raw_headers = settings.get("LITELLM.EXTRA_HEADERS", None)
+    if not raw_headers:
+        return {}
+    try:
+        request_headers = json.loads(raw_headers)
+    except (json.JSONDecodeError, TypeError) as e:
+        raise ValueError(f"LITELLM.EXTRA_HEADERS contains invalid JSON: {str(e)}") from e
+    if not isinstance(request_headers, dict):
+        raise ValueError("LITELLM.EXTRA_HEADERS must be a JSON object")
+    return request_headers
+
+
+def capture_openai_header_defaults(
+    environment: Mapping[str, str], request_headers: Mapping[str, object], *, validate: Callable[[Mapping], None],
+) -> dict:
+    """Snapshot OpenAI SDK organization, project, and custom headers after marker validation."""
+    sdk_headers = {}
+    for line in environment.get("OPENAI_CUSTOM_HEADERS", "").split("\n"):
+        if ":" not in line:
+            continue
+        name, value = line.split(":", 1)
+        sdk_headers[name.strip()] = value.strip()
+    validate(sdk_headers)
+    validate(request_headers)
+    return {
+        "organization": environment.get("OPENAI_ORG_ID"),
+        "project": environment.get("OPENAI_PROJECT_ID"),
+        "custom_headers": sdk_headers,
+    }

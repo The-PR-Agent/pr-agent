@@ -154,7 +154,9 @@ from pr_agent.algo.ai_handlers.provider_settings import (
     PROVIDER_SETTING_ALIASES,
     PROVIDER_SETTING_PATHS,
     capture_azure_request_options,
+    capture_openai_header_defaults,
     capture_openai_request_options,
+    capture_request_headers,
     capture_streaming_settings,
     coerce_request_tokens,
     configured_request_output_cap,
@@ -463,19 +465,9 @@ class LiteLLMAIHandler(BaseAiHandler):
         self._provider_environment_api_keys = self._snapshot_provider_environment_api_keys()
         self._volcengine_ark_api_key = os.environ.get("ARK_API_KEY")
         self._request_headers = self._snapshot_request_headers(settings)
-        sdk_headers = {}
-        for line in os.environ.get("OPENAI_CUSTOM_HEADERS", "").split("\n"):
-            if ":" not in line:
-                continue
-            name, value = line.split(":", 1)
-            sdk_headers[name.strip()] = value.strip()
-        _check_sdk_marker_collision(sdk_headers)
-        _check_sdk_marker_collision(self._request_headers)
-        self._sdk_header_defaults = {
-            "organization": os.environ.get("OPENAI_ORG_ID"),
-            "project": os.environ.get("OPENAI_PROJECT_ID"),
-            "custom_headers": sdk_headers,
-        }
+        self._sdk_header_defaults = capture_openai_header_defaults(
+            os.environ, self._request_headers, validate=_check_sdk_marker_collision,
+        )
         openrouter_settings = settings.get("openrouter", {}) or {}
         # Credentials and endpoints are isolated in _provider_request_params; keep this snapshot control-only.
         self._openrouter_controls = {
@@ -829,19 +821,7 @@ class LiteLLMAIHandler(BaseAiHandler):
             or os.environ.get("AWS_DEFAULT_REGION")
         )
 
-    @staticmethod
-    def _snapshot_request_headers(settings) -> dict:
-        """Capture explicitly configured headers for every request from this handler."""
-        raw_headers = settings.get("LITELLM.EXTRA_HEADERS", None)
-        if not raw_headers:
-            return {}
-        try:
-            request_headers = json.loads(raw_headers)
-        except (json.JSONDecodeError, TypeError) as e:
-            raise ValueError(f"LITELLM.EXTRA_HEADERS contains invalid JSON: {str(e)}") from e
-        if not isinstance(request_headers, dict):
-            raise ValueError("LITELLM.EXTRA_HEADERS must be a JSON object")
-        return request_headers
+    _snapshot_request_headers = staticmethod(capture_request_headers)
 
     def _initialize_aws_request_credentials(self, settings) -> None:
         """Capture request-local credentials and synchronously resolve the opted-in AWS provider chain."""
