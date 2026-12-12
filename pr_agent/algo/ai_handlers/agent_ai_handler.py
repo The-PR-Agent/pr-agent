@@ -118,6 +118,30 @@ async def complete_prepared_chat(
     )
 
 
+async def probe_prepared_chat(
+    request: CompletionRequest,
+    route: CompletionRoute,
+    *,
+    base_url: str,
+    api_key: str,
+    http_client_factory: Callable[[], httpx.AsyncClient],
+    organization: str | None = None,
+    project: str | None = None,
+    default_headers: Mapping[str, str] | None = None,
+    extra_headers: Mapping[str, str | openai.Omit] | None = None,
+) -> None:
+    """Check a prepared non-streaming route with one agent step."""
+    if request.streaming or route.transport not in ("openai", "vercel_ai_gateway"):
+        raise ValueError("Expected a non-streaming OpenAI or Vercel probe route")
+    async with http_client_factory() as http_client:
+        chat_model = await build_openai_chat_model(
+            request, route, base_url=base_url, api_key=api_key, http_async_client=http_client,
+            organization=organization, project=project, default_headers=default_headers,
+            extra_headers=extra_headers, probe=True,
+        )
+        await run_agent_attempt(chat_model, request.messages or [])
+
+
 class AgentAIHandler(BaseAiHandler):
     """Programmatic API-key handler for GPT-4o on Chat Completions."""
 
@@ -156,6 +180,19 @@ class AgentAIHandler(BaseAiHandler):
 
         messages = self.build_request_messages(model, system, user)
         return await self._chat_completion_with_retry(model, messages, temperature)
+
+    async def probe_completion(self, model: str, *, max_tokens: int = 10, timeout: float = 10) -> None:
+        """Check the configured model using the handler's request-owned client."""
+        if model != self._model:
+            raise ValueError("AgentAIHandler requires the model selected at construction")
+        request = CompletionRequest(
+            model=model, transport_model=model, messages=[{"role": "system", "content": "Say ping"}],
+            timeout=timeout, streaming=False, max_tokens=max_tokens,
+        )
+        await probe_prepared_chat(
+            request, CompletionRoute("openai", "openai", model), base_url=self._base_url, api_key=self._api_key,
+            http_client_factory=self._http_client_factory,
+        )
 
     @retry_sdk_completion(lambda: get_settings())
     async def _chat_completion_with_retry(

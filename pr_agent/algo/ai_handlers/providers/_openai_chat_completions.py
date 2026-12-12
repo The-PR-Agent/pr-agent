@@ -110,6 +110,19 @@ class OpenAIChatCompletionsClient(AsyncOpenAI):
         }
 
 
+class OpenAIProbeCompletionsClient(OpenAIChatCompletionsClient):
+    """Represent a successful probe with no choices as an empty agent message."""
+
+    @staticmethod
+    def _normalize_chat_completion(data: object, response: httpx.Response) -> object:
+        if isinstance(data, dict) and data.get("choices") == []:
+            data = {
+                **data,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}],
+            }
+        return OpenAIChatCompletionsClient._normalize_chat_completion(data, response)
+
+
 class AzureChatCompletionsClient(OpenAIChatCompletionsClient, AsyncAzureOpenAI):
     """Use Azure's classic deployment and authentication with the shared chat parser."""
 

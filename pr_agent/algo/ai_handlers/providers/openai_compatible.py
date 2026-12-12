@@ -32,6 +32,7 @@ async def build_openai_chat_model(
     api_version: str | None = None,
     azure_ad_token: str | None = None,
     azure_oidc: AzureOIDCExchange | None = None,
+    probe: bool = False,
 ) -> ChatOpenAI:
     """Build a native Chat Completions model from a prepared request and owned credentials."""
     azure_api_version = None
@@ -88,7 +89,7 @@ async def build_openai_chat_model(
         streaming=request.streaming, organization=organization, project=project,
         default_headers=default_headers, extra_headers=extra_headers, extra_body=extra_body or None,
         max_completion_tokens=request.max_completion_tokens, seed=request.seed, service_tier=request.service_tier,
-        user=request.user, azure_api_version=azure_api_version, azure_ad_token=azure_ad_token,
+        user=request.user, azure_api_version=azure_api_version, azure_ad_token=azure_ad_token, probe=probe,
     )
 
 
@@ -106,7 +107,7 @@ def build_openai_compatible_model(
     service_tier: str | None = None,
     user: str | None = None,
     extra_body: Mapping[str, object] | None = None,
-    probe_max_tokens: int | None = None,
+    probe: bool = False,
     organization: str | None = None,
     project: str | None = None,
     default_headers: Mapping[str, str] | None = None,
@@ -118,20 +119,23 @@ def build_openai_compatible_model(
 ) -> ChatOpenAI:
     """Use Chat Completions with the caller's request-scoped HTTP client."""
     from langchain_openai import ChatOpenAI
-    from openai import AsyncOpenAI, Omit
+    from openai import Omit
 
     from pr_agent.algo.ai_handlers.providers._openai_chat_completions import (
         AzureChatCompletionsClient,
         OpenAIChatCompletionsClient,
+        OpenAIProbeCompletionsClient,
         OpenAIStreamingChatModel,
     )
 
+    # Health probes retain the legacy SDK retries within one agent step.
     client_options = {
         "api_key": api_key, "admin_api_key": "", "organization": "", "project": "",
-        "webhook_secret": "", "http_client": http_async_client, "timeout": timeout, "max_retries": 0,
+        "webhook_secret": "", "http_client": http_async_client, "timeout": timeout,
+        "max_retries": 2 if probe else 0,
     }
     if azure_api_version is None or azure_api_version in _AZURE_V1_API_VERSIONS:
-        client_class = OpenAIChatCompletionsClient if probe_max_tokens is None else AsyncOpenAI
+        client_class = OpenAIProbeCompletionsClient if probe else OpenAIChatCompletionsClient
         client = client_class(base_url=base_url, **client_options)
     else:
         from openai.lib.azure import API_KEY_SENTINEL
@@ -177,7 +181,6 @@ def build_openai_compatible_model(
     async def request_api_key() -> str:
         return api_key
 
-    streaming = streaming and probe_max_tokens is None
     chat_class = OpenAIStreamingChatModel if streaming else ChatOpenAI
     return chat_class(
         model=model,
@@ -196,7 +199,6 @@ def build_openai_compatible_model(
         seed=seed,
         service_tier=service_tier,
         model_kwargs=model_kwargs,
-        # The model's max_tokens option would be sent as max_completion_tokens.
-        extra_body={"max_tokens": probe_max_tokens} if probe_max_tokens is not None else extra_body,
+        extra_body=extra_body,
         **({"streaming": True, "stream_usage": True} if streaming else {}),
     )
