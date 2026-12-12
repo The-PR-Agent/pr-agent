@@ -16,6 +16,92 @@ if TYPE_CHECKING:
 
 _AZURE_DEFAULT_API_VERSION = "2025-02-01-preview"
 _AZURE_V1_API_VERSIONS = {"preview", "latest", "v1"}
+COMPATIBLE_CHAT_BASE_URLS = {
+    "mistral": "https://api.mistral.ai/v1",
+    "deepseek": "https://api.deepseek.com/beta",
+    "together_ai": "https://api.together.ai/v1",
+    "fireworks_ai": "https://api.fireworks.ai/inference/v1",
+    "xai": "https://api.x.ai/v1",
+    "perplexity": "https://api.perplexity.ai",
+    "cerebras": "https://api.cerebras.ai/v1",
+    "volcengine": "https://ark.cn-beijing.volces.com/api/v3",
+}
+
+
+def _build_named_compatible_chat(
+    request: CompletionRequest, route: CompletionRoute, *, base_url: str, api_key: str,
+    http_async_client: AsyncClient, extra_headers: Mapping[str, str | Omit] | None,
+) -> ChatOpenAI:
+    from openai import Omit
+
+    provider, _, model = request.transport_model.partition("/")
+    if (
+        provider != route.provider or provider != route.transport or route.transport_model != request.transport_model
+        or not model.strip() or model.startswith(("responses/", "messages/", "text-completion/", "text/"))
+        or (provider == "fireworks_ai" and not model.startswith("accounts/"))
+        or (provider == "mistral" and "magistral" in model.lower())
+        or not api_key.strip() or api_key == "dummy_key"  # Missing-key sentinel from the legacy request snapshot.
+    ):
+        raise ValueError("Expected a resolved OpenAI-compatible Chat Completions route and API key")
+    if request.streaming or not request.messages or any(
+        set(message) != {"role", "content"} or message["role"] not in ("system", "user")
+        or not isinstance(message["content"], str) for message in request.messages
+    ):
+        raise ValueError("OpenAI-compatible Chat Completions requires a prepared non-streaming text request")
+    if (
+        request.bedrock_nontext_options
+        or any(name.lower() in ("authorization", "api-key", "x-api-key") for name in extra_headers or {})
+        or any(value is not None for value in (
+            request.max_completion_tokens, request.seed, request.service_tier, request.extra_body_reasoning_effort,
+            request.user, request.repetition_penalty, request.processing_mode, request.chat_template_kwargs,
+            request.thinking_token_budget, request.thinking, request.output_config,
+            request.cache_control_injection_points, request.bedrock_model_id, request.openrouter_reasoning,
+            request.openrouter_provider,
+        ))
+    ):
+        raise ValueError("Unsupported prepared OpenAI-compatible Chat Completions options")
+
+    reasoning_effort = request.reasoning_effort
+    if reasoning_effort is not None:
+        if (provider, model) != ("mistral", "mistral-small-latest") or reasoning_effort not in (
+            "none", "minimal", "low", "medium", "high", "xhigh", "max",
+        ):
+            raise ValueError("Unsupported prepared OpenAI-compatible reasoning effort")
+        # This Mistral model accepts only none and high.
+        reasoning_effort = "none" if reasoning_effort == "none" else "high"
+
+    base_url = (base_url or COMPATIBLE_CHAT_BASE_URLS[provider]).rstrip("/")
+    try:
+        endpoint = urlsplit(base_url)
+    except ValueError:
+        raise ValueError("Invalid endpoint for OpenAI-compatible Chat Completions") from None
+    if (
+        endpoint.scheme not in ("https", "http") or not endpoint.hostname or endpoint.username is not None
+        or endpoint.query or endpoint.fragment
+    ):
+        raise ValueError("Expected an HTTP endpoint for OpenAI-compatible Chat Completions")
+    chat_path = "/chat/completions"
+    if provider == "mistral":
+        if chat_path in endpoint.path:
+            raise ValueError("Mistral Chat Completions requires a base endpoint")
+        if not endpoint.path.endswith("/v1"):
+            base_url += "/v1"
+    elif provider in ("deepseek", "together_ai", "fireworks_ai", "xai"):
+        # These three legacy transports also recognize chat/completions embedded in the path.
+        terminal_path = endpoint.path.endswith(chat_path)
+        if provider != "deepseek" and chat_path.removeprefix("/") in endpoint.path and not terminal_path:
+            raise ValueError("Unsupported OpenAI-compatible Chat Completions endpoint path")
+        base_url = base_url.removesuffix(chat_path)
+
+    # These legacy Chat Completions routes omit stream for a non-streaming request.
+    extra_body: dict[str, object] = {"stream": Omit()}
+    if request.max_tokens is not None:
+        extra_body["max_tokens"] = request.max_tokens
+    return build_openai_compatible_model(
+        model=model, base_url=base_url, api_key=api_key, http_async_client=http_async_client,
+        timeout=request.timeout, temperature=request.temperature, reasoning_effort=reasoning_effort,
+        extra_headers=extra_headers, extra_body=extra_body,
+    )
 
 
 async def build_openai_chat_model(
@@ -35,6 +121,11 @@ async def build_openai_chat_model(
     probe: bool = False,
 ) -> ChatOpenAI:
     """Build a native Chat Completions model from a prepared request and owned credentials."""
+    if route.transport in COMPATIBLE_CHAT_BASE_URLS and not probe:
+        return _build_named_compatible_chat(
+            request, route, base_url=base_url, api_key=api_key,
+            http_async_client=http_async_client, extra_headers=extra_headers,
+        )
     azure_api_version = None
     if route.transport == "azure":
         if route.provider != "azure" or not route.transport_model or not base_url:

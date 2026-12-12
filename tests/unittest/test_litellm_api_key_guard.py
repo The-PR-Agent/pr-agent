@@ -2249,39 +2249,90 @@ async def test_legacy_provider_transport_uses_request_local_credentials(monkeypa
     assert captured[0].headers["authorization"] == f"Bearer {initial_key or DUMMY_LITELLM_API_KEY}"
 
 
-@pytest.mark.parametrize("entrypoint", ("chat", "probe"))
-@pytest.mark.parametrize("extra_headers", (None, {"X-Request": "handler-value"}))
-@pytest.mark.asyncio
-async def test_together_transport_preserves_request_headers(monkeypatch, entrypoint, extra_headers):
-    settings = _make_settings({"LITELLM.EXTRA_HEADERS": json.dumps(extra_headers) if extra_headers else None})
+_TOGETHER_CHAT = ("together_ai/meta-llama/Llama-3.3-70B-Instruct-Turbo", "TOGETHERAI", "TOGETHER_AI_API_BASE")
+
+
+@pytest.mark.parametrize(("model", "key_prefix", "base_env", "variant", "entrypoint", "with_headers"), (
+    *((*case, variant, "chat", True) for case, variant in product((
+        ("mistral/mistral-small-latest", "MISTRAL", "MISTRAL_AZURE_API_BASE"),
+        ("deepseek/deepseek-chat", "DEEPSEEK", "DEEPSEEK_API_BASE"),
+        _TOGETHER_CHAT,
+        ("fireworks_ai/accounts/fireworks/models/llama-v3p3-70b-instruct", "FIREWORKS_AI", "FIREWORKS_API_BASE"),
+        ("xai/grok-3-mini", "XAI", "XAI_API_BASE"),
+        ("perplexity/sonar", "PERPLEXITYAI", "PERPLEXITY_API_BASE"),
+        ("cerebras/llama-3.3-70b", "CEREBRAS", "CEREBRAS_API_BASE"),
+        ("volcengine/doubao-pro-32k", "VOLCENGINE", "VOLCENGINE_API_BASE"),
+    ), ("default", "override", "full")) if not (case[1] == "MISTRAL" and variant == "full")),
+    *((*_TOGETHER_CHAT, "together", entrypoint, with_headers)
+      for entrypoint, with_headers in product(("chat", "probe"), (False, True))),
+))
+@pytest.mark.usefixtures("native_endpoint_runtime")
+async def test_named_compatible_chat_wire(monkeypatch, model, key_prefix, base_env, variant, entrypoint, with_headers):
+    settings = _make_settings({"LITELLM.EXTRA_HEADERS": '{"X-Request":"handler-value"}' if with_headers else None})
+    settings.config.reasoning_effort = "medium" if variant != "together" else None
+    settings.config.get = {"max_output_tokens": 4096 if variant in ("override", "full") else 0}.get
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
-    monkeypatch.setenv("TOGETHERAI_API_KEY", "handler-key")
-    monkeypatch.setenv("TOGETHER_AI_API_BASE", "https://together-handler.example/v1")
+    monkeypatch.setattr(litellm_helpers, "get_settings", lambda: settings)
+    monkeypatch.setattr(litellm_handler, "fetch_model_context", AsyncMock(return_value=None))
+    base_url = {"override": "https://owned.invalid/gateway/v2", "full": "https://owned.invalid/relay/chat/completions/",
+                "together": "https://owned.invalid/v1"}.get(variant)
+    key_env = f"{key_prefix}_API_KEY"
+    monkeypatch.setenv(key_env, "handler-key")
+    if base_url is not None:
+        monkeypatch.setenv(base_env, base_url)
     handler = LiteLLMAIHandler()
-    monkeypatch.setenv("TOGETHERAI_API_KEY", "another-handler-key")
-    monkeypatch.setenv("TOGETHER_AI_API_BASE", "https://another-handler.example/v1")
-    captured = []
+    plans, routes = _record_prepared_chat(monkeypatch, handler)
+    monkeypatch.setenv(key_env, "another-handler-key")
+    if base_url is not None:
+        monkeypatch.setenv(base_env, "https://another-handler.invalid/v1")
+    sent = []
+    transport = httpx.MockTransport(lambda request: _sdk_chat_response(
+        request, model=model.partition("/")[2], content=" visible result ", completion_tokens=2,
+    ))
+
+    def respond(request):
+        sent.append((str(request.url), request.method, json.loads(request.content), request.extensions["timeout"],
+                     [request.headers.get_list(name) for name in (
+                         "authorization", "x-request", "openai-organization", "openai-project", "x-foreign",
+                     )]))
+        request.url = request.url.copy_with(host="owned.invalid")
+        return transport.handle_request(request)
 
     async def send(client, request, **kwargs):
-        captured.append(request)
-        return _sdk_chat_response(request, model="test")
+        return respond(request)
 
-    # Exercise native header assembly: SDK Omit values must never reach httpx.
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
-    model = "together_ai/meta-llama/Llama-3.3-70B-Instruct-Turbo"
-    async with _native_chat_logging_worker(monkeypatch):
-        if entrypoint == "chat":
-            assert await handler.chat_completion(model, "sys", "usr") == ("ok", "stop")
-        else:
-            await handler.probe_completion(model)
+    monkeypatch.setattr(httpx.Client, "send", lambda client, request, **kwargs: respond(request))
+    legacy = (await handler.probe_completion(model) if entrypoint == "probe"
+              else await handler.chat_completion(model, "sys", "usr"))
+    assert len(sent) == 1
+    assert sent[0][-1] == [["Bearer handler-key"], ["handler-value"] if with_headers else [], [], [], []]
+    if variant == "together":
+        assert sent[0][0] == "https://owned.invalid/v1/chat/completions"
+    if entrypoint == "probe":
+        return
+    assert legacy == (" visible result ", "stop")
+    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "Authorization: Bearer foreign\nX-Foreign: unexpected")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://foreign.invalid")
+    kwargs = handler._get_provider_request_params(model)
+    result, usage = await complete_prepared_chat(
+        plans[0], routes[0], base_url=kwargs.get("api_base") or "", api_key=kwargs["api_key"],
+        extra_headers=_prepared_sdk_headers(kwargs), http_client_factory=lambda: httpx.AsyncClient(transport=transport),
+    )
+    assert len(sent) == 2 and sent[0] == sent[1]
+    assert (result.text, result.finish_reason) == legacy
+    assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (1, 2, 3)
 
-    assert len(captured) == 1
-    request = captured[0]
-    assert str(request.url) == "https://together-handler.example/v1/chat/completions"
-    assert request.headers["authorization"] == "Bearer handler-key"
-    assert "openai-organization" not in request.headers
-    assert "openai-project" not in request.headers
-    assert request.headers.get("x-request") == ("handler-value" if extra_headers else None)
+
+@pytest.mark.parametrize(("slug", "options"), (
+    ("responses/doubao-pro-32k", {}), ("doubao-pro-32k", {"seed": 1}), ("doubao-pro-32k", {"streaming": True}),
+))
+async def test_named_compatible_chat_rejects_unverified_requests(slug, options):
+    model = f"volcengine/{slug}"
+    request = replace(CompletionRequest(model, model, [{"role": "user", "content": "usr"}], 30, False), **options)
+    route = CompletionRoute("volcengine", "volcengine", model)
+    with pytest.raises(ValueError, match="OpenAI-compatible Chat Completions"):
+        await build_openai_chat_model(request, route, base_url="", api_key="handler-key", http_async_client=MagicMock())
 
 
 @pytest.mark.parametrize("entrypoint", ("chat", "probe"))
@@ -3545,18 +3596,6 @@ async def test_snowflake_transport_keeps_credential_and_account_sources(
     assert "account_id" not in json.loads(captured[0].content)
 
 
-@pytest.mark.asyncio
-async def test_keyless_openai_placeholder_is_request_local(monkeypatch):
-    handler = LiteLLMAIHandler()
-
-    kwargs = await _call(handler, "gpt-4o")
-
-    assert kwargs["api_key"] == DUMMY_LITELLM_API_KEY
-    assert litellm.api_key is None
-    assert litellm.openai_key is None
-    assert openai.api_key is None
-
-
 def test_keyless_registry_provider_does_not_read_a_missing_environment_name(monkeypatch):
     provider_config = type("ProviderConfig", (), {"api_key_env": None})()
     registry = MagicMock()
@@ -3571,17 +3610,16 @@ def test_keyless_registry_provider_does_not_read_a_missing_environment_name(monk
     registry.get.assert_called_with("keyless")
 
 
-@pytest.mark.asyncio
-async def test_native_openai_key_is_forwarded_explicitly(monkeypatch):
-    monkeypatch.setenv("OPENAI_API_KEY", "native-openai-key")
-    monkeypatch.setattr(litellm, "api_key", "another-request-key")
-    handler = LiteLLMAIHandler()
-
-    kwargs = await _call(handler, "gpt-4o")
-
-    assert kwargs["api_key"] == "native-openai-key"
-    assert os.environ["OPENAI_API_KEY"] == "native-openai-key"
-    assert litellm.api_key == "another-request-key"
+@pytest.mark.parametrize("key", (None, "native-openai-key"))
+async def test_native_openai_key_is_request_local(monkeypatch, key):
+    if key is not None:
+        monkeypatch.setenv("OPENAI_API_KEY", key)
+        monkeypatch.setattr(litellm, "api_key", "another-request-key")
+    assert (await _call(LiteLLMAIHandler(), "gpt-4o"))["api_key"] == (key or DUMMY_LITELLM_API_KEY)
+    assert os.environ.get("OPENAI_API_KEY") == key
+    assert litellm.api_key == ("another-request-key" if key else None)
+    if key is None:
+        assert litellm.openai_key is None and openai.api_key is None
 
 
 @pytest.mark.parametrize(("env", "overrides", "globals_", "key", "base"), (
@@ -3655,6 +3693,7 @@ async def test_openai_like_keeps_request_local_endpoint_and_key(monkeypatch, env
     ("sap/model", "AICORE_SERVICE_KEY"),
     ("text-completion-codestral/codestral-latest", "CODESTRAL_API_KEY"),
     ("text-completion-inception/model", "INCEPTION_API_KEY"),
+    ("together_ai/model", "TOGETHERAI_API_KEY"),
     ("veniceai/model", "VENICE_AI_API_KEY"),
     ("watsonx/model", "WATSONX_API_KEY"),
     ("watsonx_text/model", "WX_API_KEY"),
@@ -3662,37 +3701,21 @@ async def test_openai_like_keeps_request_local_endpoint_and_key(monkeypatch, env
     ("xiaomi_mimo/model", "XIAOMI_MIMO_API_KEY"),
     ("zai/model", "ZAI_API_KEY"),
 ))
-@pytest.mark.asyncio
 async def test_native_provider_key_shadows_residual_global(monkeypatch, model, environment_variable):
     monkeypatch.setenv(environment_variable, "native-provider-key")
     monkeypatch.setattr(litellm, "api_key", "another-request-key")
-
+    if model == "together_ai/model":
+        # Isolate temperature metadata, which separately resolves the provider.
+        resolve_provider = MagicMock(side_effect=AssertionError("explicit providers must use the environment snapshot"))
+        monkeypatch.setattr(litellm, "get_llm_provider", resolve_provider)
+        monkeypatch.setattr(
+            litellm, "get_supported_openai_params", lambda model, custom_llm_provider=None: ["temperature"],
+        )
     kwargs = await _call(LiteLLMAIHandler(), model)
-
     assert kwargs["api_key"] == "native-provider-key"
     assert litellm.api_key == "another-request-key"
-
-
-@pytest.mark.asyncio
-async def test_compatible_provider_key_shadows_residual_global(monkeypatch):
-    monkeypatch.setenv("TOGETHERAI_API_KEY", "native-together-key")
-    monkeypatch.setattr(litellm, "api_key", "another-request-key")
-    resolve_provider = MagicMock(side_effect=AssertionError("explicit providers must use the environment snapshot"))
-    monkeypatch.setattr(litellm, "get_llm_provider", resolve_provider)
-    # Isolate the handler's temperature metadata probe: its litellm lookup is
-    # orthogonal to the api key snapshot and, for openai-compatible providers,
-    # internally resolves the provider through get_llm_provider.
-    monkeypatch.setattr(
-        litellm,
-        "get_supported_openai_params",
-        lambda model, custom_llm_provider=None: ["temperature"],
-    )
-
-    kwargs = await _call(LiteLLMAIHandler(), "together_ai/model")
-
-    assert kwargs["api_key"] == "native-together-key"
-    assert litellm.api_key == "another-request-key"
-    resolve_provider.assert_not_called()
+    if model == "together_ai/model":
+        resolve_provider.assert_not_called()
 
 
 @pytest.mark.parametrize(("variable", "key", "model"), (
@@ -3705,20 +3728,6 @@ async def test_late_native_key_does_not_bypass_handler_snapshot(monkeypatch, var
     monkeypatch.setenv(variable, key)
     kwargs = await _call(handler, model)
     assert kwargs["api_key"] == DUMMY_LITELLM_API_KEY
-
-
-@pytest.mark.parametrize(("provider", "path"), (("ollama", ""), ("moonshot", "/v1")))
-@pytest.mark.asyncio
-async def test_native_endpoint_is_frozen_with_its_key(monkeypatch, provider, path):
-    prefix = provider.upper()
-    monkeypatch.setenv(f"{prefix}_API_KEY", f"native-{provider}-key")
-    monkeypatch.setenv(f"{prefix}_API_BASE", f"https://tenant-a.example{path}")
-    handler = LiteLLMAIHandler()
-    monkeypatch.setenv(f"{prefix}_API_BASE", f"https://tenant-b.example{path}")
-
-    kwargs = await _call(handler, f"{provider}/model")
-    assert kwargs["api_key"] == f"native-{provider}-key"
-    assert kwargs["api_base"] == f"https://tenant-a.example{path}"
 
 
 @pytest.mark.parametrize(("model", "preferred_variable", "fallback_variable"), (
@@ -4543,18 +4552,19 @@ def test_gemini_default_url_interface_fails_closed(monkeypatch):
         ("huggingface/model", "HF_TOKEN", "HUGGINGFACE_API_BASE"),
         ("mistral/model", "MISTRAL_AZURE_API_KEY", "MISTRAL_AZURE_API_BASE"),
         ("mistral/model", "MISTRAL_API_KEY", "MISTRAL_AZURE_API_BASE"),
+        ("moonshot/model", "MOONSHOT_API_KEY", "MOONSHOT_API_BASE"),
+        ("ollama/model", "OLLAMA_API_KEY", "OLLAMA_API_BASE"),
         ("openai_like/model", "OPENAI_LIKE_API_KEY", "OPENAI_LIKE_API_BASE"),
         ("text-completion-codestral/codestral-latest", "CODESTRAL_API_KEY", "CODESTRAL_API_BASE"),
     ),
 )
-@pytest.mark.asyncio
 async def test_native_provider_endpoint_is_snapshotted_with_its_api_key(
     monkeypatch,
     model,
     api_key_environment,
     api_base_environment,
 ):
-    suffix = "" if model.startswith("anthropic/") else "/v1"
+    suffix = "" if model.startswith(("anthropic/", "ollama/")) else "/v1"
     monkeypatch.setenv(api_key_environment, "tenant-a-key")
     monkeypatch.setenv(api_base_environment, f"https://tenant-a.example{suffix}")
     handler = LiteLLMAIHandler()
@@ -6948,12 +6958,15 @@ async def test_opencode_go_key_is_not_replaced_by_openai_guard(monkeypatch):
     assert kwargs["api_key"] == "native-opencode-key"
 
 
-@pytest.mark.parametrize("configured", (False, True))
-@pytest.mark.asyncio
-async def test_native_compatible_provider_key_ignores_openai_gateway(monkeypatch, configured):
-    overrides = {"OPENAI.KEY": "gateway-key", "OPENAI.API_BASE": "https://gateway.example/v1"}
-    key = "configured-deepseek-key" if configured else "native-deepseek-key"
-    if configured:
+@pytest.mark.parametrize("source", ("native_environment", "configured", "ambient_openai"))
+async def test_native_compatible_provider_key_ignores_openai_gateway(monkeypatch, source):
+    overrides = {"OPENAI.API_BASE": "https://gateway.example/v1"}
+    if source == "ambient_openai":
+        monkeypatch.setenv("OPENAI_API_KEY", "native-openai-key")
+    else:
+        overrides["OPENAI.KEY"] = "gateway-key"
+    key = "configured-deepseek-key" if source == "configured" else "native-deepseek-key"
+    if source == "configured":
         overrides["DEEPSEEK.KEY"] = key
     else:
         monkeypatch.setenv("DEEPSEEK_API_KEY", key)
@@ -6961,19 +6974,6 @@ async def test_native_compatible_provider_key_ignores_openai_gateway(monkeypatch
 
     kwargs = await _call(LiteLLMAIHandler(), "deepseek/deepseek-chat")
     assert kwargs["api_key"] == key
-    assert "api_base" not in kwargs
-
-
-@pytest.mark.asyncio
-async def test_openai_gateway_base_does_not_override_compatible_provider_environment(monkeypatch):
-    monkeypatch.setenv("OPENAI_API_KEY", "native-openai-key")
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "native-deepseek-key")
-    overrides = {"OPENAI.API_BASE": "https://gateway.example/v1"}
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
-
-    kwargs = await _call(LiteLLMAIHandler(), "deepseek/deepseek-chat")
-
-    assert kwargs["api_key"] == "native-deepseek-key"
     assert "api_base" not in kwargs
 
 

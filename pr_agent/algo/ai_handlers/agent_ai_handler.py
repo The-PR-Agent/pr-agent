@@ -14,7 +14,11 @@ from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
 from pr_agent.algo.ai_handlers.completion_errors import EmptyTruncatedResponseError
 from pr_agent.algo.ai_handlers.completion_results import CompletionResult
 from pr_agent.algo.ai_handlers.completion_retry import retry_sdk_completion
-from pr_agent.algo.ai_handlers.providers.openai_compatible import build_openai_chat_model, count_openai_input_tokens
+from pr_agent.algo.ai_handlers.providers.openai_compatible import (
+    COMPATIBLE_CHAT_BASE_URLS,
+    build_openai_chat_model,
+    count_openai_input_tokens,
+)
 from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
 from pr_agent.algo.run_details import read_positive_response_cost, record_ai_call
 from pr_agent.config_loader import get_settings
@@ -142,7 +146,10 @@ async def complete_prepared_chat(
             request, route, base_url=base_url, api_key=api_key, extra_headers=extra_headers,
             http_client_factory=http_client_factory,
         )
-    if route.transport not in ("openai", "vercel_ai_gateway"):
+    if route.transport in COMPATIBLE_CHAT_BASE_URLS:
+        if auth_token is not None or bedrock_credentials is not None or vertex_project or vertex_location:
+            raise ValueError("OpenAI-compatible Chat Completions uses API-key authentication")
+    elif route.transport not in ("openai", "vercel_ai_gateway"):
         raise ValueError("Expected a prepared OpenAI, Vercel, Anthropic, Gemini, Bedrock Converse, or OpenRouter route")
 
     async def build_model(http_client):
