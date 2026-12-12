@@ -23,6 +23,8 @@ if TYPE_CHECKING:
     from langchain_core.language_models import BaseChatModel
     from langchain_core.messages import AnyMessage, UsageMetadata
 
+    from pr_agent.algo.ai_handlers.providers.bedrock_converse import BedrockSigV4Credentials
+
 
 async def run_agent_attempt(model: BaseChatModel, messages: list[dict]) -> list[AnyMessage]:
     """Run one tool-free model step and return the resulting messages."""
@@ -74,6 +76,7 @@ async def complete_prepared_chat(
     vertex_project: str | None = None,
     vertex_location: str | None = None,
     extra_headers: Mapping[str, str] | None = None,
+    bedrock_credentials: BedrockSigV4Credentials | None = None,
 ) -> tuple[CompletionResult, UsageMetadata | None]:
     """Run the prepared route with request-owned endpoint and authentication."""
     if route.transport == "anthropic":
@@ -93,8 +96,16 @@ async def complete_prepared_chat(
             vertex_project=vertex_project, vertex_location=vertex_location,
             extra_headers=extra_headers, http_client_factory=http_client_factory,
         )
+    if route.transport == "bedrock":
+        from pr_agent.algo.ai_handlers.providers.bedrock_converse import complete_bedrock_converse
+
+        if bedrock_credentials is None or api_key or auth_token or extra_headers:
+            raise ValueError("Bedrock Converse requires explicit SigV4 credentials and no extra headers")
+        return await complete_bedrock_converse(
+            request, route, base_url=base_url, credentials=bedrock_credentials, http_client_factory=http_client_factory,
+        )
     if route.transport not in ("openai", "vercel_ai_gateway"):
-        raise ValueError("Expected a prepared OpenAI, Vercel, Anthropic, or Gemini route")
+        raise ValueError("Expected a prepared OpenAI, Vercel, Anthropic, Gemini, or Bedrock Converse route")
 
     async def build_model(http_client):
         return await build_openai_chat_model(

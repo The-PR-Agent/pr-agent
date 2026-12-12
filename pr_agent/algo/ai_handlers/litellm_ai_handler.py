@@ -3850,6 +3850,10 @@ class LiteLLMAIHandler(BaseAiHandler):
         extra_body = kwargs.get("extra_body")
         return CompletionRequest(
             model=model, transport_model=kwargs["model"], messages=kwargs.get("messages"),
+            bedrock_model_id=kwargs.get("model_id"),
+            bedrock_nontext_options=tuple(
+                name for name in ("guardrailConfig", "cache_control_injection_points") if kwargs.get(name) is not None
+            ),
             timeout=kwargs.get("timeout"), streaming=streaming, temperature=kwargs.get("temperature"),
             reasoning_effort=kwargs.get("reasoning_effort"), max_tokens=kwargs.get("max_tokens"),
             max_completion_tokens=kwargs.get("max_completion_tokens"), seed=kwargs.get("seed"),

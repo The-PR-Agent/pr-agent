@@ -37,6 +37,8 @@ class CompletionRequest:
     thinking: dict[str, str | int] | None = None
     output_config: dict[str, str] | None = None
     cache_control_injection_points: list[object] | None = None
+    bedrock_model_id: str | None = None
+    bedrock_nontext_options: tuple[str, ...] = ()
 
 
 def route_azure_model(

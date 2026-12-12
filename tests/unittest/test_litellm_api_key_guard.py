@@ -13,7 +13,7 @@ from decimal import Decimal
 from itertools import product
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import httpx
 import litellm
@@ -8649,6 +8649,84 @@ async def test_native_bedrock_model_region_precedence(monkeypatch, model_source,
     assert seen[1].url == seen[0].url
     assert_request(seen[1])
     assert handler._aws_active_creds == captured
+
+
+@pytest.mark.usefixtures("native_endpoint_runtime")
+@pytest.mark.parametrize("target", ("plain", "model_arn", "configured_arn"))
+@pytest.mark.asyncio
+async def test_prepared_bedrock_converse_uses_owned_sigv4(monkeypatch, caplog, target):
+    pytest.importorskip("langchain.agents")
+    pytest.importorskip("langchain_aws")
+    from pr_agent.algo.ai_handlers.providers.bedrock_converse import BedrockSigV4Credentials
+
+    sonnet = "anthropic.claude-3-5-sonnet-20240620-v1:0"
+    arn = f"arn:aws:bedrock:eu-west-1:123456789012:inference-profile/{sonnet}"
+    model = "bedrock/converse/" + (arn if target == "model_arn" else sonnet)
+    endpoint = "https://bedrock-fixture.invalid"
+    settings = _make_settings({
+        "aws.AWS_ACCESS_KEY_ID": "owned-key", "aws.AWS_SECRET_ACCESS_KEY": "owned-secret",
+        "aws.AWS_SESSION_TOKEN": "owned-session", "aws.AWS_REGION_NAME": "us-east-1", "config.model": model,
+        "aws.AWS_BEDROCK_RUNTIME_ENDPOINT": endpoint, "litellm.model_id": arn if target == "configured_arn" else None,
+    })
+    settings.config.get = {"max_output_tokens": 8192 if target == "model_arn" else 0}.get
+    monkeypatch.setenv("AWS_CONFIG_FILE", os.devnull)
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", os.devnull)
+    for module in (litellm_handler, litellm_helpers):
+        monkeypatch.setattr(module, "get_settings", lambda: settings)
+    handler = LiteLLMAIHandler()
+    plans, routes = _record_prepared_chat(monkeypatch, handler)
+    dispatch = AsyncMock(wraps=handler._acompletion)
+    monkeypatch.setattr(handler, "_acompletion", dispatch)
+    captured = []
+    stop_reason = {"model_arn": "content_filtered", "configured_arn": "malformed_model_output"}.get(target, "end_turn")
+
+    def send(request):
+        captured.append(request)
+        return httpx.Response(200, request=request, json={
+            "output": {"message": {"role": "assistant", "content": [{"text": "  owned-answer  "}]}},
+            "stopReason": stop_reason, "metrics": {"latencyMs": 3},
+            "usage": {"inputTokens": 5, "outputTokens": 2, "totalTokens": 17,
+                      "cacheReadInputTokens": 7, "cacheWriteInputTokens": 3},
+        })
+
+    transport = httpx.MockTransport(send)
+    run = init_run_details()
+    with monkeypatch.context() as legacy:
+        legacy.setattr(httpx.AsyncClient, "_transport_for_url", lambda client, url: transport)
+        result = await handler.chat_completion(model, "synthetic-system", "synthetic-prompt")
+    assert len(captured) == len(plans) == len(routes) == 1
+    args = dispatch.await_args.kwargs
+    credentials = BedrockSigV4Credentials(
+        args["aws_region_name"], args["aws_access_key_id"], args["aws_secret_access_key"], args["aws_session_token"],
+    )
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "foreign-bearer")
+    monkeypatch.setenv("AWS_PROFILE", "foreign-profile")
+    monkeypatch.setenv("AWS_REGION", "foreign-region")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "foreign-key")
+    monkeypatch.setattr("botocore.session.Session.create_client", MagicMock(side_effect=AssertionError))
+    client = httpx.AsyncClient(transport=transport, auth=("foreign-http-key", "foreign-http-secret"))
+    caplog.clear()
+    with caplog.at_level("DEBUG"):
+        completed, usage = await complete_prepared_chat(
+            plans[0], routes[0], base_url=args["aws_bedrock_runtime_endpoint"], api_key="",
+            bedrock_credentials=credentials, http_client_factory=lambda: client,
+        )
+    assert client.is_closed
+    assert not any(value in caplog.text for value in ("synthetic-prompt", "owned-answer", "owned-session"))
+    before, after = captured
+    expected_path = quote(sonnet if target == "plain" else arn, safe="")
+    assert str(before.url) == str(after.url) == f"{endpoint}/model/{expected_path}/converse"
+    assert before.method == after.method == "POST"
+    assert json.loads(before.content) == json.loads(after.content)
+    for request in captured:
+        auth = request.headers["Authorization"]
+        assert auth.startswith("AWS4-HMAC-SHA256 Credential=owned-key/")
+        assert f"/{'us-east-1' if target == 'plain' else 'eu-west-1'}/bedrock/aws4_request" in auth
+        assert request.headers["X-Amz-Security-Token"] == "owned-session"
+    expected = ("  owned-answer  ", "content_filter" if target == "model_arn" else "stop")
+    assert (completed.text, completed.finish_reason) == result == expected
+    counts = usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]
+    assert counts == (run.prompt_tokens, run.completion_tokens, run.total_tokens) == (15, 2, 17)
 
 
 @pytest.mark.parametrize(

@@ -85,36 +85,21 @@ async def _call(handler, model=MODEL):
 
 
 @pytest.mark.asyncio
-async def test_guardrail_config_passed_for_bedrock_model(monkeypatch):
-    mock_call = await _call(_handler(monkeypatch, "gr-123", 3))
-
-    assert mock_call.call_args.kwargs["guardrailConfig"] == {
-        "guardrailIdentifier": "gr-123",
-        "guardrailVersion": "3",
-        "trace": "disabled",
-    }
-
-
-@pytest.mark.asyncio
-async def test_guardrail_trace_is_forwarded(monkeypatch):
-    mock_call = await _call(_handler(monkeypatch, "gr-123", "DRAFT", "Enabled"))
-
-    assert mock_call.call_args.kwargs["guardrailConfig"]["trace"] == "enabled"
-
-
-@pytest.mark.asyncio
-async def test_no_guardrail_when_unset(monkeypatch):
-    mock_call = await _call(_handler(monkeypatch))
-
-    assert "guardrailConfig" not in mock_call.call_args.kwargs
-
-
-@pytest.mark.asyncio
-async def test_guardrail_not_applied_to_non_bedrock_model(monkeypatch):
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    mock_call = await _call(_handler(monkeypatch, "gr-123", "1"), model="gpt-4o")
-
-    assert "guardrailConfig" not in mock_call.call_args.kwargs
+@pytest.mark.parametrize(("model", "identifier", "version", "trace", "expected"), (
+    (MODEL, "gr-123", 3, None, {"guardrailIdentifier": "gr-123", "guardrailVersion": "3", "trace": "disabled"}),
+    (MODEL, "gr-123", "DRAFT", "Enabled",
+     {"guardrailIdentifier": "gr-123", "guardrailVersion": "DRAFT", "trace": "enabled"}),
+    (MODEL, "", "", None, None),
+    ("gpt-4o", "gr-123", "1", None, None),
+))
+async def test_guardrail_config_forwarding(monkeypatch, model, identifier, version, trace, expected):
+    if model == "gpt-4o":
+        monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    kwargs = (await _call(_handler(monkeypatch, identifier, version, trace), model=model)).call_args.kwargs
+    if expected is None:
+        assert "guardrailConfig" not in kwargs
+    else:
+        assert kwargs["guardrailConfig"] == expected
 
 
 @pytest.mark.asyncio

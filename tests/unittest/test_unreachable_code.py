@@ -48,6 +48,8 @@ _ALLOWLIST = {
         "google.auth.aws.AwsSecurityCredentialsSupplier interface method, called by google-auth",
     ("pr_agent/algo/ai_handlers/providers/gemini_developer.py", "_generate"):
         "LangChain BaseChatModel abstract hook required by this async-only model.",
+    ("pr_agent/algo/ai_handlers/providers/bedrock_converse.py", "_generate"):
+        "LangChain BaseChatModel abstract hook required by this async-only model.",
 }
 
 

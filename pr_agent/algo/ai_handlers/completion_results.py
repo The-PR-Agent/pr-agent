@@ -21,6 +21,7 @@ _FINISH_REASON_ALIASES = {
     "CONTINUATION": "length",
     "compaction": "length",
     "guardrail_intervened": "content_filter",
+    "content_filtered": "content_filter",
     "SAFETY": "content_filter",
     "refusal": "content_filter",
     "tool_use": "tool_calls",
@@ -40,6 +41,11 @@ class CompletionResult(BaseModel):
     @classmethod
     def from_message(cls, message: AIMessage) -> CompletionResult:
         reason = message.response_metadata.get("finish_reason")
-        if message.response_metadata.get("model_provider") == "anthropic":
+        provider = message.response_metadata.get("model_provider")
+        if provider in ("anthropic", "bedrock_converse"):
             reason = normalize_finish_reason(reason)
+        if provider == "bedrock_converse" and reason not in (
+            "stop", "length", "tool_calls", "function_call", "content_filter",
+        ):
+            reason = "stop"
         return cls(text=str(message.text), finish_reason=reason if isinstance(reason, str) else None)

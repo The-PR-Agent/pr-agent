@@ -1,6 +1,6 @@
 """litellm.model_id belongs to config.model, not to fallback models."""
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -68,104 +68,39 @@ def _mock_response():
     return mock
 
 
-@pytest.fixture
-def handler(monkeypatch):
-    settings = _Settings(model=PRIMARY)
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
-    return litellm_handler.LiteLLMAIHandler()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("model", "expected_model_id"),
-    [(PRIMARY, PROFILE_ARN), (FALLBACK, None)],
-)
-async def test_chat_completion_sends_model_id_only_for_config_model(handler, model, expected_model_id):
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
-        mock_call.return_value = _mock_response()
-        await handler.chat_completion(model=model, system="sys", user="usr")
-
-    kwargs = mock_call.call_args.kwargs
-    if expected_model_id is None:
-        assert "model_id" not in kwargs
-    else:
-        assert kwargs["model_id"] == expected_model_id
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("model", "expected_model_id"),
-    [(PRIMARY, PROFILE_ARN), (FALLBACK, None)],
-)
-async def test_health_probe_sends_model_id_only_for_config_model(handler, model, expected_model_id):
-    completion = AsyncMock(return_value=_mock_response())
-    await handler.probe_completion(model, _completion=completion)
-
-    kwargs = completion.call_args.kwargs
-    if expected_model_id is None:
-        assert "model_id" not in kwargs
-    else:
-        assert kwargs["model_id"] == expected_model_id
-
-
 OTHER = "bedrock/amazon.nova-pro-v1:0"
 PRIMARY_ARN = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/primary1"
 FALLBACK_ARN = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/fallback1"
 
 
-def _handler_with_model_ids(monkeypatch, model_ids):
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("operation", "model_ids", "model", "expected"), (
+    *((operation, None, model, expected) for operation in ("chat", "probe")
+      for model, expected in ((PRIMARY, PROFILE_ARN), (FALLBACK, None))),
+    *(("chat", {PRIMARY: PRIMARY_ARN, FALLBACK: FALLBACK_ARN}, model, expected)
+      for model, expected in ((PRIMARY, PRIMARY_ARN), (FALLBACK, FALLBACK_ARN))),
+    *(("chat", {FALLBACK: FALLBACK_ARN}, model, expected)
+      for model, expected in ((PRIMARY, PROFILE_ARN), (FALLBACK, FALLBACK_ARN), (OTHER, None))),
+    ("probe", {FALLBACK: FALLBACK_ARN}, FALLBACK, FALLBACK_ARN),
+))
+async def test_bedrock_model_id_selection(monkeypatch, operation, model_ids, model, expected):
     settings = _Settings(model=PRIMARY)
-    settings._values["litellm.model_ids"] = model_ids
+    if model_ids is not None:
+        settings._values["litellm.model_ids"] = model_ids
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
-    return litellm_handler.LiteLLMAIHandler()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("model", "expected_model_id"),
-    [(PRIMARY, PRIMARY_ARN), (FALLBACK, FALLBACK_ARN)],
-)
-async def test_chat_completion_sends_each_model_its_own_model_ids_entry(
-    monkeypatch, model, expected_model_id
-):
-    handler = _handler_with_model_ids(monkeypatch, {PRIMARY: PRIMARY_ARN, FALLBACK: FALLBACK_ARN})
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
-        mock_call.return_value = _mock_response()
+    handler = litellm_handler.LiteLLMAIHandler()
+    completion = AsyncMock(return_value=_mock_response())
+    if operation == "chat":
+        monkeypatch.setattr(litellm_handler, "acompletion", completion)
         await handler.chat_completion(model=model, system="sys", user="usr")
+    else:
+        await handler.probe_completion(model, _completion=completion)
 
-    assert mock_call.call_args.kwargs["model_id"] == expected_model_id
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("model", "expected_model_id"),
-    [(PRIMARY, PROFILE_ARN), (FALLBACK, FALLBACK_ARN), (OTHER, None)],
-)
-async def test_model_ids_entry_does_not_change_single_model_id_for_config_model(
-    monkeypatch, model, expected_model_id
-):
-    # List only the fallback in model_ids. config.model keeps litellm.model_id,
-    # and a model in neither place gets no model_id.
-    handler = _handler_with_model_ids(monkeypatch, {FALLBACK: FALLBACK_ARN})
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
-        mock_call.return_value = _mock_response()
-        await handler.chat_completion(model=model, system="sys", user="usr")
-
-    kwargs = mock_call.call_args.kwargs
-    if expected_model_id is None:
+    kwargs = completion.call_args.kwargs
+    if expected is None:
         assert "model_id" not in kwargs
     else:
-        assert kwargs["model_id"] == expected_model_id
-
-
-@pytest.mark.asyncio
-async def test_health_probe_sends_fallback_its_model_ids_entry(monkeypatch):
-    handler = _handler_with_model_ids(monkeypatch, {FALLBACK: FALLBACK_ARN})
-    completion = AsyncMock(return_value=_mock_response())
-
-    await handler.probe_completion(FALLBACK, _completion=completion)
-
-    assert completion.call_args.kwargs["model_id"] == FALLBACK_ARN
+        assert kwargs["model_id"] == expected
 
 
 @pytest.mark.asyncio
