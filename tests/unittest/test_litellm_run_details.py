@@ -3,9 +3,11 @@ from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import openai
 import pytest
 
+from pr_agent.algo.ai_handlers import agent_ai_handler
 from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
 from pr_agent.algo.ai_handlers.litellm_helpers import MockResponse
 from pr_agent.algo.run_details import get_run_details, init_run_details
@@ -133,74 +135,66 @@ def test_record_completion_metadata_without_base_models_mapping_omits_base_model
     assert "base_model" not in completion_cost.call_args.kwargs
 
 
-def test_record_completion_metadata_uses_positive_finalized_inline_cost(monkeypatch):
-    _set_cost_collection(monkeypatch, True)
-    init_run_details()
-    response = {"usage": {"cost": "0.0031"}}
-
-    with patch(
-        "pr_agent.algo.ai_handlers.litellm_ai_handler.litellm.completion_cost",
-    ) as completion_cost:
+@pytest.mark.parametrize(("response", "enabled", "expected"), (
+    ({"usage": {"cost": "0.0031"}}, True, Decimal("0.0031")),
+    ({"usage": {"response_cost": 0}}, True, None),
+    ({"usage": {"prompt_tokens": 0, "completion_tokens": 0, "queue_time": 0.019, "prompt_time": 0.004}}, True, None),
+    (_Response(_Usage(100, 10, 110)), False, None),
+    ({"usage": {"response_cost": Decimal("0.0031"), "cost": 4}, "_hidden_params": {"response_cost": 5}},
+     True, Decimal("0.0031")),
+    ({"usage": {"response_cost": True, "cost": "NaN"}, "_hidden_params": {"response_cost": "0.0042"}},
+     True, Decimal("0.0042")),
+))
+def test_record_completion_metadata_inline_cost_without_catalog_lookup(monkeypatch, response, enabled, expected):
+    _set_cost_collection(monkeypatch, enabled)
+    details = init_run_details()
+    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.litellm.completion_cost") as completion_cost:
         LiteLLMAIHandler._record_completion_metadata(response, model="model-a")
-
-    details = get_run_details()
-    assert details.total_cost_usd == Decimal("0.0031")
-    assert details.known_cost_call_count == 1
-    completion_cost.assert_not_called()
-
-
-def test_zero_inline_cost_without_priceable_usage_stays_unavailable(monkeypatch):
-    _set_cost_collection(monkeypatch, True)
-    init_run_details()
-    response = {"usage": {"response_cost": 0}}
-
-    with patch(
-        "pr_agent.algo.ai_handlers.litellm_ai_handler.litellm.completion_cost",
-    ) as completion_cost:
-        LiteLLMAIHandler._record_completion_metadata(response, model="model-a")
-
-    details = get_run_details()
-    assert details.total_cost_usd == Decimal(0)
-    assert details.known_cost_call_count == 0
-    assert details.cost_status == "unavailable"
-    completion_cost.assert_not_called()
-
-
-def test_zero_token_usage_with_provider_timing_floats_stays_unavailable(monkeypatch):
-    """Groq-style timing floats (queue_time, prompt_time) are not billable
-    quantities and must not send zero-token usage to completion_cost."""
-    _set_cost_collection(monkeypatch, True)
-    init_run_details()
-    response = {"usage": {"prompt_tokens": 0, "completion_tokens": 0,
-                          "queue_time": 0.019, "prompt_time": 0.004}}
-
-    with patch(
-        "pr_agent.algo.ai_handlers.litellm_ai_handler.litellm.completion_cost",
-        return_value=0.0,
-    ) as completion_cost:
-        LiteLLMAIHandler._record_completion_metadata(response, model="model-a")
-
-    details = get_run_details()
-    assert details.known_cost_call_count == 0
-    assert details.cost_status == "unavailable"
-    completion_cost.assert_not_called()
-
-
-def test_disabled_cost_collection_does_not_calculate_or_record_cost(monkeypatch):
-    _set_cost_collection(monkeypatch, False)
-    init_run_details()
-    response = _Response(_Usage(100, 10, 110))
-
-    with patch(
-        "pr_agent.algo.ai_handlers.litellm_ai_handler.litellm.completion_cost",
-    ) as completion_cost:
-        LiteLLMAIHandler._record_completion_metadata(response, model="model-a")
-
-    details = get_run_details()
     assert details.num_ai_calls == 1
-    assert details.known_cost_call_count == 0
-    assert details.cost_status == "unavailable"
+    assert details.total_cost_usd == (expected or Decimal(0))
+    assert details.known_cost_call_count == int(expected is not None)
+    assert details.cost_status == ("complete" if expected else "unavailable")
     completion_cost.assert_not_called()
+
+
+@pytest.mark.parametrize(("fields", "enabled", "expected"), (
+    ({"response_cost": "0.0031", "cost": 4}, True, Decimal("0.0031")),
+    ({"response_cost": 0, "cost": "0.0042"}, True, Decimal("0.0042")),
+    ({"response_cost": 0, "cost": 0}, True, None),
+    ({"response_cost": True, "cost": "NaN"}, True, None),
+    ({}, True, None),
+    ({"response_cost": "0.0031"}, False, None),
+))
+async def test_agent_chat_collects_only_finalized_provider_usage_cost(monkeypatch, fields, enabled, expected):
+    pytest.importorskip("langchain.agents")
+    pytest.importorskip("langchain_openai")
+    settings = SimpleNamespace(config={}, get={"config.output_run_cost": enabled}.get)
+    monkeypatch.setattr(agent_ai_handler, "get_settings", lambda **_: settings)
+    endpoint, sent = "https://reported-cost.invalid/v1", []
+
+    def send(request):
+        sent.append(request)
+        assert str(request.url) == f"{endpoint}/chat/completions"
+        return httpx.Response(200, json={
+            "id": "cost-fixture", "created": 0, "object": "chat.completion", "model": "gpt-4o",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "  answer  "},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3, **fields},
+        })
+
+    with patch.object(agent_ai_handler, "read_positive_response_cost",
+                      wraps=agent_ai_handler.read_positive_response_cost) as read_cost:
+        details = init_run_details()
+        handler = agent_ai_handler.AgentAIHandler(
+            model="gpt-4o", base_url=endpoint, api_key="fixture-key", timeout=5,
+            http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(send)),
+        )
+        assert await handler.chat_completion("gpt-4o", "sys", "usr") == ("  answer  ", "stop")
+    assert read_cost.call_count == int(enabled)
+    assert len(sent) == details.num_ai_calls == 1
+    assert (details.prompt_tokens, details.completion_tokens, details.total_tokens) == (1, 2, 3)
+    assert details.model_costs_usd == ({"gpt-4o": expected} if expected else {})
+    assert details.cost_status == ("complete" if expected else "unavailable")
 
 
 def test_record_completion_metadata_counts_streaming_calls_without_tokens():
