@@ -1,6 +1,6 @@
 import copy
 import re
-from functools import partial
+from collections.abc import Callable
 from importlib.resources import files as package_files
 from importlib.resources.abc import Traversable
 from math import ceil, isfinite
@@ -8,10 +8,8 @@ from pathlib import Path, PurePosixPath
 
 from jinja2 import StrictUndefined, select_autoescape
 from jinja2.sandbox import SandboxedEnvironment
-from litellm import token_counter
 
 from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
-from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
 from pr_agent.algo.comment_identity import escape_hidden_markers
 from pr_agent.algo.pr_processing import FallbackEligibleError, retry_with_fallback_models
 from pr_agent.algo.run_details import init_run_details, record_command_failure
@@ -168,11 +166,15 @@ def _load_help_docs_prompt() -> tuple[str, set[str]]:
 
 class PRHelpMessage:
     def __init__(self, pr_url: str, args=None,
-             ai_handler: partial[BaseAiHandler,] = LiteLLMAIHandler, return_as_string=False):
+                 ai_handler: Callable[[], BaseAiHandler] | None = None, return_as_string=False):
         self.git_provider = get_git_provider_with_context(pr_url)
         self.question_str = self.parse_args(args)
         self.return_as_string = return_as_string
         if self.question_str:
+            if ai_handler is None:
+                from pr_agent.agent.pr_agent import PRAgent
+
+                ai_handler = PRAgent().ai_handler
             self.ai_handler = ai_handler()
             self.vars = {
                 "question": self.question_str,
@@ -282,23 +284,10 @@ class PRHelpMessage:
 
     @staticmethod
     def _count_prompt_tokens(model: str, system_prompt: str, user_prompt: str) -> int:
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ]
-        try:
-            model_token_count = token_counter(model=model, messages=messages)
-            if isinstance(model_token_count, int) and not isinstance(model_token_count, bool) and model_token_count > 0:
-                return model_token_count
-        except Exception as e:
-            get_logger().debug(f"Model-aware token counting failed for {model}: {e}")
-
-        get_logger().debug(f"Using a local token estimate for {model}")
+        prompts = (system_prompt, user_prompt)
         encoder = TokenEncoder.get_token_encoder(model)
-        content_tokens = sum(
-            len(encoder.encode(message["content"], disallowed_special=())) for message in messages
-        )
-        framing_tokens = MESSAGE_FRAMING_TOKEN_ALLOWANCE * len(messages) + REPLY_FRAMING_TOKEN_ALLOWANCE
+        content_tokens = sum(len(encoder.encode(prompt, disallowed_special=())) for prompt in prompts)
+        framing_tokens = MESSAGE_FRAMING_TOKEN_ALLOWANCE * len(prompts) + REPLY_FRAMING_TOKEN_ALLOWANCE
         raw_factor = get_settings().get("config.model_token_count_estimate_factor", 0)
         try:
             extra_factor = float(raw_factor)

@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from pr_agent.algo import run_details
+from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
 from pr_agent.commands import pr_help_message
 from pr_agent.commands.pr_help_message import PRHelpMessage
 from pr_agent.config_loader import get_settings
@@ -71,8 +72,8 @@ def attempted_models(command):
     return [call.kwargs["model"] for call in command.ai_handler.chat_completion.await_args_list]
 
 
-def count_message_characters(*, messages, **_kwargs):
-    return sum(len(message["content"]) for message in messages)
+def count_prompt_characters(_model, system_prompt, user_prompt):
+    return len(system_prompt) + len(user_prompt)
 
 
 @pytest.fixture
@@ -91,7 +92,7 @@ def selectable_docs(help_command, monkeypatch):
     monkeypatch.setattr(pr_help_message, "_get_help_docs_root", lambda: root)
     get_settings().set("pr_help_prompts.system", "system")
     get_settings().set("pr_help_prompts.user", "{{ question }}\n{{ snippets }}")
-    monkeypatch.setattr(pr_help_message, "token_counter", count_message_characters)
+    monkeypatch.setattr(command, "_count_prompt_tokens", count_prompt_characters)
     prompt, available = pr_help_message._load_help_docs_prompt()
     command.vars["snippets"] = str(prompt)
     command._available_docs_files = available
@@ -284,13 +285,13 @@ async def test_each_attempt_fits_complete_prompt_for_its_model(help_command, mon
         limit_calls.append((model, ignore_max_model_tokens))
         return limits[model]
 
-    def model_token_count(*, model, messages):
+    def model_token_count(model, system_prompt, user_prompt):
         counted_models.append(model)
-        character_count = count_message_characters(messages=messages)
+        character_count = count_prompt_characters(model, system_prompt, user_prompt)
         return character_count if model == PRIMARY else character_count * 2
 
     monkeypatch.setattr(pr_help_message, "get_max_tokens", model_limit)
-    monkeypatch.setattr(pr_help_message, "token_counter", model_token_count)
+    monkeypatch.setattr(command, "_count_prompt_tokens", model_token_count)
     command.ai_handler.chat_completion.side_effect = [TimeoutError("primary unavailable"), (ANSWER, "stop")]
 
     await command.run()
@@ -329,7 +330,7 @@ async def test_fallback_only_publishes_sources_from_complete_fitted_documents(he
         BACKUP: len(review_section) + len(pr_help_message.TRUNCATION_MARKER) + 1,
     }
     monkeypatch.setattr(command, "_get_prompt_budget", lambda model: limits[model])
-    monkeypatch.setattr(pr_help_message, "token_counter", count_message_characters)
+    monkeypatch.setattr(command, "_count_prompt_tokens", count_prompt_characters)
     command.ai_handler.chat_completion.side_effect = [
         TimeoutError("primary unavailable"),
         (
@@ -502,75 +503,37 @@ def test_failing_handler_output_limit_falls_back_to_config(help_command, monkeyp
     assert any("output token limit" in call.args[0] for call in logger.debug.call_args_list)
 
 
+@pytest.fixture
+def character_encoder(monkeypatch):
+    encoder = SimpleNamespace(encode=lambda text, *, disallowed_special: list(text))
+    get_encoder = Mock(return_value=encoder)
+    monkeypatch.setattr(pr_help_message.TokenEncoder, "get_token_encoder", get_encoder)
+    return get_encoder
+
+
 @pytest.mark.parametrize(
     ("estimate_factor", "expected"),
     [
-        (-0.5, 53),
-        (0, 53),
-        (None, 53),
-        ("invalid", 53),
-        (float("nan"), 53),
-        (float("inf"), 53),
-        (True, 53),
-        (0.3, ceil(53 * 1.3)),
+        (-0.5, 53), (0, 53), (None, 53), ("invalid", 53), (float("nan"), 53), (float("inf"), 53), (True, 53),
+        (0.3, ceil(53 * 1.3)), (1e308, 53),
     ],
 )
 def test_local_prompt_estimate_never_reduces_encoded_content(
-    help_command, monkeypatch, estimate_factor, expected
+    help_command, character_encoder, estimate_factor, expected,
 ):
     command, _, _ = help_command
-
-    class CharacterEncoder:
-        @staticmethod
-        def encode(text, disallowed_special=()):
-            return list(text)
-
     get_settings().set("config.model_token_count_estimate_factor", estimate_factor)
-    monkeypatch.setattr(pr_help_message, "token_counter", Mock(side_effect=RuntimeError("counter unavailable")),
-                        raising=False)
-    monkeypatch.setattr(pr_help_message.TokenEncoder, "get_token_encoder", lambda _model: CharacterEncoder(),
-                        raising=False)
 
     assert command._count_prompt_tokens(PRIMARY, "abc", "de") == expected
+    character_encoder.assert_called_once_with(PRIMARY)
 
 
-def test_local_prompt_estimate_uses_raw_estimate_on_overflow(help_command, monkeypatch):
-    command, _, _ = help_command
-
-    class CharacterEncoder:
-        @staticmethod
-        def encode(text, disallowed_special=()):
-            return list(text)
-
-    get_settings().set("config.model_token_count_estimate_factor", 1e308)
-    monkeypatch.setattr(pr_help_message, "token_counter", Mock(side_effect=RuntimeError("counter unavailable")))
-    monkeypatch.setattr(pr_help_message.TokenEncoder, "get_token_encoder", lambda _model: CharacterEncoder())
-
-    assert command._count_prompt_tokens(PRIMARY, "abc", "de") == 53
-
-
-@pytest.mark.parametrize("counter_mode", ["error", "zero", "boolean", "non_integer"])
-async def test_unusable_model_count_uses_local_estimate_before_provider_call(
-    help_command, monkeypatch, counter_mode
-):
+async def test_local_estimate_fits_prompt_before_provider_call(help_command, monkeypatch, character_encoder):
     command, _, _ = help_command
     command.vars = {"question": "q", "snippets": "A" * 100}
     get_settings().set("pr_help_prompts.system", "")
     get_settings().set("pr_help_prompts.user", "{{ snippets }}")
     monkeypatch.setattr(command, "_get_prompt_budget", lambda _model: 70)
-
-    class CharacterEncoder:
-        @staticmethod
-        def encode(text, disallowed_special=()):
-            return list(text)
-
-    def unusable_count(**_kwargs):
-        if counter_mode == "error":
-            raise RuntimeError("counter unavailable")
-        return {"zero": 0, "boolean": True, "non_integer": 1.5}[counter_mode]
-
-    monkeypatch.setattr(pr_help_message, "token_counter", unusable_count)
-    monkeypatch.setattr(pr_help_message.TokenEncoder, "get_token_encoder", lambda _model: CharacterEncoder())
     command.ai_handler.chat_completion.return_value = ANSWER, "stop"
 
     await command._prepare_prediction(PRIMARY)
@@ -581,17 +544,9 @@ async def test_unusable_model_count_uses_local_estimate_before_provider_call(
     assert len(user_prompt) + 48 <= 70
 
 
-async def test_local_estimate_overflow_still_tries_providers(help_command, monkeypatch):
+async def test_local_estimate_overflow_still_tries_providers(help_command, character_encoder):
     command, details, _ = help_command
-
-    class CharacterEncoder:
-        @staticmethod
-        def encode(text, disallowed_special=()):
-            return list(text)
-
     get_settings().set("config.model_token_count_estimate_factor", 1e308)
-    monkeypatch.setattr(pr_help_message, "token_counter", Mock(side_effect=RuntimeError("counter unavailable")))
-    monkeypatch.setattr(pr_help_message.TokenEncoder, "get_token_encoder", lambda _model: CharacterEncoder())
     command._prepare_prediction = AsyncMock(wraps=command._prepare_prediction)
     command.ai_handler.chat_completion.side_effect = [TimeoutError("primary unavailable"), (ANSWER, "stop")]
 
@@ -610,14 +565,14 @@ async def test_empty_claude_system_prompt_is_normalized_before_fitting(help_comm
     get_settings().set("pr_help_prompts.system", "")
     get_settings().set("pr_help_prompts.user", "{{ snippets }}")
     monkeypatch.setattr(command, "_get_prompt_budget", lambda _model: 80)
-    command.ai_handler.normalize_request_prompts = pr_help_message.LiteLLMAIHandler.normalize_request_prompts
+    command.ai_handler.normalize_request_prompts = LiteLLMAIHandler.normalize_request_prompts
     counted_system_prompts = []
 
-    def count_normalized_prompts(*, messages, **_kwargs):
-        counted_system_prompts.append(messages[0]["content"])
-        return count_message_characters(messages=messages)
+    def count_normalized_prompts(model, system_prompt, user_prompt):
+        counted_system_prompts.append(system_prompt)
+        return count_prompt_characters(model, system_prompt, user_prompt)
 
-    monkeypatch.setattr(pr_help_message, "token_counter", count_normalized_prompts)
+    monkeypatch.setattr(command, "_count_prompt_tokens", count_normalized_prompts)
     command.ai_handler.chat_completion.return_value = ANSWER, "stop"
 
     await command._prepare_prediction(model)
@@ -635,15 +590,14 @@ def test_prompt_fitting_checks_smallest_nonempty_prefix(help_command, monkeypatc
     get_settings().set("pr_help_prompts.user", "{{ snippets }}")
     monkeypatch.setattr(command, "_get_prompt_budget", lambda _model: 10)
 
-    def discontinuous_count(*, messages, **_kwargs):
-        snippets = messages[1]["content"]
+    def discontinuous_count(_model, _system_prompt, snippets):
         if snippets in ("", pr_help_message.TRUNCATION_MARKER):
             return 1
         if snippets == f"A{pr_help_message.TRUNCATION_MARKER}":
             return 10
         return 1_000
 
-    monkeypatch.setattr(pr_help_message, "token_counter", discontinuous_count)
+    monkeypatch.setattr(command, "_count_prompt_tokens", discontinuous_count)
 
     _, user_prompt, fitted_snippets = command._fit_prompts({"question": "q", "snippets": "ABC"}, PRIMARY)
 
@@ -657,15 +611,14 @@ async def test_marker_only_prompt_is_sent_when_no_document_character_fits(help_c
     get_settings().set("pr_help_prompts.user", "{{ snippets }}")
     monkeypatch.setattr(command, "_get_prompt_budget", lambda _model: 10)
 
-    def marker_only_count(*, messages, **_kwargs):
-        snippets = messages[1]["content"]
+    def marker_only_count(_model, _system_prompt, snippets):
         if snippets == "":
             return 1
         if snippets == pr_help_message.TRUNCATION_MARKER:
             return 5
         return 1_000
 
-    monkeypatch.setattr(pr_help_message, "token_counter", marker_only_count)
+    monkeypatch.setattr(command, "_count_prompt_tokens", marker_only_count)
     command.ai_handler.chat_completion.return_value = ANSWER, "stop"
 
     await command.run()
@@ -688,7 +641,7 @@ async def test_fixed_prompt_overhead_skips_model_call_and_tries_larger_fallback(
 
     monkeypatch.setattr(pr_help_message, "get_max_tokens",
                         lambda model, ignore_max_model_tokens=False: limits[model])
-    monkeypatch.setattr(pr_help_message, "token_counter", count_message_characters, raising=False)
+    monkeypatch.setattr(command, "_count_prompt_tokens", count_prompt_characters)
     command._prepare_prediction = AsyncMock(wraps=command._prepare_prediction)
     command.ai_handler.chat_completion.return_value = ANSWER, "stop"
 

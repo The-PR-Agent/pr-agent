@@ -136,15 +136,17 @@ async def test_static_help_and_help_snippets_use_configured_bot_display_name(pub
     assert "More Acme Bot commands" in HelpMessage.get_describe_usage_guide()
 
 
-def test_help_question_initializes_provided_ai_handler_once(monkeypatch):
+@pytest.mark.parametrize("inject_handler", [True, False])
+def test_help_question_initializes_ai_handler_once(monkeypatch, inject_handler):
     provider = StubProvider(gfm_markdown=True)
     monkeypatch.setattr(pr_help_message_module, "get_git_provider_with_context", lambda _: provider)
     handler = StubAiHandler()
     handler_factory = MagicMock(return_value=handler)
 
-    command = PRHelpMessage(
-        provider.pr_url, args=["How", "do", "I", "configure", "reviews?"], ai_handler=handler_factory
-    )
+    kwargs = {"ai_handler": handler_factory} if inject_handler else {}
+    if not inject_handler:
+        monkeypatch.setattr("pr_agent.agent.pr_agent.PRAgent", lambda: MagicMock(ai_handler=handler_factory))
+    command = PRHelpMessage(provider.pr_url, args=["How", "do", "I", "configure", "reviews?"], **kwargs)
 
     handler_factory.assert_called_once_with()
     assert command.ai_handler is handler

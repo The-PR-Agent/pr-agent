@@ -93,7 +93,7 @@ See [Configuration options](../usage-guide/configuration_options.md#global-confi
 | `max_model_tokens` | 256000 | Limits the maximum number of tokens that can be used by any model, regardless of the model's default capabilities. |
 | `custom_model_max_tokens` | -1 | Override unknown models or Sol-tier GPT-6 on non-native custom providers. |
 | `max_output_tokens` | 0 | 0 = unset (the provider's own default applies) |
-| `model_token_count_estimate_factor` | 0.3 | factor to increase the token count estimate, in order to reduce likelihood of model failure due to too many tokens - applicable only when requesting an accurate estimate. |
+| `model_token_count_estimate_factor` | 0.3 | Extra margin for /help estimates and local fallback after provider token counting. Set 0 to disable. |
 | `image_input_token_allowance` | 4096 | reserve tokens per image when provider counting omits or underestimates image cost |
 
 **patch extension logic**
