@@ -12,10 +12,12 @@ if TYPE_CHECKING:
 
 # Standard text rates per million tokens, verified 2026-12-12.
 # https://developers.openai.com/api/docs/models/gpt-6.1-sol
+# https://developers.openai.com/api/docs/models/gpt-6-sol
 # https://developers.openai.com/api/docs/models/gpt-6-luna
 # https://developers.openai.com/api/docs/guides/prompt-caching#cache-lifetime
 _STANDARD_RATES = {
     "gpt-6.1-sol": (Decimal(2), Decimal("0.10"), Decimal(10)),
+    "gpt-6-sol": (Decimal(2), Decimal("0.20"), Decimal(10)),
     "gpt-6-luna": (Decimal("0.10"), Decimal("0.01"), Decimal("0.50")),
 }
 _TIER_MULTIPLIERS = {
