@@ -80,12 +80,15 @@ def _refresh_access_token(credentials: GoogleCredentials) -> str:
 
 
 class VertexAuthorizedUserADC:
-    """Own one captured Vertex ADC identity and resource project for prepared requests."""
+    """Own one captured authorized-user or service-account Vertex ADC identity and resource project."""
 
     __slots__ = ("_credentials", "_project", "_refresh_lock", "_refreshed")
 
     def __init__(self, snapshot: Mapping[str, object], project_id: str | None = None):
-        self._credentials, self._project = load_captured_vertex_user_adc(snapshot, project_id)
+        info = snapshot["info"]
+        service = isinstance(info, dict) and info.get("type") == "service_account"
+        load = load_captured_vertex_service_adc if service else load_captured_vertex_user_adc
+        self._credentials, self._project = load(snapshot, project_id)
         self._refresh_lock = Lock()
         self._refreshed = False
 

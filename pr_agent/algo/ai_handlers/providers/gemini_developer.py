@@ -215,8 +215,13 @@ class _GeminiChat(BaseChatModel):
         ):
             blocked = AIMessage(content="", response_metadata={"finish_reason": "content_filter"})
             return ChatResult(generations=[ChatGeneration(message=blocked)])
+        if (
+            self.probe and vertex and data.get("candidates") == [] and "error" not in data
+            and isinstance(data.get("usageMetadata"), dict)
+        ):
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content=""))])
         decode_response = _GenerateContentResponse_from_vertex if vertex else _GenerateContentResponse_from_mldev
-        if not vertex and ("error" in data or not candidates or not isinstance(data.get("usageMetadata"), dict)):
+        if "error" in data or not candidates or (not vertex and not isinstance(data.get("usageMetadata"), dict)):
             raise _invalid_gemini_response(status=422)
         try:
             parsed = decode_response(data)
@@ -269,7 +274,7 @@ async def complete_gemini(
     http_client_factory: Callable[[], httpx.AsyncClient],
     probe: bool = False,
 ) -> tuple[CompletionResult, UsageMetadata | None] | None:
-    """Send a native Gemini completion or a single unrecorded Developer API probe."""
+    """Send a native Gemini completion or a single unrecorded Gemini probe."""
     from pr_agent.algo.ai_handlers.agent_ai_handler import complete_agent_attempt, run_agent_attempt
 
     vertex = route.transport == "vertex_ai"
@@ -355,7 +360,6 @@ async def complete_gemini(
     messages = request.messages or []
     if (
         request.streaming
-        or (probe and vertex)
         or [message.get("role") for message in messages] != ["system", "user"]
         or any(not isinstance(message.get("content"), str) or not message["content"] for message in messages)
         or (effort is not None if probe else effort not in allowed_efforts)
@@ -374,7 +378,13 @@ async def complete_gemini(
         config["max_output_tokens"] = request.max_tokens
 
     async def build_model(http_client):
-        bearer = await get_adc_bearer() if get_adc_bearer is not None else auth_token
+        try:
+            bearer = await get_adc_bearer() if get_adc_bearer is not None else auth_token
+        except Exception:
+            # The legacy path reports any credential refresh failure as a connection error with one retry.
+            raise openai.APIConnectionError(
+                message="Vertex AI credential refresh failed", request=httpx.Request("POST", "/token"),
+            ) from None
         return _GeminiChat(
             http_client=http_client,
             api_key=SecretStr(api_key) if api_key else None,

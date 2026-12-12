@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from collections.abc import Awaitable, Callable, Mapping
@@ -99,8 +100,13 @@ _GEMINI_VERSIONS = {
 }
 _GEMINI_ORIGIN = "https://generativelanguage.googleapis.com"
 _GEMINI_API_BASE = re.compile(re.escape(_GEMINI_ORIGIN) + r"/(v1|v1alpha|v1beta)/?")
+# The Vertex AI model verified for this route, with the ADC file types it accepts.
+_VERTEX_MODEL = "vertex_ai/gemini-2.5-pro"
+_VERTEX_ADC_TYPES = ("service_account", "authorized_user")
 # The input window the pinned LiteLLM metadata reports for each model, so budgeting needs no LiteLLM import.
-_GEMINI_MODEL_INFO = dict.fromkeys((f"gemini/{name}" for name in _GEMINI_VERSIONS), {"max_input_tokens": 1_048_576})
+_GEMINI_MODEL_INFO = dict.fromkeys(
+    (*(f"gemini/{name}" for name in _GEMINI_VERSIONS), _VERTEX_MODEL), {"max_input_tokens": 1_048_576},
+)
 # The requested effort each model's prepared request carries. The 2.5 budget and 3.x level tables allow no others.
 _GEMINI_EFFORTS = {
     "gemini-2.5-pro": {"medium": "medium"},
@@ -250,8 +256,6 @@ def _gemini_model_name(model: object) -> str | None:
 
 def _capture_gemini_route(settings, models: tuple[str, ...], request_headers: Mapping[str, object]) -> dict:
     """Capture the first-party Developer API route verified for the supported Gemini models with a captured key."""
-    from pr_agent.algo.utils import normalize_configured_reasoning_effort
-
     if any(_gemini_model_name(model) is None for model in models):
         raise ValueError(f"Configured Gemini AgentAIHandler requires gemini/ {', '.join(_GEMINI_VERSIONS)} models")
     base = next((value for name in PROVIDER_API_BASE_ENV_VARS["gemini"] if (value := os.environ.get(name))), None)
@@ -271,22 +275,81 @@ def _capture_gemini_route(settings, models: tuple[str, ...], request_headers: Ma
     )
     if not isinstance(key, str) or not _CREDENTIAL.fullmatch(key):
         raise ValueError("Configured Gemini AgentAIHandler requires a captured API key")
+    controls = _capture_gemini_controls(settings, {
+        model: (name, f"{_GEMINI_ORIGIN}/{match[1] if match else _GEMINI_VERSIONS[name]}")
+        for model, name in ((model, _gemini_model_name(model)) for model in models)
+    })
+    return {"api_key": key, "controls": controls}
+
+
+def _capture_gemini_controls(settings, routes: Mapping[str, tuple[str, str]]) -> dict[str, dict]:
+    """Capture each model's thinking effort and sampling temperature from its Gemini name and base URL."""
+    from pr_agent.algo.utils import normalize_configured_reasoning_effort
+
     config = settings.config
     no_temperature = _capture_no_temperature_models(config)
     effort = normalize_configured_reasoning_effort(
         getattr(config, "reasoning_effort", None), warn=lambda message: get_logger().warning(message),
     )
     controls = {}
-    for model in models:
-        name = _gemini_model_name(model)
+    for model, (name, base_url) in routes.items():
         if effort not in _GEMINI_EFFORTS[name]:
             raise ValueError(f"Gemini AgentAIHandler does not support reasoning_effort {effort} for {name}")
         controls[model] = {
-            "base_url": f"{_GEMINI_ORIGIN}/{match[1] if match else _GEMINI_VERSIONS[name]}",
-            "effort": _GEMINI_EFFORTS[name][effort],
+            "base_url": base_url, "effort": _GEMINI_EFFORTS[name][effort],
             "temperature": name in _GEMINI_TEMPERATURE_MODELS and not _listed(model, no_temperature),
         }
-    return {"api_key": key, "controls": controls}
+    return controls
+
+
+def _capture_vertex_route(settings, models: tuple[str, ...], request_headers: Mapping[str, object]) -> dict:
+    """Capture the Vertex AI route verified for Gemini 2.5 Pro with one explicit ADC file and a captured location."""
+    from google.auth.exceptions import GoogleAuthError
+
+    from pr_agent.algo.ai_handlers.providers.vertex_adc import VertexAuthorizedUserADC
+
+    if any(model != _VERTEX_MODEL for model in models):
+        raise ValueError(f"Configured Vertex AgentAIHandler requires {_VERTEX_MODEL} models")
+    path = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+    unsupported = (*PROVIDER_API_BASE_ENV_VARS["vertex_ai"], "VERTEXAI_CREDENTIALS")
+    if not path or any(os.environ.get(name) for name in unsupported):
+        raise ValueError("Configured Vertex AgentAIHandler requires the canonical endpoint and an ADC file path")
+    names = [name.lower() for name in request_headers]
+    if (
+        len(set(names)) != len(names) or not all(isinstance(value, str) for value in request_headers.values())
+        or {"authorization", "x-goog-api-key"} & set(names)
+    ):
+        raise ValueError("Configured Vertex AgentAIHandler requires unique string headers without credentials")
+    # Settings take precedence, as in the legacy handler. An empty GOOGLE_CLOUD_PROJECT masks GCLOUD_PROJECT.
+    project = (
+        settings.get("VERTEXAI.VERTEX_PROJECT", None) or os.environ.get("VERTEXAI_PROJECT")
+        or os.environ.get("GOOGLE_CLOUD_PROJECT", os.environ.get("GCLOUD_PROJECT")) or None
+    )
+    location = (
+        settings.get("VERTEXAI.VERTEX_LOCATION", None) or os.environ.get("VERTEXAI_LOCATION")
+        or os.environ.get("VERTEX_LOCATION")
+    )
+    if not (project is None or isinstance(project, str)) or not (
+        isinstance(location, str) and re.fullmatch(r"[a-z][a-z0-9-]*", location)
+    ):
+        raise ValueError("Configured Vertex AgentAIHandler requires a captured string project and location")
+    try:
+        if not os.path.isfile(path):
+            raise ValueError
+        with open(path, encoding="utf-8") as adc_file:
+            info = json.load(adc_file)
+        if not isinstance(info, dict) or info.get("type") not in _VERTEX_ADC_TYPES:
+            raise ValueError
+        snapshot = {
+            "info": info, "error": None, "sdk_project": None, "sdk_project_error": None,
+            "quota_project": os.environ.get("GOOGLE_CLOUD_QUOTA_PROJECT"),
+        }
+        adc = VertexAuthorizedUserADC(snapshot, project)
+    except (OSError, ValueError, TypeError, GoogleAuthError) as error:
+        # Never echo the credential file's content.
+        raise ValueError(f"Vertex AgentAIHandler requires a valid ADC file: {type(error).__name__}") from None
+    controls = _capture_gemini_controls(settings, {_VERTEX_MODEL: ("gemini-2.5-pro", "")})
+    return {"api_key": "", "controls": controls, "adc": adc, "location": location}
 
 
 def _openrouter_slug(model: object) -> tuple[str, str] | None:
@@ -860,7 +923,7 @@ def _normalize_openrouter_prompts(model: str, system_prompt: str, user_prompt: s
 
 
 class AgentAIHandler(BaseAiHandler):
-    """Programmatic text chat for GPT-4o and the GPT-6 defaults, or configured Azure, Claude, Gemini or OpenRouter."""
+    """Programmatic text chat for GPT-4o and GPT-6, or configured Azure, Claude, Gemini, Vertex AI or OpenRouter."""
 
     def __init__(
         self,
@@ -895,6 +958,7 @@ class AgentAIHandler(BaseAiHandler):
         self._azure = None
         self._anthropic = None
         self._gemini = None
+        self._vertex = None
         self._openrouter = None
         self._cache_points = None
         self._auth_token = None
@@ -936,6 +1000,7 @@ class AgentAIHandler(BaseAiHandler):
             isinstance(model, str) and model.removeprefix("anthropic/").startswith("claude") for model in models
         )
         is_gemini = not is_azure and any(isinstance(model, str) and model.startswith("gemini/") for model in models)
+        is_vertex = not is_azure and any(isinstance(model, str) and model.startswith("vertex_ai/") for model in models)
         is_openrouter = not is_azure and any(
             isinstance(model, str) and model.startswith("openrouter/") for model in models
         )
@@ -944,13 +1009,15 @@ class AgentAIHandler(BaseAiHandler):
         defaults = capture_openai_header_defaults(os.environ, request_headers)
         if (
             (organization := options.get("organization"))
-            and not (is_azure or is_anthropic or is_gemini or is_openrouter)
+            and not (is_azure or is_anthropic or is_gemini or is_vertex or is_openrouter)
         ):
             request_headers = {name: value for name, value in request_headers.items() if name.lower() != _ORGANIZATION}
             request_headers["OpenAI-Organization"] = organization
         azure = _capture_azure_route(settings, models) if is_azure else None
         anthropic = _capture_anthropic_route(settings, models, request_headers) if is_anthropic else None
-        gemini = _capture_gemini_route(settings, models, request_headers) if is_gemini else None
+        vertex = _capture_vertex_route(settings, models, request_headers) if is_vertex else None
+        # The Vertex route shares the Gemini controls and request path, so it travels as that route's captured form.
+        gemini = _capture_gemini_route(settings, models, request_headers) if is_gemini else vertex
         openrouter = _capture_openrouter_route(settings, models, request_headers) if is_openrouter else None
         if azure is not None:
             no_temperature = settings.get("CONFIG.NO_TEMPERATURE_MODELS", None) or []
@@ -988,7 +1055,8 @@ class AgentAIHandler(BaseAiHandler):
 
                 http_client_factory = httpx2.AsyncClient  # The Anthropic SDK accepts only its own HTTPX client.
         elif gemini:
-            base_url, secret = _GEMINI_ORIGIN, gemini["api_key"]
+            # Vertex authenticates with its captured ADC, but the constructor requires a nonempty credential.
+            base_url, secret = _GEMINI_ORIGIN, gemini["api_key"] or "application-default-credentials"
         elif openrouter:
             base_url, secret = _OPENROUTER_BASE_URL, openrouter["api_key"]
         else:
@@ -1039,6 +1107,8 @@ class AgentAIHandler(BaseAiHandler):
             handler._account = {"extra_headers": request_headers}
             # LiteLLM validates these points for Gemini but never sends them.
             capture_cache_control_injection_points(settings.get("LITELLM.CACHE_CONTROL_INJECTION_POINTS", None))
+        if vertex:
+            handler._base_url, handler._vertex = "", vertex
         if openrouter:
             handler._api_key, handler._openrouter = openrouter["api_key"], openrouter
             handler._account = {"extra_headers": openrouter["headers"]}
@@ -1104,6 +1174,11 @@ class AgentAIHandler(BaseAiHandler):
         if self._anthropic:
             name = _anthropic_model_name(model)
             return name, CompletionRoute("anthropic", "anthropic", name), {"auth_token": self._auth_token}
+        if self._vertex:
+            adc = self._vertex["adc"]
+            return model, CompletionRoute("vertex_ai", "vertex_ai", model), {
+                "vertex_project": adc.project, "vertex_location": self._vertex["location"], "vertex_adc": adc,
+            }
         if self._gemini:
             return model, CompletionRoute("gemini", "gemini", model), {}
         if self._openrouter:
@@ -1164,6 +1239,14 @@ class AgentAIHandler(BaseAiHandler):
             return 0  # Azure GPT-4o and OpenRouter use the local TokenHandler estimate.
         if model not in self._models:
             return None
+        if self._vertex:
+            adc = self._vertex["adc"]
+            return await count_prepared_input_tokens(
+                CompletionRoute("vertex_ai", "vertex_ai", model), patch, base_url="", api_key="",
+                timeout=self._timeout, http_client_factory=self._http_client_factory,
+                auth_token=await adc.bearer_token(), vertex_project=adc.project,
+                vertex_location=self._vertex["location"],
+            )
         if self._anthropic or self._gemini:
             route = (
                 CompletionRoute("anthropic", "anthropic", _anthropic_model_name(model)) if self._anthropic
@@ -1187,14 +1270,15 @@ class AgentAIHandler(BaseAiHandler):
         if self._gemini:
             from pr_agent.algo.ai_handlers.providers.gemini_developer import complete_gemini
 
+            routed, route, credentials = self._route(model)
             request = CompletionRequest(
-                model=model, transport_model=model, timeout=timeout, streaming=False, max_tokens=max_tokens,
+                model=routed, transport_model=routed, timeout=timeout, streaming=False, max_tokens=max_tokens,
                 messages=[{"role": "system", "content": "Say ping"}, {"role": "user", "content": "."}],
             )
             await complete_gemini(
-                request, CompletionRoute("gemini", "gemini", model),
-                base_url=self._gemini[model]["base_url"], api_key=self._api_key, auth_token=None,
-                vertex_project=None, vertex_location=None, vertex_adc=None, vertex_adc_snapshot=None,
+                request, route, base_url=self._gemini[model]["base_url"], api_key=self._api_key, auth_token=None,
+                vertex_project=credentials.get("vertex_project"), vertex_location=credentials.get("vertex_location"),
+                vertex_adc=credentials.get("vertex_adc"), vertex_adc_snapshot=None,
                 extra_headers=self._request_account().get("extra_headers"),
                 http_client_factory=self._http_client_factory, probe=True,
             )
