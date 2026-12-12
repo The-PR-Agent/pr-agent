@@ -2856,14 +2856,12 @@ async def test_azure_probe_fails_before_client_creation(provider, transport, mod
         {}, {"choices": None}, {"choices": ["invalid"]}, {"choices": [{}]}, {"error": {"code": 500}},
     )),
     ({"choices": [], "error": {"message": "fixture"}}, None, openai.BadRequestError, None),
-    (429, None, openai.RateLimitError, None),
-    (500, None, openai.InternalServerError, None),
-    (None, True, openai.APITimeoutError, None),
-    (None, False, openai.APITimeoutError, None),
-    ("  answer  ", "stop", None, "usage"),
-    ("  answer  ", "max_tokens", None, "usage"),
-    ("  answer  ", "max_tokens", None, "combined"),
-    ("  answer  ", "ProviderSpecific", None, "combined"),
+    (401, "7", openai.AuthenticationError, None), (500, "7", openai.InternalServerError, None),
+    *((429, delay, openai.RateLimitError, None) for delay in ("7", "31")),
+    *((None, retry, openai.APITimeoutError, None) for retry in (True, False)),
+    *(("  answer  ", reason, None, mode) for reason, mode in (
+        ("stop", "usage"), ("max_tokens", "usage"), ("max_tokens", "combined"), ("ProviderSpecific", "combined"),
+    )),
     ("  \t   ", "max_tokens", openai.APIError, "combined"),
     ("  answer  ", "stop", None, "cumulative"),
     ("fixture", "ProviderSpecific", None, "no_usage"),
@@ -2893,10 +2891,11 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeyp
         monkeypatch.setattr(handler._chat_completion_with_retry.retry, "sleep", sleep)
     tracer, exporter = build_in_memory_tracer()
     monkeypatch.setattr(model_attempt, "get_tracer", lambda: tracer)
-    monkeypatch.setattr(model_attempt, "global_settings", {
-        "LITELLM.SUCCESS_CALLBACK": ["otel"], "LITELLM.FAILURE_CALLBACK": ["otel"],
-    })
-    rejected = type(content) is int
+    callbacks = dict.fromkeys(("LITELLM.SUCCESS_CALLBACK", "LITELLM.FAILURE_CALLBACK"), ["otel"])
+    monkeypatch.setattr(model_attempt, "global_settings", callbacks)
+    http_status, marker = type(content) is int, "private fixture marker"
+    rejected = http_status and content in (429, 500)
+    monkeypatch.setattr(completion_retry, "wait_random_exponential", lambda **_: lambda _: 0.5)
     requests, closed = [], []
     reading, disconnected = asyncio.Event(), asyncio.Event()
 
@@ -2916,7 +2915,7 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeyp
             if stream in ("usage", "combined", "cumulative") or (isinstance(stream, type) and reason):
                 yield _sdk_chat_event(counts=(2, 4, 6) if cumulative else (1, 2, 3))
             if isinstance(stream, type):
-                raise stream("secret stream marker", request=requests[-1])
+                raise stream(marker, request=requests[-1])
             if stream != "eof":
                 yield b"data: [DONE]\n\n"
 
@@ -2927,8 +2926,9 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeyp
     def send(request):
         requests.append(request)
         assert request.url == httpx.URL(f"{endpoint}/chat/completions")
-        if rejected:
-            return httpx.Response(content, headers={"retry-after": "7"}, json={"error": {"message": "fixture"}})
+        if http_status:
+            return httpx.Response(content, headers={"retry-after": reason, "x-private": marker},
+                                  json={"error": {"message": marker, "param": marker}})
         if error is openai.APITimeoutError:
             raise httpx.ReadTimeout("fixture timeout", request=request)
         if stream:
@@ -2965,30 +2965,33 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeyp
             counts = (run.prompt_tokens, run.completion_tokens, run.total_tokens)
             expected = {"cumulative": (2, 4, 6), "no_usage": (0, 0, 0) if candidate else (13, 1, 14)}
             assert run.num_ai_calls == 1 and counts == expected.get(stream, (1, 2, 3))
+            assert result == (content, reason if stream == "combined" else _FINISH_REASON_MAP.get(reason, "stop"))
             return result
         expected_error = InterruptedStreamError if candidate and error is MidStreamFallbackError else error
         with pytest.raises(expected_error) as raised:
             await completion
         assert run.num_ai_calls == 0
-        if not rejected and expected_error is not MidStreamFallbackError:
+        if not http_status and expected_error is not MidStreamFallbackError:
             assert raised.value.body is None
-        if candidate and (isinstance(content, dict) or expected_error is InterruptedStreamError):
+        if candidate and (http_status or isinstance(content, dict) or expected_error is InterruptedStreamError):
             failure = raised.value
             while failure is not None:
-                assert "authorization" not in failure.request.headers and not failure.request.content
-                assert "secret stream marker" not in str(failure)
+                assert set(failure.request.headers) <= {"content-length"} and not failure.request.content
+                assert marker not in str(failure) and getattr(failure, "body", None) is None
                 if isinstance(failure, openai.APIStatusError):
-                    assert not failure.response.content and not failure.response.headers
+                    headers = {"retry-after": "7.0"} if http_status and reason == "7" else {}
+                    assert not failure.response.content and dict(failure.response.headers) == headers
+                if http_status:
+                    assert str(failure.request.url) == "/chat/completions" and failure.__context__ is failure.__cause__
                 failure = failure.__cause__ or failure.__context__
         classify = completion_retry.is_rejected_request if candidate else litellm_handler._is_rejected_request
         assert classify(raised.value) is rejected
-        if not rejected and expected_error not in (openai.InternalServerError, openai.BadRequestError,
+        if not http_status and expected_error not in (openai.InternalServerError, openai.BadRequestError,
                                                    openai.APITimeoutError):
             assert type(raised.value) is expected_error
         if error is MidStreamFallbackError:
             assert litellm_handler._should_retry_same_model(raised.value)
-            return None
-        return getattr(raised.value, "status_code", None)
+        return None if error is MidStreamFallbackError else getattr(raised.value, "status_code", None)
 
     def client():
         return httpx.AsyncClient(transport=httpx.MockTransport(send))
@@ -3001,13 +3004,12 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeyp
             monkeypatch.setattr(agent_ai_handler, "build_openai_chat_model", lambda request, route, **kwargs:
                                 build_openai_chat_model(replace(request, streaming=True), route, **kwargs))
         expected = await attempt(legacy)
-        before_candidate = len(requests)
-        legacy_sleeps = sleep.await_count
+        before_candidate, legacy_sleeps = len(requests), sleep.await_count
         candidate = AgentAIHandler(
             model="gpt-4o", base_url=endpoint, api_key="test-key", timeout=10, http_client_factory=client,
         )
         actual = await attempt(candidate)
-        if rejected:
+        if http_status:
             assert (expected, actual) == (content, content)
         elif error is openai.APITimeoutError:
             assert (expected, actual) == (408, None)
@@ -3015,8 +3017,6 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeyp
             assert (expected, actual) == (500 if error is openai.InternalServerError else 422, 200)
         else:
             assert actual == expected
-        if error is None:
-            assert actual == (content, reason if stream == "combined" else _FINISH_REASON_MAP.get(reason, "stop"))
         immediate = (error in (openai.APIError, openai.InternalServerError, MidStreamFallbackError)
                      or (error is openai.APITimeoutError and reason) or stream == "retry_length")
         attempts = 3 if rejected else 1 + int(bool(immediate))
@@ -3027,9 +3027,41 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeyp
             assert {name: spans[-1].attributes[name] for name in ("gen_ai.system", "gen_ai.response.id")} == {
                 "gen_ai.system": "openai", "gen_ai.response.id": "fixture"}
         assert legacy_sleeps == attempts - 1
-        assert [call.args for call in sleep.await_args_list] == [(7.0 if rejected else 0.0,)] * (2 * (attempts - 1))
-        if stream:
-            assert len(set(closed)) == len(requests)
+        wait = (7.0 if reason == "7" else 0.5) if rejected else 0.0
+        assert [call.args for call in sleep.await_args_list] == [(wait,)] * (2 * (attempts - 1))
+        assert not stream or len(set(closed)) == len(requests)
+
+
+@pytest.mark.parametrize("version", (None, "2024-10-21", "v1"))
+@pytest.mark.parametrize(("status", "detail", "marker", "sends"), (
+    (400, "prompt is too long", "prompt is too long", 1),
+    (400, "insufficient balance", "insufficient_quota", 1),
+    (400, "maximum context length", "maximum context length exceeded", 1),
+    *((status, "exceeds the context window", "exceeds the context window", 2) for status in (422, 429, 500)),
+))
+async def test_prepared_chat_status_preserves_safe_classification(monkeypatch, version, status, detail, marker, sends):
+    pytest.importorskip("langchain.agents")
+    pytest.importorskip("langchain_openai")
+    respond = MagicMock(side_effect=lambda _: httpx.Response(
+        status, headers={"Retry-After": "7", "X-Private": "fixture-secret"},
+        json={"error": {"message": f"{detail} fixture-secret"}},
+    ))
+    wait = AsyncMock()
+    provider = "azure" if version else "openai"
+    route = CompletionRoute(provider, provider, "gpt-4o")
+    request = CompletionRequest("gpt-4o", "gpt-4o", [{"role": "user", "content": "fixture-prompt"}], 1, False)
+    complete = completion_retry.retry_sdk_completion(agent_ai_handler.get_settings)(complete_prepared_chat)
+    monkeypatch.setattr(complete.retry, "sleep", wait)
+    with pytest.raises(openai.APIError, match=marker) as caught:
+        await complete(request, route, base_url="https://model.invalid/v1", api_key="fixture-key", api_version=version,
+                       http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+    assert respond.call_count == sends and [call.args for call in wait.await_args_list] == [(0.0,)] * (sends - 1)
+    error = caught.value.__cause__
+    assert error.status_code == status and error.__cause__ is error.__context__ is error.body is None
+    assert str(error.request.url) == "/chat/completions" and not error.request.content
+    assert set(error.request.headers) <= {"content-length"}
+    assert dict(error.response.headers) == {"retry-after": "7.0"} and not error.response.content
+    assert "fixture-secret" not in repr(caught.value) + repr(error)
 
 
 @pytest.mark.parametrize(("content_type", "invalid_body"), (
@@ -7445,36 +7477,31 @@ async def test_bare_model_provider_resolution_only_falls_back_for_bad_requests(m
         await _call(LiteLLMAIHandler(), "another-custom-model")
 
 
-async def test_azure_ad_token_and_endpoint_are_request_local(monkeypatch):
-    overrides = {
-        "AZURE_AD.CLIENT_ID": "client-id",
-        "AZURE_AD.API_BASE": "https://azure.example",
-        "OPENAI.DEPLOYMENT_ID": "azure-deployment",
-        "OPENAI.API_VERSION": "2026-01-01",
-    }
+@pytest.mark.parametrize("probe", (False, True))
+async def test_azure_ad_token_and_endpoint_are_request_local(monkeypatch, probe):
+    overrides = {"AZURE_AD.CLIENT_ID": "client-id", "AZURE_AD.API_BASE": "https://azure.example",
+                 "OPENAI.DEPLOYMENT_ID": "azure-deployment"}
+    overrides.update({} if probe else {"OPENAI.API_VERSION": "2026-01-01"})
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
     credential = object()
-    credentials = []
-    tokens = iter(("azure-ad-token-1", "azure-ad-token-2"))
+    tokens = ["probe-token"] if probe else ["azure-ad-token-1", "azure-ad-token-2"]
+    get_token = MagicMock(side_effect=tokens)
     monkeypatch.setattr(litellm_handler, "_get_azure_ad_credential", lambda settings: credential)
-
-    def get_token(received_credential):
-        credentials.append(received_credential)
-        return next(tokens)
-
     monkeypatch.setattr(litellm_handler, "_get_azure_ad_token", get_token)
     handler = LiteLLMAIHandler()
-
-    first_kwargs = await _call(handler, "gpt-4o")
-    second_kwargs = await _call(handler, "gpt-4o")
-
-    assert first_kwargs["model"] == "azure/gpt-4o"
-    assert first_kwargs["azure_ad_token"] == "azure-ad-token-1"
-    assert second_kwargs["azure_ad_token"] == "azure-ad-token-2"
-    assert first_kwargs["api_base"] == "https://azure.example"
-    assert first_kwargs["api_version"] == "2026-01-01"
-    assert first_kwargs["deployment_id"] == "azure-deployment"
-    assert credentials == [credential, credential]
+    if probe:
+        completion = AsyncMock(return_value=_mock_response())
+        await handler.probe_completion("gpt-4o", _completion=completion)
+        completion.assert_awaited_once()
+        calls = [completion.call_args.kwargs]
+    else:
+        calls = [await _call(handler, "gpt-4o") for _ in tokens]
+        assert calls[0]["api_version"] == "2026-01-01"
+    first = calls[0]
+    assert (first["model"], first["api_base"]) == ("azure/gpt-4o", "https://azure.example")
+    assert first["deployment_id"] == "azure-deployment"
+    assert [kwargs["azure_ad_token"] for kwargs in calls] == tokens
+    assert [call.args for call in get_token.call_args_list] == [(credential,)] * len(tokens)
 
 
 def test_azure_ad_token_requires_request_local_credential():
@@ -7495,37 +7522,9 @@ def test_azure_ad_token_error_redacts_provider_details(monkeypatch):
     assert "provider-secret" not in logger.error.call_args.args[0]
 
 
-async def test_health_probe_routes_azure_ad_token_per_request(monkeypatch):
-    overrides = {
-        "AZURE_AD.CLIENT_ID": "client-id",
-        "AZURE_AD.API_BASE": "https://azure.example",
-        "OPENAI.DEPLOYMENT_ID": "azure-deployment",
-    }
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
-    credential = object()
-    get_token = MagicMock(return_value="probe-token")
-    monkeypatch.setattr(litellm_handler, "_get_azure_ad_credential", lambda settings: credential)
-    monkeypatch.setattr(litellm_handler, "_get_azure_ad_token", get_token)
-    handler = LiteLLMAIHandler()
-    completion = AsyncMock(return_value=_mock_response())
-
-    await handler.probe_completion("gpt-4o", _completion=completion)
-
-    completion.assert_awaited_once()
-    assert completion.call_args.kwargs["model"] == "azure/gpt-4o"
-    assert completion.call_args.kwargs["azure_ad_token"] == "probe-token"
-    assert completion.call_args.kwargs["api_base"] == "https://azure.example"
-    assert completion.call_args.kwargs["deployment_id"] == "azure-deployment"
-    assert get_token.call_count == 1
-    assert all(token_call.args == (credential,) for token_call in get_token.call_args_list)
-
-
 def test_azure_ad_credential_creation_failure_is_logged(monkeypatch):
-    monkeypatch.setattr(
-        litellm_handler,
-        "get_settings",
-        lambda: _make_settings({"AZURE_AD.CLIENT_ID": "client-id"}),
-    )
+    settings = _make_settings({"AZURE_AD.CLIENT_ID": "client-id"})
+    monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
     logger = MagicMock()
     monkeypatch.setattr(litellm_handler, "get_logger", lambda: logger)
     secret = "azure-client-secret"

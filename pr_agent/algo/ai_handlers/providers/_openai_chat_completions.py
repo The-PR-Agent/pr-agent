@@ -68,8 +68,53 @@ def _chat_response_error(
     return status_error(message, response=clean_response, body=None)
 
 
+def _redacted_chat_status_error(error: APIStatusError) -> APIStatusError:
+    message = "Chat Completions request failed"
+    detail = error.message.casefold()
+    if error.code == "insufficient_quota" or any(phrase in detail for phrase in (
+        "credit balance is too low", "insufficient credits", "insufficient balance", "insufficient_quota",
+    )):
+        message += ": insufficient_quota"
+
+    if isinstance(error, BadRequestError):
+        # Preserve the fixed LangChain markers without adding a reviewer reason for a different phrase.
+        if error.code == "context_length_exceeded" or "context_length_exceeded" in str(error):
+            message += ": context_length_exceeded"
+        else:
+            overflow = next((phrase for phrase in (
+                "Input tokens exceed the configured limit", "prompt is too long", "ContextWindowExceededError",
+            ) if phrase in error.message), None)
+            if overflow:
+                message += f": {overflow}"
+            if any(phrase in detail for phrase in ("maximum context length", "input is too long", "too many tokens")):
+                message += ": maximum context length exceeded"
+    elif "exceeds the context window" in str(error):
+        # LangChain wraps this as an API error without a response status, so retry is immediate.
+        message += ": exceeds the context window"
+
+    retry_after = retry_after_seconds(error.response.headers)
+    response = httpx.Response(
+        error.status_code, request=httpx.Request("POST", "/chat/completions"),
+        headers={"Retry-After": str(retry_after)} if retry_after is not None else {},
+    )
+    return type(error)(message, response=response, body=None)
+
+
 class OpenAIChatCompletionsClient(AsyncOpenAI):
     """Inspect complete Chat Completions before LangChain converts the choices."""
+
+    _redact_status_errors = False
+
+    async def request(self, cast_to, options, *, stream=False, stream_cls=None):
+        try:
+            return await super().request(cast_to, options, stream=stream, stream_cls=stream_cls)
+        except APIStatusError as error:
+            if (not self._redact_status_errors or stream or error.response.is_success
+                    or not self._is_chat_completion(cast_to, error.response)):
+                raise
+            failure = _redacted_chat_status_error(error)
+        # Raise outside the SDK exception context, which also holds the original HTTPX exchange.
+        raise failure
 
     @staticmethod
     def _is_chat_completion(cast_to: type, response: httpx.Response) -> bool:

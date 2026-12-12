@@ -261,6 +261,10 @@ async def build_openai_chat_model(
         default_headers=default_headers, extra_headers=extra_headers, extra_body=extra_body or None,
         max_completion_tokens=request.max_completion_tokens, seed=request.seed, service_tier=request.service_tier,
         user=request.user, azure_api_version=azure_api_version, azure_ad_token=azure_ad_token, probe=probe,
+        redact_status_errors=(
+            not probe and not request.streaming and route.provider == route.transport
+            and route.transport in ("openai", "azure")
+        ),
     )
 
 
@@ -289,6 +293,7 @@ def build_openai_compatible_model(
     use_responses_api: bool = False,
     mantle: bool = False,
     verify_mistral_usage: bool = False,
+    redact_status_errors: bool = False,
 ) -> ChatOpenAI:
     """Use Chat Completions with the caller's request-scoped HTTP client."""
     from langchain_openai import ChatOpenAI
@@ -332,6 +337,7 @@ def build_openai_compatible_model(
         # Restore only the selected credential on this request-owned client.
         client._azure_ad_token = azure_ad_token
         client.api_key = api_key if azure_ad_token is None else API_KEY_SENTINEL
+    client._redact_status_errors = redact_status_errors
     # Classic Azure adds auth per call. Azure v1 also needs explicit auth
     # omissions in this layer for the SDK to recognize them.
     layers = (default_headers or {},) if azure_api_version is not None else (default_headers or {}, extra_headers or {})
