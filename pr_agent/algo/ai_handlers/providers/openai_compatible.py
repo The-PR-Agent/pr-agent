@@ -197,6 +197,37 @@ async def build_openai_chat_model(
     if route.transport == "azure":
         if route.provider != "azure" or not route.transport_model or not base_url:
             raise ValueError("Expected a resolved native Azure chat route")
+        if route.transport_model == request.transport_model == "azure/responses/gpt-4o":
+            endpoint = urlsplit(base_url)
+            v1 = api_version == "v1"
+            path = endpoint.path.rstrip("/")
+            expected_paths = ("", "/openai/v1", "/openai/v1/responses") if v1 else ("",)
+            if (probe or request.streaming or api_version not in ("2025-04-01-preview", "v1")
+                    or endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None
+                    or endpoint.query or endpoint.fragment or path not in expected_paths
+                    or f".{endpoint.hostname.rstrip('.')}".endswith(".gateway.ai.cloudflare.com")):
+                raise ValueError("Expected a verified non-streaming Azure Responses endpoint")
+            if (azure_ad_token and azure_ad_token.startswith("oidc/")) or not (api_key or azure_ad_token):
+                raise ValueError("Azure Responses requires a captured API key or literal Entra token")
+            if any(value is not None for value in (
+                request.reasoning_effort, request.extra_body_reasoning_effort, request.service_tier,
+                request.repetition_penalty, request.processing_mode, request.chat_template_kwargs,
+                request.thinking_token_budget, request.thinking, request.output_config,
+                request.cache_control_injection_points, request.bedrock_model_id, request.openrouter_reasoning,
+                request.openrouter_provider,
+            )) or request.bedrock_nontext_options:
+                raise ValueError("Unsupported prepared Azure Responses options")
+            return build_openai_compatible_model(
+                model="gpt-4o", base_url=endpoint._replace(path="/openai/v1" if v1 else "/openai").geturl(),
+                api_key=api_key, azure_ad_token=None if api_key else azure_ad_token, azure_api_version=api_version,
+                http_async_client=http_async_client, timeout=request.timeout, temperature=request.temperature,
+                max_completion_tokens=(
+                    request.max_completion_tokens if request.max_completion_tokens is not None else request.max_tokens
+                ),
+                user=request.user[:64] if request.user is not None else None,
+                organization=organization, project=project, default_headers=default_headers,
+                extra_headers=extra_headers, use_responses_api=True,
+            )
         azure_api_version = api_version or _AZURE_DEFAULT_API_VERSION
         if azure_ad_token and azure_ad_token.startswith("oidc/"):
             if azure_oidc is None:
@@ -314,7 +345,8 @@ def build_openai_compatible_model(
         "webhook_secret": "", "http_client": http_async_client, "timeout": timeout,
         "max_retries": 2 if probe else 0,
     }
-    if azure_api_version is None or azure_api_version in _AZURE_V1_API_VERSIONS:
+    azure_responses = azure_api_version is not None and use_responses_api
+    if not azure_responses and (azure_api_version is None or azure_api_version in _AZURE_V1_API_VERSIONS):
         if probe:
             client_class = OpenAIProbeCompletionsClient
         elif mantle:
@@ -327,10 +359,17 @@ def build_openai_compatible_model(
     else:
         from openai.lib.azure import API_KEY_SENTINEL
 
-        # Match Azure's direct deployment URLs as well as resource endpoints.
-        endpoint = {"base_url" if "/openai/deployments" in base_url else "azure_endpoint": base_url}
+        if azure_responses:
+            from pr_agent.algo.ai_handlers.providers.openai_responses import AzureResponsesClient
+
+            client_class = AzureResponsesClient
+        else:
+            client_class = AzureProbeCompletionsClient if probe else AzureChatCompletionsClient
+        # Match Azure's direct URLs as well as resource endpoints.
+        direct_url = azure_responses or "/openai/deployments" in base_url
+        endpoint = {"base_url" if direct_url else "azure_endpoint": base_url}
         client_options["api_key"] = api_key if azure_ad_token is None else None
-        client = (AzureProbeCompletionsClient if probe else AzureChatCompletionsClient)(
+        client = client_class(
             **endpoint, **client_options, api_version=azure_api_version, azure_ad_token=azure_ad_token,
         )
         # Older SDKs can fill the unused credential from the environment.
