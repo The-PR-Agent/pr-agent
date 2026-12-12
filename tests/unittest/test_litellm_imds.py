@@ -1980,37 +1980,20 @@ async def test_refresh_failure_activates_static_fallback_before_call(monkeypatch
     assert handler._aws_imds_fell_back is True
 
 
-@pytest.mark.asyncio
-async def test_bedrock_api_error_retries_with_static_request_credentials(monkeypatch):
+async def test_bedrock_api_error_retries_with_static_request_credentials(monkeypatch, aws_session):
     monkeypatch.setenv("AWS_USE_IMDS", "true")
     monkeypatch.setenv("AWS_REGION_NAME", "eu-west-1")
-    monkeypatch.setattr(
-        litellm_handler,
-        "get_settings",
-        lambda: _static_aws_settings(session_token="STATIC-TOKEN"),
+    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _static_aws_settings(session_token="STATIC-TOKEN"))
+    aws_session.get_credentials.return_value.get_frozen_credentials.return_value = _frozen_creds(token="IMDS-TOKEN")
+    error = openai.AuthenticationError(
+        "Bedrock auth failed", response=httpx.Response(401, request=httpx.Request("POST", "https://bedrock.example")),
+        body=None,
     )
-    credentials = MagicMock()
-    credentials.get_frozen_credentials.return_value = _frozen_creds(token="IMDS-TOKEN")
-    session = MagicMock()
-    session.get_credentials.return_value = credentials
-    session.region_name = "us-east-1"
-    calls = []
-
-    async def fail_then_succeed(**kwargs):
-        calls.append(kwargs)
-        if len(calls) == 1:
-            raise openai.AuthenticationError(
-                "Bedrock auth failed",
-                response=httpx.Response(401, request=httpx.Request("POST", "https://bedrock.example")),
-                body=None,
-            )
-        return _mock_response()
-
-    with patch("boto3.Session", return_value=session):
-        handler = LiteLLMAIHandler()
-        with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", side_effect=fail_then_succeed):
-            await handler.chat_completion(model="bedrock/anthropic.claude-sonnet-4-5", system="sys", user="usr")
-
+    completion = AsyncMock(side_effect=(error, _mock_response()))
+    handler = LiteLLMAIHandler()
+    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", completion):
+        await handler.chat_completion(model="bedrock/anthropic.claude-sonnet-4-5", system="sys", user="usr")
+    calls = [call.kwargs for call in completion.await_args_list]
     assert calls[0]["aws_access_key_id"] == "IMDS-KEY"
     assert calls[0]["aws_secret_access_key"] == "IMDS-SECRET"
     assert calls[0]["aws_session_token"] == "IMDS-TOKEN"
@@ -2034,8 +2017,7 @@ async def test_bedrock_api_error_retries_with_static_request_credentials(monkeyp
     ("bedrock/eu-west-1/us.openai.gpt-5.6-sol", None),
     ("bedrock/us.openai.gpt-5.6-sol", "arn:aws:bedrock:eu-west-1:123:inference-profile/model"),
 ))
-@pytest.mark.asyncio
-async def test_bedrock_static_fallback_preserves_request_region(monkeypatch, model, model_id):
+async def test_bedrock_static_fallback_preserves_request_region(monkeypatch, model, model_id, aws_session):
     monkeypatch.setenv("AWS_USE_IMDS", "true")
     monkeypatch.setenv("AWS_REGION_NAME", "ap-south-1")
     monkeypatch.setenv("BEDROCK_MANTLE_API_BASE", "https://bedrock-mantle.eu-west-1.api.aws/v1")
@@ -2047,32 +2029,17 @@ async def test_bedrock_static_fallback_preserves_request_region(monkeypatch, mod
             overrides={"litellm.model_id": model_id, "config.model": model} if model_id else {},
         ),
     )
-    credentials = MagicMock()
-    credentials.get_frozen_credentials.return_value = _frozen_creds(token="IMDS-TOKEN")
-    session = MagicMock()
-    session.get_credentials.return_value = credentials
-    session.region_name = "eu-west-1"
-    calls = []
-
-    async def fail_then_succeed(**kwargs):
-        calls.append(kwargs)
-        if len(calls) == 1:
-            raise openai.AuthenticationError(
-                "Bedrock auth failed",
-                response=httpx.Response(401, request=httpx.Request("POST", "https://bedrock.example")),
-                body=None,
-            )
-        return _mock_response()
-
-    with patch("boto3.Session", return_value=session):
-        handler = LiteLLMAIHandler()
-        with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", side_effect=fail_then_succeed):
-            await handler.chat_completion(
-                model=model,
-                system="sys",
-                user="usr",
-            )
-
+    aws_session.get_credentials.return_value.get_frozen_credentials.return_value = _frozen_creds(token="IMDS-TOKEN")
+    aws_session.region_name = "eu-west-1"
+    error = openai.AuthenticationError(
+        "Bedrock auth failed", response=httpx.Response(401, request=httpx.Request("POST", "https://bedrock.example")),
+        body=None,
+    )
+    completion = AsyncMock(side_effect=(error, _mock_response()))
+    handler = LiteLLMAIHandler()
+    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", completion):
+        await handler.chat_completion(model=model, system="sys", user="usr")
+    calls = [call.kwargs for call in completion.await_args_list]
     assert calls[0]["aws_access_key_id"] == "IMDS-KEY"
     assert calls[0]["aws_region_name"] == "eu-west-1"
     assert calls[1]["aws_access_key_id"] == "STATIC-KEY"
@@ -2105,24 +2072,14 @@ async def test_bedrock_static_fallback_preserves_request_region(monkeypatch, mod
         ),
     ),
 )
-@pytest.mark.asyncio
-async def test_health_probe_does_not_retry_api_errors(monkeypatch, error):
+async def test_health_probe_does_not_retry_api_errors(monkeypatch, error, aws_session):
     monkeypatch.setenv("AWS_USE_IMDS", "true")
     monkeypatch.setattr(litellm_handler, "get_settings", _static_aws_settings)
-    credentials = MagicMock()
-    credentials.get_frozen_credentials.return_value = _frozen_creds()
-    session = MagicMock()
-    session.get_credentials.return_value = credentials
-    session.region_name = "us-east-1"
     completion = AsyncMock(side_effect=error)
 
-    with patch("boto3.Session", return_value=session):
-        handler = LiteLLMAIHandler()
-        with pytest.raises(type(error)):
-            await handler.probe_completion(
-                model="bedrock/anthropic.claude-sonnet-4-5",
-                _completion=completion,
-            )
+    handler = LiteLLMAIHandler()
+    with pytest.raises(type(error)):
+        await handler.probe_completion(model="bedrock/anthropic.claude-sonnet-4-5", _completion=completion)
 
     completion.assert_awaited_once()
     assert completion.call_args.kwargs["aws_access_key_id"] == "IMDS-KEY"
@@ -2130,71 +2087,32 @@ async def test_health_probe_does_not_retry_api_errors(monkeypatch, error):
     assert not handler._aws_bedrock_lock.locked()
 
 
-@pytest.mark.asyncio
-async def test_chat_completion_preserves_static_fallback_for_permission_error(monkeypatch):
-    error = openai.PermissionDeniedError(
+@pytest.mark.parametrize(("error", "fallback"), (
+    (openai.PermissionDeniedError(
         "Bedrock - AccessDeniedException: User is not authorized to perform this action",
         response=httpx.Response(403, request=httpx.Request("POST", "https://bedrock.example")),
         body=None,
-    )
+    ), True),
+    (openai.InternalServerError(
+        "Bedrock service unavailable",
+        response=httpx.Response(503, request=httpx.Request("POST", "https://bedrock.example")),
+        body=None,
+    ), False),
+    (openai.APITimeoutError(request=httpx.Request("POST", "https://bedrock.example")), False),
+))
+async def test_chat_completion_selects_static_fallback_by_error_type(monkeypatch, error, fallback, aws_session):
     monkeypatch.setenv("AWS_USE_IMDS", "true")
     monkeypatch.setattr(litellm_handler, "get_settings", _static_aws_settings)
-    credentials = MagicMock()
-    credentials.get_frozen_credentials.return_value = _frozen_creds()
-    session = MagicMock()
-    session.get_credentials.return_value = credentials
-    session.region_name = "us-east-1"
     completion = AsyncMock(side_effect=(error, _mock_response()))
 
-    with patch("boto3.Session", return_value=session):
-        handler = LiteLLMAIHandler()
-        with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", completion):
-            await handler.chat_completion(
-                model="bedrock/anthropic.claude-sonnet-4-5",
-                system="sys",
-                user="usr",
-            )
+    handler = LiteLLMAIHandler()
+    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", completion):
+        await handler.chat_completion(model="bedrock/anthropic.claude-sonnet-4-5", system="sys", user="usr")
 
     assert completion.await_count == 2
-    assert completion.await_args_list[0].kwargs["aws_access_key_id"] == "IMDS-KEY"
-    assert completion.await_args_list[1].kwargs["aws_access_key_id"] == "STATIC-KEY"
-    assert handler._aws_imds_fell_back is True
-
-
-@pytest.mark.parametrize(
-    "error",
-    (
-        openai.InternalServerError(
-            "Bedrock service unavailable",
-            response=httpx.Response(503, request=httpx.Request("POST", "https://bedrock.example")),
-            body=None,
-        ),
-        openai.APITimeoutError(request=httpx.Request("POST", "https://bedrock.example")),
-    ),
-)
-@pytest.mark.asyncio
-async def test_chat_completion_retries_transient_api_errors_without_static_fallback(monkeypatch, error):
-    monkeypatch.setenv("AWS_USE_IMDS", "true")
-    monkeypatch.setattr(litellm_handler, "get_settings", _static_aws_settings)
-    credentials = MagicMock()
-    credentials.get_frozen_credentials.return_value = _frozen_creds()
-    session = MagicMock()
-    session.get_credentials.return_value = credentials
-    session.region_name = "us-east-1"
-    completion = AsyncMock(side_effect=(error, _mock_response()))
-
-    with patch("boto3.Session", return_value=session):
-        handler = LiteLLMAIHandler()
-        with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", completion):
-            await handler.chat_completion(
-                model="bedrock/anthropic.claude-sonnet-4-5",
-                system="sys",
-                user="usr",
-            )
-
-    assert completion.await_count == 2
-    assert [call.kwargs["aws_access_key_id"] for call in completion.await_args_list] == ["IMDS-KEY", "IMDS-KEY"]
-    assert handler._aws_imds_fell_back is False
+    keys = [call.kwargs["aws_access_key_id"] for call in completion.await_args_list]
+    assert keys == ["IMDS-KEY", "STATIC-KEY" if fallback else "IMDS-KEY"]
+    assert handler._aws_imds_fell_back is fallback
 
 
 @pytest.mark.asyncio

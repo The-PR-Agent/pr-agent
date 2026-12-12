@@ -5,12 +5,14 @@ import atexit
 import inspect
 import json
 import os
+from binascii import crc32
 from contextlib import asynccontextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from itertools import product
+from struct import pack
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, quote, unquote, urlparse
@@ -8700,9 +8702,29 @@ async def test_native_bedrock_model_region_precedence(monkeypatch, model_source,
     assert handler._aws_active_creds == captured
 
 
+def _converse_stream_frame(name, value, *, exception=False):
+    def header(key, text):
+        key, text = key.encode(), text.encode()
+        return bytes([len(key)]) + key + b"\x07" + pack("!H", len(text)) + text
+
+    headers = (header(":message-type", "exception" if exception else "event")
+               + header(":exception-type" if exception else ":event-type", name)
+               + header(":content-type", "application/json"))
+    payload = json.dumps(value, ensure_ascii=False).encode()
+    prelude = pack("!II", 16 + len(headers) + len(payload), len(headers))
+    frame = prelude + pack("!I", crc32(prelude)) + headers + payload
+    return frame + pack("!I", crc32(frame))
+
+
 @pytest.mark.usefixtures("native_endpoint_runtime")
 @pytest.mark.parametrize(("target", "failure", "error_type", "sends", "waits"), (
     *((target, None, None, 1, []) for target in ("plain", "model_arn", "configured_arn")),
+    ("stream", None, None, 1, []), ("stream_eof", None, InterruptedStreamError, 2, [0]),
+    ("stream_cancel", None, asyncio.CancelledError, 1, []),
+    *(("stream_bad_status", kind, openai.APIStatusError, 3, [0.123, 0.123])
+      for kind in (httpx.ReadTimeout, httpx.RemoteProtocolError)),
+    ("stream_error", "modelStreamErrorException", openai.BadRequestError, 1, []),
+    ("stream_error", "throttlingException", InterruptedStreamError, 2, [0]),
     ("plain", 400, openai.BadRequestError, 1, []), ("plain", 401, openai.AuthenticationError, 1, []),
     ("plain", (400, "The security token included in the request is invalid"), openai.AuthenticationError, 1, []),
     ("plain", (403, "The security token included in the request is invalid"), openai.AuthenticationError, 1, []),
@@ -8724,6 +8746,7 @@ async def test_prepared_bedrock_converse_uses_owned_sigv4(
     pytest.importorskip("langchain_aws")
     from pr_agent.algo.ai_handlers.providers.bedrock_converse import BedrockSigV4Credentials
 
+    streaming = target.startswith("stream")
     sonnet = "anthropic.claude-3-5-sonnet-20240620-v1:0"
     arn = f"arn:aws:bedrock:eu-west-1:123456789012:inference-profile/{sonnet}"
     model = "bedrock/converse/" + (arn if target == "model_arn" else sonnet)
@@ -8734,24 +8757,67 @@ async def test_prepared_bedrock_converse_uses_owned_sigv4(
         "aws.AWS_BEDROCK_RUNTIME_ENDPOINT": endpoint, "litellm.model_id": arn if target == "configured_arn" else None,
     })
     settings.config.ai_timeout = 7.25
-    settings.config.get = {"max_output_tokens": 8192 if target == "model_arn" else 0,
+    settings.config.get = {"max_output_tokens": 8192 if streaming or target == "model_arn" else 0,
                            "num_retries": 2, "retry_same_model_on_timeout": bool(waits)}.get
     monkeypatch.setenv("AWS_CONFIG_FILE", os.devnull)
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", os.devnull)
     for module in (litellm_handler, litellm_helpers):
         monkeypatch.setattr(module, "get_settings", lambda: settings)
     handler = LiteLLMAIHandler()
+    if streaming:
+        monkeypatch.setattr(handler, "_requires_streaming", lambda model: True)
     plans, routes = _record_prepared_chat(monkeypatch, handler)
     dispatch = AsyncMock(wraps=handler._acompletion)
     monkeypatch.setattr(handler, "_acompletion", dispatch)
     legacy_sleep, candidate_sleep = AsyncMock(), AsyncMock()
     monkeypatch.setattr(handler._chat_completion_with_retry.retry, "sleep", legacy_sleep)
     monkeypatch.setattr(completion_retry, "wait_random_exponential", lambda **kwargs: lambda state: 0.5)
-    captured = []
-    stop_reason = {"model_arn": "content_filtered", "configured_arn": "malformed_model_output"}.get(target, "end_turn")
+    captured, closed, blocked = [], [], asyncio.Event()
+    stop_reason = {"model_arn": "content_filtered", "configured_arn": "malformed_model_output",
+                   "stream": "max_tokens"}.get(target, "end_turn")
+    tokens = {
+        "inputTokens": 5, "outputTokens": 2, "totalTokens": 17, "cacheReadInputTokens": 7, "cacheWriteInputTokens": 3,
+    }
+
+    class Wire(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            if target == "stream_bad_status":
+                raise failure("upstream private detail", request=captured[-1])
+            data = _converse_stream_frame("messageStart", {"role": "assistant"})
+            for index, text in enumerate(("  owned-\n", "answer  ")):
+                data += _converse_stream_frame(
+                    "contentBlockDelta", {"contentBlockIndex": index, "delta": {"text": text}},
+                )
+                data += _converse_stream_frame("contentBlockStop", {"contentBlockIndex": index})
+            if target == "stream":
+                data += _converse_stream_frame("messageStop", {"stopReason": stop_reason})
+                data += _converse_stream_frame("metadata", {"usage": tokens, "metrics": {"latencyMs": 3}})
+            if target == "stream_error":
+                data += _converse_stream_frame(failure, {"message": "upstream private detail"}, exception=True)
+            for index in range(0, len(data), 19):
+                yield data[index:index + 19]
+            if target == "stream_cancel":
+                blocked.set()
+                await asyncio.Future()
+
+        async def aclose(self):
+            closed.append(self)
+
+    async def invoke(call):
+        if target != "stream_cancel":
+            return await call
+        task = asyncio.create_task(call)
+        await asyncio.wait_for(blocked.wait(), timeout=2)
+        blocked.clear()
+        task.cancel()
+        return await task
 
     def send(request):
         captured.append(request)
+        if streaming:
+            status = 503 if target == "stream_bad_status" else 200
+            return httpx.Response(status, headers={"content-type": "application/vnd.amazon.eventstream",
+                                                   "Retry-After": "0.123"}, stream=Wire())
         if failure:
             if isinstance(failure, type):
                 raise failure("upstream private detail", request=request)
@@ -8761,16 +8827,17 @@ async def test_prepared_bedrock_converse_uses_owned_sigv4(
         return httpx.Response(200, request=request, json={
             "output": {"message": {"role": "assistant", "content": [{"text": "  owned-answer  "}]}},
             "stopReason": stop_reason, "metrics": {"latencyMs": 3},
-            "usage": {"inputTokens": 5, "outputTokens": 2, "totalTokens": 17,
-                      "cacheReadInputTokens": 7, "cacheWriteInputTokens": 3},
+            "usage": tokens,
         })
 
     transport = httpx.MockTransport(send)
     run = init_run_details()
-    with monkeypatch.context() as legacy, (pytest.raises(error_type) if error_type else nullcontext()) as upstream:
+    legacy_type = MidStreamFallbackError if streaming and error_type is InterruptedStreamError else error_type
+    with monkeypatch.context() as legacy, (pytest.raises(legacy_type) if legacy_type else nullcontext()) as upstream:
         legacy.setattr(httpx.AsyncClient, "_transport_for_url", lambda client, url: transport)
-        result = await handler.chat_completion(model, "synthetic-system", "synthetic-prompt")
+        result = await invoke(handler.chat_completion(model, "synthetic-system", "synthetic-prompt"))
     assert len(captured) == sends and len(plans) == len(routes) == len(waits) + 1
+    closed.clear()
     args = dispatch.await_args.kwargs
     credentials = BedrockSigV4Credentials(
         args["aws_region_name"], args["aws_access_key_id"], args["aws_secret_access_key"], args["aws_session_token"],
@@ -8793,36 +8860,48 @@ async def test_prepared_bedrock_converse_uses_owned_sigv4(
     attempt.retry.sleep = candidate_sleep
     caplog.clear()
     with caplog.at_level("DEBUG"), (pytest.raises(error_type) if error_type else nullcontext()) as caught:
-        completed, usage = await attempt()
+        completed, usage = await invoke(attempt())
     for sleep in (legacy_sleep, candidate_sleep):
         assert [entry.args[0] for entry in sleep.await_args_list] == waits
     assert all(client.is_closed for client in clients) and len(captured) == 2 * sends
     assert not any(value in caplog.text for value in (
         "synthetic-prompt", "owned-answer", "owned-session", "upstream private detail", "private header",
     ))
-    expected_path = quote(sonnet if target == "plain" else arn, safe="")
+    expected_path = quote(sonnet if streaming or target == "plain" else arn, safe="")
+    operation = "converse-stream" if streaming else "converse"
     for request in captured:
-        assert str(request.url) == f"{endpoint}/model/{expected_path}/converse" and request.method == "POST"
+        assert str(request.url) == f"{endpoint}/model/{expected_path}/{operation}" and request.method == "POST"
         assert json.loads(request.content) == json.loads(captured[0].content)
         auth = request.headers["Authorization"]
         assert auth.startswith("AWS4-HMAC-SHA256 Credential=owned-key/")
-        assert f"/{'us-east-1' if target == 'plain' else 'eu-west-1'}/bedrock/aws4_request" in auth
+        assert f"/{'us-east-1' if streaming or target == 'plain' else 'eu-west-1'}/bedrock/aws4_request" in auth
         assert request.headers["X-Amz-Security-Token"] == "owned-session"
         assert set(request.extensions["timeout"].values()) == {7.25}
     if caught:
         error = caught.value
+        if streaming:
+            assert len(closed) == sends and type(error) is error_type
+        if streaming and target != "stream_bad_status":
+            assert getattr(error, "status_code", None) == getattr(upstream.value, "status_code", None)
+            assert not getattr(error, "body", None)
+            assert "upstream private detail" not in str(error)
+            return
         assert type(error) is error_type and error.status_code == upstream.value.status_code
         assert error.__context__ is None and error.body is None
         assert not error.request.content and set(error.request.headers) <= {"content-length"}
         assert "upstream private detail" not in str(error)
-        if isinstance(failure, type):
+        if not streaming and isinstance(failure, type):
             assert type(error.__cause__) is failure and "upstream private detail" not in str(error.__cause__)
             assert set(error.__cause__.request.headers) <= {"content-length"} and not error.__cause__.request.content
         else:
             assert not error.response.content and dict(error.response.headers) == {"retry-after": "0.123"}
         return
-    expected = ("  owned-answer  ", "content_filter" if target == "model_arn" else "stop")
+    expected = (("  owned-\nanswer  ", "length") if streaming
+                else ("  owned-answer  ", "content_filter" if target == "model_arn" else "stop"))
     assert (completed.text, completed.finish_reason) == result == expected
+    if streaming:
+        assert len(closed) == 1 and captured[0].content == captured[-1].content
+        assert usage["input_token_details"] == {"cache_creation": 3, "cache_read": 7}
     counts = usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]
     assert counts == (run.prompt_tokens, run.completion_tokens, run.total_tokens) == (15, 2, 17)
 

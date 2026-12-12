@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from asyncio import wait_for
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -11,14 +12,18 @@ import openai
 from botocore.auth import SIGV4_TIMESTAMP, SigV4Auth, get_current_datetime
 from botocore.awsrequest import AWSRequest
 from botocore.credentials import Credentials
+from botocore.eventstream import EventStreamBuffer, ParserError
 from botocore.loaders import Loader
 from botocore.model import ServiceModel
+from botocore.parsers import EventStreamJSONParser, ResponseParserError
 from botocore.serialize import create_serializer
 from langchain_aws.chat_models.bedrock_converse import _messages_to_bedrock, _parse_response
 from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from pydantic import Field
 
+from pr_agent.algo.ai_handlers.completion_errors import InterruptedStreamError
 from pr_agent.algo.ai_handlers.completion_retry import retry_after_seconds
 
 if TYPE_CHECKING:
@@ -30,6 +35,12 @@ if TYPE_CHECKING:
 _LOADER = Loader(extra_search_paths=[Loader.BUILTIN_DATA_PATH], include_default_search_paths=False)
 _SERVICE = ServiceModel(_LOADER.load_service_model("bedrock-runtime", "service-2"))
 _CONVERSE = _SERVICE.operation_model("Converse")
+_CONVERSE_STREAM = _SERVICE.operation_model("ConverseStream")
+_CONVERSE_STREAM_EVENT = _CONVERSE_STREAM.output_shape.members["stream"]
+_CONVERSE_EVENT_ERRORS = {
+    name: status for name, shape in _CONVERSE_STREAM_EVENT.members.items()
+    if (status := shape.metadata.get("error", {}).get("httpStatusCode")) is not None
+}
 _STATUS_ERRORS = {
     401: openai.AuthenticationError,
     403: openai.PermissionDeniedError,
@@ -64,6 +75,66 @@ def _converse_response_error(response: httpx.Response) -> openai.APIError:
     return error
 
 
+def _stream_interruption(status: int) -> InterruptedStreamError:
+    error = InterruptedStreamError(
+        "Bedrock ConverseStream did not complete", request=httpx.Request("POST", "/converse-stream"), body=None,
+    )
+    error.status_code = status
+    return error
+
+
+async def _read_converse_stream(response: httpx.Response) -> AIMessage:
+    buffer = EventStreamBuffer()
+    parser = EventStreamJSONParser()
+    text_parts, metadata, finish_reason = [], {}, None
+    pending = frame_count = 0
+    interrupted = None
+    try:
+        async for part in response.aiter_bytes():
+            pending += len(part)
+            buffer.add_data(part)
+            for frame in buffer:
+                frame_count += 1
+                pending -= frame.prelude.total_length
+                record = frame.to_response_dict()
+                event_type = frame.headers.get(":exception-type") or frame.headers.get(":event-type")
+                status = _CONVERSE_EVENT_ERRORS.get(event_type, record["status_code"])
+                if status != 200:
+                    error = _converse_response_error(httpx.Response(status))
+                    if status == 429 or status >= 500:
+                        raise _stream_interruption(error.status_code)
+                    raise error
+                parsed = parser.parse(record, _CONVERSE_STREAM_EVENT)
+                if delta := parsed.get("contentBlockDelta"):
+                    if isinstance(visible := delta.get("delta", {}).get("text"), str):
+                        text_parts.append(visible)
+                elif stop := parsed.get("messageStop"):
+                    finish_reason = stop.get("stopReason")
+                elif fields := parsed.get("metadata"):
+                    metadata.update(fields)
+    except (httpx.ReadError, httpx.RemoteProtocolError):
+        if not finish_reason:
+            interrupted = 500
+        pending = 0
+    except httpx.TimeoutException:
+        interrupted = 408
+    except (httpx.TransportError, ParserError, ResponseParserError):
+        interrupted = 500
+    if interrupted is not None:
+        raise _stream_interruption(interrupted)
+    if pending or not frame_count:
+        raise _stream_interruption(502)
+    if not finish_reason:
+        raise _stream_interruption(500)
+
+    text = "".join(text_parts)
+    if "usage" not in metadata:
+        return AIMessage(content=text, response_metadata={"stopReason": finish_reason})
+    return _parse_response({
+        **metadata, "stopReason": finish_reason, "output": {"message": {"content": [{"text": text}]}},
+    })
+
+
 @dataclass(frozen=True)
 class BedrockSigV4Credentials:
     region: str
@@ -87,6 +158,7 @@ class _BedrockConverseChatModel(BaseChatModel):
     model_id: str
     base_url: str
     timeout: float | None
+    streaming: bool
     temperature: float | None
     max_tokens: int | None
     credentials: BedrockSigV4Credentials = Field(exclude=True, repr=False)
@@ -108,7 +180,8 @@ class _BedrockConverseChatModel(BaseChatModel):
         params = {"modelId": self.model_id, "messages": bedrock_messages, "inferenceConfig": inference}
         if system:
             params["system"] = system
-        serialized = create_serializer(_SERVICE.metadata["protocol"]).serialize_to_request(params, _CONVERSE)
+        operation = _CONVERSE_STREAM if self.streaming else _CONVERSE
+        serialized = create_serializer(_SERVICE.metadata["protocol"]).serialize_to_request(params, operation)
         url = self.base_url.rstrip("/") + serialized["url_path"]
         signed = AWSRequest(
             method=serialized["method"], url=url, data=serialized["body"], headers=serialized["headers"],
@@ -120,10 +193,14 @@ class _BedrockConverseChatModel(BaseChatModel):
         failure = cause = None
         try:
             try:
-                response = await self.http_client.send(http_request, auth=None, follow_redirects=False)
+                response = await self.http_client.send(
+                    http_request, stream=self.streaming, auth=None, follow_redirects=False,
+                )
             except httpx.ConnectError:
                 # Match the legacy immediate reconnect before any response has arrived.
-                response = await self.http_client.send(http_request, auth=None, follow_redirects=False)
+                response = await self.http_client.send(
+                    http_request, stream=self.streaming, auth=None, follow_redirects=False,
+                )
         except httpx.TransportError as error:
             request = httpx.Request("POST", "/converse")
             cause = type(error)("Bedrock Converse transport failed", request=request)
@@ -135,9 +212,23 @@ class _BedrockConverseChatModel(BaseChatModel):
                 failure.status_code = 500
         if failure is not None:
             raise failure from cause
-        if not response.is_success:
-            raise _converse_response_error(response)
-        message = _parse_response(response.json())
+        if self.streaming:
+            try:
+                if response.status_code != 200:
+                    try:
+                        await wait_for(response.aread(), timeout=5.0)
+                    except (httpx.RequestError, httpx.StreamError, TimeoutError):
+                        error_response = httpx.Response(response.status_code, headers=response.headers)
+                    else:
+                        error_response = response
+                    raise _converse_response_error(error_response)
+                message = await _read_converse_stream(response)
+            finally:
+                await response.aclose()
+        else:
+            if not response.is_success:
+                raise _converse_response_error(response)
+            message = _parse_response(response.json())
         message.response_metadata.setdefault("finish_reason", message.response_metadata.get("stopReason"))
         message.response_metadata["model_provider"] = "bedrock_converse"
         return ChatResult(generations=[ChatGeneration(message=message)])
@@ -161,11 +252,11 @@ async def complete_bedrock_converse(
         raise ValueError("Expected a resolved Bedrock Runtime Converse route")
     if not all((credentials.region, credentials.access_key_id, credentials.secret_access_key)):
         raise ValueError("Bedrock Converse requires a captured region, access key, and secret key")
-    if request.streaming or not request.messages or any(
+    if not request.messages or any(
         message.get("role") not in ("system", "user") or not isinstance(message.get("content"), str)
         for message in request.messages
     ):
-        raise ValueError("Bedrock Converse requires a prepared non-streaming text request")
+        raise ValueError("Bedrock Converse requires a prepared text request")
     if request.bedrock_nontext_options or any(value is not None for value in (
         request.thinking, request.output_config, request.reasoning_effort, request.max_completion_tokens,
         request.seed, request.service_tier, request.extra_body_reasoning_effort, request.user,
@@ -186,7 +277,8 @@ async def complete_bedrock_converse(
     async def build_model(client):
         return _BedrockConverseChatModel(
             model_id=model_id, base_url=base_url, timeout=request.timeout, temperature=request.temperature,
-            max_tokens=request.max_tokens, credentials=credentials, http_client=client, disable_streaming=True,
+            streaming=request.streaming, max_tokens=request.max_tokens, credentials=credentials,
+            http_client=client, disable_streaming=True,
         )
 
     return await complete_agent_attempt(
