@@ -3075,6 +3075,107 @@ async def test_prepared_chat_status_preserves_safe_classification(monkeypatch, v
     assert "fixture-secret" not in repr(caught.value) + repr(error)
 
 
+@pytest.mark.usefixtures("native_endpoint_runtime")
+@pytest.mark.parametrize("version", (None, "2024-10-21", "v1"))
+@pytest.mark.parametrize(("body", "direct_waits", "azure_waits", "marker", "recover"), (
+    ({}, [0], [0], "", False), ({}, [0], [0], "", True),
+    ({"type": "invalid_request_error"}, [], [0], "", False),
+    ({"type": "invalid_request_error", "message": "Incorrect API key provided"}, [0], [0], "", False),
+    ({"code": "content_policy_violation", "type": "invalid_request_error"}, [], [], "", False),
+    ({"code": "content_policy_violation"}, [0], [], "", False),
+    ({"code": "content_filter", "innererror": {"code": "ResponsibleAIPolicyViolation"}}, [0], [], "", False),
+    ({"code": "content_filter"}, [0], [0], "", False),
+    ({"code": "rate_limit_exceeded"}, [7, 7], [0], "", False),
+    ({"message": "Echoed token id 429"}, [0], [0], "", False),
+    ({"type": "authentication_error", "message": "Invalid API key"}, [0], [0], "authentication error", False),
+    ({"code": "insufficient_quota"}, [0], [0], "insufficient_quota", False),
+    ({"code": "context_length_exceeded", "message": "Input is too long"}, [0], [0], "maximum context length", False),
+    ({"message": "Input exceeds the context window"}, [0], [0], "exceeds the context window", False),
+    *(({"message": value}, [7, 7], [0], "", False) for value in
+      ("Rate limit reached", "Request too large", "Service tier capacity exceeded",
+       "The server had an error processing your request.", "Web server is returning an unknown error")),
+    ({"param": "rate_limit"}, [7, 7], [0], "", False), ({"code": "cyber_policy"}, [], [0], "", False),
+    ({"message": "This model's maximum context length is 128000 tokens"}, [], [0], "maximum context length", False),
+    ({"message": "Internal server error"}, [0], [7, 7], "", False),
+    ({"message": "Connection error"}, [0], [7, 7], "connection error", False),
+    ({"code": "invalid_encrypted_content"}, [], [], "", False),
+    ({"innererror": {"content_filter_result": {"reason": "content_policy_violation"}}}, [0], [], "", False),
+))
+async def test_chat_403_fallback(monkeypatch, version, body, direct_waits, azure_waits, marker, recover):
+    from pr_agent.algo import pr_processing
+
+    pytest.importorskip("langchain_openai")
+    models, deployments = ("gpt-4o", "gpt-4o-mini"), ("primary-slot", "fallback-slot")
+    provider = "azure" if version else "openai"
+    endpoint = "https://azure403.invalid" if version else "https://openai403.invalid/v1"
+    opts = {"key": "fixture-key", "api_base": endpoint}
+    if version:
+        opts.update(api_type=provider, api_version=version,
+                    deployment_id=deployments[0], fallback_deployments=[deployments[1]])
+    config = {"model": models[0], "fallback_models": [models[1]], "num_retries": 2, "ai_timeout": 5,
+              "verbosity_level": 0, "seed": -1, "max_model_iterations": 1, "reasoning_effort": None,
+              "custom_reasoning_model": False, "max_model_tokens": 32000}
+    settings = Dynaconf(settings_files=[], config=config, openai=opts, litellm={"turn_off_message_logging": True})
+    for module in (agent_ai_handler, litellm_handler, litellm_helpers, pr_processing):
+        monkeypatch.setattr(module, "get_settings", lambda **_: settings)
+    monkeypatch.setattr(pr_processing, "route_primary_model", lambda *_: None)
+    wait, sent, clients = AsyncMock(), [], []
+
+    def respond(request):
+        assert request.url.host == httpx.URL(endpoint).host and request.url.path.endswith("/chat/completions")
+        sku = json.loads(request.content)["model"]
+        sent.append(sku)
+        if sku in (models[1], deployments[1]) or (recover and len(sent) == 2):
+            return _sdk_chat_response(request, content=f"success:{sku}")
+        payload = {**body, "message": f"{body.get('message', 'Forbidden')} private-fixture"}
+        headers = {"Retry-After": "7", "X-Private": "private-fixture"}
+        return httpx.Response(403, headers=headers, json={"error": payload})
+
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(httpx.AsyncClient, "_transport_for_url", lambda *_: transport)
+    monkeypatch.setattr(LiteLLMAIHandler._chat_completion_with_retry.retry, "sleep", wait)
+    legacy = LiteLLMAIHandler()
+
+    def factory():
+        clients.append(httpx.AsyncClient(transport=transport))
+        return clients[-1]
+
+    @completion_retry.retry_sdk_completion(lambda: settings)
+    async def native(model):
+        sku = settings.get("openai.deployment_id") or model
+        plan = CompletionRequest(model, sku, [{"role": "user", "content": "fixture-prompt"}], 5, False)
+        route = CompletionRoute(provider, provider, sku)
+        result, _ = await complete_prepared_chat(plan, route, base_url=endpoint, api_key="fixture-key",
+                                                  api_version=version, http_client_factory=factory)
+        return result.text, result.finish_reason
+
+    native.retry.sleep = wait
+    primary, fallback = deployments if version else models
+    waits = azure_waits if version else direct_waits
+    expected = [primary] * (1 + len(waits)) + ([] if recover else [fallback])
+    for use_native in (False, True):
+        async def complete(model, *, use_native=use_native):
+            if not use_native:
+                return await legacy.chat_completion(model, "sys", "fixture-prompt")
+            try:
+                return await native(model)
+            except openai.APIError as error:
+                failure = error.__cause__ or error
+                assert failure.body is failure.__context__ is failure.__cause__ is None
+                assert str(failure.request.url) == "/chat/completions"
+                assert set(failure.request.headers) <= {"content-length"} and not failure.request.content
+                assert dict(failure.response.headers) == {"retry-after": "7.0"} and not failure.response.content
+                assert "private-fixture" not in repr(error) + repr(failure) and marker in str(error)
+                raise
+
+        result = await pr_processing.retry_with_fallback_models(complete)
+        assert result == (f"success:{primary if recover else fallback}", "stop")
+        assert sent == expected and [call.args[0] for call in wait.await_args_list] == waits
+        sent.clear()
+        wait.reset_mock()
+    assert len(clients) == len(expected) and all(client.is_closed for client in clients)
+
+
 @pytest.mark.parametrize(("content_type", "invalid_body"), (
     ("application/json", b'{"private provider response":'),
     ("application/json", b"\xff"),

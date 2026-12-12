@@ -376,7 +376,8 @@ def build_openai_compatible_model(
         # Restore only the selected credential on this request-owned client.
         client._azure_ad_token = azure_ad_token
         client.api_key = api_key if azure_ad_token is None else API_KEY_SENTINEL
-    client._redact_status_errors = redact_status_errors
+    if redact_status_errors:
+        client._chat_status_provider = "azure" if azure_api_version is not None else "openai"
     # Classic Azure adds auth per call. Azure v1 also needs explicit auth
     # omissions in this layer for the SDK to recognize them.
     layers = (default_headers or {},) if azure_api_version is not None else (default_headers or {}, extra_headers or {})

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from json import JSONDecodeError
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 import httpx
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
@@ -68,9 +69,90 @@ def _chat_response_error(
     return status_error(message, response=clean_response, body=None)
 
 
-def _redacted_chat_status_error(error: APIStatusError) -> APIStatusError:
+def _chat_403_error_type(error: APIStatusError, provider: Literal["openai", "azure"]) -> type[APIStatusError]:
+    body = error.body if isinstance(error.body, dict) else {}
+    nested = body.get("error")
+    payload = nested if isinstance(nested, dict) else body
+    # Inspect the full body here because SDK versions format error messages differently.
+    text = f"{error.message} {body!r}"
+    lower_text = text.casefold()
+    if provider == "azure":
+        if "Internal server error" in text:
+            return InternalServerError
+        if "DeploymentNotFound" in text:
+            return NotFoundError
+        inner = payload.get("innererror") or payload.get("inner_error")
+        if (isinstance(inner, dict) and inner.get("code") == "ResponsibleAIPolicyViolation") or any(
+            marker in lower_text for marker in (
+                "content_policy_violation", "responsibleaipolicyviolation", "content_filter_policy",
+                "your request was rejected as a result of our safety system",
+                "the response was filtered due to the prompt triggering azure openai's content management",
+                "your task failed as a result of our safety system", "the model produced invalid content",
+            )
+        ):
+            return BadRequestError
+        if payload.get("code") == "invalid_encrypted_content" or "could not be verified" in text:
+            return BadRequestError
+        if "Connection error" in text:
+            # Preserve the delayed retry used by the legacy Azure connection classification.
+            return InternalServerError
+        return APIStatusError
+
+    if payload.get("code") == "cyber_policy":
+        return BadRequestError
+    if re.search(r"rate[\s_-]*limit", lower_text) or "service tier capacity exceeded" in lower_text:
+        return RateLimitError
+    if (
+        "string_above_max_length" not in lower_text
+        and not ("invalid 'user'" in lower_text and "string too long" in lower_text)
+        and any(phrase in lower_text for phrase in (
+            "exceed context limit", "maximum context length is", "exceeds the model's maximum context length",
+            "model's maximum context limit", "is longer than the model's context length",
+            "input tokens exceed the configured limit", "prompt is too long",
+        ))
+    ):
+        return BadRequestError
+    invalid_request = "invalid_request_error" in text
+    if invalid_request and "model_not_found" in text:
+        return NotFoundError
+    if (
+        (invalid_request and "content_policy_violation" in text)
+        or ("Invalid prompt" in text and "violating our usage policy" in text)
+        or "request was rejected as a result of the safety system" in lower_text
+        or "invalid_encrypted_content" in text or "could not be verified" in text
+        or (invalid_request and "Incorrect API key provided" not in text)
+    ):
+        return BadRequestError
+    if ("Web server is returning an unknown error" in text
+            or "The server had an error processing your request." in text):
+        return InternalServerError
+    if "Request too large" in text:
+        return RateLimitError
+    return APIStatusError
+
+
+def _redacted_chat_status_error(error: APIStatusError, provider: Literal["openai", "azure"]) -> APIStatusError:
     message = "Chat Completions request failed"
     detail = error.message.casefold()
+    status = error.status_code
+    error_type = type(error)
+    if status == 403:
+        error_type = _chat_403_error_type(error, provider)
+        if error_type is RateLimitError:
+            # The pinned direct OpenAI route uses a synthetic 429 for provider rate-limit replies.
+            status = 429
+        elif error_type is InternalServerError:
+            status = 500
+        if "connection error" in detail:
+            message += ": connection error"
+        if any(phrase in detail for phrase in ("authentication error", "invalid api key", "invalid x-api-key")):
+            message += ": authentication error"
+        if error_type is not RateLimitError and any(phrase in detail for phrase in ("rate limit", "too many requests")):
+            message += ": rate limit"
+        if error.code == "context_length_exceeded" or any(phrase in detail for phrase in (
+            "maximum context length", "input is too long", "too many tokens",
+        )):
+            message += ": maximum context length exceeded"
     if error.code == "insufficient_quota" or any(phrase in detail for phrase in (
         "credit balance is too low", "insufficient credits", "insufficient balance", "insufficient_quota",
     )):
@@ -94,25 +176,25 @@ def _redacted_chat_status_error(error: APIStatusError) -> APIStatusError:
 
     retry_after = retry_after_seconds(error.response.headers)
     response = httpx.Response(
-        error.status_code, request=httpx.Request("POST", "/chat/completions"),
+        status, request=httpx.Request("POST", "/chat/completions"),
         headers={"Retry-After": str(retry_after)} if retry_after is not None else {},
     )
-    return type(error)(message, response=response, body=None)
+    return error_type(message, response=response, body=None)
 
 
 class OpenAIChatCompletionsClient(AsyncOpenAI):
     """Inspect complete Chat Completions before LangChain converts the choices."""
 
-    _redact_status_errors = False
+    _chat_status_provider: Literal["openai", "azure"] | None = None
 
     async def request(self, cast_to, options, *, stream=False, stream_cls=None):
         try:
             return await super().request(cast_to, options, stream=stream, stream_cls=stream_cls)
         except APIStatusError as error:
-            if (not self._redact_status_errors or stream or error.response.is_success
+            if (self._chat_status_provider is None or stream or error.response.is_success
                     or not self._is_chat_completion(cast_to, error.response)):
                 raise
-            failure = _redacted_chat_status_error(error)
+            failure = _redacted_chat_status_error(error, self._chat_status_provider)
         # Raise outside the SDK exception context, which also holds the original HTTPX exchange.
         raise failure
 
