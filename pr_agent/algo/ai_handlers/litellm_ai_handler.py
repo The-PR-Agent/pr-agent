@@ -74,11 +74,7 @@ from pr_agent.algo.ai_handlers.cloud_auth import (
     MANAGED_AUTH_REQUEST_PROVIDERS,
     OPENAI_COMPATIBLE_REQUEST_PROVIDERS,
     OPENAI_RAW_HTTP_REQUEST_PROVIDERS,  # noqa: F401  (module attribute asserted by tests)
-    PROVIDER_API_BASE_ENV_VARS,
-    PROVIDER_API_KEY_ENV_VARS,
     PROVIDER_API_KEY_GLOBALS,  # noqa: F401  (module attribute asserted by tests)
-    PROVIDER_ROUTING_ENV_VARS,
-    PROVIDER_SETTING_ALIASES,
     _anthropic_get_api_key,  # noqa: F401  (module attribute asserted by tests)
     _anthropic_get_auth_token,  # noqa: F401  (module attribute asserted by tests)
     _anthropic_request_auth_token,
@@ -150,6 +146,13 @@ from pr_agent.algo.ai_handlers.litellm_helpers import (
 )
 from pr_agent.algo.ai_handlers.model_metadata import prompt_cache_min_tokens
 from pr_agent.algo.ai_handlers.openrouter_model_info import MODEL_CONTEXT_TIMEOUT, fetch_model_context
+from pr_agent.algo.ai_handlers.provider_settings import (
+    PROVIDER_API_BASE_ENV_VARS,
+    PROVIDER_API_KEY_ENV_VARS,
+    PROVIDER_ROUTING_ENV_VARS,
+    PROVIDER_SETTING_ALIASES,
+    PROVIDER_SETTING_PATHS,
+)
 from pr_agent.algo.ai_handlers.request_plan import (
     CompletionRequest,
     CompletionRoute,
@@ -199,33 +202,6 @@ _ANTHROPIC_CACHE_WARNING_LOG: set[tuple[str, str]] = set()
 
 _OPENROUTER_APP_URL = "https://github.com/the-pr-agent/pr-agent"
 _OPENROUTER_APP_TITLE = "PR-Agent"
-
-PROVIDER_SETTING_PATHS = {
-    "anthropic": {"api_key": "ANTHROPIC.KEY"},
-    "codestral": {"api_key": "CODESTRAL.KEY"},
-    "cohere": {"api_key": "COHERE.KEY"},
-    "cohere_chat": {"api_key": "COHERE.KEY"},
-    "compactifai": {"api_key": "COMPACTIFAI.KEY"},
-    "dashscope": {"api_key": "DASHSCOPE.KEY"},
-    "databricks": {"api_key": "DATABRICKS.API_KEY", "api_base": "DATABRICKS.API_BASE"},
-    "deepinfra": {"api_key": "DEEPINFRA.KEY"},
-    "deepseek": {"api_key": "DEEPSEEK.KEY"},
-    "gemini": {"api_key": "GOOGLE_AI_STUDIO.GEMINI_API_KEY"},
-    "groq": {"api_key": "GROQ.KEY"},
-    "huggingface": {"api_key": "HUGGINGFACE.KEY", "api_base": "HUGGINGFACE.API_BASE"},
-    "mistral": {"api_key": "MISTRAL.KEY"},
-    "moonshot": {"api_key": "MOONSHOT.KEY", "api_base": "MOONSHOT.API_BASE"},
-    "ollama": {"api_key": "OLLAMA.API_KEY", "api_base": "OLLAMA.API_BASE"},
-    "opencode_go": {"api_key": "OPENCODE_GO.KEY"},
-    "openrouter": {"api_key": "OPENROUTER.KEY", "api_base": "OPENROUTER.API_BASE"},
-    "replicate": {"api_key": "REPLICATE.KEY"},
-    "sambanova": {"api_key": "SAMBANOVA.KEY"},
-    "text-completion-codestral": {"api_key": "CODESTRAL.KEY"},
-    "xai": {"api_key": "XAI.KEY"},
-    "xiaomi_mimo": {"api_key": "XIAOMI_MIMO.KEY"},
-    "zai": {"api_key": "ZAI.KEY"},
-}
-
 
 AZURE_AD_TOKEN_ENV_VARS = ("AZURE_AD_TOKEN", "AZURE_OPENAI_AD_TOKEN")
 AZURE_OIDC_AUTH_ENV_VARS = ("AZURE_CLIENT_SECRET", "AZURE_USERNAME", "AZURE_PASSWORD")

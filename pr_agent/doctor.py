@@ -15,17 +15,17 @@ from importlib.util import find_spec
 from pr_agent.algo.ai_handlers.cloud_auth import (
     DUMMY_LITELLM_API_KEY,
     OPENAI_COMPATIBLE_REQUEST_PROVIDERS,
-    PROVIDER_API_BASE_ENV_VARS,
-    PROVIDER_API_KEY_ENV_VARS,
-    PROVIDER_ROUTING_ENV_VARS,
-    PROVIDER_SETTING_ALIASES,
     _is_openai_compatible_request_provider,
     _resolve_provider_registry,
     _uses_openai_responses_transport,
 )
-from pr_agent.algo.ai_handlers.litellm_ai_handler import (
+from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
+from pr_agent.algo.ai_handlers.provider_settings import (
+    PROVIDER_API_BASE_ENV_VARS,
+    PROVIDER_API_KEY_ENV_VARS,
+    PROVIDER_ROUTING_ENV_VARS,
+    PROVIDER_SETTING_ALIASES,
     PROVIDER_SETTING_PATHS,
-    LiteLLMAIHandler,
 )
 from pr_agent.algo.output_sinks import _check_output_sinks
 from pr_agent.config_loader import get_settings

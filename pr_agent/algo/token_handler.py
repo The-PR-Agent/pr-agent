@@ -11,6 +11,7 @@ from jinja2 import StrictUndefined
 from jinja2.sandbox import SandboxedEnvironment
 from tiktoken import encoding_for_model, get_encoding
 
+from pr_agent.algo.ai_handlers.provider_settings import PROVIDER_SETTING_PATHS
 from pr_agent.algo.instruction_context import append_protected_system_instructions
 from pr_agent.config_loader import get_settings
 from pr_agent.log import get_logger
@@ -213,8 +214,6 @@ class TokenHandler:
         normal requests, so settings-only keys (which litellm cannot see via process
         environment) reach the provider's token counter.
         """
-        from pr_agent.algo.ai_handlers.litellm_ai_handler import PROVIDER_SETTING_PATHS
-
         provider = self._provider_from_model()
         if provider is None:
             return None, None
