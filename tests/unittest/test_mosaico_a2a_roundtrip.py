@@ -461,14 +461,14 @@ class TestA2ARoundTripStubbedLLM:
     @pytest.mark.asyncio
     async def test_warmup_health_and_card(self, monkeypatch):
         """Warm-up: /health and the agent card respond over the same transport."""
-        import litellm
+        import pr_agent.algo.ai_handlers.litellm_ai_handler as litellm_mod
 
-        # health_check() issues a direct, non-retry litellm.acompletion probe (NOT
-        # LiteLLMAIHandler.chat_completion), so stub acompletion here to keep /health
+        # health_check() issues a direct, non-retry probe through the handler's legacy
+        # acompletion seam (NOT chat_completion), so stub acompletion here to keep /health
         # healthy offline — no LLM/network in CI.
         async def fake_acompletion(**kwargs):
             return {"choices": [{"message": {"content": "ping"}}]}
-        monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+        monkeypatch.setattr(litellm_mod, "acompletion", fake_acompletion)
 
         from pr_agent.mosaico.server import build_app
         app = build_app()

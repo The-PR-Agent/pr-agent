@@ -16,7 +16,7 @@ import httpx
 import litellm
 import pytest
 
-from pr_agent.algo.ai_handlers import litellm_helpers
+from pr_agent.algo.ai_handlers import litellm_ai_handler, litellm_helpers
 from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
 from pr_agent.config_loader import get_settings
 from pr_agent.mosaico import executor as executor_mod
@@ -94,7 +94,7 @@ class TestHealthCheckGate:
             calls.append(kwargs)
             return {"choices": [{"message": {"content": "pong"}}]}
 
-        monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+        monkeypatch.setattr(litellm_ai_handler, "acompletion", fake_acompletion)
         for model in ("groq/gemma2-9b-it", "openai/gpt-4o"):
             restore_config_model.set("CONFIG.MODEL", model)
             assert await health_check() == "OK"
@@ -114,8 +114,8 @@ class TestHealthCheckGate:
             called.update(kwargs)
             return {"choices": [{"message": {"content": "pong"}}]}
 
-        # health_check injects litellm.acompletion into the handler's probe.
-        monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+        # health_check probes through the handler's legacy acompletion seam.
+        monkeypatch.setattr(litellm_ai_handler, "acompletion", fake_acompletion)
 
         result = await health_check()
 
@@ -132,7 +132,7 @@ class TestHealthCheckGate:
         async def boom_acompletion(**kwargs):
             raise RuntimeError("connection refused")
 
-        monkeypatch.setattr(litellm, "acompletion", boom_acompletion)
+        monkeypatch.setattr(litellm_ai_handler, "acompletion", boom_acompletion)
 
         result = await health_check()
         assert result == "Unhealthy: LLM probe failed"
@@ -147,7 +147,7 @@ class TestHealthCheckGate:
         logger = MagicMock()
         monkeypatch.setattr(executor_mod, "get_logger", lambda: logger)
         completion = AsyncMock(side_effect=error)
-        monkeypatch.setattr(litellm, "acompletion", completion)
+        monkeypatch.setattr(litellm_ai_handler, "acompletion", completion)
         if failure_stage == "construction":
             monkeypatch.setattr(LiteLLMAIHandler, "__init__", MagicMock(side_effect=error))
 
@@ -189,7 +189,7 @@ class TestHealthCheckGate:
                 cancelled.set()
 
         completion = AsyncMock(side_effect=wait_forever)
-        monkeypatch.setattr(litellm, "acompletion", completion)
+        monkeypatch.setattr(litellm_ai_handler, "acompletion", completion)
         if wait_stage == "preparation":
             monkeypatch.setattr(LiteLLMAIHandler, "_get_provider_request_params_async", wait_forever)
 
@@ -219,7 +219,7 @@ class TestHealthCheckGate:
 
         monkeypatch.setattr(executor_mod, "asyncio", SimpleNamespace(timeout=controlled_timeout))
         completion = AsyncMock()
-        monkeypatch.setattr(litellm, "acompletion", completion)
+        monkeypatch.setattr(litellm_ai_handler, "acompletion", completion)
 
         assert await health_check() == "OK"
         assert seen_timeouts == [timeout]
@@ -236,7 +236,7 @@ class TestHealthCheckGate:
         logger = MagicMock()
         monkeypatch.setattr(executor_mod, "get_logger", lambda: logger)
         completion = AsyncMock()
-        monkeypatch.setattr(litellm, "acompletion", completion)
+        monkeypatch.setattr(litellm_ai_handler, "acompletion", completion)
 
         assert await health_check() == "Unhealthy: LLM probe failed"
         completion.assert_not_awaited()
@@ -256,7 +256,7 @@ class TestHealthCheckGate:
             await asyncio.Event().wait()
 
         completion = AsyncMock(side_effect=wait_forever)
-        monkeypatch.setattr(litellm, "acompletion", completion)
+        monkeypatch.setattr(litellm_ai_handler, "acompletion", completion)
         task = asyncio.create_task(health_check())
         try:
             await asyncio.wait_for(started.wait(), timeout=1)
@@ -292,7 +292,7 @@ class TestHealthCheckGate:
             called.update(kwargs)
             return {"choices": [{"message": {"content": "pong"}}]}
 
-        monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+        monkeypatch.setattr(litellm_ai_handler, "acompletion", fake_acompletion)
 
         result = await health_check()
 
@@ -312,7 +312,7 @@ class TestHealthCheckGate:
         async def should_not_be_called(**kwargs):
             raise AssertionError("acompletion must not run when no model is configured")
 
-        monkeypatch.setattr(litellm, "acompletion", should_not_be_called)
+        monkeypatch.setattr(litellm_ai_handler, "acompletion", should_not_be_called)
 
         result = await health_check()
         assert result == "Unhealthy: no model configured"
@@ -354,7 +354,7 @@ async def test_health_consumes_and_closes_stream_without_text(
             raise ValueError(secret)
 
     completion = AsyncMock(return_value=Stream())
-    monkeypatch.setattr(litellm, "acompletion", completion)
+    monkeypatch.setattr(litellm_ai_handler, "acompletion", completion)
     response = await asyncio.wait_for(_get_health(build_app()), timeout=5)
 
     assert response.status_code == (503 if failure else 200)
@@ -399,7 +399,7 @@ async def test_health_closer_cancellation_preserves_http_outcome(
             await asyncio.sleep(0)
 
     completion = AsyncMock(return_value=Stream())
-    monkeypatch.setattr(litellm, "acompletion", completion)
+    monkeypatch.setattr(litellm_ai_handler, "acompletion", completion)
     try:
         response = await asyncio.wait_for(_get_health(build_app()), timeout=5)
     finally:
@@ -432,7 +432,7 @@ async def test_health_rejects_non_stream_response_when_streaming_requested(
     logger = MagicMock()
     monkeypatch.setattr(executor_mod, "get_logger", lambda: logger)
     completion = AsyncMock(return_value={"choices": []})
-    monkeypatch.setattr(litellm, "acompletion", completion)
+    monkeypatch.setattr(litellm_ai_handler, "acompletion", completion)
 
     response = await asyncio.wait_for(_get_health(build_app()), timeout=5)
 
@@ -579,7 +579,7 @@ async def test_health_dispatch_consumption_and_cleanup_share_configured_deadline
         return Stream()
 
     completion = AsyncMock(side_effect=dispatch)
-    monkeypatch.setattr(litellm, "acompletion", completion)
+    monkeypatch.setattr(litellm_ai_handler, "acompletion", completion)
     assert await asyncio.wait_for(health_check(), timeout=5) == "OK"
     marker = events[1][1]
     assert events == [
@@ -624,7 +624,7 @@ async def test_health_cancellation_preserves_cleanup_and_redacts_late_error(
             raise RuntimeError("fake-late-secret https://private-endpoint.example")
 
     completion = AsyncMock(return_value=Stream())
-    monkeypatch.setattr(litellm, "acompletion", completion)
+    monkeypatch.setattr(litellm_ai_handler, "acompletion", completion)
     task = asyncio.create_task(health_check())
     try:
         async with asyncio.timeout(5):
@@ -711,7 +711,7 @@ async def test_health_probe_streaming(monkeypatch, restore_config_model, model, 
         return {"choices": []} if outcome == "nonstream" else chunks()
 
     completion = AsyncMock(side_effect=dispatch)
-    monkeypatch.setattr(litellm, "acompletion", completion)
+    monkeypatch.setattr(litellm_ai_handler, "acompletion", completion)
     response = await _get_health(build_app())
 
     failed = outcome in {"failure", "timeout"}
