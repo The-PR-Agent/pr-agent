@@ -72,24 +72,16 @@ async def _run(monkeypatch, model, add_user_to_requests, log_context=None, tempe
 class TestRequestUserField:
 
     @pytest.mark.asyncio
-    async def test_disabled_by_default_is_noop(self, monkeypatch):
-        kwargs = await _run(monkeypatch, "gpt-4o", False,
-                            log_context={"command": "improve", "pr_url": PR_URL})
-        assert "user" not in kwargs
-        assert "extra_body" not in kwargs
-
-    @pytest.mark.asyncio
-    async def test_enabled_sets_user_field(self, monkeypatch):
-        kwargs = await _run(monkeypatch, "gpt-4o", True,
-                            log_context={"command": "improve", "pr_url": PR_URL})
-        payload = json.loads(kwargs["user"])
-        assert payload == {"command": "improve", "pr_url": PR_URL}
-        assert "extra_body" not in kwargs
-
-
-    @pytest.mark.asyncio
-    async def test_enabled_without_context_is_noop(self, monkeypatch):
-        kwargs = await _run(monkeypatch, "gpt-4o", True)
+    @pytest.mark.parametrize(("model", "enabled", "has_context"), [
+        ("gpt-4o", False, True),
+        ("gpt-4o", "false", True),
+        ("gpt-4o", "FALSE", True),
+        ("gpt-4o", True, False),
+        ("gemini/gemini-2.5-pro", True, True),
+    ])
+    async def test_attribution_omitted(self, monkeypatch, model, enabled, has_context):
+        context = {"command": "improve", "pr_url": PR_URL} if has_context else None
+        kwargs = await _run(monkeypatch, model, enabled, log_context=context)
         assert "user" not in kwargs
         assert "extra_body" not in kwargs
 
@@ -135,48 +127,18 @@ class TestRequestUserField:
         assert by_command["review"].endswith("/b/-/merge_requests/2")
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "model",
-        [
-            "gpt-6.1-sol",
-            "openai/gpt-4o",
-            "azure/gpt-5",
-        ],
-    )
-    async def test_enabled_sets_user_field_for_prefixed_and_gpt5_gpt6_models(self, monkeypatch, model):
-        # GPT-5/GPT-6 models are normalized to openai/<model> or azure/<model>, and users
-        # may pass provider-prefixed OpenAI/Azure model IDs directly. LiteLLM's catalog
-        # check expects the unprefixed model name alongside custom_llm_provider.
-        kwargs = await _run(monkeypatch, model, True,
-                            log_context={"command": "review", "pr_url": PR_URL})
-        payload = json.loads(kwargs["user"])
-        assert payload == {"command": "review", "pr_url": PR_URL}
-        assert "extra_body" not in kwargs
-
-    @pytest.mark.asyncio
-    async def test_enabled_sets_user_field_for_azure_mode_bare_gpt5(self, monkeypatch):
-        kwargs = await _run(
-            monkeypatch,
-            "gpt-5",
-            True,
-            log_context={"command": "review", "pr_url": PR_URL},
-            root_values={"OPENAI.API_TYPE": "azure"},
-        )
-        payload = json.loads(kwargs["user"])
-        assert payload == {"command": "review", "pr_url": PR_URL}
-        assert "extra_body" not in kwargs
-
-    @pytest.mark.asyncio
-    async def test_enabled_sets_user_field_for_custom_llm_provider_azure(self, monkeypatch):
-        kwargs = await _run(
-            monkeypatch,
-            "my-gpt-deployment",
-            True,
-            log_context={"command": "review", "pr_url": PR_URL},
-            litellm_values={"custom_llm_provider": "azure"},
-        )
-        payload = json.loads(kwargs["user"])
-        assert payload == {"command": "review", "pr_url": PR_URL}
+    @pytest.mark.parametrize(("model", "command", "settings"), [
+        ("gpt-4o", "improve", {}),
+        ("gpt-6.1-sol", "review", {}),
+        ("openai/gpt-4o", "review", {}),
+        ("azure/gpt-5", "review", {}),
+        ("gpt-5", "review", {"root_values": {"OPENAI.API_TYPE": "azure"}}),
+        ("my-gpt-deployment", "review", {"litellm_values": {"custom_llm_provider": "azure"}}),
+    ])
+    async def test_enabled_sets_user_field(self, monkeypatch, model, command, settings):
+        context = {"command": command, "pr_url": PR_URL}
+        kwargs = await _run(monkeypatch, model, True, log_context=context, **settings)
+        assert json.loads(kwargs["user"]) == context
         assert "extra_body" not in kwargs
 
     @pytest.mark.asyncio
@@ -192,26 +154,9 @@ class TestRequestUserField:
         assert "user" not in kwargs
         assert json.loads(kwargs["extra_body"]["user"]) == {"command": "review", "pr_url": PR_URL}
 
-    @pytest.mark.asyncio
-    async def test_unsupported_provider_is_skipped(self, monkeypatch):
-        # gemini's parameter mapping does not accept "user": the field is skipped
-        # instead of breaking the call when litellm.drop_params is off.
-        kwargs = await _run(monkeypatch, "gemini/gemini-2.5-pro", True,
-                            log_context={"command": "improve", "pr_url": PR_URL})
-        assert "user" not in kwargs
-        assert "extra_body" not in kwargs
-
 
 class TestStringFalseFlags:
     # Dynaconf leaves "FALSE" or a quoted "false" as a str, so plain truthiness reads it as on
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("value", ["false", "FALSE"])
-    async def test_add_user_to_requests_string_false_is_off(self, monkeypatch, value):
-        kwargs = await _run(monkeypatch, "gpt-4o", value,
-                            log_context={"command": "improve", "pr_url": PR_URL})
-        assert "user" not in kwargs
-        assert "extra_body" not in kwargs
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("value", ["false", "FALSE"])

@@ -31,6 +31,9 @@ def build_openai_chat_model(
     extra_body = {
         name: value for name, value in (
             ("max_tokens", request.max_tokens), ("reasoning_effort", request.extra_body_reasoning_effort),
+            ("repetition_penalty", request.repetition_penalty), ("processing_mode", request.processing_mode),
+            ("chat_template_kwargs", request.chat_template_kwargs),
+            ("thinking_token_budget", request.thinking_token_budget),
         ) if value is not None
     }
     return build_openai_compatible_model(
@@ -40,6 +43,7 @@ def build_openai_chat_model(
         streaming=request.streaming, organization=organization, project=project,
         default_headers=default_headers, extra_headers=extra_headers, extra_body=extra_body or None,
         max_completion_tokens=request.max_completion_tokens, seed=request.seed, service_tier=request.service_tier,
+        user=request.user,
     )
 
 
@@ -55,7 +59,8 @@ def build_openai_compatible_model(
     max_completion_tokens: int | None = None,
     seed: int | None = None,
     service_tier: str | None = None,
-    extra_body: Mapping[str, int | str] | None = None,
+    user: str | None = None,
+    extra_body: Mapping[str, object] | None = None,
     probe_max_tokens: int | None = None,
     organization: str | None = None,
     project: str | None = None,
@@ -121,6 +126,7 @@ def build_openai_compatible_model(
         max_completion_tokens=max_completion_tokens,
         seed=seed,
         service_tier=service_tier,
+        model_kwargs={"user": user} if user is not None else {},
         # The model's max_tokens option would be sent as max_completion_tokens.
         extra_body={"max_tokens": probe_max_tokens} if probe_max_tokens is not None else extra_body,
         **({"streaming": True, "stream_usage": True} if streaming else {}),

@@ -29,6 +29,11 @@ class CompletionRequest:
     seed: int | None = None
     service_tier: str | None = None
     extra_body_reasoning_effort: str | None = None
+    user: str | None = None
+    repetition_penalty: float | None = None
+    processing_mode: str | None = None
+    chat_template_kwargs: dict[str, object] | None = None
+    thinking_token_budget: int | None = None
 
 
 def route_azure_model(

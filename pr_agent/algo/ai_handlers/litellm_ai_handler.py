@@ -3855,6 +3855,9 @@ class LiteLLMAIHandler(BaseAiHandler):
             max_completion_tokens=kwargs.get("max_completion_tokens"), seed=kwargs.get("seed"),
             service_tier=kwargs.get("service_tier"),
             extra_body_reasoning_effort=extra_body.get("reasoning_effort") if isinstance(extra_body, dict) else None,
+            user=kwargs.get("user"), repetition_penalty=kwargs.get("repetition_penalty"),
+            processing_mode=kwargs.get("processing_mode"), chat_template_kwargs=kwargs.get("chat_template_kwargs"),
+            thinking_token_budget=kwargs.get("thinking_token_budget"),
         )
 
     async def _get_completion(self, *, _stream_cleanup=None, **kwargs):

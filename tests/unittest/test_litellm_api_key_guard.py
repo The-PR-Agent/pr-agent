@@ -2064,21 +2064,31 @@ async def test_copilot_transport_preserves_native_headers(monkeypatch, tmp_path,
     ("vercel_ai_gateway", "chat", "langchain_stream", "gpt-4o"),
     *(("openai", "chat", "langchain_options", model) for model in ("gpt-4o", "gpt-6.1-sol", "gpt-6-luna")),
     ("vercel_ai_gateway", "chat", "langchain_stream_options", "gpt-4o"),
+    ("openai", "chat", "langchain_body", "o1-mini"),
+    ("vercel_ai_gateway", "chat", "langchain_stream_body", "openai/gpt-4o"),
     *(("openai", "chat", scenario, "gpt-4o") for scenario in ("invalid_seed", "invalid_extra_body")),
+    ("vercel_ai_gateway", "chat", "invalid_attribution", "gpt-4o"),
 ))
 @pytest.mark.asyncio
 async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, scenario, model_id):
     from litellm.llms.openai.openai import OpenAIChatCompletion
 
     endpoint = f"https://{provider.replace('_', '-')}-{entrypoint}-{scenario.replace('_', '-')}.invalid/v1"
-    streaming = scenario in ("langchain_stream", "langchain_stream_options")
+    streaming = scenario.startswith("langchain_stream")
     options = scenario in ("langchain_options", "langchain_stream_options")
-    shadow = streaming or scenario in ("langchain_shadow", "langchain_options")
-    validation_error = {"invalid_seed": "not supported with temperature",
-                        "invalid_extra_body": "unsupported keys: temperature"}.get(scenario)
+    shadow = scenario.startswith("langchain_")
+    body_controls = (options and model_id == "gpt-4o") or scenario in ("langchain_body", "langchain_stream_body")
+    body_fields = {"processing_mode": "deterministic", "chat_template_kwargs": {"enable_thinking": False},
+                   "thinking_token_budget": 128}
+    attribution = {"command": "review", "pr_url": "https://git.example/team/demo/pull/17"}
+    invalid_body = {"invalid_extra_body": "temperature", "invalid_attribution": "user"}.get(scenario)
+    validation_error = (f"unsupported keys: {invalid_body}" if invalid_body
+                        else "not supported with temperature" if scenario == "invalid_seed" else None)
     explicit_headers = scenario == "explicit_headers" or (scenario == "langchain_shadow" and entrypoint == "chat")
     initial_accounts = scenario == "initial_accounts" or (shadow and (provider == "openai" or streaming))
     overrides = {"config.output_run_cost": model_id == "gpt-4o" and not streaming}
+    if body_controls:
+        overrides.update({"HUGGINGFACE.REPETITION_PENALTY": 1.15, "LITELLM.DROP_PARAMS": True})
     if provider == "openai":
         overrides.update({"OPENAI.KEY": "handler-key", "OPENAI.API_BASE": endpoint})
     if provider == "vercel_ai_gateway":
@@ -2097,12 +2107,19 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
     settings = _make_settings(overrides)
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
     effort = "xhigh" if options and model_id == "gpt-6.1-sol" else "medium"
-    if options or validation_error:
-        settings.config.get = ({"max_output_tokens": 8192, "seed": 71} if options else
-                               {"seed": 71} if scenario == "invalid_seed" else {}).get
+    if options or body_controls or validation_error:
+        config = {"max_output_tokens": 8192, "seed": 71} if options else (
+            {"seed": 71} if scenario == "invalid_seed" else {})
+        config["add_user_to_requests"] = body_controls
+        settings.config.get = config.get
+        settings.litellm.get = {"add_session_id_to_requests": body_controls}.get
         settings.config.reasoning_effort = effort
-        settings.litellm.extra_body = ('{"service_tier":"flex"}' if options else
-                                       '{"temperature":0}' if scenario == "invalid_extra_body" else None)
+        extra_body = {"service_tier": "flex"} if options else {}
+        if body_controls:
+            extra_body.update(body_fields)
+        if invalid_body:
+            extra_body[invalid_body] = 0 if invalid_body == "temperature" else "invalid"
+        settings.litellm.extra_body = json.dumps(extra_body) if extra_body else None
         monkeypatch.setattr(litellm_helpers, "get_settings", lambda: settings)
     if initial_accounts or scenario == "custom_accounts_over_env":
         monkeypatch.setenv("OPENAI_ORG_ID", "handler-org")
@@ -2112,6 +2129,8 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
     if scenario in ("custom_accounts", "custom_accounts_over_env"):
         monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "openai-organization: custom-org\nOpenAI-Project: custom-project")
     handler = LiteLLMAIHandler()
+    if body_controls:
+        assert handler._drop_params is True
     prepared, plans, routes = {}, [], []
     if shadow:
         native_dispatch = handler._acompletion
@@ -2131,6 +2150,15 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
 
         for name, results in (("_prepare_chat_dispatch", plans), ("_resolve_completion_route", routes)):
             monkeypatch.setattr(handler, name, observe_result(getattr(handler, name), results))
+        if body_controls:
+            add_session = handler._add_request_session_id
+
+            def observe_session(kwargs):
+                add_session(kwargs)
+                # Session headers are resolved after chat preparation.
+                prepared["headers"] = deepcopy(kwargs["headers"])
+
+            monkeypatch.setattr(handler, "_add_request_session_id", observe_session)
     if streaming:
         handler._custom_llm_provider = handler.force_streaming_provider = provider
         handler.force_streaming_api_base_substrings = [".invalid"]
@@ -2166,9 +2194,9 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         return _sdk_chat_response(request, model=model_id, content=content, finish_reason=finish_reason,
                                   completion_tokens=2)
 
-    model = f"{provider}/{model_id}" if model_id == "gpt-4o" else model_id
+    model = model_id if model_id.startswith("gpt-6") else f"{provider}/{model_id}"
     calls = 2 if scenario in ("warm", "warm_accounts") else 1
-    with monkeypatch.context() as baseline_http:
+    with monkeypatch.context() as baseline_http, litellm_handler.get_logger().contextualize(**attribution):
         baseline_http.setattr(httpx.AsyncClient, "send", send)
         async with _native_chat_logging_worker(monkeypatch):
             if validation_error:
@@ -2200,8 +2228,17 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
     for request in captured:
         payload = json.loads(request.content)
         assert payload["model"] == model_id
-        if model_id != "gpt-4o":
+        if model_id.startswith("gpt-6"):
             assert payload["reasoning_effort"] == effort and "temperature" not in payload
+        if body_controls:
+            assert {name: payload[name] for name in body_fields} == body_fields
+            assert payload["repetition_penalty"] == 1.15 and "litellm_session_id" not in payload
+        else:
+            assert {"repetition_penalty", *body_fields}.isdisjoint(payload)
+        if body_controls and model_id == "gpt-4o":
+            assert payload["user"] == json.dumps(attribution, separators=(",", ":"))
+        else:
+            assert "user" not in payload
         if options:
             caps = {name: payload[name] for name in ("max_tokens", "max_completion_tokens") if name in payload}
             assert caps == {"max_tokens" if model_id == "gpt-4o" else "max_completion_tokens": 8192}
@@ -2213,7 +2250,10 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         if streaming:
             assert payload["stream"] is True and payload["stream_options"] == {"include_usage": True}
         if entrypoint == "chat":
-            assert payload["messages"] == [{"role": "system", "content": "sys"}, {"role": "user", "content": "usr"}]
+            assert payload["messages"] == (
+                [{"role": "user", "content": "sys\n\n\nusr"}] if model_id == "o1-mini"
+                else [{"role": "system", "content": "sys"}, {"role": "user", "content": "usr"}]
+            )
         else:
             assert payload["messages"] == [{"role": "system", "content": "Say ping"}]
             assert payload["max_tokens"] == 10
@@ -2233,6 +2273,9 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         )
         assert request.headers.get("x-owned") == (
             "explicit-value" if explicit_headers else "value" if scenario == "initial_headers" or shadow else None
+        )
+        assert request.headers.get("x-litellm-session-id") == (
+            "pr-agent-git-example-team-demo-pull-17-42c138bea1ca33e3" if body_controls else None
         )
         assert "x-foreign" not in request.headers
         assert litellm_handler._SDK_HEADER_MARKER not in request.headers
@@ -2287,7 +2330,8 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         baseline, candidate = captured
         assert (candidate.method, candidate.url) == (baseline.method, baseline.url)
         assert candidate.extensions["timeout"] == baseline.extensions["timeout"]
-        for header in ("authorization", "openai-organization", "openai-project", "x-owned", "x-foreign"):
+        for header in ("authorization", "openai-organization", "openai-project", "x-owned", "x-foreign",
+                       "x-litellm-session-id"):
             assert candidate.headers.get_list(header) == baseline.headers.get_list(header)
         # The baseline omits the stream flag, and ChatOpenAI sends the default explicitly.
         assert json.loads(candidate.content) == {"stream": False, **json.loads(baseline.content)}
