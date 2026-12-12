@@ -245,13 +245,14 @@ def test_force_accurate_routes_to_litellm_acount_tokens(
     *(("gpt-4o", outcome) for outcome in (200, 201, 401, 429, 500, "bad-json", "missing", "no-content-type",
       "read-timeout", "deadline", "reconnect")),
     ("openai/gpt-4o", 200), ("claude-sonnet-4-6", "empty"),
+    *((f"{prefix}{sku}", outcome) for prefix in ("", "openai/") for sku in ("gpt-6.1-sol", "gpt-6-luna")
+      for outcome in (200, 201, 401, 429, 500, "read-timeout", "deadline", "reconnect")),
     *(("anthropic/claude-sonnet-4-6", outcome) for outcome in (200, "bearer", "oauth-key", "oauth-bearer",
       201, 401, 429, 500, "bad-json", "missing", "no-content-type", "read-timeout", "deadline", "reconnect")),
     *((model, outcome) for model in ("gemini/gemini-2.5-pro", "vertex_ai/gemini-2.5-pro") for outcome in (
         200, 201, 307, 401, 429, 500, "decimal", "fraction", "boolean", "string", "local", "bad-json", "missing",
         "read-timeout", "deadline", "reconnect",
-    )),
-    ("vertex_ai/gemini-3.7-flash", "global"), ("vertex_ai/gemini-4-hydrogen", "eu"),
+    )), ("vertex_ai/gemini-3.7-flash", "global"), ("vertex_ai/gemini-4-hydrogen", "eu"),
     ("vertex_ai/chat-bison", 200), ("vertex_ai/text-bison@002", 200),
 ])
 def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatch, model, outcome):
@@ -260,7 +261,7 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
     from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 
     provider, _, sku = model.rpartition("/")
-    provider = provider or ("openai" if sku == "gpt-4o" else "anthropic")
+    provider = provider or ("openai" if sku.startswith("gpt-") else "anthropic")
     vertex = provider == "vertex_ai"
     google = provider == "gemini" or vertex
     timeout = 3.5
@@ -268,7 +269,7 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
     oauth_key = "sk-ant-oat-synthetic"
     key = "" if vertex or "bearer" in str(outcome) else oauth_key if outcome == "oauth-key" else "owned-key"
     bearer = "sk-ant-oat-synthetic" if outcome == "oauth-bearer" else "owned-bearer"
-    endpoint = f"https://{provider}-count.invalid/custom"
+    endpoint = "https://api.openai.com" if sku.startswith("gpt-6") else f"https://{provider}-count.invalid/custom"
     base = endpoint + ("/v1" if provider == "openai" else "/v1/messages/v1/" if outcome == "bearer" else "")
     settings = _settings(
         model=model, openai_api_base=base, estimate_factor=0.3, ai_timeout=0.05 if outcome == "deadline" else 10,
@@ -366,9 +367,8 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
         auth_headers = {"authorization": f"Bearer {key if outcome == 'oauth-key' else bearer}"} if (
             not key or outcome == "oauth-key") else {"x-api-key": key}
         beta = "token-counting-2024-11-01"
-        auth_headers.update({"anthropic-version": "2023-06-01",
-                             "anthropic-beta": f"oauth-2025-04-20,{beta}" if outcome == "oauth-key" else beta})
-
+        auth_headers["anthropic-version"] = "2023-06-01"
+        auth_headers["anthropic-beta"] = f"oauth-2025-04-20,{beta}" if outcome == "oauth-key" else beta
     if google:
         payload = {"contents": [{"role": "user", "parts": [{"text": patch}]}],
                    "systemInstruction": {"parts": [{"text": "system"}]}}

@@ -359,7 +359,7 @@ class AgentAIHandler(BaseAiHandler):
             raise ValueError("AgentAIHandler timeout must be a positive finite number of seconds")
         if reasoning_model:
             if base_url.rstrip("/") != _DIRECT_OPENAI_CHAT_BASE_URL:
-                raise ValueError("AgentAIHandler requires the direct OpenAI API base for GPT-6 chat and probes")
+                raise ValueError("AgentAIHandler requires the direct OpenAI API base for GPT-6 models")
             base_url = _DIRECT_OPENAI_CHAT_BASE_URL
         self._model = model
         self._reasoning_effort = "medium" if reasoning_model else None
@@ -384,8 +384,8 @@ class AgentAIHandler(BaseAiHandler):
         return await self._chat_completion_with_retry(model, messages, temperature)
 
     async def count_input_tokens(self, model: str, patch: str) -> int | None:
-        """Count input for the configured GPT-4o model."""
-        if model != self._model or self._reasoning_effort is not None:
+        """Count input for the model selected at construction."""
+        if model != self._model:
             return None
         return await count_prepared_input_tokens(
             CompletionRoute("openai", "openai", model), patch, base_url=self._base_url, api_key=self._api_key,

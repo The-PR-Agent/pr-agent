@@ -2762,7 +2762,7 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
             agent_handler = AgentAIHandler(base_url=endpoint + "//" if direct_defaults else endpoint, **arguments)
             run = init_run_details()
             if direct_defaults:
-                assert await agent_handler.count_input_tokens(model, "fixture") is None
+                assert await agent_handler.count_input_tokens("gpt-4o", "fixture") is None
             assert await _invoke_chat_or_probe(agent_handler, model, entrypoint, **request_options) == expected_result
             assert (run.num_ai_calls, run.prompt_tokens, run.completion_tokens, run.total_tokens) == counts
             baseline_cache = (details.cache_read_tokens, details.cache_creation_tokens)
