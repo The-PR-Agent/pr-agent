@@ -46,8 +46,7 @@ def test_no_pr_handler_initializes_zero_prompt_tokens(monkeypatch):
 
     handler = token_handler.TokenHandler(model="fallback-model")
 
-    assert handler.model == "fallback-model"
-    assert handler.prompt_tokens == 0
+    assert (handler.model, handler.prompt_tokens) == ("fallback-model", 0)
 
 
 def test_for_model_rebinds_rendered_prompt_without_mutating_source(monkeypatch):
@@ -77,14 +76,7 @@ def test_for_model_does_not_replace_configured_primary_encoder_cache(monkeypatch
     monkeypatch.setattr(token_handler, "get_settings", lambda use_context=True: _settings())
     monkeypatch.setattr(token_handler.TokenEncoder, "_encoder_instance", None)
     monkeypatch.setattr(token_handler.TokenEncoder, "_model", None)
-    created_models = []
-
-    def create_encoder(model):
-        created_models.append(model)
-        encoder = MagicMock()
-        encoder.encode.return_value = []
-        return encoder
-
+    create_encoder = MagicMock(side_effect=lambda _model: SimpleNamespace(encode=lambda *_args, **_kwargs: []))
     monkeypatch.setattr(token_handler.TokenEncoder, "_create_encoder", staticmethod(create_encoder))
     handler = token_handler.TokenHandler(object(), {}, "system", "user")
     primary_encoder = token_handler.TokenEncoder._encoder_instance
@@ -94,7 +86,7 @@ def test_for_model_does_not_replace_configured_primary_encoder_cache(monkeypatch
     assert fallback_handler.encoder is not primary_encoder
     assert token_handler.TokenEncoder._encoder_instance is primary_encoder
     assert token_handler.TokenEncoder._model == "primary-model"
-    assert created_models == ["primary-model", "fallback-model"]
+    assert [call.args[0] for call in create_encoder.call_args_list] == ["primary-model", "fallback-model"]
 
 
 def test_concurrent_model_switch_does_not_hand_out_previous_model_encoder(monkeypatch):
@@ -103,43 +95,29 @@ def test_concurrent_model_switch_does_not_hand_out_previous_model_encoder(monkey
     stale_encoder = MagicMock(name="old-model-encoder")
     monkeypatch.setattr(token_handler.TokenEncoder, "_encoder_instance", stale_encoder)
 
-    building = threading.Event()
-    release = threading.Event()
+    building, release = threading.Event(), threading.Event()
 
     def create_encoder(model):
         building.set()
         assert release.wait(5), "test did not release the encoder build"
-        encoder = MagicMock(name=f"{model}-encoder")
-        return encoder
+        return MagicMock(name=f"{model}-encoder")
 
     monkeypatch.setattr(token_handler.TokenEncoder, "_create_encoder", staticmethod(create_encoder))
+    results = []
 
-    switched = []
-
-    def get_new_encoder(results):
+    def get_new_encoder():
         results.append(token_handler.TokenEncoder.get_token_encoder("new-model"))
 
-    builder = threading.Thread(target=get_new_encoder, args=(switched,))
+    builder, caller = (threading.Thread(target=get_new_encoder) for _ in range(2))
     builder.start()
     assert building.wait(5), "encoder build never started"
-
-    # The cache must not advertise the new model while its encoder is still being
-    # built, otherwise a concurrent caller sees a match and returns the old encoder.
+    # A new lookup must still see the old model label until the encoder is ready.
     assert token_handler.TokenEncoder._model == "old-model"
-
-    concurrent = []
-
-    caller = threading.Thread(target=get_new_encoder, args=(concurrent,))
     caller.start()
     release.set()
     builder.join(5)
     caller.join(5)
-
-    assert switched and concurrent
-    for encoder in switched + concurrent:
-        assert encoder is not stale_encoder
-        assert encoder is concurrent[0]
-        assert encoder is switched[0]
+    assert len(results) == 2 and results[0] is results[1] and results[0] is not stale_encoder
 
 
 def test_concurrent_model_swap_after_unlock_does_not_replace_returned_encoder(monkeypatch):
@@ -149,23 +127,20 @@ def test_concurrent_model_swap_after_unlock_does_not_replace_returned_encoder(mo
     monkeypatch.setattr(token_handler.TokenEncoder, "_model", None)
     monkeypatch.setattr(token_handler.TokenEncoder, "_encoder_instance", None)
 
-    encoder_a = MagicMock(name="model-a-encoder")
-    encoder_b = MagicMock(name="model-b-encoder")
-    encoders = {"model-a": encoder_a, "model-b": encoder_b}
+    encoders = {name: MagicMock(name=f"{name}-encoder") for name in ("model-a", "model-b")}
     monkeypatch.setattr(token_handler.TokenEncoder, "_create_encoder", staticmethod(encoders.__getitem__))
 
     @contextmanager
     def interleaving_lock():
-        with threading.Lock():
-            try:
-                yield
-            finally:
-                # Stand in for the second request publishing its entry at unlock.
-                token_handler.TokenEncoder._model = "model-b"
-                token_handler.TokenEncoder._encoder_instance = encoder_b
+        try:
+            yield
+        finally:
+            # Stand in for the second request publishing its entry at unlock.
+            token_handler.TokenEncoder._model = "model-b"
+            token_handler.TokenEncoder._encoder_instance = encoders["model-b"]
 
     monkeypatch.setattr(token_handler.TokenEncoder, "_lock", interleaving_lock())
-    assert token_handler.TokenEncoder.get_token_encoder("model-a") is encoder_a
+    assert token_handler.TokenEncoder.get_token_encoder("model-a") is encoders["model-a"]
 
 
 @pytest.mark.parametrize(
@@ -228,6 +203,8 @@ def test_force_accurate_routes_to_litellm_acount_tokens(
         "read-timeout", "deadline", "reconnect",
     )), ("vertex_ai/gemini-3.7-flash", "global"), ("vertex_ai/gemini-4-hydrogen", "eu"),
     ("vertex_ai/chat-bison", 200), ("vertex_ai/text-bison@002", 200),
+    *(("bedrock/amazon.nova-pro-v1:0", outcome) for outcome in
+      (200, 201, 307, 400, 404, "boolean", "string", "bad-json", "reconnect", "read-timeout", "deadline")),
 ])
 def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatch, model, outcome):
     import httpx2
@@ -236,35 +213,38 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
 
     provider, _, sku = model.rpartition("/")
     provider = provider or ("openai" if sku.startswith("gpt-") else "anthropic")
-    vertex, foundry = provider == "vertex_ai", provider == "azure_ai"
+    vertex, foundry, bedrock = (provider == name for name in ("vertex_ai", "azure_ai", "bedrock"))
     google = provider == "gemini" or vertex
     timeout = 3.5
     patch = "" if outcome == "empty" else "  synthetic patch—text\n"
     oauth_key = "sk-ant-oat-synthetic"
     key_only = oauth_key if outcome == "oauth-key" else "owned-key"
-    key = "" if vertex or outcome in ("bearer", "oauth-bearer") else key_only
+    key = "" if vertex or bedrock or outcome in ("bearer", "oauth-bearer") else key_only
     bearer = "sk-ant-oat-synthetic" if outcome == "oauth-bearer" else "owned-bearer"
     endpoint = "https://api.openai.com" if sku.startswith("gpt-6") else f"https://{provider}-count.invalid/custom"
-    if foundry:
-        endpoint = "https://foundry-count.invalid"
+    endpoint = {
+        "azure_ai": "https://foundry-count.invalid", "bedrock": "https://bedrock-runtime.us-west-2.amazonaws.com",
+    }.get(provider, endpoint)
     suffixes = {"versioned": "/anthropic/v1/", "messages-base": "/anthropic/v1/messages/",
                 "bearer": "" if foundry else "/v1/messages/v1/"}
     base = endpoint + ("/v1" if provider == "openai" else suffixes.get(outcome, ""))
     settings = _settings(
-        model=model, openai_api_base=base, estimate_factor=0.3, ai_timeout=0.05 if outcome == "deadline" else 10,
-        **({} if vertex or foundry else {f"{provider}_key": key}),
+        model=model, openai_api_base=base, estimate_factor=0.3,
+        ai_timeout=(0.25 if bedrock else 0.05) if outcome == "deadline" else 10,
+        **({} if vertex or foundry or bedrock else {f"{provider}_key": key}),
     )
     monkeypatch.setattr(token_handler, "get_settings", lambda: settings)
     monkeypatch.setattr(litellm, "request_timeout", timeout)
     requests, clients, canceled, outbound_headers = [], [], [], []
     sends = 2 if outcome == "reconnect" else 1
-    redirect = outcome == 307 and (vertex or foundry)
+    redirect = outcome == 307 and (vertex or foundry or bedrock)
+    response_key = "inputTokens" if bedrock else "input_tokens"
     project, location = "fixture-project", outcome if outcome in ("eu", "global") else "us-east5"
     checked_headers = ("authorization", "content-type", "openai-organization", "openai-project", "x-foreign",
                        "x-api-key", "anthropic-version", "anthropic-beta", "traceparent", "x-goog-api-key", "api-key")
 
     async def send(request, http=httpx):
-        if foundry and clients:
+        if (foundry or bedrock) and clients:
             outbound_headers.append(set(request.headers))
         requests.append((str(request.url), request.extensions["timeout"], json.loads(request.content),
                          {name: request.headers[name] for name in checked_headers if name in request.headers}))
@@ -283,18 +263,18 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
             status = 200
         headers = {"location": "https://foreign.invalid/count"} if status == 307 and (redirect or clients) else {}
         if outcome in ("bad-json", "no-content-type"):
-            content = b"malformed" if outcome == "bad-json" else b'{"input_tokens": 42}'
+            content = b"malformed" if outcome == "bad-json" else json.dumps({response_key: 42}).encode()
             return http.Response(200, content=content)
-        count = {"decimal": 42.0, "fraction": 42.5, "boolean": True, "string": "42"}.get(outcome, 42)
+        count = {"decimal": 42.0, "fraction": 42.5, "boolean": True, "string": "42", "negative": -1}.get(outcome, 42)
         data = ({"totalTokens": count, "tokenizer_used": "local_tokenizer" if outcome == "local" else ""}
-                if google else {"input_tokens": count if foundry and outcome == "boolean" else "42"})
+                if google else {response_key: count if bedrock or (foundry and outcome == "boolean") else "42"})
         return http.Response(status, json={} if outcome == "missing" else data, headers=headers)
 
     def make_client():
         http = httpx2 if provider == "anthropic" else httpx
         foreign_headers = dict.fromkeys(("x-api-key", "api-key") if foundry else ("x-goog-api-key",), "foreign-key")
         options = (dict(auth=("foreign", "token"), params={"late": 1}, follow_redirects=True, headers=foreign_headers)
-                   if google or foundry else {})
+                   if google or foundry or bedrock else {})
         clients.append(http.AsyncClient(transport=http.MockTransport(partial(send, http=http)), **options))
         return clients[-1]
 
@@ -312,6 +292,9 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
                 legacy.setenv("ANTHROPIC_API_BASE", base)
                 legacy.setenv("ANTHROPIC_AUTH_TOKEN", bearer)
                 legacy.setenv("ANTHROPIC_API_KEY", "foreign-key" if key else "")
+        if bedrock:
+            legacy.setenv("AWS_REGION_NAME", "us-west-2")
+            legacy.setenv("AWS_BEARER_TOKEN_BEDROCK", bearer)
         if vertex:
             legacy.setattr(VertexBase, "_ensure_access_token_async", access_token)
             legacy.setenv("VERTEXAI_PROJECT", project)
@@ -321,8 +304,9 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
         fallback = local if provider == "openai" else ceil(local * 1.3)
         exact = (200, "no-content-type", "reconnect", "bearer", "oauth-key", "oauth-bearer", "empty", "eu", "global",
                  "versioned", "messages-base", "dual-auth")
-        expected = 42 if outcome in exact or (google and outcome in (201, "decimal")) else fallback
-        if foundry and outcome == "boolean":
+        exact += (201, "decimal") if google else ("decimal", "string") if bedrock else ()
+        expected = 42 if outcome in exact else fallback
+        if (foundry or bedrock) and outcome == "boolean":
             expected = 1
         assert handler.count_tokens(patch, force_accurate=True) == (42 if redirect else expected)
     assert access_token.await_count == int(vertex)
@@ -337,6 +321,10 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
         monkeypatch.setenv(f"{env_prefix}_{name}", value)
     if foundry:
         monkeypatch.setenv("AZURE_AD_TOKEN", "foreign-ad-token")
+    if bedrock:
+        monkeypatch.setenv("AWS_REGION_NAME", "eu-west-1")
+        monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "foreign-bearer")
+        monkeypatch.setenv("AWS_BEDROCK_RUNTIME_ENDPOINT", "https://foreign.invalid")
     unused = _patch_acount_tokens(monkeypatch, AsyncMock(side_effect=AssertionError("unexpected legacy count")))
     messages = [{"role": "user", "content": patch}]
     if provider == "openai":
@@ -349,10 +337,11 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
         class PreparedCount:
             async def count_input_tokens(self, model, patch):
                 return await count_prepared_input_tokens(
-                    CompletionRoute(provider, provider, model), patch, base_url="" if google else base,
+                    CompletionRoute(provider, provider, model), patch, base_url="" if google or bedrock else base,
                     api_key=key, auth_token=None if provider == "gemini" or (foundry and key and outcome != "dual-auth")
                     else bearer,
                     timeout=timeout, http_client_factory=make_client,
+                    bedrock_region="us-west-2" if bedrock else None,
                     **({"vertex_project": project, "vertex_location": location} if vertex else {}),
                 )
 
@@ -379,7 +368,15 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{sku}:countTokens"
             payload = {"generateContentRequest": {"model": f"models/{sku}", **payload}}
             auth_headers = {"x-goog-api-key": key}
-    phase_timeouts = {"connect": 5 if google else timeout, "read": timeout, "write": timeout, "pool": timeout}
+    if bedrock:
+        url = endpoint + "/model/amazon.nova-pro-v1%3A0/count-tokens"
+        auth_headers = {"authorization": f"Bearer {bearer}"}
+        payload = {"input": {"converse": {
+            "messages": [{"role": "user", "content": [{"text": patch}]}], "system": [{"text": "system"}],
+        }}}
+    phase_timeouts = dict.fromkeys(("connect", "read", "write", "pool"), 30 if bedrock else timeout)
+    if google:
+        phase_timeouts["connect"] = 5
     assert handler.count_tokens(patch, force_accurate=True) == expected
     unused.assert_not_awaited()
     assert len(clients) == sends and all(client.is_closed for client in clients)
@@ -388,7 +385,7 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
         redirected_headers = wire[3] if foundry else {"content-type": "application/json"}
         assert requests.pop(1) == ("https://foreign.invalid/count", phase_timeouts, payload, redirected_headers)
     assert requests == [wire] * (2 * sends)
-    if foundry:
+    if foundry or bedrock:
         assert outbound_headers == [set(wire[3]) | {"host", "content-length"}] * sends
     assert len(canceled) == (2 if outcome == "deadline" else 0)
 
