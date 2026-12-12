@@ -155,6 +155,7 @@ from pr_agent.algo.ai_handlers.provider_settings import (
     PROVIDER_SETTING_PATHS,
     capture_azure_request_options,
     capture_openai_request_options,
+    capture_streaming_settings,
     coerce_request_tokens,
     configured_request_output_cap,
     configured_request_seed,
@@ -623,25 +624,9 @@ class LiteLLMAIHandler(BaseAiHandler):
 
         # Models that require streaming
         self.streaming_required_models = STREAMING_REQUIRED_MODELS
-        self.force_streaming_provider = str(
-            getattr(get_settings().litellm, "force_streaming_custom_llm_provider", "") or ""
-        ).strip().lower()
-        raw_force_streaming_api_base_substrings = getattr(
-            get_settings().litellm, "force_streaming_api_base_substrings", []
+        self.force_streaming_provider, self.force_streaming_api_base_substrings = capture_streaming_settings(
+            get_settings, warn=lambda message: get_logger().warning(message),
         )
-        if isinstance(raw_force_streaming_api_base_substrings, (list, tuple, set)):
-            self.force_streaming_api_base_substrings = [
-                str(value).strip().lower()
-                for value in raw_force_streaming_api_base_substrings
-                if value is not None and str(value).strip()
-            ]
-        else:
-            if raw_force_streaming_api_base_substrings:
-                get_logger().warning(
-                    "LITELLM.FORCE_STREAMING_API_BASE_SUBSTRINGS must be a list, tuple, or set. "
-                    "Ignoring invalid value."
-                )
-            self.force_streaming_api_base_substrings = []
 
     @staticmethod
     def _litellm_otel_callback_enabled() -> bool:

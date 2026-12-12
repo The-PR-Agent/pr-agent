@@ -382,3 +382,16 @@ def configured_request_output_cap(
         )
         return minimum
     return output_tokens
+
+
+def capture_streaming_settings(
+    get_settings: Callable, *, warn: Callable[[str], None],
+) -> tuple[str, list[str]]:
+    """Capture the provider and endpoint fragments that require streaming."""
+    provider = str(getattr(get_settings().litellm, "force_streaming_custom_llm_provider", "") or "").strip().lower()
+    raw = getattr(get_settings().litellm, "force_streaming_api_base_substrings", [])
+    if isinstance(raw, (list, tuple, set)):
+        return provider, [str(value).strip().lower() for value in raw if value is not None and str(value).strip()]
+    if raw:
+        warn("LITELLM.FORCE_STREAMING_API_BASE_SUBSTRINGS must be a list, tuple, or set. Ignoring invalid value.")
+    return provider, []
