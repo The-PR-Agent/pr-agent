@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from pr_agent.algo.ai_handlers.completion_results import CompletionResult
     from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
 
-_SONNET_4_DEFAULT_MAX_TOKENS = 128_000
+_SONNET_DEFAULT_MAX_TOKENS = 128_000
 _MESSAGES_VERSION = "2023-06-01"
 
 
@@ -37,10 +37,20 @@ async def complete_anthropic_messages(
 
     if route.provider != "anthropic" or route.transport_model != request.transport_model or not base_url:
         raise ValueError("Expected a resolved native Anthropic Messages route")
-    if request.streaming or not request.messages or any(
-        not isinstance(message.get("content"), str) for message in request.messages
-    ):
+    if request.streaming or not request.messages:
         raise ValueError("Native Anthropic Messages requires a prepared non-streaming text request")
+    messages = []
+    for message in request.messages:
+        content = message.get("content")
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        elif message.get("role") != "system" or not isinstance(content, list) or not content or any(
+            not isinstance(block, dict) or block.get("type") != "text"
+            or not isinstance(block.get("text"), str) or block.keys() - {"type", "text", "cache_control"}
+            for block in content
+        ):
+            raise ValueError("Native Anthropic Messages requires prepared text or system cache blocks")
+        messages.append({**message, "content": content})
     if any(value is not None for value in (
         request.reasoning_effort, request.max_completion_tokens, request.seed, request.service_tier,
         request.extra_body_reasoning_effort, request.user, request.repetition_penalty,
@@ -53,12 +63,9 @@ async def complete_anthropic_messages(
     model = request.transport_model.removeprefix("anthropic/")
     max_tokens = request.max_tokens
     if max_tokens is None:
-        if model != "claude-sonnet-4":
+        if model not in ("claude-sonnet-4", "claude-sonnet-5"):
             raise ValueError("Native Anthropic Messages requires a prepared output cap for this model")
-        max_tokens = _SONNET_4_DEFAULT_MAX_TOKENS
-    messages = [
-        {**message, "content": [{"type": "text", "text": message["content"]}]} for message in request.messages
-    ]
+        max_tokens = _SONNET_DEFAULT_MAX_TOKENS
 
     async def build_model(client):
         sdk = anthropic.AsyncAnthropic(
@@ -77,6 +84,7 @@ async def complete_anthropic_messages(
         sdk._custom_headers = headers
         return ChatAnthropic(
             model=model, max_tokens=max_tokens, temperature=request.temperature,
+            thinking=request.thinking, output_config=request.output_config,
             async_client=sdk, api_key="", auth_token=None, max_retries=0, anthropic_proxy=None,
         )
 

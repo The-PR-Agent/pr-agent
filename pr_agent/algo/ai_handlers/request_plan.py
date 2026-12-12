@@ -34,6 +34,8 @@ class CompletionRequest:
     processing_mode: str | None = None
     chat_template_kwargs: dict[str, object] | None = None
     thinking_token_budget: int | None = None
+    thinking: dict[str, str | int] | None = None
+    output_config: dict[str, str] | None = None
 
 
 def route_azure_model(

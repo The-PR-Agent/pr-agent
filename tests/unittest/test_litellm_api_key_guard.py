@@ -3703,22 +3703,41 @@ async def test_request_setting_overrides_native_provider_key(monkeypatch):
     ))),
     ("paired", "settings", "ordinary-key", "owned-bearer"),
     ("paired", "keyless", None, "owned-bearer"),
+    ("cache", "settings", "ordinary-key", None),
+    ("extended", "settings", "ordinary-key", None),
+    ("adaptive", "settings", "ordinary-key", None),
 ))
 @pytest.mark.asyncio
 async def test_native_anthropic_captured_literal_key(monkeypatch, entrypoint, source, api_key, bearer):
-    paired = entrypoint == "paired"
+    paired = entrypoint not in ("chat", "probe")
     if entrypoint == "probe":
         # The minimal probe is system-only; let native LiteLLM add its user message
         # so this test reaches authentication/HTTP without changing probe production code.
         monkeypatch.setattr(litellm, "modify_params", True)
     overrides = {"ANTHROPIC.KEY": api_key} if source == "settings" else {}
+    system = "sys"
+    if entrypoint == "cache":
+        control = {"type": "ephemeral", "ttl": "1h"}
+        overrides["LITELLM.CACHE_CONTROL_INJECTION_POINTS"] = [
+            {"location": "message", "role": "system", "control": control}
+        ]
+        monkeypatch.setattr(litellm_handler, "get_skills_context", lambda: "SKILL")
+        prefix = litellm_handler.render_skills_prefix(skills_context="SKILL")
+        system = prefix + system
     endpoint = "https://anthropic-fixture.invalid" if paired else "https://api.anthropic.com"
     if paired:
         monkeypatch.setenv("ANTHROPIC_API_BASE", endpoint)
         overrides["LITELLM.EXTRA_HEADERS"] = '{"X-Owned":"mine"}'
     settings = _make_settings(overrides)
     if paired:
-        settings.config.get = {"max_output_tokens": 0 if api_key else 2048}.get
+        settings.config.get = {
+            "max_output_tokens": 2048 if not api_key else 4096 if entrypoint == "adaptive" else 0,
+            "enable_claude_extended_thinking": entrypoint == "extended",
+            "claude_extended_thinking_budget_tokens": 2048,
+            "claude_extended_thinking_max_output_tokens": 4096,
+            "enable_claude_adaptive_thinking": entrypoint == "adaptive",
+        }.get
+        settings.config.reasoning_effort = "high" if entrypoint == "adaptive" else None
         monkeypatch.setattr(litellm_helpers, "get_settings", lambda: settings)
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings if paired else _make_settings(overrides))
     if source == "environment":
@@ -3743,15 +3762,20 @@ async def test_native_anthropic_captured_literal_key(monkeypatch, entrypoint, so
             "ANTHROPIC_CUSTOM_HEADERS", "Authorization: Bearer foreign\nX-API-Key: foreign\nX-Foreign: x",
         )
     captured = []
-    model = "anthropic/claude-sonnet-4"
+    model = "anthropic/" + {
+        "cache": "claude-sonnet-5", "extended": "claude-opus-4-6", "adaptive": "claude-opus-4-8",
+    }.get(entrypoint, "claude-sonnet-4")
     content = "  ok  " if paired else "ok"
     reason = "max_tokens" if paired and not api_key else "end_turn"
+    blocks = [{"type": "text", "text": content}]
+    if entrypoint in ("extended", "adaptive"):
+        blocks.insert(0, {"type": "thinking", "thinking": "synthetic hidden thought", "signature": "fixture"})
 
     def response(request, http=httpx):
         captured.append(request)
         return http.Response(200, request=request, json={
             "id": "test", "type": "message", "role": "assistant", "model": model.removeprefix("anthropic/"),
-            "content": [{"type": "text", "text": content}], "stop_reason": reason, "stop_sequence": None,
+            "content": blocks, "stop_reason": reason, "stop_sequence": None,
             "usage": {"input_tokens": 1, "output_tokens": 1},
         })
 
@@ -3766,7 +3790,7 @@ async def test_native_anthropic_captured_literal_key(monkeypatch, entrypoint, so
             assert not captured
         else:
             if paired:
-                legacy_result = await handler.chat_completion(model, "sys", "usr")
+                legacy_result = await handler.chat_completion(model, system, "usr")
             else:
                 await _invoke_chat_or_probe(handler, model, entrypoint)
             assert len(captured) == 1
@@ -3798,8 +3822,20 @@ async def test_native_anthropic_captured_literal_key(monkeypatch, entrypoint, so
         assert telemetry["propagation"] is False and telemetry["traces"]["enabled"] is False
         baseline, candidate = captured
         assert candidate.method == baseline.method and str(candidate.url) == str(baseline.url)
-        assert json.loads(candidate.content) == json.loads(baseline.content)
-        assert json.loads(candidate.content)["max_tokens"] == (128_000 if api_key else 4096)
+        body = json.loads(candidate.content)
+        assert body == json.loads(baseline.content)
+        assert body["max_tokens"] == (4096 if not api_key or entrypoint in ("extended", "adaptive") else 128_000)
+        if entrypoint == "cache":
+            assert body["system"] == [
+                {"type": "text", "text": text, "cache_control": control} for text in (prefix, "sys")
+            ]
+            assert "temperature" not in body
+        if entrypoint == "extended":
+            assert body["thinking"] == {"type": "enabled", "budget_tokens": 2048} and body["temperature"] == 1
+            assert "output_config" not in body
+        if entrypoint == "adaptive":
+            assert body["thinking"] == {"type": "adaptive"} and body["output_config"] == {"effort": "high"}
+            assert "temperature" not in body
         for header in ("x-api-key", "authorization", "x-owned", "anthropic-version", "x-foreign"):
             assert candidate.headers.get_list(header) == baseline.headers.get_list(header)
         assert candidate.headers.get_list("x-stainless-retry-count") == ["0"]

@@ -395,10 +395,6 @@ def test_estimate_is_zero_without_targeted_role(monkeypatch):
 _SKILLS_CONTROL = {"type": "ephemeral", "ttl": "1h"}
 
 
-def _system_message(mock_call):
-    return next(message for message in mock_call.call_args.kwargs["messages"] if message["role"] == "system")
-
-
 async def _run_chat_completion(monkeypatch, points, model, system, skills_context="SKILL"):
     monkeypatch.setattr(litellm_handler, "get_settings", _settings(points))
     monkeypatch.setattr(litellm_handler, "get_skills_context", lambda: skills_context)
@@ -409,64 +405,28 @@ async def _run_chat_completion(monkeypatch, points, model, system, skills_contex
     return mock_call
 
 
+@pytest.mark.parametrize(("model", "role", "control", "skills_context", "split"), (
+    pytest.param("claude-sonnet-5", "system", _SKILLS_CONTROL, "SKILL", True, id="explicit-ttl"),
+    pytest.param("claude-sonnet-5", "system", None, "SKILL", True, id="default-control"),
+    pytest.param("gpt-4o", "system", _SKILLS_CONTROL, "SKILL", False, id="non-claude"),
+    pytest.param("claude-sonnet-5", "user", None, "SKILL", False, id="no-system-point"),
+    pytest.param("claude-sonnet-5", "system", _SKILLS_CONTROL, "A DIFFERENT SKILL", False, id="prefix-mismatch"),
+))
 @pytest.mark.asyncio
-async def test_claude_system_prompt_splits_at_the_shared_skills_prefix(monkeypatch):
-    points = [{"location": "message", "role": "system", "control": _SKILLS_CONTROL}]
+async def test_claude_system_prompt_skills_cache_split(monkeypatch, model, role, control, skills_context, split):
+    point = {"location": "message", "role": role}
+    if control:
+        point["control"] = control
     prefix = litellm_handler.render_skills_prefix(skills_context="SKILL")
-    system = prefix + "You are PR-Reviewer, a language model"
+    tail = "You are PR-Reviewer, a language model"
+    system = prefix + tail
 
-    mock_call = await _run_chat_completion(monkeypatch, points, "claude-sonnet-5", system)
+    mock_call = await _run_chat_completion(monkeypatch, [point], model, system, skills_context=skills_context)
 
-    assert _system_message(mock_call)["content"] == [
-        {"type": "text", "text": prefix, "cache_control": _SKILLS_CONTROL},
-        {"type": "text", "text": "You are PR-Reviewer, a language model", "cache_control": _SKILLS_CONTROL},
-    ]
-
-
-@pytest.mark.asyncio
-async def test_split_defaults_to_ephemeral_control(monkeypatch):
-    points = [{"location": "message", "role": "system"}]
-    prefix = litellm_handler.render_skills_prefix(skills_context="SKILL")
-    system = prefix + "rest"
-
-    mock_call = await _run_chat_completion(monkeypatch, points, "claude-sonnet-5", system)
-
-    assert _system_message(mock_call)["content"] == [
-        {"type": "text", "text": prefix, "cache_control": {"type": "ephemeral"}},
-        {"type": "text", "text": "rest", "cache_control": {"type": "ephemeral"}},
-    ]
-
-
-@pytest.mark.asyncio
-async def test_no_split_for_non_claude_model(monkeypatch):
-    points = [{"location": "message", "role": "system", "control": _SKILLS_CONTROL}]
-    prefix = litellm_handler.render_skills_prefix(skills_context="SKILL")
-    system = prefix + "rest"
-
-    mock_call = await _run_chat_completion(monkeypatch, points, "gpt-4o", system)
-
-    assert _system_message(mock_call)["content"] == system
-
-
-@pytest.mark.asyncio
-async def test_no_split_without_a_system_injection_point(monkeypatch):
-    points = [{"location": "message", "role": "user"}]
-    prefix = litellm_handler.render_skills_prefix(skills_context="SKILL")
-    system = prefix + "rest"
-
-    mock_call = await _run_chat_completion(monkeypatch, points, "claude-sonnet-5", system)
-
-    assert _system_message(mock_call)["content"] == system
-
-
-@pytest.mark.asyncio
-async def test_no_split_when_system_does_not_start_with_the_prefix(monkeypatch):
-    points = [{"location": "message", "role": "system", "control": _SKILLS_CONTROL}]
-    prefix = litellm_handler.render_skills_prefix(skills_context="SKILL")
-    system = prefix + "rest"
-
-    mock_call = await _run_chat_completion(
-        monkeypatch, points, "claude-sonnet-5", system, skills_context="A DIFFERENT SKILL"
-    )
-
-    assert _system_message(mock_call)["content"] == system
+    message = next(message for message in mock_call.call_args.kwargs["messages"] if message["role"] == "system")
+    expected = system
+    if split:
+        expected = [
+            {"type": "text", "text": text, "cache_control": control or {"type": "ephemeral"}} for text in (prefix, tail)
+        ]
+    assert message["content"] == expected
