@@ -27,12 +27,19 @@ def build_openai_chat_model(
     """Build a native Chat Completions model from a prepared request and owned credentials."""
     if route.transport not in ("openai", "vercel_ai_gateway") or route.transport_model != request.transport_model:
         raise ValueError("Expected a resolved OpenAI or Vercel chat route for the prepared model")
+    # The SDK merges extra_body into the JSON request after building its standard parameters.
+    extra_body = {
+        name: value for name, value in (
+            ("max_tokens", request.max_tokens), ("reasoning_effort", request.extra_body_reasoning_effort),
+        ) if value is not None
+    }
     return build_openai_compatible_model(
         model=request.transport_model.removeprefix(f"{route.transport}/"),
         base_url=base_url, api_key=api_key, http_async_client=http_async_client,
         timeout=request.timeout, temperature=request.temperature, reasoning_effort=request.reasoning_effort,
         streaming=request.streaming, organization=organization, project=project,
-        default_headers=default_headers, extra_headers=extra_headers,
+        default_headers=default_headers, extra_headers=extra_headers, extra_body=extra_body or None,
+        max_completion_tokens=request.max_completion_tokens, seed=request.seed, service_tier=request.service_tier,
     )
 
 
@@ -45,6 +52,10 @@ def build_openai_compatible_model(
     timeout: float | None = None,
     temperature: float | None = None,
     reasoning_effort: str | None = None,
+    max_completion_tokens: int | None = None,
+    seed: int | None = None,
+    service_tier: str | None = None,
+    extra_body: Mapping[str, int | str] | None = None,
     probe_max_tokens: int | None = None,
     organization: str | None = None,
     project: str | None = None,
@@ -107,7 +118,10 @@ def build_openai_compatible_model(
         use_responses_api=False,
         temperature=temperature,
         reasoning_effort=reasoning_effort,
+        max_completion_tokens=max_completion_tokens,
+        seed=seed,
+        service_tier=service_tier,
         # The model's max_tokens option would be sent as max_completion_tokens.
-        extra_body={"max_tokens": probe_max_tokens} if probe_max_tokens is not None else None,
+        extra_body={"max_tokens": probe_max_tokens} if probe_max_tokens is not None else extra_body,
         **({"streaming": True, "stream_usage": True} if streaming else {}),
     )

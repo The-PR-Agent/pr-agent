@@ -3847,10 +3847,14 @@ class LiteLLMAIHandler(BaseAiHandler):
             else:
                 get_logger().info(f"Using streaming mode for model {model}")
             streaming = True
+        extra_body = kwargs.get("extra_body")
         return CompletionRequest(
             model=model, transport_model=kwargs["model"], messages=kwargs.get("messages"),
             timeout=kwargs.get("timeout"), streaming=streaming, temperature=kwargs.get("temperature"),
-            reasoning_effort=kwargs.get("reasoning_effort"),
+            reasoning_effort=kwargs.get("reasoning_effort"), max_tokens=kwargs.get("max_tokens"),
+            max_completion_tokens=kwargs.get("max_completion_tokens"), seed=kwargs.get("seed"),
+            service_tier=kwargs.get("service_tier"),
+            extra_body_reasoning_effort=extra_body.get("reasoning_effort") if isinstance(extra_body, dict) else None,
         )
 
     async def _get_completion(self, *, _stream_cleanup=None, **kwargs):

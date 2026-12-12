@@ -24,6 +24,11 @@ class CompletionRequest:
     streaming: bool
     temperature: float | None = None
     reasoning_effort: str | None = None
+    max_tokens: int | None = None
+    max_completion_tokens: int | None = None
+    seed: int | None = None
+    service_tier: str | None = None
+    extra_body_reasoning_effort: str | None = None
 
 
 def route_azure_model(

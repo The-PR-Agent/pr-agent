@@ -2062,14 +2062,20 @@ async def test_copilot_transport_preserves_native_headers(monkeypatch, tmp_path,
     ("openai", "chat", "langchain_shadow", "gpt-6.1-sol"),
     ("openai", "chat", "langchain_shadow", "gpt-6-luna"),
     ("vercel_ai_gateway", "chat", "langchain_stream", "gpt-4o"),
+    *(("openai", "chat", "langchain_options", model) for model in ("gpt-4o", "gpt-6.1-sol", "gpt-6-luna")),
+    ("vercel_ai_gateway", "chat", "langchain_stream_options", "gpt-4o"),
+    *(("openai", "chat", scenario, "gpt-4o") for scenario in ("invalid_seed", "invalid_extra_body")),
 ))
 @pytest.mark.asyncio
 async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, scenario, model_id):
     from litellm.llms.openai.openai import OpenAIChatCompletion
 
     endpoint = f"https://{provider.replace('_', '-')}-{entrypoint}-{scenario.replace('_', '-')}.invalid/v1"
-    streaming = scenario == "langchain_stream"
-    shadow = streaming or scenario == "langchain_shadow"
+    streaming = scenario in ("langchain_stream", "langchain_stream_options")
+    options = scenario in ("langchain_options", "langchain_stream_options")
+    shadow = streaming or scenario in ("langchain_shadow", "langchain_options")
+    validation_error = {"invalid_seed": "not supported with temperature",
+                        "invalid_extra_body": "unsupported keys: temperature"}.get(scenario)
     explicit_headers = scenario == "explicit_headers" or (scenario == "langchain_shadow" and entrypoint == "chat")
     initial_accounts = scenario == "initial_accounts" or (shadow and (provider == "openai" or streaming))
     overrides = {"config.output_run_cost": model_id == "gpt-4o" and not streaming}
@@ -2090,6 +2096,14 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "X-Owned: value")
     settings = _make_settings(overrides)
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
+    effort = "xhigh" if options and model_id == "gpt-6.1-sol" else "medium"
+    if options or validation_error:
+        settings.config.get = ({"max_output_tokens": 8192, "seed": 71} if options else
+                               {"seed": 71} if scenario == "invalid_seed" else {}).get
+        settings.config.reasoning_effort = effort
+        settings.litellm.extra_body = ('{"service_tier":"flex"}' if options else
+                                       '{"temperature":0}' if scenario == "invalid_extra_body" else None)
+        monkeypatch.setattr(litellm_helpers, "get_settings", lambda: settings)
     if initial_accounts or scenario == "custom_accounts_over_env":
         monkeypatch.setenv("OPENAI_ORG_ID", "handler-org")
         monkeypatch.setenv("OPENAI_PROJECT_ID", "handler-project")
@@ -2157,9 +2171,15 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
     with monkeypatch.context() as baseline_http:
         baseline_http.setattr(httpx.AsyncClient, "send", send)
         async with _native_chat_logging_worker(monkeypatch):
+            if validation_error:
+                with pytest.raises(openai.APIError, match=validation_error):
+                    await handler.chat_completion(model, "sys", "usr")
+                assert not captured and not clients and details.num_ai_calls == 0
+                return
             for _ in range(calls):
                 if entrypoint == "chat":
-                    assert await handler.chat_completion(model, "sys", "usr") == ("  ok  ", "length")
+                    result = await handler.chat_completion(model, "sys", "usr", temperature=0 if options else 0.2)
+                    assert result == ("  ok  ", "length")
                 else:
                     assert await handler.probe_completion(model) is None
                 if scenario == "warm":
@@ -2181,7 +2201,15 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         payload = json.loads(request.content)
         assert payload["model"] == model_id
         if model_id != "gpt-4o":
-            assert payload["reasoning_effort"] == "medium" and "temperature" not in payload
+            assert payload["reasoning_effort"] == effort and "temperature" not in payload
+        if options:
+            caps = {name: payload[name] for name in ("max_tokens", "max_completion_tokens") if name in payload}
+            assert caps == {"max_tokens" if model_id == "gpt-4o" else "max_completion_tokens": 8192}
+            assert payload["seed"] == 71 and payload["service_tier"] == "flex"
+            if model_id == "gpt-4o":
+                assert payload["temperature"] == 0
+            if effort == "xhigh":
+                assert prepared["extra_body"] == {"reasoning_effort": "xhigh"} and "reasoning_effort" not in prepared
         if streaming:
             assert payload["stream"] is True and payload["stream_options"] == {"include_usage": True}
         if entrypoint == "chat":
@@ -7177,19 +7205,22 @@ async def test_azure_mode_routes_openai_aliases_to_azure(monkeypatch, model, exp
     assert kwargs["api_version"] == "2026-01-01"
 
 
-@pytest.mark.parametrize("model", (
-    "text-completion-openai/gpt-3.5-turbo-instruct",
-    "azure_text/gpt-3.5-turbo-instruct",
+@pytest.mark.parametrize(("model", "azure_mode"), (
+    ("text-completion-openai/gpt-3.5-turbo-instruct", True),
+    ("azure_text/gpt-3.5-turbo-instruct", True),
+    ("azure_text/gpt-3.5-turbo-instruct", False),
 ))
 @pytest.mark.asyncio
-async def test_azure_text_alias_uses_deployment_id_as_model(monkeypatch, model):
+async def test_azure_text_routes_to_deployment_id(monkeypatch, model, azure_mode):
     overrides = {
-        "OPENAI.API_TYPE": "azure",
-        "OPENAI.KEY": "azure-key",
         "OPENAI.API_BASE": "https://azure.example",
         "OPENAI.API_VERSION": "2026-01-01",
         "OPENAI.DEPLOYMENT_ID": "azure-text-deployment",
     }
+    if azure_mode:
+        overrides.update({"OPENAI.API_TYPE": "azure", "OPENAI.KEY": "azure-key"})
+    else:
+        monkeypatch.setenv("AZURE_API_KEY", "azure-key")
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
 
     kwargs = await _call(LiteLLMAIHandler(), model)
@@ -7201,27 +7232,9 @@ async def test_azure_text_alias_uses_deployment_id_as_model(monkeypatch, model):
     assert kwargs["api_version"] == "2026-01-01"
 
 
+@pytest.mark.parametrize("retry", (False, True))
 @pytest.mark.asyncio
-async def test_explicit_azure_text_uses_deployment_id_outside_azure_mode(monkeypatch):
-    monkeypatch.setenv("AZURE_API_KEY", "azure-key")
-    overrides = {
-        "OPENAI.API_BASE": "https://azure.example",
-        "OPENAI.API_VERSION": "2026-01-01",
-        "OPENAI.DEPLOYMENT_ID": "azure-text-deployment",
-    }
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
-
-    kwargs = await _call(LiteLLMAIHandler(), "azure_text/gpt-3.5-turbo-instruct")
-
-    assert kwargs["model"] == "azure_text/azure-text-deployment"
-    assert "deployment_id" not in kwargs
-    assert kwargs["api_key"] == "azure-key"
-    assert kwargs["api_base"] == "https://azure.example"
-    assert kwargs["api_version"] == "2026-01-01"
-
-
-@pytest.mark.asyncio
-async def test_deployment_id_is_snapshotted_per_request(monkeypatch):
+async def test_deployment_id_is_snapshotted_per_request(monkeypatch, retry):
     monkeypatch.setenv("AZURE_API_KEY", "azure-key")
     overrides = {
         "OPENAI.API_BASE": "https://azure.example",
@@ -7238,52 +7251,28 @@ async def test_deployment_id_is_snapshotted_per_request(monkeypatch):
 
     monkeypatch.setattr(LiteLLMAIHandler, "deployment_id", property(changing_deployment_id))
 
-    chat_kwargs = await _call(handler, "azure_text/gpt-3.5-turbo-instruct")
-    completion = AsyncMock(return_value=_mock_response())
-    await handler.probe_completion(
-        "azure_text/gpt-3.5-turbo-instruct",
-        _completion=completion,
-    )
+    model = "azure_text/gpt-3.5-turbo-instruct"
+    if retry:
+        completion = AsyncMock(side_effect=[
+            openai.APIError("retry", request=httpx.Request("POST", "https://azure.example"), body=None),
+            _mock_response(),
+        ])
 
-    assert chat_kwargs["model"] == "azure_text/deployment-1"
-    assert completion.call_args.kwargs["model"] == "azure_text/deployment-2"
-    assert deployment_reads == 2
+        with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", completion):
+            await handler.chat_completion(model=model, system="sys", user="usr")
 
+        assert [call.kwargs["model"] for call in completion.await_args_list] == [
+            "azure_text/deployment-1", "azure_text/deployment-1",
+        ]
+        assert deployment_reads == 1
+    else:
+        chat_kwargs = await _call(handler, model)
+        completion = AsyncMock(return_value=_mock_response())
+        await handler.probe_completion(model, _completion=completion)
 
-@pytest.mark.asyncio
-async def test_deployment_id_snapshot_is_reused_for_same_model_retry(monkeypatch):
-    monkeypatch.setenv("AZURE_API_KEY", "azure-key")
-    overrides = {
-        "OPENAI.API_BASE": "https://azure.example",
-        "OPENAI.API_VERSION": "2026-01-01",
-    }
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
-    handler = LiteLLMAIHandler()
-    deployment_reads = 0
-
-    def changing_deployment_id(self):
-        nonlocal deployment_reads
-        deployment_reads += 1
-        return f"deployment-{deployment_reads}"
-
-    monkeypatch.setattr(LiteLLMAIHandler, "deployment_id", property(changing_deployment_id))
-    completion = AsyncMock(side_effect=[
-        openai.APIError("retry", request=httpx.Request("POST", "https://azure.example"), body=None),
-        _mock_response(),
-    ])
-
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", completion):
-        await handler.chat_completion(
-            model="azure_text/gpt-3.5-turbo-instruct",
-            system="sys",
-            user="usr",
-        )
-
-    assert [call.kwargs["model"] for call in completion.await_args_list] == [
-        "azure_text/deployment-1",
-        "azure_text/deployment-1",
-    ]
-    assert deployment_reads == 1
+        assert chat_kwargs["model"] == "azure_text/deployment-1"
+        assert completion.call_args.kwargs["model"] == "azure_text/deployment-2"
+        assert deployment_reads == 2
 
 
 @pytest.mark.parametrize("model", (
