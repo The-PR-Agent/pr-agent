@@ -1,20 +1,27 @@
-"""Run one native non-streaming OpenRouter Chat Completions request."""
+"""Run one native OpenRouter Chat Completions request."""
 
 from __future__ import annotations
 
 import json
 import logging
 from collections.abc import Callable, Mapping
+from contextlib import aclosing
 from functools import partial
 from typing import TYPE_CHECKING
 
 import httpx
 import openai
+from langchain_core.messages import AIMessageChunk
+from langchain_core.outputs import ChatGenerationChunk
 from langchain_openrouter import ChatOpenRouter
+from langchain_openrouter.chat_models import _create_usage_metadata, _strip_internal_kwargs
 from openrouter import OpenRouter
 from openrouter.errors import OpenRouterError
 from openrouter.utils import RetryConfig
+from openrouter.utils.eventstreaming import EventStreamAsync, stream_events_async
 
+from pr_agent.algo.ai_handlers.completion_errors import InterruptedStreamError
+from pr_agent.algo.ai_handlers.completion_results import normalize_finish_reason
 from pr_agent.algo.ai_handlers.completion_retry import retry_after_seconds
 from pr_agent.algo.run_details import read_positive_response_cost
 
@@ -54,6 +61,30 @@ def _response_error(status: int | str | None, headers: httpx.Headers | None = No
     return _STATUS_ERRORS.get(status, openai.APIStatusError)(message, response=response, body=None)
 
 
+def _provider_status(error: object) -> int | str | None:
+    status = error.get("code", 400) if isinstance(error, dict) else 400
+    if type(status) is int or (
+        isinstance(status, str) and len(status) == 3 and status.isascii() and status.isdecimal()
+    ):
+        return status
+    return None
+
+
+def _stream_interruption(status: int | str | None = 500) -> InterruptedStreamError:
+    failure = InterruptedStreamError(
+        "OpenRouter stream did not complete", request=httpx.Request("POST", "/chat/completions"), body=None,
+    )
+    failure.status_code = status
+    return failure
+
+
+def _stream_provider_error(error: object) -> openai.APIError:
+    status = _provider_status(error) if isinstance(error, dict) else 500
+    if type(status) is int and 400 <= status < 500 and status != 429:
+        return _response_error(status)
+    return _stream_interruption(status)
+
+
 class _OpenRouterHTTPClient:
     """Keep the prepared usage request and replay policy on the owned HTTP client."""
 
@@ -64,9 +95,12 @@ class _OpenRouterHTTPClient:
     def build_request(self, method, url, *, content, headers, **kwargs) -> httpx.Request:
         payload = json.loads(content)
         # The SDK always serializes stream=false and no longer models the usage opt-in.
-        payload.pop("stream", None)
+        if payload.get("stream") is False:
+            payload.pop("stream")
         payload["usage"] = {"include": True}
         owned_headers = httpx.Headers(headers)
+        if payload.get("stream") is True:
+            owned_headers["accept"] = "*/*"
         owned_headers.update(self._headers)
         return self._client.build_request(
             method, url, content=json.dumps(payload).encode(), headers=owned_headers, **kwargs,
@@ -92,20 +126,32 @@ class _OpenRouterHTTPClient:
             raise failure from cause
 
         if not response.is_success:
+            if stream:
+                await response.aclose()
             raise _response_error(response.status_code, response.headers)
+        if stream:
+            if response.headers.get("content-type", "").split(";", 1)[0].strip().lower() == "text/event-stream":
+                return response
+            interrupted = None
+            try:
+                await response.aread()
+            except (httpx.TransportError, httpx.DecodingError) as error:
+                interrupted = 408 if isinstance(error, httpx.TimeoutException) else 500
+            finally:
+                await response.aclose()
+            if interrupted is not None:
+                raise _stream_interruption(interrupted)
         try:
             payload = response.json()
         except ValueError:
             payload = None
+        provider_error = payload.get("error") if isinstance(payload, dict) else None
+        if stream:
+            raise _stream_provider_error(provider_error) if provider_error else _response_error(400)
         if not isinstance(payload, dict):
             raise _response_error(response.status_code)
-        if provider_error := payload.get("error"):
-            status = provider_error.get("code", 400) if isinstance(provider_error, dict) else 400
-            if type(status) is not int and not (
-                isinstance(status, str) and len(status) == 3 and status.isascii() and status.isdecimal()
-            ):
-                status = None
-            raise _response_error(status)
+        if provider_error:
+            raise _response_error(_provider_status(provider_error))
         if payload.get("choices") is None:
             raise _response_error(500)
         if not payload["choices"]:
@@ -133,6 +179,70 @@ class _OpenRouterChatModel(ChatOpenRouter):
                 metadata["finish_reason"] = "stop"
         return result
 
+    async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+        message_dicts, params = self._create_message_dicts(messages, stop)
+        params.update(kwargs, stream=True, stream_options={"include_usage": True})
+        _strip_internal_kwargs(params)
+        sdk_stream = await self.client.chat.send_async(messages=message_dicts, **params)
+        if not isinstance(sdk_stream, EventStreamAsync):
+            raise _stream_interruption()
+
+        finish = usage = failure = None
+        # Keep the SDK request and SSE framing. Read each event before LangChain merges
+        # chunks so the latest cumulative usage and cost replace the earlier reports.
+        async with sdk_stream, aclosing(stream_events_async(sdk_stream.response, json.loads)) as events:
+            try:
+                async for event in events:
+                    data = event["data"]
+                    if data == "[DONE]":
+                        finish = finish or "stop"
+                        break
+                    if not isinstance(data, dict):
+                        continue
+                    if error := data.get("error"):
+                        raise _stream_provider_error(error)
+                    if isinstance(report := data.get("usage"), dict):
+                        usage = report
+                    choices = data.get("choices")
+                    if not choices:
+                        continue
+                    if not isinstance(choices, list) or not isinstance(choice := choices[0], dict):
+                        raise _response_error(400)
+                    if isinstance(reason := choice.get("finish_reason"), str) and reason:
+                        finish = reason
+                    delta = choice.get("delta")
+                    if isinstance(delta, dict) and isinstance(text := delta.get("content"), str) and text:
+                        chunk = ChatGenerationChunk(message=AIMessageChunk(content=text))
+                        if run_manager:
+                            await run_manager.on_llm_new_token(text, chunk=chunk)
+                        yield chunk
+            except httpx.TimeoutException:
+                failure = _stream_interruption(408)
+            except (httpx.ReadError, httpx.RemoteProtocolError):
+                if not finish:
+                    failure = _stream_interruption()
+            except (httpx.TransportError, httpx.DecodingError):
+                failure = _stream_interruption()
+            except UnicodeError:
+                failure = _response_error(400)
+        if failure is not None:
+            raise failure
+        if not finish:
+            raise _stream_interruption()
+        finish = normalize_finish_reason(finish)
+        if finish not in ("length", "content_filter", "tool_calls", "function_call"):
+            finish = "stop"
+        try:
+            normalized_usage = _create_usage_metadata(usage) if usage is not None else None
+        except (AttributeError, ValueError, TypeError, OverflowError):
+            failure = _response_error(400)
+        if failure is not None:
+            raise failure
+        yield ChatGenerationChunk(
+            message=AIMessageChunk(content="", usage_metadata=normalized_usage),
+            generation_info={"finish_reason": finish, "token_usage": usage},
+        )
+
 
 async def complete_openrouter_chat(
     request: CompletionRequest,
@@ -152,11 +262,12 @@ async def complete_openrouter_chat(
         model.strip() and base_url and base_url.strip() and api_key and api_key.strip()
     ):
         raise ValueError("Expected a resolved OpenRouter Chat Completions route and API key")
-    if request.streaming or not request.messages or any(
+    if not request.messages or any(
         message.get("role") not in ("system", "user") or not isinstance(message.get("content"), str)
+        or (request.streaming and message.keys() - {"role", "content"})
         for message in request.messages
     ):
-        raise ValueError("OpenRouter Chat Completions requires a prepared non-streaming text request")
+        raise ValueError("OpenRouter Chat Completions requires a prepared text request")
     headers = httpx.Headers(extra_headers or {})
     if "authorization" in headers or any(value is not None for value in (
         request.reasoning_effort, request.max_completion_tokens, request.seed, request.service_tier,
@@ -178,7 +289,7 @@ async def complete_openrouter_chat(
             )
             return _OpenRouterChatModel(
                 model=model, client=sdk, api_key=api_key, base_url=base_url, max_retries=0,
-                app_url=None, app_title=None, session_id=None, streaming=False,
+                app_url=None, app_title=None, session_id=None, streaming=request.streaming,
                 temperature=request.temperature, max_tokens=request.max_tokens,
                 reasoning=request.openrouter_reasoning, openrouter_provider=request.openrouter_provider,
                 model_kwargs={"user": request.user} if request.user is not None else {},

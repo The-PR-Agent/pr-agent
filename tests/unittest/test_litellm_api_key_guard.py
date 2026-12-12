@@ -102,12 +102,15 @@ def _sdk_responses_response(request, *, content="ok", reason=None, output_tokens
     })
 
 
-def _sdk_chat_event(delta=None, finish=None, counts=None, *, model="gpt-4o"):
-    data = {"id": "fixture", "object": "chat.completion.chunk", "model": model, "choices": []}
+def _sdk_chat_event(delta=None, finish=None, counts=None, *, model="gpt-4o", cost=None):
+    data = {"id": "fixture", "object": "chat.completion.chunk", "created": 0, "model": model, "choices": []}
     if delta is not None:
         data["choices"] = [{"index": 0, "delta": delta, "finish_reason": finish}]
     if counts is not None:
         data["usage"] = dict(zip(("prompt_tokens", "completion_tokens", "total_tokens"), counts, strict=True))
+    if cost is not None:
+        data["usage"].update(cost=cost, prompt_tokens_details={"cached_tokens": 1},
+                             completion_tokens_details={"reasoning_tokens": 1})
     return f"data: {json.dumps(data)}\n\n".encode()
 
 
@@ -6982,19 +6985,30 @@ async def test_openrouter_uses_only_native_credentials_and_endpoint(monkeypatch,
 
 
 @pytest.mark.usefixtures("native_endpoint_runtime")
-@pytest.mark.parametrize(("floor", "finish", "status", "error_type", "waits", "sends"), (
-    (False, None, None, None, [], 1), (True, "length", None, None, [], 1),
-    (False, "stop", 400, openai.BadRequestError, [], 1), (False, "stop", 422, openai.BadRequestError, [], 1),
-    (False, "stop", 401, openai.AuthenticationError, [], 1), (False, "stop", 403, openai.APIStatusError, [0], 2),
-    (False, "stop", 408, openai.APITimeoutError, [0], 2), (False, "stop", 504, openai.APITimeoutError, [0], 2),
-    (False, "stop", 429, openai.RateLimitError, [7, 7], 3), (False, "stop", 500, openai.APIStatusError, [7, 7], 3),
-    (False, "stop", (200, 429), openai.RateLimitError, [0.5, 0.5], 3),
-    (False, "stop", (200, 503), openai.APIError, [0], 2),
-    (False, "stop", httpx.ConnectError, openai.APIConnectionError, [0.5, 0.5], 6),
-    (False, "stop", httpx.ReadError, openai.APIConnectionError, [0.5, 0.5], 3),
+@pytest.mark.parametrize(("floor", "finish", "status", "error_type", "waits", "sends", "stream"), (
+    *((*row, None) for row in (
+        (False, None, None, None, [], 1), (True, "length", None, None, [], 1),
+        (False, "stop", 400, openai.BadRequestError, [], 1), (False, "stop", 422, openai.BadRequestError, [], 1),
+        (False, "stop", 401, openai.AuthenticationError, [], 1), (False, "stop", 403, openai.APIStatusError, [0], 2),
+        (False, "stop", 408, openai.APITimeoutError, [0], 2), (False, "stop", 504, openai.APITimeoutError, [0], 2),
+        (False, "stop", 429, openai.RateLimitError, [7, 7], 3), (False, "stop", 500, openai.APIStatusError, [7, 7], 3),
+        (False, "stop", (200, 429), openai.RateLimitError, [0.5, 0.5], 3),
+        (False, "stop", (200, 503), openai.APIError, [0], 2),
+        (False, "stop", httpx.ConnectError, openai.APIConnectionError, [0.5, 0.5], 6),
+        (False, "stop", httpx.ReadError, openai.APIConnectionError, [0.5, 0.5], 3),
+    )),
+    (False, "stop", None, None, [], 1, "usage"), (True, "max_tokens", None, None, [], 1, "cumulative"),
+    (True, None, None, None, [], 1, "usage"), (True, "stop", None, None, [], 1, httpx.ReadError),
+    *((True, reason, None, InterruptedStreamError, [0], 2, mode) for reason, mode in (
+        (None, "eof"), (None, "in-band"), (None, "string-error"), (None, httpx.ReadError),
+        (None, httpx.DecodingError), ("stop", httpx.ReadTimeout),
+    )),
+    (True, "stop", None, openai.BadRequestError, [], 1, "json"),
+    (True, "stop", 429, openai.RateLimitError, [7, 7], 3, "usage"),
+    (True, None, None, asyncio.CancelledError, [], 1, "cancel"),
 ))
 async def test_prepared_native_openrouter_wire_and_reported_cost(
-    monkeypatch, caplog, floor, finish, status, error_type, waits, sends,
+    monkeypatch, caplog, floor, finish, status, error_type, waits, sends, stream,
 ):
     pytest.importorskip("langchain.agents")
     pytest.importorskip("langchain_openrouter")
@@ -7015,18 +7029,53 @@ async def test_prepared_native_openrouter_wire_and_reported_cost(
     handler = LiteLLMAIHandler()
     monkeypatch.setattr(handler, "_get_request_user_field", lambda: "synthetic-router-user")
     plans, routes = _record_prepared_chat(monkeypatch, handler)
+    handler.streaming_required_models = [model if floor else "openrouter/openrouter/auto"] if stream else []
     dispatch = AsyncMock(wraps=handler._acompletion)
     monkeypatch.setattr(handler, "_acompletion", dispatch)
-    captured = []
+    captured, closed = [], []
+    reading, disconnected = asyncio.Event(), asyncio.Event()
+    candidate = False
+
+    class SSE(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b": OPENROUTER PROCESSING\n\n"
+            cumulative = stream == "cumulative"
+            yield _sdk_chat_event({"role": "assistant", "content": "  owned\n", "reasoning": "hidden thought"},
+                                  counts=(1, 1, 2) if cumulative else None, cost=0.001 if cumulative else None)
+            if stream == "cancel":
+                reading.set()
+                await asyncio.Future()
+            if stream in ("in-band", "string-error"):
+                error = "upstream private detail"
+                if stream == "in-band":
+                    error = {"code": 429, "message": error, "metadata": {}}
+                yield f"data: {json.dumps({'error': error})}\n\n".encode()
+            if stream in ("eof", "in-band", "string-error"):
+                return
+            yield _sdk_chat_event({"content": "answer é  "}, finish if cumulative else None)
+            if finish and not cumulative:
+                yield _sdk_chat_event({}, finish)
+            yield _sdk_chat_event(counts=(10, 2, 12), cost=0.0042)
+            if isinstance(stream, type):
+                raise stream("upstream private detail", request=captured[-1])
+            yield b"data: [DONE]\n\n"
+
+        async def aclose(self):
+            closed.append(self)
+            disconnected.set()
+
     http_status, error_code = status if isinstance(status, tuple) else (status, status)
 
     def send(request):
         captured.append(request)
-        if len(captured) > 1 and status:
+        if (candidate or stream) and status:
             if isinstance(status, type):
                 raise status("upstream private detail", request=request)
             return httpx.Response(http_status, headers={"Retry-After": "7", "X-Private": "private header"},
                                   json={"error": {"code": error_code, "message": "upstream private detail"}})
+        if stream and stream != "json":
+            media_type = "Text/Event-Stream" if not floor else "text/event-stream"
+            return httpx.Response(200, headers={"Content-Type": media_type}, stream=SSE())
         payload = _sdk_chat_response(request, model=model, content="  owned answer  ", finish_reason=finish).json()
         payload["choices"][0]["message"]["reasoning"] = "hidden thought"
         payload["usage"].update(prompt_tokens=10, completion_tokens=2, total_tokens=12, cost=0.0042)
@@ -7034,16 +7083,49 @@ async def test_prepared_native_openrouter_wire_and_reported_cost(
 
     transport = httpx.MockTransport(send)
     run = init_run_details()
+    wait = AsyncMock()
+    monkeypatch.setattr(completion_retry, "wait_random_exponential", lambda **kwargs: lambda state: 0.5)
+
+    async def invoke(completion, expected_error):
+        match = "OpenRouter|Connection|timed out" if candidate and stream != "cancel" else None
+        with pytest.raises(expected_error, match=match) if expected_error else nullcontext() as failure:
+            if stream != "cancel":
+                return await completion, None
+            task = asyncio.create_task(completion)
+            try:
+                await asyncio.wait_for(reading.wait(), 5)
+            finally:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    await asyncio.wait_for(disconnected.wait(), 5)
+                    raise
+        return None, failure
+
     with monkeypatch.context() as legacy:
         legacy.setattr(httpx.AsyncClient, "_transport_for_url", lambda client, url: transport)
-        result = await handler.chat_completion(model, "synthetic-system", "synthetic-prompt")
-    assert len(captured) == len(plans) == len(routes) == 1
+        legacy.setattr(handler._chat_completion_with_retry.retry, "sleep", wait)
+        expected = MidStreamFallbackError if error_type is InterruptedStreamError else error_type
+        result, baseline_error = await invoke(
+            handler.chat_completion(model, "synthetic-system", "synthetic-prompt"), expected if stream else None,
+        )
+    baseline_sends = len(captured)
+    assert baseline_sends == (sends if stream else 1)
+    assert [call.args[0] for call in wait.await_args_list] == (waits if stream else [])
+    if baseline_error and error_type is InterruptedStreamError:
+        assert baseline_error.value.status_code == (408 if stream is httpx.ReadTimeout else 429 if stream == "in-band"
+                                                   else 500)
+    wait.reset_mock()
+    reading.clear()
+    disconnected.clear()
+    candidate = True
     for field in ("API_KEY", "API_BASE", "APP_URL", "APP_TITLE", "HTTP_REFERER", "X_OPEN_ROUTER_TITLE",
                   "X_OPEN_ROUTER_CATEGORIES", "SESSION_ID", "DEBUG"):
         monkeypatch.setenv(f"OPENROUTER_{field}", "foreign")
     monkeypatch.setenv("LANGSMITH_TRACING", "true")
 
-    args = dispatch.await_args.kwargs
+    args = dispatch.await_args_list[0].kwargs
     clients = [httpx.AsyncClient(transport=transport, auth=("foreign", "foreign")) for _ in range(len(waits) + 1)]
     client_factory = iter(clients).__next__
 
@@ -7054,38 +7136,46 @@ async def test_prepared_native_openrouter_wire_and_reported_cost(
             http_client_factory=client_factory,
         )
 
-    wait = AsyncMock()
     monkeypatch.setattr(attempt.retry, "sleep", wait)
-    monkeypatch.setattr(completion_retry, "wait_random_exponential", lambda **kwargs: lambda state: 0.5)
-    context = pytest.raises(error_type, match="OpenRouter|Connection|timed out") if error_type else nullcontext()
+    graph = AsyncMock(wraps=agent_ai_handler.run_agent_attempt)
+    monkeypatch.setattr(agent_ai_handler, "run_agent_attempt", graph)
     caplog.clear()
-    with caplog.at_level("DEBUG"), context as error:
-        output, usage = await attempt()
+    with caplog.at_level("DEBUG"):
+        response, error = await invoke(attempt(), error_type)
     assert [call.args[0] for call in wait.await_args_list] == waits
-    if error:
-        assert error.value.status_code == (500 if isinstance(status, type) else error_code)
+    if error and error_type is not asyncio.CancelledError:
+        code = baseline_error.value.status_code if baseline_error else 500 if isinstance(status, type) else error_code
+        assert error.value.status_code == code
         assert error.value.body is None and not error.value.request.content
         assert set(getattr(error.value, "response", httpx.Response(200)).headers) <= {"retry-after"}
         assert "upstream private detail" not in repr(error.value.__cause__)
-    else:
-        assert (output.text, output.finish_reason) == result == ("  owned answer  ", finish or "stop")
+    elif not error:
+        output, usage = response
+        expected = ("  owned\nanswer é  " if stream else "  owned answer  ",
+                    "length" if stream and finish == "max_tokens" else finish or "stop")
+        assert (output.text, output.finish_reason) == result == expected
+        if stream:
+            assert usage["input_token_details"] == {"cache_read": 1}
+            assert usage["output_token_details"] == {"reasoning": 1}
         assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (
             run.prompt_tokens, run.completion_tokens, run.total_tokens,
         ) == (10, 2, 12)
         assert run.total_cost_usd == (Decimal("0.0042") if floor else Decimal(0))
         assert output.cost_usd == (run.total_cost_usd if floor else None)
+    assert graph.await_count == len(clients)
     assert all(client.is_closed for client in clients)
-    assert not any(value in caplog.text for value in ("owned-key", "owned answer", "synthetic-prompt",
+    assert len(closed) == (2 * sends if stream and stream != "json" and not status else 0)
+    assert not any(value in caplog.text for value in ("owned-key", "owned answer", "hidden thought", "synthetic-prompt",
                                                        "upstream private detail", "private header"))
-    before, after, *_ = captured
-    assert (len(captured), before.method, after.method) == (1 + sends, "POST", "POST")
+    before, after = captured[0], captured[baseline_sends]
+    assert (len(captured), before.method, after.method) == (baseline_sends + sends, "POST", "POST")
     assert str(before.url) == str(after.url) == f"{endpoint}/chat/completions"
     assert json.loads(before.content) == json.loads(after.content)
     assert json.loads(after.content).get("user") == ("synthetic-router-user" if floor else None)
     assert before.extensions["timeout"] == after.extensions["timeout"]
     assert after.headers["authorization"] == "Bearer owned-key"
     for name in ("authorization", "http-referer", "x-openrouter-title", "x-title", "x-owned",
-                 "x-openrouter-categories", "x-session-id", "traceparent"):
+                 "x-openrouter-categories", "x-session-id", "traceparent", *(("accept",) if stream else ())):
         assert after.headers.get_list(name) == before.headers.get_list(name)
 
 

@@ -264,18 +264,12 @@ class TestOpenRouterControls:
         }), reasoning_effort="high")
         second_handler = litellm_handler.LiteLLMAIHandler()
 
-        with patch(
-            "pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion",
-            new_callable=AsyncMock,
-        ) as mock_call:
+        model = "openrouter/google/gemini-2.5-pro"
+        with patch.object(litellm_handler, "acompletion", new_callable=AsyncMock) as mock_call:
             mock_call.return_value = _mock_response()
-            await first_handler.chat_completion(
-                model="openrouter/google/gemini-2.5-pro", system="sys", user="first"
-            )
+            await first_handler.chat_completion(model=model, system="sys", user="first")
             first_kwargs = mock_call.call_args.kwargs
-            await second_handler.chat_completion(
-                model="openrouter/google/gemini-2.5-pro", system="sys", user="second"
-            )
+            await second_handler.chat_completion(model=model, system="sys", user="second")
             second_kwargs = mock_call.call_args.kwargs
 
         assert first_kwargs["extra_body"]["provider"] == {"only": ["z-ai"]}
@@ -335,11 +329,6 @@ class TestOpenRouterControls:
             assert kwargs["extra_body"]["reasoning"] == {"effort": "low"}
         else:
             assert kwargs["reasoning_effort"] == "low"
-
-    @pytest.mark.asyncio
-    async def test_reasoning_none_disables(self, monkeypatch):
-        kwargs = await _run(monkeypatch, "openrouter/z-ai/glm-5.2", {"reasoning_effort": "none"})
-        assert kwargs["extra_body"]["reasoning"] == {"enabled": False}
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -531,31 +520,28 @@ class TestOpenRouterControls:
         assert "extra_body" not in kwargs
         assert "max_tokens" not in kwargs
 
-    @pytest.mark.asyncio
-    async def test_invalid_reasoning_effort_ignored(self, monkeypatch):
-        kwargs = await _run(monkeypatch, "openrouter/z-ai/glm-5.2", {"reasoning_effort": "loww"})
-        assert "extra_body" not in kwargs
-
-    @pytest.mark.asyncio
-    async def test_reasoning_none_overrides_budget(self, monkeypatch):
-        kwargs = await _run(monkeypatch, "openrouter/z-ai/glm-5.2", {
-            "reasoning_effort": "none",
-            "reasoning_max_tokens": 2048,
-        })
-        assert kwargs["extra_body"]["reasoning"] == {"enabled": False}
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("model", [
-        "openrouter/google/gemini-3.7-flash",
-        "openrouter/google/gemini-4-argon",
-        "openrouter/google/gemini-4-hydrogen",
-    ])
-    async def test_gemini_none_keeps_reasoning_budget(self, monkeypatch, model):
-        kwargs = await _run(monkeypatch, model, {
-            "reasoning_effort": "none",
-            "reasoning_max_tokens": 2048,
-        })
-        assert kwargs["extra_body"]["reasoning"] == {"max_tokens": 2048}
+    @pytest.mark.parametrize(("model", "global_effort", "controls", "expected"), (
+        ("google/gemini-2.5-pro", "max", {}, {"effort": "xhigh"}),
+        ("google/gemini-2.5-pro", "medium", {"reasoning_effort": "max"}, {"effort": "xhigh"}),
+        ("google/gemini-2.5-pro", "minimal", {}, {"effort": "minimal"}),
+        ("google/gemini-2.5-pro", "medium", {}, {"effort": "medium"}),
+        ("google/gemini-2.5-pro", "low", {"reasoning_effort": "high"}, {"effort": "high"}),
+        ("google/gemini-2.5-pro", "high", {"reasoning_effort": "hgh"}, {"effort": "high"}),
+        ("google/gemini-2.5-pro", "high", {"reasoning_max_tokens": 2048}, {"max_tokens": 2048}),
+        ("google/gemini-2.5-flash", "none", {}, {"enabled": False}),
+        ("openai/gpt-5", "high", {"reasoning_effort": "minimal"}, {"effort": "minimal"}),
+        ("z-ai/glm-5.2", "medium", {"reasoning_effort": "loww"}, None),
+        ("z-ai/glm-5.2", "medium", {"reasoning_effort": "none"}, {"enabled": False}),
+        ("z-ai/glm-5.2", "medium", {"reasoning_effort": "none", "reasoning_max_tokens": 2048}, {"enabled": False}),
+        *((model, "medium", {"reasoning_effort": "none", "reasoning_max_tokens": 2048}, {"max_tokens": 2048})
+          for model in ("google/gemini-3.7-flash", "google/gemini-4-argon", "google/gemini-4-hydrogen")),
+    ))
+    async def test_reasoning_controls(self, monkeypatch, model, global_effort, controls, expected):
+        kwargs = await _run(monkeypatch, f"openrouter/{model}", controls, reasoning_effort=global_effort)
+        if expected is None:
+            assert "extra_body" not in kwargs
+        else:
+            assert kwargs["extra_body"]["reasoning"] == expected
 
     @pytest.mark.asyncio
     async def test_reasoning_budget_overrides_global_none(self, monkeypatch):
@@ -986,16 +972,6 @@ class TestOpenRouterControls:
         assert "temperature" not in kwargs
 
     @pytest.mark.asyncio
-    async def test_openrouter_effort_overrides_global_effort(self, monkeypatch):
-        kwargs = await _run(
-            monkeypatch,
-            "openrouter/google/gemini-2.5-pro",
-            {"reasoning_effort": "high"},
-            reasoning_effort="low",
-        )
-        assert kwargs["extra_body"]["reasoning"] == {"effort": "high"}
-
-    @pytest.mark.asyncio
     @pytest.mark.parametrize("model", ["gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra"])
     @pytest.mark.parametrize(("prefix", "custom_provider", "route"), [
         ("openrouter/openai/", "", ""),
@@ -1041,27 +1017,6 @@ class TestOpenRouterControls:
         )
 
     @pytest.mark.asyncio
-    async def test_gpt5_openrouter_minimal_override_is_preserved(self, monkeypatch):
-        kwargs = await _run(
-            monkeypatch,
-            "openrouter/openai/gpt-5",
-            {"reasoning_effort": "minimal"},
-            reasoning_effort="high",
-        )
-
-        assert kwargs["extra_body"]["reasoning"] == {"effort": "minimal"}
-
-    @pytest.mark.asyncio
-    async def test_invalid_openrouter_effort_falls_back_to_global_effort(self, monkeypatch):
-        kwargs = await _run(
-            monkeypatch,
-            "openrouter/google/gemini-2.5-pro",
-            {"reasoning_effort": "hgh"},
-            reasoning_effort="high",
-        )
-        assert kwargs["extra_body"]["reasoning"] == {"effort": "high"}
-
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(("model", "no_budget", "with_budget"), [
         # The pages of GPT6_MODELS_WITHOUT_NONE_EFFORT members omit "none", so PR-Agent
         # corrects an explicit OpenRouter "none" to "low". With a budget that then applies.
@@ -1095,11 +1050,6 @@ class TestOpenRouterControls:
         assert kwargs["extra_body"]["reasoning"] == expected
 
     @pytest.mark.asyncio
-    async def test_registered_model_inherits_default_global_effort(self, monkeypatch):
-        kwargs = await _run(monkeypatch, "openrouter/google/gemini-2.5-pro", {})
-        assert kwargs["extra_body"]["reasoning"] == {"effort": "medium"}
-
-    @pytest.mark.asyncio
     async def test_non_gpt_batch_variant_uses_base_for_reasoning_detection(self, monkeypatch):
         probed_models = []
 
@@ -1121,46 +1071,6 @@ class TestOpenRouterControls:
 
         assert probed_models == ["openrouter/google/gemini-3.1-flash-lite"]
         assert kwargs["extra_body"]["reasoning"] == {"effort": "low"}
-
-    @pytest.mark.asyncio
-    async def test_global_none_disables_reasoning(self, monkeypatch):
-        kwargs = await _run(
-            monkeypatch,
-            "openrouter/google/gemini-2.5-flash",
-            {},
-            reasoning_effort="none",
-        )
-        assert kwargs["extra_body"]["reasoning"] == {"enabled": False}
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("global_effort", "openrouter", "expected"),
-        [
-            ("max", {}, "xhigh"),
-            ("medium", {"reasoning_effort": "max"}, "xhigh"),
-            ("minimal", {}, "minimal"),
-        ],
-    )
-    async def test_openrouter_effort_normalization(
-        self, monkeypatch, global_effort, openrouter, expected
-    ):
-        kwargs = await _run(
-            monkeypatch,
-            "openrouter/google/gemini-2.5-pro",
-            openrouter,
-            reasoning_effort=global_effort,
-        )
-        assert kwargs["extra_body"]["reasoning"] == {"effort": expected}
-
-    @pytest.mark.asyncio
-    async def test_reasoning_budget_suppresses_global_effort(self, monkeypatch):
-        kwargs = await _run(
-            monkeypatch,
-            "openrouter/google/gemini-2.5-pro",
-            {"reasoning_max_tokens": 2048},
-            reasoning_effort="high",
-        )
-        assert kwargs["extra_body"]["reasoning"] == {"max_tokens": 2048}
 
     def test_litellm_passes_openrouter_reasoning_through_extra_body(self):
         """Pin the extra_body pass-through the OpenRouter reasoning controls depend on.
