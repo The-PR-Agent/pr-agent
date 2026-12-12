@@ -147,6 +147,7 @@ from pr_agent.algo.ai_handlers.litellm_helpers import (
 from pr_agent.algo.ai_handlers.model_metadata import prompt_cache_min_tokens
 from pr_agent.algo.ai_handlers.openrouter_model_info import MODEL_CONTEXT_TIMEOUT, fetch_model_context
 from pr_agent.algo.ai_handlers.provider_settings import (
+    MIN_MAX_OUTPUT_TOKENS,
     PROVIDER_API_BASE_ENV_VARS,
     PROVIDER_API_KEY_ENV_VARS,
     PROVIDER_ROUTING_ENV_VARS,
@@ -154,6 +155,9 @@ from pr_agent.algo.ai_handlers.provider_settings import (
     PROVIDER_SETTING_PATHS,
     capture_azure_request_options,
     capture_openai_request_options,
+    coerce_request_tokens,
+    configured_request_output_cap,
+    configured_request_seed,
 )
 from pr_agent.algo.ai_handlers.request_plan import (
     CompletionRequest,
@@ -182,8 +186,6 @@ def _message_logging_disabled(settings) -> bool:
     return message_logging_disabled(settings, host_settings=global_settings)
 
 
-# Lowest config.max_output_tokens honored; Bedrock Claude with thinking needs this much to answer.
-MIN_MAX_OUTPUT_TOKENS = 4096
 # Session id for requests without PR context; random so no repository data is sent.
 _PROCESS_SESSION_ID = f"pr-agent-{uuid.uuid4().hex}"
 _IMAGE_HEAD_TIMEOUT_SECONDS = 5
@@ -2272,13 +2274,7 @@ class LiteLLMAIHandler(BaseAiHandler):
             )
         return kwargs
 
-    @staticmethod
-    def _coerce_token_value(value) -> int:
-        """Mirror the request's permissive integer coercion without conversion failures."""
-        try:
-            return int(value)
-        except (TypeError, ValueError, OverflowError):
-            return 0
+    _coerce_token_value = staticmethod(coerce_request_tokens)
 
     def _claude_thinking_mode(self, model: str) -> str | None:
         """Return the thinking mode selected by request construction for this model."""
@@ -2323,38 +2319,17 @@ class LiteLLMAIHandler(BaseAiHandler):
 
     @staticmethod
     def _configured_seed() -> int:
-        """Return config.seed as an int; -1 (no seed) when it is not a number."""
-        value = get_settings().config.get("seed", -1)
-        # int() turns True into 1 and -0.5 into 0, which would switch a fixed seed on
-        if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
-            get_logger().warning(f"Ignoring invalid config.seed: {value!r}")
-            return -1
-        try:
-            return int(value)
-        except (TypeError, ValueError, OverflowError):
-            get_logger().warning(f"Ignoring invalid config.seed: {value!r}")
-            return -1
+        return configured_request_seed(
+            get_settings().config.get("seed", -1), warn=lambda message: get_logger().warning(message),
+        )
 
     @classmethod
     def _configured_max_output_tokens(cls) -> int:
-        """Return config.max_output_tokens, warning about values that would unset or undercut the cap."""
-        value = get_settings().config.get("max_output_tokens", 0)
-        output_tokens = cls._coerce_token_value(value)
-        if value is None or value is False or value == 0 or str(value).strip() in ("", "0"):
-            return 0
-        if output_tokens == 0:
-            get_logger().warning(f"Ignoring invalid config.max_output_tokens: {value!r}")
-            return 0
-        if output_tokens < 0:
-            get_logger().warning(f"Ignoring negative config.max_output_tokens: {output_tokens}")
-            return 0
-        if output_tokens < MIN_MAX_OUTPUT_TOKENS:
-            get_logger().warning(
-                f"Raising config.max_output_tokens from {output_tokens} to {MIN_MAX_OUTPUT_TOKENS}: "
-                f"smaller caps can leave no room for the answer when reasoning is enabled"
-            )
-            return MIN_MAX_OUTPUT_TOKENS
-        return output_tokens
+        return configured_request_output_cap(
+            get_settings().config.get("max_output_tokens", 0),
+            coerce=cls._coerce_token_value, minimum=MIN_MAX_OUTPUT_TOKENS,
+            warn=lambda message: get_logger().warning(message),
+        )
 
     def _resolve_output_token_limit(self, model: str, openrouter_model: str | None) -> int:
         """Return the final positive output cap selected by PR-Agent request controls."""

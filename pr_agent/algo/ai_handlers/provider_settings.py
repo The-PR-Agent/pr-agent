@@ -1,8 +1,11 @@
 """Provider configuration paths and ordered environment aliases for model requests."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 from pr_agent.algo.ai_handlers.base_ai_handler import api_version_text
+
+# Lowest config.max_output_tokens honored; Bedrock Claude with thinking needs this much to answer.
+MIN_MAX_OUTPUT_TOKENS = 4096
 
 PROVIDER_SETTING_ALIASES = {
     "aiohttp_openai": "openai",
@@ -335,3 +338,47 @@ def capture_azure_request_options(
         if value
     }
     return azure_params, sdk_ad_token
+
+
+def configured_request_seed(value, *, warn: Callable[[str], None]) -> int:
+    """Return the integer seed or disable it after reporting an invalid setting."""
+    # int() turns True into 1 and -0.5 into 0, which would switch a fixed seed on.
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        warn(f"Ignoring invalid config.seed: {value!r}")
+        return -1
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        warn(f"Ignoring invalid config.seed: {value!r}")
+        return -1
+
+
+def coerce_request_tokens(value) -> int:
+    """Mirror permissive integer coercion without conversion failures."""
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def configured_request_output_cap(
+    value, *, warn: Callable[[str], None], coerce: Callable[[object], int] = coerce_request_tokens,
+    minimum: int = MIN_MAX_OUTPUT_TOKENS,
+) -> int:
+    """Apply the configured cap and its minimum for reasoning headroom."""
+    output_tokens = coerce(value)
+    if value is None or value is False or value == 0 or str(value).strip() in ("", "0"):
+        return 0
+    if output_tokens == 0:
+        warn(f"Ignoring invalid config.max_output_tokens: {value!r}")
+        return 0
+    if output_tokens < 0:
+        warn(f"Ignoring negative config.max_output_tokens: {output_tokens}")
+        return 0
+    if output_tokens < minimum:
+        warn(
+            f"Raising config.max_output_tokens from {output_tokens} to {minimum}: "
+            "smaller caps can leave no room for the answer when reasoning is enabled"
+        )
+        return minimum
+    return output_tokens
