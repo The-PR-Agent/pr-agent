@@ -15,6 +15,7 @@ from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
 from pr_agent.algo.ai_handlers.completion_errors import EmptyTruncatedResponseError
 from pr_agent.algo.ai_handlers.completion_results import CompletionResult
 from pr_agent.algo.ai_handlers.completion_retry import retry_sdk_completion
+from pr_agent.algo.ai_handlers.providers.openai_chat_cost import estimate_openai_chat_cost
 from pr_agent.algo.ai_handlers.providers.openai_compatible import (
     COMPATIBLE_CHAT_BASE_URLS,
     build_openai_chat_model,
@@ -25,6 +26,8 @@ from pr_agent.algo.run_details import read_positive_response_cost, record_ai_cal
 from pr_agent.config_loader import get_settings
 
 if TYPE_CHECKING:
+    from decimal import Decimal
+
     from httpx2 import AsyncClient as AsyncClient2
     from langchain_core.language_models import BaseChatModel
     from langchain_core.messages import AnyMessage, UsageMetadata
@@ -58,6 +61,7 @@ async def complete_agent_attempt[ClientT: "httpx.AsyncClient | AsyncClient2"](
     *,
     http_client_factory: Callable[[], ClientT],
     build_model: Callable[[ClientT], Awaitable[BaseChatModel]],
+    estimate_cost: Callable[[dict], Decimal | None] | None = None,
 ) -> tuple[CompletionResult, UsageMetadata | None]:
     """Run one attempt and return its validated result and reported usage."""
     max_model_iterations = get_settings(use_context=False).config.get("max_model_iterations", 1)
@@ -88,7 +92,9 @@ async def complete_agent_attempt[ClientT: "httpx.AsyncClient | AsyncClient2"](
     metadata = response.response_metadata
     if "token_usage" in metadata and get_settings().get("config.output_run_cost", False):
         try:
-            result.cost_usd = read_positive_response_cost(None, metadata.get("token_usage"))
+            result.cost_usd = read_positive_response_cost(None, reported_usage)
+            if result.cost_usd is None and estimate_cost is not None:
+                result.cost_usd = estimate_cost(metadata)
         except Exception:
             # Optional cost metadata must not replace a successful completion.
             pass
@@ -181,6 +187,7 @@ async def complete_prepared_chat(
 
     return await complete_agent_attempt(
         request.model, request.messages or [], http_client_factory=http_client_factory, build_model=build_model,
+        estimate_cost=partial(estimate_openai_chat_cost, request, route, base_url),
     )
 
 

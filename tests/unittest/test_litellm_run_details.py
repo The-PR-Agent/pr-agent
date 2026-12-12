@@ -10,6 +10,7 @@ import pytest
 from pr_agent.algo.ai_handlers import agent_ai_handler
 from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
 from pr_agent.algo.ai_handlers.litellm_helpers import MockResponse
+from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
 from pr_agent.algo.run_details import get_run_details, init_run_details
 
 
@@ -54,44 +55,24 @@ def test_record_completion_metadata_accumulates_usage():
     assert details.total_tokens == 165
 
 
-def test_record_completion_metadata_collects_known_non_streaming_cost(monkeypatch):
+@pytest.mark.parametrize(("model", "display_model"), (("model-a", None), ("azure/gpt-5", "gpt-5_thinking")))
+def test_record_completion_metadata_prices_routed_model(monkeypatch, model, display_model):
     usage = _Usage(100, 10, 110)
-    response = _Response(usage)
     _set_cost_collection(monkeypatch, True)
-    init_run_details()
-
+    details = init_run_details()
     with patch(
         "pr_agent.algo.ai_handlers.litellm_ai_handler.litellm.completion_cost",
         return_value=0.0842,
     ) as completion_cost:
-        LiteLLMAIHandler._record_completion_metadata(response, model="model-a")
+        LiteLLMAIHandler._record_completion_metadata(_Response(usage), model=model, display_model=display_model)
 
-    details = get_run_details()
     assert details.total_cost_usd == Decimal("0.0842")
     assert details.known_cost_call_count == 1
     assert details.cost_status == "complete"
-    assert details.model_costs_usd == {"model-a": Decimal("0.0842")}
+    assert details.model_costs_usd == {display_model or model: Decimal("0.0842")}
+    assert completion_cost.call_args.kwargs["model"] == model
     assert completion_cost.call_args.kwargs["completion_response"]["usage"] is usage
-
-
-def test_record_completion_metadata_prices_routed_model_and_records_configured_model(monkeypatch):
-    usage = _Usage(100, 10, 110)
-    response = _Response(usage)
-    _set_cost_collection(monkeypatch, True)
-    init_run_details()
-
-    with patch(
-        "pr_agent.algo.ai_handlers.litellm_ai_handler.litellm.completion_cost",
-        return_value=0.0842,
-    ) as completion_cost:
-        LiteLLMAIHandler._record_completion_metadata(
-            response,
-            model="azure/gpt-5",
-            display_model="gpt-5_thinking",
-        )
-
-    assert completion_cost.call_args.kwargs["model"] == "azure/gpt-5"
-    assert get_run_details().model_costs_usd == {"gpt-5_thinking": Decimal("0.0842")}
+    assert "base_model" not in completion_cost.call_args.kwargs
 
 
 def test_record_completion_metadata_prices_mapped_base_model(monkeypatch):
@@ -118,21 +99,6 @@ def test_record_completion_metadata_prices_mapped_base_model(monkeypatch):
 
     assert completion_cost.call_args.kwargs["model"] == arn
     assert completion_cost.call_args.kwargs["base_model"] == base_model
-
-
-def test_record_completion_metadata_without_base_models_mapping_omits_base_model(monkeypatch):
-    usage = _Usage(100, 10, 110)
-    response = _Response(usage)
-    _set_cost_collection(monkeypatch, True)
-    init_run_details()
-
-    with patch(
-        "pr_agent.algo.ai_handlers.litellm_ai_handler.litellm.completion_cost",
-        return_value=0.0842,
-    ) as completion_cost:
-        LiteLLMAIHandler._record_completion_metadata(response, model="model-a")
-
-    assert "base_model" not in completion_cost.call_args.kwargs
 
 
 @pytest.mark.parametrize(("response", "enabled", "expected"), (
@@ -197,22 +163,56 @@ async def test_agent_chat_collects_only_finalized_provider_usage_cost(monkeypatc
     assert details.cost_status == ("complete" if expected else "unavailable")
 
 
-def test_record_completion_metadata_counts_streaming_calls_without_tokens():
-    init_run_details()
+@pytest.mark.parametrize(("model", "tier", "requested", "prompt", "inline_cost", "direct", "expected"), (
+    ("gpt-6.1-sol", "default", "flex", 272000, None, True, "0.597"),
+    ("gpt-6.1-sol", "priority", None, 272001, None, True, "2.288008"),
+    ("gpt-6.1-sol", "ultrafast", None, 272001, None, True, "6.864024"),
+    ("gpt-6-luna", "fast", None, 272001, None, True, "0.1150004"),
+    ("gpt-6-luna", "flex", None, 272001, None, True, "0.0287501"),
+    ("gpt-6-luna", "ultrafast", None, 272001, None, True, None),
+    ("gpt-6-luna", None, None, 272001, None, True, "0.0575002"),
+    ("gpt-6-luna", None, "flex", 272001, None, True, "0.0287501"),
+    ("gpt-6-luna", "auto", "priority", 272001, None, True, "0.1150004"),
+    ("gpt-6.1-sol", "unknown", "flex", 272001, None, True, "0.572002"),
+    ("gpt-6-luna", "scale", None, 272001, None, True, "0.0575002"),
+    ("gpt-6.1-sol", "default", None, 272001, "0.0031", True, "0.0031"),
+    ("gpt-6.1-sol", "default", None, 272001, None, False, None),
+))
+async def test_prepared_openai_text_cost(monkeypatch, model, tier, requested, prompt, inline_cost, direct, expected):
+    pytest.importorskip("langchain.agents")
+    pytest.importorskip("langchain_openai")
+    settings = SimpleNamespace(config={}, get={"config.output_run_cost": True}.get)
+    monkeypatch.setattr(agent_ai_handler, "get_settings", lambda **_: settings)
+    endpoint = "https://api.openai.com/v1" if direct else "https://pricing-gateway.invalid/v1"
+    sent = []
 
-    LiteLLMAIHandler._record_completion_metadata(MockResponse("resp", "stop"))
+    def send(request):
+        sent.append(request)
+        assert str(request.url) == f"{endpoint}/chat/completions"
+        return httpx.Response(200, json={
+            "id": "cost-fixture", "created": 0, "object": "chat.completion", "model": model,
+            **({"service_tier": tier} if tier is not None else {}),
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "  answer  "},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": prompt, "completion_tokens": 10000, "total_tokens": prompt + 10000,
+                      "prompt_tokens_details": {"cached_tokens": 30000, "cache_write_tokens": 20000},
+                      "completion_tokens_details": {"reasoning_tokens": 5000}, "response_cost": inline_cost},
+        })
 
-    details = get_run_details()
-    assert details.num_ai_calls == 1
-    assert details.has_token_usage is False
+    request = CompletionRequest(model, model, [{"role": "user", "content": "usr"}], 5, False, service_tier=requested)
+    result, usage = await agent_ai_handler.complete_prepared_chat(
+        request, CompletionRoute("openai", "openai", model), base_url=endpoint, api_key="fixture-key",
+        http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(send)),
+    )
+    assert len(sent) == 1 and (result.text, result.finish_reason) == ("  answer  ", "stop")
+    assert usage["total_tokens"] == prompt + 10000
+    assert result.cost_usd == (Decimal(expected) if expected is not None else None)
 
 
-def test_record_completion_metadata_tolerates_missing_response():
-    init_run_details()
-
-    LiteLLMAIHandler._record_completion_metadata(None)
-
-    details = get_run_details()
+@pytest.mark.parametrize("response", (MockResponse("resp", "stop"), None))
+def test_record_completion_metadata_counts_calls_without_tokens(response):
+    details = init_run_details()
+    LiteLLMAIHandler._record_completion_metadata(response)
     assert details.num_ai_calls == 1
     assert details.has_token_usage is False
 
