@@ -778,22 +778,18 @@ async def test_paired_native_azure_oidc_exchange_and_reuse(monkeypatch, native_a
         snapshot["AZURE_SCOPE"], lambda: httpx.AsyncClient(transport=token_transport, timeout=11.0),
     )
 
-    async def build_model(client):
-        return await build_openai_chat_model(
-            plans[0], routes[0], base_url=prepared["api_base"], api_version=prepared["api_version"],
-            api_key="" if prepared.get("_azure_oidc_guard") else prepared["api_key"],
-            azure_ad_token=prepared["azure_ad_token"], extra_headers=_prepared_sdk_headers(prepared),
-            http_async_client=client, azure_oidc=token_exchange,
-        )
-
     async def send(request):
         assert len(exchanged) == 2
         return await state.send(None, request)
 
     model_transport = httpx.MockTransport(send)
     def attempt():
-        return complete_agent_attempt(plans[0].model, plans[0].messages, build_model=build_model,
-                                      http_client_factory=lambda: httpx.AsyncClient(transport=model_transport))
+        return complete_prepared_chat(
+            plans[0], routes[0], base_url=prepared["api_base"], api_version=prepared["api_version"],
+            api_key="" if prepared.get("_azure_oidc_guard") else prepared["api_key"],
+            azure_ad_token=prepared["azure_ad_token"], extra_headers=_prepared_sdk_headers(prepared),
+            azure_oidc=token_exchange, http_client_factory=lambda: httpx.AsyncClient(transport=model_transport),
+        )
 
     if error:
         with pytest.raises(error_type) as raised:
@@ -2665,23 +2661,16 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         pytest.importorskip("langchain.agents")
         pytest.importorskip("langchain_openai")
         defaults = handler._sdk_header_defaults
-        headers = _prepared_sdk_headers(prepared)
         if is_azure:
             for name, value in (("AZURE_OPENAI_API_KEY", "foreign-key"), ("AZURE_OPENAI_AD_TOKEN", "foreign-token"),
                                 ("AZURE_OPENAI_ENDPOINT", "https://foreign.invalid"),
                                 ("OPENAI_API_VERSION", "foreign")):
                 monkeypatch.setenv(name, value)
         credentials = dict(
-            base_url=prepared["api_base"], organization=defaults["organization"],
-            project=defaults["project"], default_headers=defaults["custom_headers"], extra_headers=headers,
+            base_url=prepared["api_base"], organization=defaults["organization"], project=defaults["project"],
+            default_headers=defaults["custom_headers"], extra_headers=_prepared_sdk_headers(prepared),
             api_key="" if is_azure and prepared.get("_azure_ad_guard") else prepared["api_key"],
         )
-
-        async def build_model(client):
-            return await build_openai_chat_model(
-                plans[0], routes[0], http_async_client=client, api_version=prepared.get("api_version"),
-                azure_ad_token=prepared.get("azure_ad_token"), **credentials,
-            )
 
         async def observe_agent(chat_model, messages, **kwargs):
             state = await run_agent_attempt(chat_model, messages, **kwargs)
@@ -2695,8 +2684,9 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         monkeypatch.setattr(agent_ai_handler, "run_agent_attempt", agent_steps)
         assert len(routes) == 1 and len(plans) == int(entrypoint == "chat")
         if entrypoint == "chat":
-            result, usage = await complete_agent_attempt(
-                model, plans[0].messages, http_client_factory=client, build_model=build_model,
+            result, usage = await complete_prepared_chat(
+                plans[0], routes[0], http_client_factory=client, api_version=prepared.get("api_version"),
+                azure_ad_token=prepared.get("azure_ad_token"), **credentials,
             )
             assert (result.text, result.finish_reason) == (content, finish_reason)
             assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (1, 2, 3)
@@ -2753,6 +2743,16 @@ async def test_unusable_agent_model_call_limit_fails_before_client_creation(monk
     with pytest.raises(ValueError, match=r"config\.max_model_iterations must be a positive integer"):
         await complete_agent_attempt("gpt-4o", [], http_client_factory=client, build_model=AsyncMock())
     client.assert_not_called()
+
+
+@pytest.mark.parametrize(("provider", "transport", "inputs"), (
+    ("openai", "azure", {}), ("azure", "azure", {"auth_token": "t"}), ("openai", "openai", {"azure_ad_token": "t"}),
+    ("gemini", "gemini", {"organization": "o"}),
+))
+async def test_mixed_provider_identity_fails_before_client_creation(provider, transport, inputs):
+    plan, route = CompletionRequest("m", "m", [], 1, False), CompletionRoute(provider, transport, "m")
+    with pytest.raises(ValueError, match="Azure|OpenAI account"):
+        await complete_prepared_chat(plan, route, base_url="", api_key="", http_client_factory=None, **inputs)
 
 
 @pytest.mark.usefixtures("native_endpoint_runtime")

@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from langchain_core.language_models import BaseChatModel
     from langchain_core.messages import AnyMessage, UsageMetadata
 
+    from pr_agent.algo.ai_handlers.providers.azure_oidc import AzureOIDCExchange
     from pr_agent.algo.ai_handlers.providers.bedrock_converse import BedrockSigV4Credentials
     from pr_agent.algo.ai_handlers.providers.vertex_adc import VertexAuthorizedUserADC
 
@@ -105,12 +106,28 @@ async def complete_prepared_chat(
     vertex_location: str | None = None,
     vertex_adc_snapshot: Mapping[str, object] | None = None,
     vertex_adc: VertexAuthorizedUserADC | None = None,
-    extra_headers: Mapping[str, str] | None = None,
+    extra_headers: Mapping[str, str | openai.Omit] | None = None,
     bedrock_credentials: BedrockSigV4Credentials | None = None,
+    api_version: str | None = None,
+    azure_ad_token: str | None = None,
+    azure_oidc: AzureOIDCExchange | None = None,
+    organization: str | None = None,
+    project: str | None = None,
+    default_headers: Mapping[str, str] | None = None,
 ) -> tuple[CompletionResult, UsageMetadata | None]:
     """Run the prepared route with request-owned endpoint and authentication."""
     if (vertex_adc_snapshot is not None or vertex_adc is not None) and route.transport != "vertex_ai":
         raise ValueError("A captured Vertex ADC source requires a Vertex AI route")
+    if route.transport == "azure":
+        foreign = (auth_token, vertex_project, vertex_location, bedrock_credentials)
+        if route.provider != "azure" or any(value is not None for value in foreign):
+            raise ValueError("Azure Chat Completions requires an Azure route and Azure credentials only")
+    elif any(value is not None for value in (api_version, azure_ad_token, azure_oidc)):
+        raise ValueError("Azure credentials require an Azure route")
+    if route.transport not in ("azure", "openai", "vercel_ai_gateway") and any(
+        value is not None for value in (organization, project, default_headers)
+    ):
+        raise ValueError("OpenAI account options require an OpenAI-compatible route")
     if route.transport == "anthropic":
         from pr_agent.algo.ai_handlers.providers.anthropic_messages import complete_anthropic_messages
 
@@ -149,13 +166,16 @@ async def complete_prepared_chat(
     if route.transport in COMPATIBLE_CHAT_BASE_URLS:
         if auth_token is not None or bedrock_credentials is not None or vertex_project or vertex_location:
             raise ValueError("OpenAI-compatible Chat Completions uses API-key authentication")
-    elif route.transport not in ("openai", "vercel_ai_gateway"):
-        raise ValueError("Expected a prepared OpenAI, Vercel, Anthropic, Gemini, Bedrock Converse, or OpenRouter route")
+    elif route.transport not in ("azure", "openai", "vercel_ai_gateway"):
+        raise ValueError(
+            "Expected a prepared OpenAI, Azure, Vercel, Anthropic, Gemini, Bedrock Converse, or OpenRouter route"
+        )
 
     async def build_model(http_client):
         return await build_openai_chat_model(
-            request, route, base_url=base_url, api_key=api_key,
-            http_async_client=http_client, extra_headers=extra_headers,
+            request, route, base_url=base_url, api_key=api_key, http_async_client=http_client,
+            organization=organization, project=project, default_headers=default_headers, extra_headers=extra_headers,
+            api_version=api_version, azure_ad_token=azure_ad_token, azure_oidc=azure_oidc,
         )
 
     return await complete_agent_attempt(
