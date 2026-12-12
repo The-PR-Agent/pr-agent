@@ -56,6 +56,19 @@ async def build_openai_chat_model(
             api_key = api_key or azure_ad_token or ""
     elif route.transport in ("openai", "vercel_ai_gateway") and route.transport_model == request.transport_model:
         model = request.transport_model.removeprefix(f"{route.transport}/")
+        if route.provider == route.transport == "openai" and route.transport_model == "openai/responses/gpt-4o":
+            if request.streaming:
+                raise ValueError("Expected a non-streaming OpenAI Responses request")
+            return build_openai_compatible_model(
+                model="gpt-4o", base_url=base_url, api_key=api_key, http_async_client=http_async_client,
+                timeout=request.timeout, temperature=request.temperature, service_tier=request.service_tier,
+                max_completion_tokens=(
+                    request.max_completion_tokens if request.max_completion_tokens is not None else request.max_tokens
+                ),
+                user=request.user[:64] if request.user is not None else None,
+                organization=organization, project=project, default_headers=default_headers,
+                extra_headers=extra_headers, use_responses_api=True,
+            )
     else:
         raise ValueError("Expected a resolved OpenAI or Vercel chat route for the prepared model")
 
@@ -101,6 +114,7 @@ def build_openai_compatible_model(
     streaming: bool = False,
     azure_api_version: str | None = None,
     azure_ad_token: str | None = None,
+    use_responses_api: bool = False,
 ) -> ChatOpenAI:
     """Use Chat Completions with the caller's request-scoped HTTP client."""
     from langchain_openai import ChatOpenAI
@@ -150,6 +164,9 @@ def build_openai_compatible_model(
     for layer in layers:
         headers.update((name.lower(), value) for name, value in layer.items())
     client._custom_headers = {sdk_names.get(name, name): value for name, value in headers.items()}
+    if use_responses_api:
+        from pr_agent.algo.ai_handlers.providers.openai_responses import OpenAIResponsesChatModel as ChatOpenAI
+
     model_kwargs = {"user": user} if user is not None else {}
     if azure_api_version is not None and extra_headers:
         model_kwargs["extra_headers"] = {
@@ -172,7 +189,7 @@ def build_openai_compatible_model(
         root_async_client=client,
         timeout=timeout,
         max_retries=0,
-        use_responses_api=False,
+        use_responses_api=use_responses_api,
         temperature=temperature,
         reasoning_effort=reasoning_effort,
         max_completion_tokens=max_completion_tokens,

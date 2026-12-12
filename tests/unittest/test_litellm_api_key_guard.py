@@ -84,6 +84,17 @@ def _sdk_chat_response(request, *, model="gpt-4o", content="ok", finish_reason="
     })
 
 
+def _sdk_responses_response(request, *, content="ok", reason=None, output_tokens=1):
+    status = "incomplete" if reason else "completed"
+    return httpx.Response(200, request=request, json={
+        "id": "resp_test", "object": "response", "created_at": 0, "model": "gpt-4o", "error": None,
+        "status": status, "incomplete_details": {"reason": reason} if reason else None,
+        "output": [{"id": "msg_test", "type": "message", "role": "assistant", "status": status,
+                    "content": [{"type": "output_text", "text": content, "annotations": []}]}],
+        "usage": {"input_tokens": 1, "output_tokens": output_tokens, "total_tokens": 1 + output_tokens},
+    })
+
+
 def _sdk_chat_event(delta=None, finish=None, counts=None, *, model="gpt-4o"):
     data = {"id": "fixture", "object": "chat.completion.chunk", "model": model, "choices": []}
     if delta is not None:
@@ -550,13 +561,7 @@ async def native_azure_oidc(monkeypatch):
         assert b"assertion" not in request.content
         assert b"exchanged-token" not in request.content
         if state.response_kind == "responses":
-            return httpx.Response(200, request=request, json={
-                "id": "resp_test", "object": "response", "created_at": 0, "model": "gpt-4o",
-                "status": "completed", "error": None, "incomplete_details": None,
-                "output": [{"id": "msg_test", "type": "message", "role": "assistant", "status": "completed",
-                            "content": [{"type": "output_text", "text": "ok", "annotations": []}]}],
-                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
-            })
+            return _sdk_responses_response(request)
         if state.response_kind == "text":
             payload = {
                 "id": "test", "object": "text_completion", "created": 0, "model": "gpt-3.5-turbo-instruct",
@@ -6625,10 +6630,13 @@ async def test_text_completion_ignores_experimental_chat_handler(monkeypatch, mo
     assert "X-Another-Request" not in kwargs["headers"]
 
 
-@pytest.mark.parametrize(("model", "uses_sdk_headers"), (("gpt-4o", False), ("gpt-3.5-turbo-instruct", True)))
+@pytest.mark.parametrize(("model", "route_all", "uses_sdk_headers"), (
+    ("gpt-4o", True, False), ("gpt-3.5-turbo-instruct", True, True), ("azure/codex-mini-latest", False, True),
+))
 @pytest.mark.asyncio
-async def test_route_all_openai_to_responses_applies_only_to_chat_headers(monkeypatch, model, uses_sdk_headers):
-    monkeypatch.setattr(litellm, "route_all_chat_openai_to_responses", True)
+async def test_responses_routing_controls_sdk_headers(monkeypatch, model, route_all, uses_sdk_headers):
+    if route_all:
+        monkeypatch.setattr(litellm, "route_all_chat_openai_to_responses", True)
     kwargs = await _call(LiteLLMAIHandler(), model)
     if uses_sdk_headers:
         assert isinstance(kwargs["headers"]["OpenAI-Organization"], openai.Omit)
@@ -6637,53 +6645,63 @@ async def test_route_all_openai_to_responses_applies_only_to_chat_headers(monkey
         assert "headers" not in kwargs
 
 
+@pytest.mark.parametrize(("source", "error"), (
+    ("explicit", None), ("environment", None),
+    ("global", "Refusing process-wide LiteLLM organization fallback"),
+    ("late_environment", "Refusing live organization environment fallback"),
+))
 @pytest.mark.asyncio
-async def test_openai_responses_request_forwards_only_explicit_organization(monkeypatch):
-    overrides = {"OPENAI.ORG": "org-request"}
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
-    monkeypatch.setattr(litellm, "headers", {"X-Another-Request": "secret"})
-
-    kwargs = await _call(LiteLLMAIHandler(), "gpt-5-pro")
-
-    assert kwargs["headers"] == {"OpenAI-Organization": "org-request"}
-
-
-@pytest.mark.asyncio
-async def test_openai_responses_request_rejects_residual_organization(monkeypatch):
+async def test_openai_responses_request_organization_isolation(monkeypatch, source, error):
+    owned, foreign = "request-organization", "another-request-organization"
+    if source == "explicit":
+        monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings({"OPENAI.ORG": owned}))
+        monkeypatch.setattr(litellm, "headers", {"X-Another-Request": "secret"})
+    if source == "environment":
+        monkeypatch.setenv("OPENAI_ORGANIZATION", owned)
     handler = LiteLLMAIHandler()
-    monkeypatch.setattr(litellm, "organization", "another-request-organization")
+    if source == "global":
+        monkeypatch.setattr(litellm, "organization", foreign)
+    elif source != "explicit":
+        monkeypatch.setenv("OPENAI_ORGANIZATION", foreign)
+    with pytest.raises(ValueError, match=error) if error else nullcontext():
+        kwargs = await _call(handler, "gpt-5-pro")
+        assert kwargs["organization"] == owned and kwargs["headers"] == {"OpenAI-Organization": owned}
 
-    with pytest.raises(ValueError, match="Refusing process-wide LiteLLM organization fallback"):
-        await _call(handler, "gpt-5-pro")
 
-
+@pytest.mark.parametrize(("reason", "finish_reason"), (
+    (None, "stop"), ("max_output_tokens", "length"), ("content_filter", "content_filter"),
+))
 @pytest.mark.asyncio
-async def test_openai_responses_request_snapshots_environment_organization(monkeypatch):
-    monkeypatch.setenv("OPENAI_ORGANIZATION", "request-organization")
+async def test_openai_prepared_responses_matches_legacy(monkeypatch, reason, finish_reason):
+    pytest.importorskip("langchain.agents")
+    pytest.importorskip("langchain_openai")
+    model, endpoint = "openai/responses/gpt-4o", "https://responses.invalid/v1"
+    settings = _make_settings({"OPENAI.KEY": "owned-key", "OPENAI.API_BASE": endpoint, "OPENAI.ORG": "owned-org"})
+    settings.config.get = {"max_output_tokens": 8192, "seed": 71, "add_user_to_requests": True}.get
+    monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
     handler = LiteLLMAIHandler()
-    monkeypatch.setenv("OPENAI_ORGANIZATION", "another-request-organization")
+    monkeypatch.setattr(handler, "_get_request_user_field", lambda: "x" * 90)
+    plans, routes = _record_prepared_chat(monkeypatch, handler)
+    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "Authorization: Bearer foreign-key")
+    sent = []
 
-    kwargs = await _call(handler, "gpt-5-pro")
+    async def send(client, request, **kwargs):
+        assert str(request.url) == f"{endpoint}/responses"
+        sent.append((json.loads(request.content), request.extensions["timeout"], request.headers["authorization"],
+                     request.headers["openai-organization"]))
+        return _sdk_responses_response(request, content=" partial ", reason=reason, output_tokens=2)
 
-    assert kwargs["organization"] == "request-organization"
-    assert kwargs["headers"] == {"OpenAI-Organization": "request-organization"}
-
-
-@pytest.mark.asyncio
-async def test_openai_responses_request_rejects_late_environment_organization(monkeypatch):
-    handler = LiteLLMAIHandler()
-    monkeypatch.setenv("OPENAI_ORGANIZATION", "another-request-organization")
-
-    with pytest.raises(ValueError, match="Refusing live organization environment fallback"):
-        await _call(handler, "gpt-5-pro")
-
-
-@pytest.mark.asyncio
-async def test_unmapped_azure_responses_model_keeps_sdk_headers():
-    kwargs = await _call(LiteLLMAIHandler(), "azure/codex-mini-latest")
-
-    assert isinstance(kwargs["headers"]["OpenAI-Organization"], openai.Omit)
-    assert isinstance(kwargs["headers"]["OpenAI-Project"], openai.Omit)
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    async with _native_chat_logging_worker(monkeypatch):
+        expected = await handler.chat_completion(model, "sys", "usr", temperature=0)
+    result, usage = await complete_prepared_chat(
+        plans[0], routes[0], base_url=endpoint, api_key="owned-key", extra_headers={"OpenAI-Organization": "owned-org"},
+        http_client_factory=httpx.AsyncClient,
+    )
+    assert len(sent) == 2 and sent[0] == sent[1]
+    assert sent[0][0]["user"] == "x" * 64
+    assert (result.text, result.finish_reason) == expected == (" partial ", finish_reason)
+    assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (1, 2, 3)
 
 
 @pytest.mark.asyncio
@@ -6703,31 +6721,15 @@ async def test_azure_deployment_id_selects_sdk_header_guard(monkeypatch):
     assert "X-Another-Request" not in kwargs["headers"]
 
 
+@pytest.mark.parametrize("deployment_id", ("gpt-5-pro", "GPT-5-Pro"))
 @pytest.mark.asyncio
-async def test_azure_deployment_id_selects_responses_header_guard(monkeypatch):
-    overrides = {
-        "OPENAI.API_TYPE": "azure",
-        "OPENAI.DEPLOYMENT_ID": "gpt-5-pro",
-    }
+async def test_azure_deployment_id_selects_responses_header_guard(monkeypatch, deployment_id):
+    overrides = {"OPENAI.API_TYPE": "azure", "OPENAI.DEPLOYMENT_ID": deployment_id}
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
 
     kwargs = await _call(LiteLLMAIHandler(), "custom-deployment")
 
-    assert kwargs["deployment_id"] == "gpt-5-pro"
-    assert "headers" not in kwargs
-
-
-@pytest.mark.asyncio
-async def test_azure_deployment_id_matches_responses_model_case_insensitively(monkeypatch):
-    overrides = {
-        "OPENAI.API_TYPE": "azure",
-        "OPENAI.DEPLOYMENT_ID": "GPT-5-Pro",
-    }
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
-
-    kwargs = await _call(LiteLLMAIHandler(), "custom-deployment")
-
-    assert kwargs["deployment_id"] == "GPT-5-Pro"
+    assert kwargs["deployment_id"] == deployment_id
     assert "headers" not in kwargs
 
 
