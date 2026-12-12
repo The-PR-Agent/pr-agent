@@ -6,8 +6,10 @@ import inspect
 import json
 import os
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import unquote, urlparse
@@ -22,7 +24,13 @@ from litellm.litellm_core_utils.core_helpers import _FINISH_REASON_MAP
 
 import pr_agent.algo.ai_handlers.litellm_ai_handler as litellm_handler
 from pr_agent.algo.ai_handlers import agent_ai_handler, completion_retry, litellm_helpers
-from pr_agent.algo.ai_handlers.agent_ai_handler import AgentAIHandler, CompletionResult, run_agent_attempt
+from pr_agent.algo.ai_handlers.agent_ai_handler import (
+    AgentAIHandler,
+    CompletionResult,
+    complete_agent_attempt,
+    run_agent_attempt,
+)
+from pr_agent.algo.ai_handlers.cloud_auth import _CapturedSDKHeader
 from pr_agent.algo.ai_handlers.completion_errors import EmptyTruncatedResponseError, InterruptedStreamError
 from pr_agent.algo.ai_handlers.completion_results import normalize_finish_reason
 from pr_agent.algo.ai_handlers.litellm_ai_handler import DUMMY_LITELLM_API_KEY, LiteLLMAIHandler
@@ -67,6 +75,15 @@ def _sdk_chat_response(request, *, model="gpt-4o", content="ok", finish_reason="
                      "finish_reason": finish_reason}],
         "usage": {"prompt_tokens": 1, "completion_tokens": completion_tokens, "total_tokens": 1 + completion_tokens},
     })
+
+
+def _sdk_chat_event(delta=None, finish=None, counts=None, *, model="gpt-4o"):
+    data = {"id": "fixture", "object": "chat.completion.chunk", "model": model, "choices": []}
+    if delta is not None:
+        data["choices"] = [{"index": 0, "delta": delta, "finish_reason": finish}]
+    if counts is not None:
+        data["usage"] = dict(zip(("prompt_tokens", "completion_tokens", "total_tokens"), counts, strict=True))
+    return f"data: {json.dumps(data)}\n\n".encode()
 
 
 @pytest.fixture(autouse=True)
@@ -1893,6 +1910,21 @@ async def _native_chat_logging_worker(monkeypatch):
             await worker.stop()
 
 
+class _TransportReached(BaseException):
+    """Stop a captured native request at the HTTP boundary."""
+
+
+def _intercept_native_send(monkeypatch):
+    requests = []
+
+    async def send(client, request, **kwargs):
+        requests.append(request)
+        raise _TransportReached
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    return requests
+
+
 @pytest.mark.parametrize("provider", ("aleph_alpha", "anyscale"))
 @pytest.mark.parametrize("initial_key", (None, "handler-key"))
 @pytest.mark.asyncio
@@ -2021,23 +2053,25 @@ async def test_copilot_transport_preserves_native_headers(monkeypatch, tmp_path,
     assert request.headers.get("x-request") == explicit.get("X-Request")
 
 
-@pytest.mark.parametrize("provider", ("openai", "vercel_ai_gateway"))
-@pytest.mark.parametrize("entrypoint", ("chat", "probe"))
-@pytest.mark.parametrize(
-    "scenario", (
+@pytest.mark.parametrize(("provider", "entrypoint", "scenario", "model_id"), (
+    *((*case, "gpt-4o") for case in product(("openai", "vercel_ai_gateway"), ("chat", "probe"), (
         "initial_accounts", "late_accounts", "initial_headers", "late_headers", "warm", "warm_accounts", "retry",
         "custom_accounts", "custom_accounts_over_env", "explicit_headers", "langchain_shadow",
-    ),
-)
+    ))),
+    ("openai", "chat", "langchain_shadow", "gpt-6.1-sol"),
+    ("openai", "chat", "langchain_shadow", "gpt-6-luna"),
+    ("vercel_ai_gateway", "chat", "langchain_stream", "gpt-4o"),
+))
 @pytest.mark.asyncio
-async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, scenario):
+async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, scenario, model_id):
     from litellm.llms.openai.openai import OpenAIChatCompletion
 
     endpoint = f"https://{provider.replace('_', '-')}-{entrypoint}-{scenario.replace('_', '-')}.invalid/v1"
-    shadow = scenario == "langchain_shadow"
-    explicit_headers = scenario == "explicit_headers" or (shadow and entrypoint == "chat")
-    initial_accounts = scenario == "initial_accounts" or (shadow and provider == "openai")
-    overrides = {"config.output_run_cost": True}
+    streaming = scenario == "langchain_stream"
+    shadow = streaming or scenario == "langchain_shadow"
+    explicit_headers = scenario == "explicit_headers" or (scenario == "langchain_shadow" and entrypoint == "chat")
+    initial_accounts = scenario == "initial_accounts" or (shadow and (provider == "openai" or streaming))
+    overrides = {"config.output_run_cost": model_id == "gpt-4o" and not streaming}
     if provider == "openai":
         overrides.update({"OPENAI.KEY": "handler-key", "OPENAI.API_BASE": endpoint})
     if provider == "vercel_ai_gateway":
@@ -2063,6 +2097,18 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
     if scenario in ("custom_accounts", "custom_accounts_over_env"):
         monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "openai-organization: custom-org\nOpenAI-Project: custom-project")
     handler = LiteLLMAIHandler()
+    prepared = {}
+    if shadow:
+        native_dispatch = handler._acompletion
+
+        async def capture_dispatch(**kwargs):
+            prepared.update(deepcopy(kwargs))
+            return await native_dispatch(**kwargs)
+
+        monkeypatch.setattr(handler, "_acompletion", capture_dispatch)
+    if streaming:
+        handler._custom_llm_provider = handler.force_streaming_provider = provider
+        handler.force_streaming_api_base_substrings = [".invalid"]
     if scenario in ("late_headers", "warm", "retry") or shadow:
         monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "Authorization: Bearer another-handler\nX-Foreign: value")
     if scenario in ("late_accounts", "warm_accounts") or shadow:
@@ -2085,9 +2131,17 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         captured.append(request)
         if scenario == "retry" and len(captured) == 1:
             return httpx.Response(500, request=request, json={"error": {"message": "retry", "type": "server_error"}})
-        return _sdk_chat_response(request, content=content, finish_reason=finish_reason, completion_tokens=2)
+        if streaming:
+            body = b"".join((
+                _sdk_chat_event({"role": "assistant", "content": content}, model=model_id),
+                _sdk_chat_event({}, finish_reason, model=model_id),
+                _sdk_chat_event(counts=(1, 2, 3), model=model_id), b"data: [DONE]\n\n",
+            ))
+            return httpx.Response(200, request=request, headers={"content-type": "text/event-stream"}, content=body)
+        return _sdk_chat_response(request, model=model_id, content=content, finish_reason=finish_reason,
+                                  completion_tokens=2)
 
-    model = f"{provider}/gpt-4o"
+    model = f"{provider}/{model_id}" if model_id == "gpt-4o" else model_id
     calls = 2 if scenario in ("warm", "warm_accounts") else 1
     with monkeypatch.context() as baseline_http:
         baseline_http.setattr(httpx.AsyncClient, "send", send)
@@ -2109,12 +2163,16 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
     assert (details.prompt_tokens, details.completion_tokens, details.total_tokens) == (
         completed, 2 * completed, 3 * completed,
     )
-    if provider == "openai":
+    if provider == "openai" and overrides["config.output_run_cost"]:
         assert details.total_cost_usd == Decimal("0.0000225") * completed
         assert details.cost_status == ("complete" if completed else "unavailable")
     for request in captured:
         payload = json.loads(request.content)
-        assert payload["model"] == "gpt-4o"
+        assert payload["model"] == model_id
+        if model_id != "gpt-4o":
+            assert payload["reasoning_effort"] == "medium" and "temperature" not in payload
+        if streaming:
+            assert payload["stream"] is True and payload["stream_options"] == {"include_usage": True}
         if entrypoint == "chat":
             assert payload["messages"] == [{"role": "system", "content": "sys"}, {"role": "user", "content": "usr"}]
         else:
@@ -2150,31 +2208,46 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
     if shadow:
         pytest.importorskip("langchain.agents")
         pytest.importorskip("langchain_openai")
-        is_chat = entrypoint == "chat"
-        messages = handler.build_request_messages(model, "sys", "usr") if is_chat else [
-            {"role": "system", "content": "Say ping"},
-        ]
         defaults = handler._sdk_header_defaults
-        transport = httpx.MockTransport(lambda request: send(None, request))
-        async with httpx.AsyncClient(transport=transport) as client:
-            chat_model = build_openai_compatible_model(
-                model="gpt-4o", api_key="handler-key", base_url=endpoint, http_async_client=client,
-                temperature=0.2 if is_chat else None, probe_max_tokens=None if is_chat else 10,
+        headers = litellm_handler._merge_sdk_headers(prepared.get("headers", {}), prepared.get("extra_headers", {}))
+        headers = {name: value for name, value in headers.items() if not isinstance(value, _CapturedSDKHeader)}
+
+        def build_model(client):
+            return build_openai_compatible_model(
+                model=prepared["model"].removeprefix(f"{provider}/"), api_key=prepared["api_key"],
+                base_url=prepared["api_base"], timeout=prepared["timeout"], http_async_client=client,
+                temperature=prepared.get("temperature"), probe_max_tokens=prepared.get("max_tokens"),
+                reasoning_effort=prepared.get("reasoning_effort"), streaming=prepared.get("stream", False),
                 organization=defaults["organization"], project=defaults["project"],
-                default_headers=defaults["custom_headers"], extra_headers=handler._request_headers,
+                default_headers=defaults["custom_headers"], extra_headers=headers,
             )
-            agent_messages = await run_agent_attempt(chat_model, messages)
+
+        async def observe_agent(chat_model, messages):
+            state = await run_agent_attempt(chat_model, messages)
+            assert len(state) == len(messages) + 1 and state[-1].content == content
+            return state
+
+        transport = httpx.MockTransport(lambda request: send(None, request))
+        messages = prepared["messages"]
+        if entrypoint == "chat":
+            monkeypatch.setattr(agent_ai_handler, "run_agent_attempt", observe_agent)
+            result, usage = await complete_agent_attempt(
+                model, messages, http_client_factory=lambda: httpx.AsyncClient(transport=transport),
+                build_model=build_model,
+            )
+        else:
+            async with httpx.AsyncClient(transport=transport) as client:
+                response = (await observe_agent(build_model(client), messages))[-1]
+            result, usage = CompletionResult.from_message(response), response.usage_metadata
         assert len(captured) == 2
         baseline, candidate = captured
         assert (candidate.method, candidate.url) == (baseline.method, baseline.url)
+        assert candidate.extensions["timeout"] == baseline.extensions["timeout"]
         for header in ("authorization", "openai-organization", "openai-project", "x-owned", "x-foreign"):
             assert candidate.headers.get_list(header) == baseline.headers.get_list(header)
         # The baseline omits the stream flag, and ChatOpenAI sends the default explicitly.
         assert json.loads(candidate.content) == {"stream": False, **json.loads(baseline.content)}
-        assert len(agent_messages) == len(messages) + 1
-        response = agent_messages[-1]
-        assert (response.content, response.response_metadata["finish_reason"]) == (content, finish_reason)
-        usage = response.usage_metadata
+        assert (result.text, result.finish_reason) == (content, finish_reason)
         assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (1, 2, 3)
 
 
@@ -2248,27 +2321,21 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeyp
     requests, closed = [], []
     reading, disconnected = asyncio.Event(), asyncio.Event()
 
-    def event(delta=None, finish=None, counts=None):
-        data = {"id": "fixture", "object": "chat.completion.chunk", "model": "gpt-4o", "choices": []}
-        if delta is not None:
-            data["choices"] = [{"index": 0, "delta": delta, "finish_reason": finish}]
-        if counts is not None:
-            data["usage"] = dict(zip(("prompt_tokens", "completion_tokens", "total_tokens"), counts, strict=True))
-        return f"data: {json.dumps(data)}\n\n".encode()
-
     class SSE(httpx.AsyncByteStream):
         async def __aiter__(self):
             cumulative = stream == "cumulative"
-            yield event({"role": "assistant", "content": content[:4]}, counts=(1, 1, 2) if cumulative else None)
+            yield _sdk_chat_event({"role": "assistant", "content": content[:4]},
+                                  counts=(1, 1, 2) if cumulative else None)
             if stream == "cancel":
                 reading.set()
                 await asyncio.Future()
             combined = stream in ("combined", "cumulative")
-            yield event({"content": content[4:]}, reason if combined else None, (1, 2, 3) if cumulative else None)
+            yield _sdk_chat_event({"content": content[4:]}, reason if combined else None,
+                                  (1, 2, 3) if cumulative else None)
             if reason is not None and not combined:
-                yield event({}, reason)
+                yield _sdk_chat_event({}, reason)
             if stream in ("usage", "combined", "cumulative") or (isinstance(stream, type) and reason):
-                yield event(counts=(2, 4, 6) if cumulative else (1, 2, 3))
+                yield _sdk_chat_event(counts=(2, 4, 6) if cumulative else (1, 2, 3))
             if isinstance(stream, type):
                 raise stream("stream interruption")
             if stream != "eof":
@@ -7368,18 +7435,9 @@ async def test_native_raw_guard_preserves_explicit_authorization(
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
     handler = LiteLLMAIHandler()
     monkeypatch.setattr(litellm, "api_key", "foreign-key")
-    sent = []
-
-    class TransportReached(BaseException):
-        pass
-
-    async def send(client, request, **kwargs):
-        sent.append(request)
-        raise TransportReached
-
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    sent = _intercept_native_send(monkeypatch)
     async with _native_chat_logging_worker(monkeypatch):
-        with pytest.raises(TransportReached):
+        with pytest.raises(_TransportReached):
             if entrypoint == "chat":
                 await handler.chat_completion(f"{provider}/test-model", "sys", "usr")
             else:
@@ -7997,17 +8055,8 @@ async def test_native_initial_endpoint(monkeypatch, model, ignored, effective, d
     if selection in ("effective", "both"):
         monkeypatch.setenv(effective, "https://effective.example/v1")
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings())
-    seen = []
-
-    class TransportReached(BaseException):
-        pass
-
-    async def send(client, request, **kwargs):
-        seen.append(request)
-        raise TransportReached
-
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
-    with pytest.raises(TransportReached):
+    seen = _intercept_native_send(monkeypatch)
+    with pytest.raises(_TransportReached):
         await litellm.acompletion(model=model, messages=[{"role": "user", "content": "usr"}])
     suffix = "/api/v3/responses" if default_url.endswith("/responses") else "/chat/completions"
     expected = "https://effective.example/v1" + suffix if selection in ("effective", "both") else default_url
@@ -8016,7 +8065,7 @@ async def test_native_initial_endpoint(monkeypatch, model, ignored, effective, d
     handler = LiteLLMAIHandler()
     if selection == "ignored_late":
         monkeypatch.setenv(ignored, "https://ignored.example/v1")
-    with pytest.raises(TransportReached):
+    with pytest.raises(_TransportReached):
         if entrypoint == "chat":
             await handler.chat_completion(model, "sys", "usr")
         else:
@@ -8060,18 +8109,9 @@ async def test_native_vertex_initial_endpoint(monkeypatch, tmp_path, selection, 
     if selection in ("effective", "both"):
         monkeypatch.setenv("VERTEXAI_API_BASE", "https://effective.example")
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings())
-    seen = []
-
-    class TransportReached(BaseException):
-        pass
-
-    async def send(client, request, **kwargs):
-        seen.append(request)
-        raise TransportReached
-
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    seen = _intercept_native_send(monkeypatch)
     model = "vertex_ai/gemini-2.5-flash"
-    with pytest.raises(TransportReached):
+    with pytest.raises(_TransportReached):
         await litellm.acompletion(model=model, messages=[{"role": "user", "content": "usr"}])
     host = "effective.example" if selection in ("effective", "both") else "us-central1-aiplatform.googleapis.com"
     assert seen[0].url.host == host
@@ -8082,7 +8122,7 @@ async def test_native_vertex_initial_endpoint(monkeypatch, tmp_path, selection, 
     handler = LiteLLMAIHandler()
     if selection == "ignored_late":
         monkeypatch.setenv("VERTEX_API_BASE", "https://ignored.example")
-    with pytest.raises(TransportReached):
+    with pytest.raises(_TransportReached):
         if entrypoint == "chat":
             await handler.chat_completion(model, "sys", "usr")
         else:
@@ -8116,22 +8156,13 @@ async def test_arn_routing_region(monkeypatch, route, resource):
     # Imported OpenAI reasoning models reject the default temperature parameter.
     settings.config.custom_reasoning_model = route == "invoke/openai/"
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
-    seen = []
-
-    class TransportReached(BaseException):
-        pass
-
-    async def send(client, request, **kwargs):
-        seen.append(request)
-        raise TransportReached
-
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    seen = _intercept_native_send(monkeypatch)
     handler = LiteLLMAIHandler()
     original_credentials = dict(handler._aws_active_creds)
     for region in ("eu-west-1", "us-east-1"):
         account = "" if resource.startswith("foundation-model/") else "123456789012"
         model = f"bedrock/{route}arn:aws:bedrock:{region}:{account}:{resource}"
-        with pytest.raises(TransportReached):
+        with pytest.raises(_TransportReached):
             await litellm.acompletion(model=model, messages=[{"role": "user", "content": "usr"}], **credentials)
         native = seen[-1]
         assert native.url.host == f"bedrock-runtime.{region}.amazonaws.com"
@@ -8139,7 +8170,7 @@ async def test_arn_routing_region(monkeypatch, route, resource):
         assert "Credential=owned-key/" in native.headers["Authorization"]
         assert f"/{region}/bedrock/aws4_request" in native.headers["Authorization"]
         assert native.headers["X-Amz-Security-Token"] == "owned-session"
-        with pytest.raises(TransportReached):
+        with pytest.raises(_TransportReached):
             await handler.chat_completion(model, "sys", "usr")
         actual = seen[-1]
         assert actual.url == native.url
@@ -8167,18 +8198,9 @@ async def test_mantle_http_auth(monkeypatch, auth, entrypoint):
     if auth != "sigv4":
         monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "foreign-bearer")
         monkeypatch.setattr(litellm, "api_key", "foreign-global")
-    seen = []
-
-    class TransportReached(BaseException):
-        pass
-
-    async def send(client, request, **kwargs):
-        seen.append(request)
-        raise TransportReached
-
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    seen = _intercept_native_send(monkeypatch)
     model = "bedrock_mantle/openai.gpt-oss-120b"
-    with pytest.raises(TransportReached):
+    with pytest.raises(_TransportReached):
         if entrypoint == "chat":
             await handler.chat_completion(model, "sys", "usr")
         else:
@@ -8247,18 +8269,9 @@ async def test_native_mantle_region(
         # The core deliberately supports settings-only region for Mantle.
         native_params["aws_region_name"] = expected_region
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
-    seen = []
-
-    class TransportReached(BaseException):
-        pass
-
-    async def send(client, request, **kwargs):
-        seen.append(request)
-        raise TransportReached
-
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    seen = _intercept_native_send(monkeypatch)
     model = "bedrock_mantle/openai.gpt-oss-120b"
-    with pytest.raises(TransportReached):
+    with pytest.raises(_TransportReached):
         await litellm.acompletion(model=model, messages=[{"role": "user", "content": "usr"}], **native_params)
     base = expected_base or f"https://bedrock-mantle.{expected_region}.api.aws/v1"
     assert str(seen[0].url) == base + "/chat/completions"
@@ -8281,7 +8294,7 @@ async def test_native_mantle_region(
     }.get(selection)
     if late_variable:
         monkeypatch.setenv(late_variable, "eu-west-1")
-    with pytest.raises(TransportReached):
+    with pytest.raises(_TransportReached):
         if entrypoint == "chat":
             await handler.chat_completion(model, "sys", "usr")
         else:
@@ -8313,21 +8326,12 @@ async def test_native_volcengine_key_precedence(monkeypatch, model, selection, e
         "OPENAI.KEY": "gateway-key", "OPENAI.API_BASE": "https://gateway.example/v1",
     } if selection in ("ark_gateway", "gateway_late") else {})
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
-    seen = []
-
-    class TransportReached(BaseException):
-        pass
-
-    async def send(client, request, **kwargs):
-        seen.append(request)
-        raise TransportReached
-
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    seen = _intercept_native_send(monkeypatch)
     native_params = (
         {"api_key": "gateway-key", "api_base": "https://gateway.example/v1"}
         if selection == "gateway_late" else {}
     )
-    with pytest.raises(TransportReached):
+    with pytest.raises(_TransportReached):
         await litellm.acompletion(model=model, messages=[{"role": "user", "content": "usr"}], **native_params)
     expected = "owned-volcengine-key" if selection in ("volcengine", "both") else "owned-ark-key"
     if selection == "gateway_late":
@@ -8337,7 +8341,7 @@ async def test_native_volcengine_key_precedence(monkeypatch, model, selection, e
     handler = LiteLLMAIHandler()
     monkeypatch.setenv("VOLCENGINE_API_KEY", "foreign-volcengine-key")
     monkeypatch.setenv("ARK_API_KEY", "foreign-ark-key")
-    with pytest.raises(TransportReached):
+    with pytest.raises(_TransportReached):
         if entrypoint == "chat":
             await handler.chat_completion(model, "sys", "usr")
         else:
@@ -8447,21 +8451,12 @@ async def test_native_bedrock_model_region_precedence(monkeypatch, model_source,
         native_params["model_id"] = arn
         overrides["config.model"] = model
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
-    seen = []
-
-    class TransportReached(BaseException):
-        pass
-
-    async def send(client, request, **kwargs):
-        seen.append(request)
-        raise TransportReached
-
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    seen = _intercept_native_send(monkeypatch)
     with monkeypatch.context() as native_environment:
         if region_source in ("settings", "static"):
             # The original handler exported the settings region, not a kwarg.
             native_environment.setenv("AWS_REGION_NAME", "us-east-1")
-        with pytest.raises(TransportReached):
+        with pytest.raises(_TransportReached):
             await litellm.acompletion(model=model, messages=[{"role": "user", "content": "usr"}], **native_params)
     expected_region = (
         "eu-west-1" if model_source == "model_arn" or (route == "converse" and model_source != "plain")
@@ -8481,7 +8476,7 @@ async def test_native_bedrock_model_region_precedence(monkeypatch, model_source,
     assert_request(seen[0])
     handler = LiteLLMAIHandler()
     captured = dict(handler._aws_active_creds)
-    with pytest.raises(TransportReached):
+    with pytest.raises(_TransportReached):
         await handler.chat_completion(model, "sys", "usr")
     assert len(seen) == 2
     assert seen[1].url == seen[0].url

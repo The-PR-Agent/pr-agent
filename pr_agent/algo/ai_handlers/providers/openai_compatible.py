@@ -18,6 +18,7 @@ def build_openai_compatible_model(
     http_async_client: AsyncClient,
     timeout: float | None = None,
     temperature: float | None = None,
+    reasoning_effort: str | None = None,
     probe_max_tokens: int | None = None,
     organization: str | None = None,
     project: str | None = None,
@@ -79,6 +80,7 @@ def build_openai_compatible_model(
         max_retries=0,
         use_responses_api=False,
         temperature=temperature,
+        reasoning_effort=reasoning_effort,
         # The model's max_tokens option would be sent as max_completion_tokens.
         extra_body={"max_tokens": probe_max_tokens} if probe_max_tokens is not None else None,
         **({"streaming": True, "stream_usage": True} if streaming else {}),

@@ -19,7 +19,7 @@ from pr_agent.config_loader import get_settings
 
 if TYPE_CHECKING:
     from langchain_core.language_models import BaseChatModel
-    from langchain_core.messages import AnyMessage
+    from langchain_core.messages import AnyMessage, UsageMetadata
 
 
 async def run_agent_attempt(model: BaseChatModel, messages: list[dict]) -> list[AnyMessage]:
@@ -36,6 +36,28 @@ async def run_agent_attempt(model: BaseChatModel, messages: list[dict]) -> list[
         )
         state = await agent.ainvoke({"messages": messages})
     return state["messages"]
+
+
+async def complete_agent_attempt(
+    model: str,
+    messages: list[dict],
+    *,
+    http_client_factory: Callable[[], httpx.AsyncClient],
+    build_model: Callable[[httpx.AsyncClient], BaseChatModel],
+) -> tuple[CompletionResult, UsageMetadata | None]:
+    """Run one attempt and return its validated result and reported usage."""
+    async with http_client_factory() as http_client:
+        response = (await run_agent_attempt(build_model(http_client), messages))[-1]
+
+    result = CompletionResult.from_message(response)
+    if not result.text or result.text.isspace():
+        error_type = EmptyTruncatedResponseError if result.finish_reason == "length" else openai.APIError
+        raise error_type(
+            f"Empty content in model response (finish_reason: {result.finish_reason})",
+            request=httpx.Request("POST", model),
+            body=None,
+        )
+    return result, response.usage_metadata
 
 
 class AgentAIHandler(BaseAiHandler):
@@ -81,22 +103,15 @@ class AgentAIHandler(BaseAiHandler):
     async def _chat_completion_with_retry(
         self, model: str, messages: list[dict], temperature: float,
     ) -> tuple[str, str | None]:
-        async with self._http_client_factory() as http_client:
-            chat_model = build_openai_compatible_model(
+        def build_model(http_client):
+            return build_openai_compatible_model(
                 model=model.removeprefix("openai/"), base_url=self._base_url, api_key=self._api_key,
                 timeout=self._timeout, temperature=temperature, http_async_client=http_client,
             )
-            response = (await run_agent_attempt(chat_model, messages))[-1]
 
-        result = CompletionResult.from_message(response)
-        if not result.text or result.text.isspace():
-            error_type = EmptyTruncatedResponseError if result.finish_reason == "length" else openai.APIError
-            raise error_type(
-                f"Empty content in model response (finish_reason: {result.finish_reason})",
-                request=httpx.Request("POST", model),
-                body=None,
-            )
-        usage = response.usage_metadata
+        result, usage = await complete_agent_attempt(
+            model, messages, http_client_factory=self._http_client_factory, build_model=build_model,
+        )
         record_ai_call(
             {
                 "prompt_tokens": usage["input_tokens"],
