@@ -148,6 +148,7 @@ REPO_HOST_ONLY_KEYS_BY_SECTION = {
         "repo_context_max_sibling_files",
         "repo_context_sibling_namespaces",
         "repo_context_sibling_repos",
+        "max_model_iterations",
         "num_retries",
         "system_instructions",
     }),

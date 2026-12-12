@@ -69,6 +69,7 @@ See [Configuration options](../usage-guide/configuration_options.md#global-confi
 | `retry_same_model_on_timeout` | true | when false, a timed-out call is not retried on the same model and moves on to fallback_models |
 | `retry_same_model_on_length` | false | when true, an empty response truncated by the output cap is retried on the same model instead of moving straight to fallback_models |
 | `num_retries` | 4 | same-model retries of a request the provider rejects (429, 5xx, connection error) before fallback_models, waiting for its Retry-After (up to 30 s) or with exponential backoff; 0 falls back at once. Timeouts and empty responses use retry_same_model_on_timeout / retry_same_model_on_length instead |
+| `max_model_iterations` | 1 | Host-only cap on model calls per LangChain agent chat attempt. Accepts positive integers. |
 | `skip_keys` | [] |  |
 | `custom_reasoning_model` | false | when true, disables system messages and temperature controls for models that don't support chat-style inputs |
 | `system_instructions` | "" | Host-only instructions appended to every command's system prompt; repository settings and comment arguments cannot set it. |

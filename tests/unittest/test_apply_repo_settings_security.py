@@ -272,6 +272,7 @@ def test_repo_settings_cannot_configure_custom_labels(monkeypatch, settings_snap
         ("github", "seconds_between_writes", 0, 10),
         ("github", "api_retries", 0, 10),
         ("github", "ratelimit_retries", 5, 10),
+        ("config", "max_model_iterations", 3, 10),
     ],
 )
 def test_repo_settings_cannot_override_host_only_pacing_and_call_limits(

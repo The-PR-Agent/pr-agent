@@ -182,7 +182,8 @@ def _key_is_read_in_source(section: str, key: str, sources: str) -> bool:
     section_name = re.escape(section)
     key_name = re.escape(key)
     settings_prefix = (
-        r"(?:get_settings\s*\(\s*\)|global_settings|self\s*\.\s*settings|settings)"
+        r"(?:get_settings\s*\(\s*(?:use_context\s*=\s*[Ff]alse\s*)?\)"
+        r"|global_settings|self\s*\.\s*settings|settings)"
     )
     # 1. attribute chain: settings.<section>.<key>
     if re.search(
@@ -230,6 +231,7 @@ def _key_is_read_in_source(section: str, key: str, sources: str) -> bool:
     ("config", ["settings.config.\n    target"], True),
     ("config", ['get_settings().get("config.target")'], True),
     ("config", ["settings.config.get('target')"], True),
+    ("config", ["get_settings(use_context=False).config.get('target')"], True),
     ("config", ['getattr(settings.config,\n "target", None)'], True),
     ("config", ["_read_bool_setting('target')"], True),
     ("config", ["get_reaction_setting('target')"], True),
