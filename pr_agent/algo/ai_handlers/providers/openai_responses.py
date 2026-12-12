@@ -114,11 +114,15 @@ class AzureResponsesClient(_ResponsesTransport, openai.AsyncAzureOpenAI):
     """Apply the native Responses failure contract on the owned Azure client."""
 
     _operation = "Azure Responses"
+    response_probe = False
 
     async def _process_response(self, **kwargs):
         try:
             payload = kwargs["response"].json()
-            if isinstance(payload, dict) and payload.get("error") is None:
+            if (
+                isinstance(payload, dict) and payload.get("error") is None
+                and (not self.response_probe or payload.get("output"))
+            ):
                 # Azure can omit the unused tool fields and optional usage breakdowns.
                 envelope = {"parallel_tool_calls": False, "tool_choice": "none", "tools": [], **payload}
                 if isinstance(usage := envelope.get("usage"), dict):
@@ -138,10 +142,21 @@ class AzureResponsesClient(_ResponsesTransport, openai.AsyncAzureOpenAI):
 class OpenAIResponsesChatModel(ChatOpenAI):
     """Keep the request and finish reasons used by the legacy Responses route."""
 
+    response_probe: bool = False
+
     def _get_request_payload(self, input_: LanguageModelInput, *, stop=None, **kwargs) -> dict:
         payload = super()._get_request_payload(input_, stop=stop, **kwargs)
         messages = payload["input"]
         roles = [message.get("role") for message in messages]
+        if self.response_probe:
+            if roles != ["system"] or not isinstance(text := messages[0].get("content"), str):
+                raise ValueError("Expected one system message for a Responses probe")
+            payload["input"] = [{"type": "message", "role": "system", "content": [
+                {"type": "input_text", "text": text},
+            ]}]
+            payload["max_output_tokens"] = max(16, payload.get("max_output_tokens") or 0)
+            payload.pop("stream", None)
+            return payload
         if roles not in (["system", "user"], ["user"]) or any(
             not isinstance(message.get("content"), str) for message in messages
         ):

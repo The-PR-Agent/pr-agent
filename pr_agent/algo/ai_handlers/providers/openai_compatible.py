@@ -152,6 +152,18 @@ def _build_named_compatible_chat(
     )
 
 
+def verified_azure_responses_endpoint(base_url: str, api_version: str | None) -> bool:
+    """Whether the API version and direct endpoint form are the verified Azure Responses routes."""
+    endpoint = urlsplit(base_url)
+    expected_paths = ("", "/openai/v1", "/openai/v1/responses") if api_version == "v1" else ("",)
+    return (
+        api_version in ("2025-04-01-preview", "v1") and endpoint.scheme == "https" and bool(endpoint.hostname)
+        and endpoint.username is None and not endpoint.query and not endpoint.fragment
+        and endpoint.path.rstrip("/") in expected_paths
+        and not f".{endpoint.hostname.rstrip('.')}".endswith(".gateway.ai.cloudflare.com")
+    )
+
+
 async def build_openai_chat_model(
     request: CompletionRequest,
     route: CompletionRoute,
@@ -198,15 +210,10 @@ async def build_openai_chat_model(
         if route.provider != "azure" or not route.transport_model or not base_url:
             raise ValueError("Expected a resolved native Azure chat route")
         if route.transport_model == request.transport_model == "azure/responses/gpt-4o":
-            endpoint = urlsplit(base_url)
             v1 = api_version == "v1"
-            path = endpoint.path.rstrip("/")
-            expected_paths = ("", "/openai/v1", "/openai/v1/responses") if v1 else ("",)
-            if (probe or request.streaming or api_version not in ("2025-04-01-preview", "v1")
-                    or endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None
-                    or endpoint.query or endpoint.fragment or path not in expected_paths
-                    or f".{endpoint.hostname.rstrip('.')}".endswith(".gateway.ai.cloudflare.com")):
+            if request.streaming or not verified_azure_responses_endpoint(base_url, api_version):
                 raise ValueError("Expected a verified non-streaming Azure Responses endpoint")
+            endpoint = urlsplit(base_url)
             if (azure_ad_token and azure_ad_token.startswith("oidc/")) or not (api_key or azure_ad_token):
                 raise ValueError("Azure Responses requires a captured API key or literal Entra token")
             if any(value is not None for value in (
@@ -226,7 +233,7 @@ async def build_openai_chat_model(
                 ),
                 user=request.user[:64] if request.user is not None else None,
                 organization=organization, project=project, default_headers=default_headers,
-                extra_headers=extra_headers, use_responses_api=True,
+                extra_headers=extra_headers, use_responses_api=True, probe=probe,
             )
         azure_api_version = api_version or _AZURE_DEFAULT_API_VERSION
         if azure_ad_token and azure_ad_token.startswith("oidc/"):
@@ -343,7 +350,7 @@ def build_openai_compatible_model(
     client_options = {
         "api_key": api_key, "admin_api_key": "", "organization": "", "project": "",
         "webhook_secret": "", "http_client": http_async_client, "timeout": timeout,
-        "max_retries": 2 if probe else 0,
+        "max_retries": 2 if probe and not use_responses_api else 0,
     }
     azure_responses = azure_api_version is not None and use_responses_api
     if not azure_responses and (azure_api_version is None or azure_api_version in _AZURE_V1_API_VERSIONS):
@@ -379,6 +386,8 @@ def build_openai_compatible_model(
         # Older SDKs can fill the unused credential from the environment.
         # Restore only the selected credential on this request-owned client.
         client._azure_ad_token = azure_ad_token
+        if azure_responses:
+            client.response_probe = probe
         client.api_key = api_key if azure_ad_token is None else API_KEY_SENTINEL
     if redact_status_errors:
         client._chat_status_provider = "azure" if azure_api_version is not None else "openai"
@@ -419,6 +428,7 @@ def build_openai_compatible_model(
         model_kwargs=model_kwargs,
         extra_body=extra_body,
         **({"streaming": True, "stream_usage": True} if streaming else {}),
+        **({"response_probe": True} if azure_responses and probe else {}),
     )
 
 

@@ -45,6 +45,7 @@ from pr_agent.algo.ai_handlers.providers.openai_compatible import (
     build_openai_chat_model,
     read_xai_chat_cost,
     request_openai_input_count,
+    verified_azure_responses_endpoint,
 )
 from pr_agent.algo.ai_handlers.request_attribution import attach_session_header, request_user_field
 from pr_agent.algo.ai_handlers.request_plan import (
@@ -80,6 +81,7 @@ _PROGRAMMATIC_OPENAI_REASONING_MODELS = ("gpt-6.1-sol", "gpt-6-luna")
 _DIRECT_OPENAI_CHAT_BASE_URL = "https://api.openai.com/v1"
 _ORGANIZATION = "openai-organization"
 _AZURE_ROUTE_MODEL = "azure/gpt-4o"
+_AZURE_RESPONSES_MODEL = "azure/responses/gpt-4o"
 # Azure GPT-4o versions share a 128,000-token input limit.
 # https://learn.microsoft.com/en-us/azure/ai-foundry/model-inference/concepts/models
 _AZURE_GPT4O_MODEL_INFO = dict.fromkeys(
@@ -181,14 +183,15 @@ def _request_seed(setting: object, temperature: float, model: str) -> int | None
     return seed
 
 
-def _capture_azure_route(settings, models: tuple[str, ...]) -> dict:
-    """Capture the Azure Chat Completions route verified for GPT-4o with a captured key or literal Entra token."""
-    if any(
-        not isinstance(model, str)
-        or route_azure_model(model, None, provider_aliases=PROVIDER_SETTING_ALIASES) != _AZURE_ROUTE_MODEL
+def _capture_azure_route(settings, models: tuple[str, ...], attempts: int = 1) -> dict:
+    """Capture the Azure GPT-4o Chat Completions or Responses route with a captured key or literal Entra token."""
+    routes = {
+        route_azure_model(model, None, provider_aliases=PROVIDER_SETTING_ALIASES) if isinstance(model, str) else None
         for model in models
-    ):
+    }
+    if routes not in ({_AZURE_ROUTE_MODEL}, {_AZURE_RESPONSES_MODEL}):
         raise ValueError("Configured Azure AgentAIHandler requires gpt-4o models")
+    responses = routes == {_AZURE_RESPONSES_MODEL}
     primary = settings.get("OPENAI.DEPLOYMENT_ID", None)
     fallbacks = settings.get("OPENAI.FALLBACK_DEPLOYMENTS", None)
     if fallbacks is not None and not isinstance(fallbacks, (list, str)):
@@ -196,12 +199,18 @@ def _capture_azure_route(settings, models: tuple[str, ...]) -> dict:
     deployments = [primary, *normalize_setting_list(fallbacks, split_commas=True)]
     if any(name not in (None, "") and not _plain_azure_deployment(name) for name in deployments):
         raise ValueError("Azure AgentAIHandler requires plain deployment names")
+    if responses and any(deployments[:attempts]):
+        # A configured deployment sends the legacy request to Chat Completions instead.
+        raise ValueError("Azure Responses AgentAIHandler does not support deployment names")
     options, _ = capture_azure_request_options(settings, os.environ, azure_ad=False, openai_api_base_is_azure=True)
     api_base, api_version, token = (options.get(name) for name in ("api_base", "api_version", "azure_ad_token"))
     endpoint = urlsplit(api_base if isinstance(api_base, str) else "")
     path = endpoint.path.rstrip("/")
     deployment_path = path.removeprefix("/openai/deployments/")
-    if (
+    if responses:
+        if not verified_azure_responses_endpoint(api_base if isinstance(api_base, str) else "", api_version):
+            raise ValueError("Configured Azure AgentAIHandler requires a direct 2025-04-01-preview or v1 endpoint")
+    elif (
         endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None
         or endpoint.query or endpoint.fragment
         or f".{endpoint.hostname.rstrip('.')}".endswith(".gateway.ai.cloudflare.com")
@@ -210,14 +219,26 @@ def _capture_azure_route(settings, models: tuple[str, ...]) -> dict:
         ))
     ):
         raise ValueError("Configured Azure AgentAIHandler requires a direct https Azure Chat endpoint")
-    if api_version is not None and not (isinstance(api_version, str) and _AZURE_API_VERSION.fullmatch(api_version)):
+    if not responses and api_version is not None and not (
+        isinstance(api_version, str) and _AZURE_API_VERSION.fullmatch(api_version)
+    ):
         raise ValueError("Configured Azure AgentAIHandler requires a v1 or dated Azure API version")
     key = options.get("api_key") or next(
         (value for name in PROVIDER_API_KEY_ENV_VARS["azure"] if (value := os.environ.get(name))), None,
     )
     if not (key or token) or (token or "").startswith("oidc/"):
         raise ValueError("Configured Azure AgentAIHandler requires a captured API key or literal Entra token")
-    return {"api_base": api_base, "api_key": key or "", "api_version": api_version, "azure_ad_token": token}
+    environment = os.environ.get
+    if responses and not key and environment("AZURE_CLIENT_ID") and (
+        (environment("AZURE_TENANT_ID") and environment("AZURE_CLIENT_SECRET"))
+        or (environment("AZURE_USERNAME") and environment("AZURE_PASSWORD"))
+    ):
+        # The legacy Responses transport exchanges these credentials for the token instead.
+        raise ValueError("Azure Responses AgentAIHandler does not support automatic Entra authentication")
+    return {
+        "api_base": api_base, "api_key": key or "", "api_version": api_version, "azure_ad_token": token,
+        "responses": responses,
+    }
 
 
 def _plain_azure_deployment(value: object) -> bool:
@@ -894,7 +915,11 @@ async def probe_prepared_chat(
         if api_version is not None or azure_ad_token is not None:
             raise ValueError("Azure credentials require an Azure route")
     elif (
-        route.provider != "azure" or request.transport_model.startswith("azure/responses/")
+        route.provider != "azure"
+        or (
+            request.transport_model.startswith("azure/responses/")
+            and request.transport_model != _AZURE_RESPONSES_MODEL
+        )
         or f".{urlsplit(base_url).hostname}".endswith(".gateway.ai.cloudflare.com")
         or (azure_ad_token or "").startswith("oidc/")
     ):
@@ -1113,7 +1138,10 @@ class AgentAIHandler(BaseAiHandler):
         ):
             request_headers = {name: value for name, value in request_headers.items() if name.lower() != _ORGANIZATION}
             request_headers["OpenAI-Organization"] = organization
-        azure = _capture_azure_route(settings, models) if is_azure else None
+        azure = (
+            _capture_azure_route(settings, models, max(len(_get_all_models(kind)) for kind in ModelType))
+            if is_azure else None
+        )
         anthropic = _capture_anthropic_route(settings, models, request_headers) if is_anthropic else None
         vertex = _capture_vertex_route(settings, models, request_headers) if is_vertex else None
         # The Vertex route shares the Gemini controls and request path, so it travels as that route's captured form.
@@ -1124,13 +1152,22 @@ class AgentAIHandler(BaseAiHandler):
             no_temperature = settings.get("CONFIG.NO_TEMPERATURE_MODELS", None) or []
             if not isinstance(no_temperature, list | tuple) or any(
                 not isinstance(entry, str) or candidate == entry.strip() or candidate.endswith("/" + entry.strip())
-                for entry in no_temperature for candidate in (*models, "gpt-4o", _AZURE_ROUTE_MODEL)
+                for entry in no_temperature
+                for candidate in (
+                    *models, "gpt-4o", _AZURE_RESPONSES_MODEL if azure["responses"] else _AZURE_ROUTE_MODEL,
+                )
             ):
                 raise ValueError("Azure AgentAIHandler does not support no_temperature_models naming its model")
             if tracing is not None:
                 raise ValueError(
                     "Langfuse model attempts require a non-streaming first-party OpenAI Chat Completions route"
                 )
+            if azure["responses"] and (
+                len({name.lower() for name in request_headers}) != len(request_headers)
+                or any(name.lower() == "api-key" for name in request_headers)
+            ):
+                # LiteLLM sends these beside, not instead of, the SDK's own values.
+                raise ValueError("Azure Responses AgentAIHandler does not support api-key or duplicate extra headers")
         elif anthropic is not None or gemini is not None or openrouter is not None or bedrock is not None:
             seed = configured_request_seed(
                 settings.config.get("seed", -1), warn=lambda message: get_logger().warning(message),
@@ -1195,6 +1232,9 @@ class AgentAIHandler(BaseAiHandler):
             "organization": defaults["organization"], "project": defaults["project"],
             "default_headers": defaults["custom_headers"], "extra_headers": request_headers,
         }
+        if azure and azure["responses"]:
+            # LiteLLM's Responses transport ignores the OpenAI organization, project and custom-header environment.
+            handler._account = {"extra_headers": request_headers}
         if anthropic:
             if handler._send_request_user:
                 raise ValueError("Anthropic AgentAIHandler does not support user attribution")
@@ -1233,6 +1273,9 @@ class AgentAIHandler(BaseAiHandler):
 
         info = _AZURE_GPT4O_MODEL_INFO if self._azure else _GEMINI_MODEL_INFO if self._gemini else {}
         options = {"model_info_lookup": info.get} if model in info else {}
+        if self._azure and self._azure["responses"]:
+            # LiteLLM metadata maps none of these Responses spellings, so only built-in and custom limits apply.
+            options = {"model_info_lookup": lambda _: None}
         if self._bedrock:
             options = {"model_info_lookup": _bedrock_model_info}
         route = {}
@@ -1304,10 +1347,13 @@ class AgentAIHandler(BaseAiHandler):
             return model, CompletionRoute("openai", "openai", model), {}
         deployment_id = self.deployment_id or None
         routed = route_azure_model(model, deployment_id, provider_aliases=PROVIDER_SETTING_ALIASES)
-        if routed != _AZURE_ROUTE_MODEL or (deployment_id is not None and not _plain_azure_deployment(deployment_id)):
+        responses = self._azure["responses"]
+        if routed != (_AZURE_RESPONSES_MODEL if responses else _AZURE_ROUTE_MODEL) or (
+            deployment_id is not None and (responses or not _plain_azure_deployment(deployment_id))
+        ):
             raise ValueError("Azure AgentAIHandler requires gpt-4o and a plain deployment name")
         credentials = {key: self._azure[key] for key in ("api_version", "azure_ad_token")}
-        return routed, CompletionRoute("azure", "azure", deployment_id or routed), credentials
+        return routed, CompletionRoute("azure", "azure", routed if responses else deployment_id or routed), credentials
 
     def _request_account(self) -> dict:
         """Return the account options with the configured per-request session header."""

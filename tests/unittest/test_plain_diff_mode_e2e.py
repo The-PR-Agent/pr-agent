@@ -136,36 +136,22 @@ def test_provider_writes_structured_review(cfg, tmp_path):
     assert not other_output.exists()
 
 
-def test_base_file_reconstructed_from_working_tree(cfg, tmp_path, monkeypatch):
-    """When the working-tree file exists, head_file is populated and base_file
-    is reconstructed from it by reversing the diff patch."""
-    # Mark tmp_path as a repository root so _find_repository_root() resolves
-    # diff paths against it.
+@pytest.mark.parametrize("subdir", (".", "pkg/sub"))
+def test_base_file_reconstructed_from_working_tree(cfg, tmp_path, monkeypatch, subdir):
+    """The working-tree file gives head_file and a patch-reversed base_file, even from a repo subdirectory."""
     (tmp_path / ".git").mkdir()
-    # The HEAD (current) content of foo.py — line2 has already been changed
-    head_content = "line1\nline2-changed\nline3\n"
-    foo = tmp_path / "foo.py"
-    foo.write_text(head_content, encoding="utf-8")
-
-    # Change cwd so the provider's relative-path lookup resolves into tmp_path
-    monkeypatch.chdir(tmp_path)
-
+    (tmp_path / "foo.py").write_text("line1\nline2-changed\nline3\n", encoding="utf-8")
+    (tmp_path / subdir).mkdir(parents=True, exist_ok=True)
+    monkeypatch.chdir(tmp_path / subdir)
     cfg("plain_diff.content", DIFF)
     cfg("plain_diff.output_path", None)
-    provider = PlainDiffGitProvider(None)
 
-    files = provider.get_diff_files()
-    assert files[0].filename == "foo.py"
+    file = PlainDiffGitProvider(None).get_diff_files()[0]
 
-    # head_file must be the working-tree content (non-empty)
-    assert files[0].head_file != "", "head_file should be populated from the working-tree file"
-    assert "line2-changed" in files[0].head_file
-
-    # base_file must be reconstructed (non-empty)
-    assert files[0].base_file != "", "base_file should be reconstructed by reversing the patch"
-    # The original (pre-change) content must contain the old line, not the new one
-    assert "line2" in files[0].base_file
-    assert "line2-changed" not in files[0].base_file
+    assert file.filename == "foo.py"
+    assert "line2-changed" in file.head_file
+    assert "line2" in file.base_file
+    assert "line2-changed" not in file.base_file
 
 
 def test_drifted_working_tree_uses_patch_only_context(cfg, tmp_path, monkeypatch):
@@ -204,31 +190,6 @@ def test_emptied_working_tree_file_reconstructs_the_base(cfg, tmp_path, monkeypa
 
     assert file.head_file == ""
     assert file.base_file == "line1\nline2\n"
-
-
-def test_base_file_reconstructed_when_run_from_subdirectory(cfg, tmp_path, monkeypatch):
-    """Regression for the CWD-vs-repo-root bug: enrichment must still find
-    working-tree files when the CLI is run from a subdirectory of the repo."""
-    # tmp_path is the repo root; foo.py lives at the root, matching the diff path.
-    (tmp_path / ".git").mkdir()
-    foo = tmp_path / "foo.py"
-    foo.write_text("line1\nline2-changed\nline3\n", encoding="utf-8")
-
-    # Run from a nested subdirectory, not the repo root.
-    subdir = tmp_path / "pkg" / "sub"
-    subdir.mkdir(parents=True)
-    monkeypatch.chdir(subdir)
-
-    cfg("plain_diff.content", DIFF)
-    cfg("plain_diff.output_path", None)
-    provider = PlainDiffGitProvider(None)
-
-    files = provider.get_diff_files()
-    assert files[0].filename == "foo.py"
-    # Despite running from a subdir, the file is resolved against the repo root.
-    assert files[0].head_file != "", "head_file should be found via repo root, not CWD"
-    assert files[0].base_file != "", "base_file should be reconstructed from repo-root file"
-    assert "line2" in files[0].base_file
 
 
 @pytest.mark.asyncio
@@ -407,6 +368,43 @@ async def test_configured_agent_reads_string_attribution_flags(flag, sent, pr_ur
     assert session_headers == [session if sent else None] * 2
 
 
+@pytest.mark.parametrize(("version", "path", "token"), (
+    ("2025-04-01-preview", "/openai/responses", None), ("v1", "/openai/v1/responses", "entra-token"),
+))
+async def test_configured_agent_sends_azure_responses_text_only(monkeypatch, version, path, token):
+    pytest.importorskip("langchain.agents")
+    pytest.importorskip("langchain_openai")
+    text = {"type": "output_text", "text": "ok", "annotations": []}
+    done = {"id": "r", "object": "response", "created_at": 0, "model": "gpt-4o", "status": "completed", "output": [
+        {"id": "m", "type": "message", "role": "assistant", "status": "completed", "content": [text]}]}
+    send = Mock(side_effect=[httpx.Response(400, json={"error": {"message": "x"}}),
+                             httpx.Response(200, json=done), httpx.Response(200, json=done)])
+    monkeypatch.setenv("AZURE_AD_TOKEN", token or "")
+    model = "azure/responses/gpt-4o"
+    base = {"config.model": model, "config.model_weak": None, "config.fallback_models": [],
+            "openai.api_type": "azure", "openai.api_version": version, "openai.api_base": "https://azure.invalid",
+            "config.custom_model_max_tokens": 128_000, "openai.key": None if token else "test-key"}
+    with _local_diff_request(DIFF, base):
+        handler = AgentAIHandler.from_settings(lambda: httpx.AsyncClient(transport=httpx.MockTransport(send)))
+        with pytest.raises(openai.BadRequestError):
+            await handler.chat_completion(model, "system", "user", 0)
+        assert (await handler.chat_completion(model, "system", "user", 0))[0] == "ok"
+        assert handler.get_model_token_limits(model) == (128_000, None)
+        await handler.probe_completion(model)
+    _, chat, probe = (call.args[0] for call in send.call_args_list)
+    for request in (chat, probe):
+        assert str(request.url) == f"https://azure.invalid{path}?api-version={version}"
+        assert request.headers["authorization" if token else "api-key"] == (f"Bearer {token}" if token else "test-key")
+    chat_body = json.loads(chat.content)
+    assert (chat_body["model"], chat_body["instructions"]) == ("gpt-4o", "system")
+    assert json.loads(probe.content) == {"model": "gpt-4o", "max_output_tokens": 16, "input": [
+        {"type": "message", "role": "system", "content": [{"type": "input_text", "text": "Say ping"}]},
+    ]}
+    for override in ({"openai.deployment_id": "blue"}, {"openai.api_base": "https://azure.invalid/other"}):
+        with _local_diff_request(DIFF, {**base, **override}), pytest.raises(ValueError, match="Azure"):
+            AgentAIHandler.from_settings()
+
+
 async def test_configured_agent_stops_on_dead_image_and_explicit_agent_stays_text_only(monkeypatch):
     pytest.importorskip("langchain.agents")
     pytest.importorskip("langchain_openai")
@@ -432,13 +430,12 @@ async def test_configured_agent_stops_on_dead_image_and_explicit_agent_stays_tex
 
 @pytest.mark.parametrize(("setting", "temperature", "seed"), (
     ("42", 0, 42), (0, -0.3, 0), (-5, 0.2, None), ("abc", 0.2, None), (True, 0.0, None),
+    ("42", 0.2, "legacy"), (0, 1, "legacy"), (7, 1e-9, "legacy"),
 ))
-def test_configured_seed_applies_unless_negative_or_invalid(setting, temperature, seed):
-    assert _request_seed(setting, temperature, "gpt-6.1-sol") == seed
-
-
-@pytest.mark.parametrize(("setting", "temperature"), (("42", 0.2), (0, 1), (7, 1e-9)))
-def test_configured_seed_rejects_positive_caller_temperature_as_legacy_does(setting, temperature):
+def test_configured_seed_follows_legacy(setting, temperature, seed):
+    if seed != "legacy":
+        assert _request_seed(setting, temperature, "gpt-6.1-sol") == seed
+        return
     with pytest.raises(openai.APIError, match=r"Seed \(\d+\) is not supported with temperature") as raised:
         _request_seed(setting, temperature, "gpt-6.1-sol")
     assert isinstance(raised.value.__cause__, ValueError)
