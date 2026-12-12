@@ -284,11 +284,12 @@ def _raise_unresolved_model_limit(model: str):
 def get_max_tokens(
     model, ignore_max_model_tokens=False, *, custom_llm_provider: str | None = None,
     route_api_base: str | None = None, native_route_override: bool | None = None,
+    model_info_lookup: Callable[[str], object] | None = None,
 ):
     """Resolve the existing limit policy, raising when no positive model limit is known."""
     result = _resolve_max_tokens(
         model, ignore_max_model_tokens, custom_llm_provider=custom_llm_provider,
-        route_api_base=route_api_base, native_route_override=native_route_override,
+        route_api_base=route_api_base, native_route_override=native_route_override, model_info_lookup=model_info_lookup,
     )
     if result is None:
         _raise_unresolved_model_limit(model)

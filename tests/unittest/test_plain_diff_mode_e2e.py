@@ -386,7 +386,6 @@ async def test_configured_agent_reads_string_attribution_flags(flag, sent, pr_ur
     pytest.importorskip("langchain_openai")
     reply = {"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
     send = Mock(return_value=httpx.Response(200, json={"choices": [reply]}))
-
     with _local_diff_request(DIFF, {
         "config.model": model, "config.model_weak": None, "config.fallback_models": [],
         "openai.key": "test-key", "config.add_user_to_requests": flag, "litellm.add_session_id_to_requests": flag,
@@ -397,14 +396,15 @@ async def test_configured_agent_reads_string_attribution_flags(flag, sent, pr_ur
         handler = AgentAIHandler.from_settings(lambda: httpx.AsyncClient(transport=httpx.MockTransport(send)))
         await handler.chat_completion(model, "system", "user", 0)
         await handler.probe_completion(model)
+        assert not version or handler.get_model_token_limits(model) == (128_000, None)
     chat, probe = [json.loads(record.args[0].content) for record in send.call_args_list]
     assert (chat["seed"], "seed" in probe) == (42, False)
     assert chat["model"] == probe["model"] == ("blue" if version else model)
     user = {"command": "ask", "pr_url": "https://github.com/owner/repo/pull/123"} if sent and pr_url else None
     assert ("user" in chat, "user" in probe, json.loads(chat.get("user", "null"))) == (user is not None, False, user)
-    session_id = "pr-agent-github-com-owner-repo-pull-123-b065a0b1d1c7b721" if pr_url else PROCESS_SESSION_ID
+    session = "pr-agent-github-com-owner-repo-pull-123-b065a0b1d1c7b721" if pr_url else PROCESS_SESSION_ID
     session_headers = [record.args[0].headers.get("x-litellm-session-id") for record in send.call_args_list]
-    assert session_headers == [session_id if sent else None] * 2
+    assert session_headers == [session if sent else None] * 2
 
 
 async def test_configured_agent_stops_on_dead_image_and_explicit_agent_stays_text_only(monkeypatch):

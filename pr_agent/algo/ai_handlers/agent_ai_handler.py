@@ -73,6 +73,11 @@ _PROGRAMMATIC_OPENAI_REASONING_MODELS = ("gpt-6.1-sol", "gpt-6-luna")
 _DIRECT_OPENAI_CHAT_BASE_URL = "https://api.openai.com/v1"
 _ORGANIZATION = "openai-organization"
 _AZURE_ROUTE_MODEL = "azure/gpt-4o"
+# Azure GPT-4o versions share a 128,000-token input limit.
+# https://learn.microsoft.com/en-us/azure/ai-foundry/model-inference/concepts/models
+_AZURE_GPT4O_MODEL_INFO = dict.fromkeys(
+    ("gpt-4o", "openai/gpt-4o", _AZURE_ROUTE_MODEL), {"max_input_tokens": 128_000},
+)
 _AZURE_API_VERSION = re.compile(r"v1|\d{4}-\d{2}-\d{2}(?:-preview)?")
 _AZURE_DEPLOYMENT = re.compile(r"[A-Za-z0-9._-]+")
 # Settings that Azure mode reproduces for the verified GPT-4o Chat Completions route.
@@ -662,6 +667,17 @@ class AgentAIHandler(BaseAiHandler):
         handler.get_output_token_reserve = handler._get_configured_output_token_reserve
         return handler
 
+    def get_model_token_limits(self, model: str, *, ignore_max_model_tokens: bool = False) -> tuple[int, int | None]:
+        """Resolve the model window with the same override and clamp policy as the legacy handler."""
+        from pr_agent.algo.token_budget import get_max_input_tokens, get_max_tokens
+
+        options = (
+            {"model_info_lookup": _AZURE_GPT4O_MODEL_INFO.get}
+            if self._azure and model in _AZURE_GPT4O_MODEL_INFO else {}
+        )
+        window = get_max_tokens(model, ignore_max_model_tokens=ignore_max_model_tokens, **options)
+        return window, get_max_input_tokens(model)
+
     def _get_configured_output_token_reserve(self, model: str, default_output_tokens: int) -> int:
         return self._max_output_tokens or coerce_request_tokens(default_output_tokens)
 
@@ -712,7 +728,9 @@ class AgentAIHandler(BaseAiHandler):
 
     async def count_input_tokens(self, model: str, patch: str) -> int | None:
         """Count input for a model selected at construction."""
-        if model not in self._models or self._azure:
+        if self._azure:
+            return 0  # Azure GPT-4o uses the local TokenHandler estimate.
+        if model not in self._models:
             return None
         return await count_prepared_input_tokens(
             CompletionRoute("openai", "openai", model), patch, base_url=self._base_url, api_key=self._api_key,
