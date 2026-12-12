@@ -11,6 +11,7 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from itertools import product
 from struct import pack
 from types import SimpleNamespace
@@ -3043,47 +3044,61 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeyp
       for version, field in product(
           (None, "2025-04-01-preview", "v1"),
           ("error", "output", "content", "usage", "incomplete_details", "list", "text", "json"))),
+    (None, 200, "deep-json", "OpenAI Responses request failed", 2),
     (None, 200, "request", "Expected a text-only Responses request", 0),
+    (None, 307, "redirect", "OpenAI Responses request failed", 2),
+    *((None, status, "timeout", "timed out", 2) for status in (408, 504)),
 ))
 async def test_prepared_chat_status_preserves_safe_classification(monkeypatch, version, status, detail, marker, sends):
     pytest.importorskip("langchain.agents")
     pytest.importorskip("langchain_openai")
-    responses = status == 200
+    responses = status in (200, 307, 408, 504)
     body = {"error": {"message": f"{detail} fixture-secret"}}
-    if responses:
+    if status == 200:
         body = _sdk_responses_response(None).json()
         target = body["output"][0] if detail == "content" else body
         target[detail] = {"code": "unknown", "message": "fixture-secret"} if detail == "error" else "fixture-secret"
     headers = {"Retry-After": "7", "X-Private": "fixture-secret"}
-    if detail == "json":
+    if detail == "redirect":
+        headers["Location"] = "https://other.invalid"
+    if detail in ("json", "deep-json"):
         headers["Content-Type"] = "application/json"
-    raw = ({"content": b"fixture-secret"} if detail in ("text", "json")
-           else {"json": [body] if detail == "list" else body})
+    raw_bodies = {"text": b"fixture-secret", "json": b"fixture-secret", "deep-json": b"[" * 100_000 + b"]" * 100_000}
+    raw = {"content": raw_bodies[detail]} if detail in raw_bodies else {"json": [body] if detail == "list" else body}
     respond = MagicMock(side_effect=lambda _: httpx.Response(status, headers=headers, **raw))
     wait = AsyncMock()
     provider = "azure" if version else "openai"
-    model = f"{provider}/responses/gpt-4o" if responses else "gpt-4o"
+    name = "gpt-6-luna" if detail == "deep-json" else "gpt-4o"
+    model = f"{provider}/responses/{name}" if responses else name
     route = CompletionRoute(provider, provider, model)
     messages = [{"role": "user", "content": "fixture-prompt"}] * (1 if sends else 2)
-    request = CompletionRequest(model, model, messages, 1, False)
+    request = CompletionRequest(model, model, messages, 1, False,
+                                reasoning_effort="high" if name == "gpt-6-luna" else None)
     complete = completion_retry.retry_sdk_completion(agent_ai_handler.get_settings)(complete_prepared_chat)
     monkeypatch.setattr(complete.retry, "sleep", wait)
+    endpoint = "https://api.openai.com/v1" if detail == "deep-json" else "https://model.invalid"
+    factory = partial(httpx.AsyncClient, transport=httpx.MockTransport(respond), follow_redirects=True)
     with pytest.raises(openai.APIError if sends else ValueError, match=marker) as caught:
-        await complete(request, route, base_url="https://model.invalid", api_key="fixture-key", api_version=version,
-                       http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+        await complete(request, route, base_url=endpoint, api_key="fixture-key", api_version=version,
+                       http_client_factory=factory)
+    assert [call.args[0].url.host for call in respond.call_args_list] == [httpx.URL(endpoint).host] * sends
     assert respond.call_count == sends and [call.args for call in wait.await_args_list] == [(0.0,)] * (sends - 1)
     if not sends:
         return
     error = caught.value.__cause__ or caught.value
-    assert error.status_code == status and error.__cause__ is error.__context__ is error.body is None
+    if detail == "timeout":
+        assert isinstance(error, openai.APITimeoutError)
+    else:
+        assert error.status_code == status and not error.response.content
+        assert dict(error.response.headers) == ({} if status == 200 else {"retry-after": "7.0"})
+    assert error.__cause__ is error.__context__ is error.body is None
     assert str(error.request.url) == ("/responses" if responses else "/chat/completions") and not error.request.content
     assert set(error.request.headers) <= {"content-length"}
-    assert dict(error.response.headers) == ({} if responses else {"retry-after": "7.0"}) and not error.response.content
     assert "fixture-secret" not in repr(caught.value) + repr(error)
 
 
 @pytest.mark.usefixtures("native_endpoint_runtime")
-@pytest.mark.parametrize("version", (None, "2024-10-21", "v1"))
+@pytest.mark.parametrize(("version", "responses"), ((None, False), (None, True), ("2024-10-21", False), ("v1", False)))
 @pytest.mark.parametrize(("body", "direct_waits", "azure_waits", "marker", "recover"), (
     ({}, [0], [0], "", False), ({}, [0], [0], "", True),
     ({"type": "invalid_request_error"}, [], [0], "", False),
@@ -3108,7 +3123,7 @@ async def test_prepared_chat_status_preserves_safe_classification(monkeypatch, v
     ({"code": "invalid_encrypted_content"}, [], [], "", False),
     ({"innererror": {"content_filter_result": {"reason": "content_policy_violation"}}}, [0], [], "", False),
 ))
-async def test_chat_403_fallback(monkeypatch, version, body, direct_waits, azure_waits, marker, recover):
+async def test_chat_403_fallback(monkeypatch, version, responses, body, direct_waits, azure_waits, marker, recover):
     from pr_agent.algo import pr_processing
 
     pytest.importorskip("langchain_openai")
@@ -3129,11 +3144,14 @@ async def test_chat_403_fallback(monkeypatch, version, body, direct_waits, azure
     wait, sent, clients = AsyncMock(), [], []
 
     def respond(request):
-        assert request.url.host == httpx.URL(endpoint).host and request.url.path.endswith("/chat/completions")
         sku = json.loads(request.content)["model"]
+        is_responses = responses and sku == models[0]
+        assert request.url.host == httpx.URL(endpoint).host
+        assert request.url.path.endswith("/responses" if is_responses else "/chat/completions")
         sent.append(sku)
         if sku in (models[1], deployments[1]) or (recover and len(sent) == 2):
-            return _sdk_chat_response(request, content=f"success:{sku}")
+            fixture = _sdk_responses_response if is_responses else _sdk_chat_response
+            return fixture(request, content=f"success:{sku}")
         payload = {**body, "message": f"{body.get('message', 'Forbidden')} private-fixture"}
         headers = {"Retry-After": "7", "X-Private": "private-fixture"}
         return httpx.Response(403, headers=headers, json={"error": payload})
@@ -3150,6 +3168,8 @@ async def test_chat_403_fallback(monkeypatch, version, body, direct_waits, azure
     @completion_retry.retry_sdk_completion(lambda: settings)
     async def native(model):
         sku = settings.get("openai.deployment_id") or model
+        if responses and model == models[0]:
+            sku = f"openai/responses/{sku}"
         plan = CompletionRequest(model, sku, [{"role": "user", "content": "fixture-prompt"}], 5, False)
         route = CompletionRoute(provider, provider, sku)
         result, _ = await complete_prepared_chat(plan, route, base_url=endpoint, api_key="fixture-key",
@@ -3163,13 +3183,16 @@ async def test_chat_403_fallback(monkeypatch, version, body, direct_waits, azure
     for use_native in (False, True):
         async def complete(model, *, use_native=use_native):
             if not use_native:
-                return await legacy.chat_completion(model, "sys", "fixture-prompt")
+                legacy_model = f"openai/responses/{model}" if responses and model == models[0] else model
+                return await legacy.chat_completion(
+                    legacy_model, "sys", "fixture-prompt", temperature=1 if legacy_model != model else 0.2,
+                )
             try:
                 return await native(model)
             except openai.APIError as error:
                 failure = error.__cause__ or error
                 assert failure.body is failure.__context__ is failure.__cause__ is None
-                assert str(failure.request.url) == "/chat/completions"
+                assert str(failure.request.url) == ("/responses" if responses else "/chat/completions")
                 assert set(failure.request.headers) <= {"content-length"} and not failure.request.content
                 assert dict(failure.response.headers) == {"retry-after": "7.0"} and not failure.response.content
                 assert "private-fixture" not in repr(error) + repr(failure) and marker in str(error)
@@ -6717,58 +6740,35 @@ async def test_openai_request_settings_are_forwarded(monkeypatch):
     assert "openai-project" not in kwargs["headers"]
 
 
-@pytest.mark.parametrize(
-    "model",
-    ("gpt-4o", "azure/gpt-4o", "deepinfra/model"),
-)
-async def test_openai_sdk_request_blocks_residual_organization_and_headers(monkeypatch, model):
+@pytest.mark.parametrize(("model", "mode"), (
+    *((model, "sdk") for model in ("gpt-4o", "azure/gpt-4o", "deepinfra/model")),
+    *((model, mode) for model, mode in product((
+        "aiohttp_openai/gpt-4o", "openai_like/model", "openrouter/model", "deepseek/model", "groq/model",
+        "opencode_go/deepseek-v4.1-flash", "gpt-5-pro", "azure/codex-mini", "azure/responses/custom-deployment",
+        "openai/responses/gpt-4o", "chatgpt/gpt-5.2", "github/gpt-5-pro", "litellm_proxy/gpt-5-pro",
+        "perplexity/openai/gpt-5.2", "perplexity/perplexity/glm-5.2",
+    ), ("clean", "late"))),
+))
+async def test_openai_request_header_isolation(monkeypatch, model, mode):
     handler = LiteLLMAIHandler()
-    monkeypatch.setattr(litellm, "organization", "another-request-organization")
-    monkeypatch.setattr(litellm, "headers", {"X-Another-Request": "secret"})
-    monkeypatch.setenv("OPENAI_PROJECT_ID", "another-request-project")
-
-    kwargs = await _call(handler, model)
-
-    assert isinstance(kwargs["headers"]["OpenAI-Organization"], openai.Omit)
-    assert isinstance(kwargs["headers"]["OpenAI-Project"], openai.Omit)
-    assert "X-Another-Request" not in kwargs["headers"]
-    assert litellm.organization == "another-request-organization"
-    assert litellm.headers == {"X-Another-Request": "secret"}
-
-
-@pytest.mark.parametrize(
-    "model",
-    (
-        "aiohttp_openai/gpt-4o",
-        "openai_like/model",
-        "openrouter/model",
-        "deepseek/model",
-        "groq/model",
-        "opencode_go/deepseek-v4.1-flash",
-        "gpt-5-pro",
-        "azure/codex-mini",
-        "azure/responses/custom-deployment",
-        "openai/responses/gpt-4o",
-        "chatgpt/gpt-5.2",
-        "github/gpt-5-pro",
-        "litellm_proxy/gpt-5-pro",
-        "perplexity/openai/gpt-5.2",
-        "perplexity/perplexity/glm-5.2",
-    ),
-)
-@pytest.mark.parametrize("late_headers", (False, True))
-@pytest.mark.asyncio
-async def test_raw_http_request_header_isolation(monkeypatch, model, late_headers):
-    handler = LiteLLMAIHandler()
-    if late_headers:
+    if mode != "clean":
         monkeypatch.setattr(litellm, "headers", {"X-Another-Request": "secret"})
         monkeypatch.setenv("OPENAI_PROJECT_ID", "another-request-project")
+    if mode == "late":
         with pytest.raises(ValueError, match="Refusing process-wide LiteLLM headers fallback"):
             await _call(handler, model)
         return
+    if mode == "sdk":
+        monkeypatch.setattr(litellm, "organization", "another-request-organization")
 
     kwargs = await _call(handler, model)
-    if model == "openrouter/model":
+    if mode == "sdk":
+        assert isinstance(kwargs["headers"]["OpenAI-Organization"], openai.Omit)
+        assert isinstance(kwargs["headers"]["OpenAI-Project"], openai.Omit)
+        assert "X-Another-Request" not in kwargs["headers"]
+        assert litellm.organization == "another-request-organization"
+        assert litellm.headers == {"X-Another-Request": "secret"}
+    elif model == "openrouter/model":
         assert kwargs["headers"] == {
             "HTTP-Referer": "https://github.com/the-pr-agent/pr-agent",
             "X-OpenRouter-Title": "PR-Agent",
@@ -6799,49 +6799,36 @@ async def test_non_openai_request_does_not_inspect_responses_model_info(monkeypa
     get_model_info.assert_not_called()
 
 
-@pytest.mark.parametrize(("model", "value", "sdk_headers", "text_completion"), (
-    *((model, "true", False, False) for model in ("gpt-4o", "cerebras/model")),
-    *(("gpt-4o", value, True, False) for value in ("1", "yes")),
-    *((model, "true", True, True) for model in (
+@pytest.mark.parametrize(("model", "setting", "value", "sdk_headers", "foreign_header"), (
+    *((model, "experiment", "true", False, False) for model in ("gpt-4o", "cerebras/model")),
+    *(("gpt-4o", "experiment", value, True, False) for value in ("1", "yes")),
+    *((model, "experiment", "true", True, True) for model in (
         "text-completion-openai/gpt-3.5-turbo-instruct", "gpt-3.5-turbo-instruct",
         "ft:babbage-002:acme::abc", "ft:davinci-002:acme::abc",
     )),
+    ("gpt-4o", "route_all", None, False, False), ("gpt-3.5-turbo-instruct", "route_all", None, True, False),
+    ("azure/codex-mini-latest", None, None, True, False),
+    ("gpt-5-pro", "deployment", "custom-deployment", True, True),
+    ("custom-deployment", "deployment", "gpt-5-pro", False, False),
+    ("custom-deployment", "deployment", "GPT-5-Pro", False, False),
 ))
-async def test_experimental_chat_handler_sdk_header_boundary(monkeypatch, model, value, sdk_headers, text_completion):
-    monkeypatch.setenv("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", value)
-    if text_completion:
-        monkeypatch.setattr(litellm, "headers", {"X-Another-Request": "secret"})
-
-    kwargs = await _call(LiteLLMAIHandler(), model)
-
-    if sdk_headers:
-        assert isinstance(kwargs["headers"]["OpenAI-Organization"], openai.Omit)
-        assert isinstance(kwargs["headers"]["OpenAI-Project"], openai.Omit)
-        if text_completion:
-            assert "X-Another-Request" not in kwargs["headers"]
-    else:
-        assert "headers" not in kwargs
-
-
-@pytest.mark.parametrize(("model", "route_all", "deployment_id", "sdk_headers"), (
-    ("gpt-4o", True, None, False), ("gpt-3.5-turbo-instruct", True, None, True),
-    ("azure/codex-mini-latest", False, None, True), ("gpt-5-pro", False, "custom-deployment", True),
-    ("custom-deployment", False, "gpt-5-pro", False), ("custom-deployment", False, "GPT-5-Pro", False),
-))
-async def test_responses_routing_controls_sdk_headers(monkeypatch, model, route_all, deployment_id, sdk_headers):
-    if route_all:
+async def test_responses_routing_controls_sdk_headers(monkeypatch, model, setting, value, sdk_headers, foreign_header):
+    if setting == "experiment":
+        monkeypatch.setenv("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", value)
+    elif setting == "route_all":
         monkeypatch.setattr(litellm, "route_all_chat_openai_to_responses", True)
-    if deployment_id:
-        settings = _make_settings({"OPENAI.API_TYPE": "azure", "OPENAI.DEPLOYMENT_ID": deployment_id})
+    elif setting == "deployment":
+        settings = _make_settings({"OPENAI.API_TYPE": "azure", "OPENAI.DEPLOYMENT_ID": value})
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
-        if sdk_headers:
-            monkeypatch.setattr(litellm, "headers", {"X-Another-Request": "secret"})
+    if foreign_header:
+        monkeypatch.setattr(litellm, "headers", {"X-Another-Request": "secret"})
     kwargs = await _call(LiteLLMAIHandler(), model)
-    assert not deployment_id or kwargs["deployment_id"] == deployment_id
+    if setting == "deployment":
+        assert kwargs["deployment_id"] == value
     if sdk_headers:
         assert isinstance(kwargs["headers"]["OpenAI-Organization"], openai.Omit)
         assert isinstance(kwargs["headers"]["OpenAI-Project"], openai.Omit)
-        assert not deployment_id or "X-Another-Request" not in kwargs["headers"]
+        assert not foreign_header or "X-Another-Request" not in kwargs["headers"]
     else:
         assert "headers" not in kwargs
 
@@ -6868,13 +6855,15 @@ async def test_openai_responses_request_organization_isolation(monkeypatch, sour
         assert kwargs["organization"] == owned and kwargs["headers"] == {"OpenAI-Organization": owned}
 
 
-@pytest.mark.parametrize("reason,finish_reason",
-                         ((None, "stop"), ("max_output_tokens", "length"), ("content_filter", "content_filter")))
-@pytest.mark.parametrize(("name", "effort", "version"), (
-    ("gpt-4o", None, None), ("gpt-6.1-sol", "high", None), ("gpt-6-luna", "max", None),
-    ("o3", "xhigh", None), ("o4-mini", "low", None), ("gpt-4o", None, "2025-04-01-preview"), ("gpt-4o", None, "v1"),
+@pytest.mark.parametrize(("reason", "finish_reason"), (
+    (None, "stop"), ("max_output_tokens", "length"), ("content_filter", "content_filter"), ("reconnect", "stop"),
 ))
-async def test_openai_prepared_responses_matches_legacy(monkeypatch, reason, finish_reason, name, effort, version):
+@pytest.mark.parametrize(("name", "effort", "version", "use_httpx2"), (
+    ("gpt-4o", None, None, False), ("gpt-6.1-sol", "high", None, False), ("gpt-6-luna", "max", None, False),
+    ("o3", "xhigh", None, False), ("o4-mini", "low", None, False), ("gpt-4o", None, "2025-04-01-preview", False),
+    ("gpt-4o", None, "v1", False), ("gpt-6-luna", "max", None, True),
+))
+async def test_prepared_responses_matches_legacy(monkeypatch, reason, finish_reason, name, effort, version, use_httpx2):
     pytest.importorskip("langchain.agents")
     pytest.importorskip("langchain_openai")
     provider, origin = ("azure" if version else "openai"), "https://responses.invalid"
@@ -6895,20 +6884,31 @@ async def test_openai_prepared_responses_matches_legacy(monkeypatch, reason, fin
 
     async def send(request):
         assert str(request.url) == f"{origin}{path}/responses{query}"
+        assert "Cookie" not in request.headers and "X-Foreign-Key" not in request.headers
         sent.append((json.loads(request.content), request.extensions["timeout"],
                      request.headers.get("authorization", request.headers[auth]),
                      request.headers.get("openai-organization")))
-        return _sdk_responses_response(request, content=" partial ", reason=reason, output_tokens=2)
+        library = native_http if isinstance(request, native_http.Request) else httpx
+        if reason == "reconnect" and len(sent) % 2:
+            raise library.ConnectError("synthetic first connection failed", request=request)
+        payload = _sdk_responses_response(None, content=" partial ", output_tokens=2,
+                                          reason=None if reason == "reconnect" else reason).json()
+        return library.Response(200, json=payload)
 
+    native_http = pytest.importorskip("httpx2") if use_httpx2 else httpx
     monkeypatch.setattr(httpx.AsyncClient, "_transport_for_url", lambda *_: httpx.MockTransport(send))
     async with _native_chat_logging_worker(monkeypatch):
         expected = await handler.chat_completion(model, "sys", "usr", temperature=0)
     result, usage = await complete_prepared_chat(
         plans[0], routes[0], base_url=endpoint, api_key="owned-key", api_version=version,
         extra_headers=None if version else {"OpenAI-Organization": "owned-org"},
-        http_client_factory=lambda: httpx.AsyncClient(auth=("foreign", "fixture") if version else None),
+        http_client_factory=lambda: native_http.AsyncClient(
+            transport=native_http.MockTransport(send),
+            auth=("foreign", "fixture"), params={"foreign": "fixture"}, cookies={"foreign": "fixture"},
+            headers={"X-Foreign-Key": "fixture"},
+        ),
     )
-    assert len(sent) == 2 and sent[0] == sent[1]
+    assert sent == [sent[0]] * (4 if reason == "reconnect" else 2)
     assert sent[0][2:] == (("owned-key", None) if version else ("Bearer owned-key", "owned-org"))
     assert {k: sent[0][0][k] for k in ("user", "max_output_tokens")} == {"user": "x" * 64, "max_output_tokens": 8192}
     assert (sent[0][0].get("reasoning"), "temperature" in sent[0][0]) == (effort and {"effort": effort}, not effort)

@@ -131,8 +131,11 @@ def _chat_403_error_type(error: APIStatusError, provider: Literal["openai", "azu
     return APIStatusError
 
 
-def _redacted_chat_status_error(error: APIStatusError, provider: Literal["openai", "azure"]) -> APIStatusError:
-    message = "Chat Completions request failed"
+def _redacted_openai_status_error(
+    error: APIStatusError, provider: Literal["openai", "azure"], *,
+    endpoint: Literal["/chat/completions", "/responses"] = "/chat/completions",
+) -> APIStatusError:
+    message = "OpenAI Responses request failed" if endpoint == "/responses" else "Chat Completions request failed"
     detail = error.message.casefold()
     status = error.status_code
     error_type = type(error)
@@ -176,7 +179,7 @@ def _redacted_chat_status_error(error: APIStatusError, provider: Literal["openai
 
     retry_after = retry_after_seconds(error.response.headers)
     response = httpx.Response(
-        status, request=httpx.Request("POST", "/chat/completions"),
+        status, request=httpx.Request("POST", endpoint),
         headers={"Retry-After": str(retry_after)} if retry_after is not None else {},
     )
     return error_type(message, response=response, body=None)
@@ -194,7 +197,7 @@ class OpenAIChatCompletionsClient(AsyncOpenAI):
             if (self._chat_status_provider is None or stream or error.response.is_success
                     or not self._is_chat_completion(cast_to, error.response)):
                 raise
-            failure = _redacted_chat_status_error(error, self._chat_status_provider)
+            failure = _redacted_openai_status_error(error, self._chat_status_provider)
         # Raise outside the SDK exception context, which also holds the original HTTPX exchange.
         raise failure
 

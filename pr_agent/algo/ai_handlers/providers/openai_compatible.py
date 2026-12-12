@@ -349,6 +349,10 @@ def build_openai_compatible_model(
     if not azure_responses and (azure_api_version is None or azure_api_version in _AZURE_V1_API_VERSIONS):
         if probe:
             client_class = OpenAIProbeCompletionsClient
+        elif use_responses_api:
+            from pr_agent.algo.ai_handlers.providers.openai_responses import OpenAIResponsesClient
+
+            client_class = OpenAIResponsesClient
         elif mantle:
             client_class = BedrockMantleChatCompletionsClient
         elif verify_mistral_usage:

@@ -11,23 +11,35 @@ from openai.types.responses import Response
 
 from pr_agent.algo.ai_handlers.completion_retry import retry_after_seconds
 
+try:
+    import httpx2
+except ImportError:
+    httpx2 = httpx
+
 if TYPE_CHECKING:
     from langchain_core.language_models import LanguageModelInput
     from langchain_core.outputs import ChatResult
 
 
-class AzureResponsesClient(openai.AsyncAzureOpenAI):
-    """Apply the native Responses failure contract on the owned Azure client."""
+class _ResponsesTransport:
+    """Keep authentication, reconnects and sanitized failures at the HTTP boundary."""
+
+    _operation: str
+    _client_types = (httpx.AsyncClient,)
 
     def __init__(self, **options):
-        if not hasattr(openai.AsyncAzureOpenAI, "_send_request"):
-            raise RuntimeError("Azure Responses requires an OpenAI SDK with request boundary hooks")
-        if not isinstance(options.get("http_client"), httpx.AsyncClient):
-            raise ValueError("Azure Responses requires a request-owned HTTPX client")
+        if not hasattr(super(), "_send_request"):
+            raise RuntimeError(f"{self._operation} requires an OpenAI SDK with request boundary hooks")
+        client = options.get("http_client")
+        if not isinstance(client, self._client_types):
+            raise ValueError(f"{self._operation} requires a request-owned HTTPX client")
+        # Keep HTTPX protocol defaults and let the SDK supply request headers and query parameters.
+        client.headers = {}
+        client.params = {}
+        client.cookies = {}
         super().__init__(**options)
 
-    @staticmethod
-    def _failure(status: int, headers: httpx.Headers | None = None) -> openai.APIError:
+    def _failure(self, status: int, headers: httpx.Headers | None = None) -> openai.APIError:
         request = httpx.Request("POST", "/responses")
         if status in (408, 504):
             return openai.APITimeoutError(request=request)
@@ -39,26 +51,51 @@ class AzureResponsesClient(openai.AsyncAzureOpenAI):
             400: openai.BadRequestError, 401: openai.AuthenticationError, 404: openai.NotFoundError,
             422: openai.BadRequestError, 429: openai.RateLimitError,
         }.get(status, openai.APIStatusError)
-        return error_type("Azure Responses request failed", response=response, body=None)
+        return error_type(f"{self._operation} request failed", response=response, body=None)
+
+    def _status_failure(self, response: httpx.Response) -> openai.APIError:
+        return self._failure(response.status_code, response.headers)
 
     async def _send_request(self, request: httpx.Request, *, stream: bool, **kwargs) -> httpx.Response:
         kwargs.update(auth=None, follow_redirects=False)
         try:
             try:
                 response = await super()._send_request(request, stream=stream, **kwargs)
-            except httpx.ConnectError:
+            except (httpx.ConnectError, httpx2.ConnectError):
                 # The legacy transport reconnects once before the model retry policy.
                 response = await super()._send_request(request, stream=stream, **kwargs)
-        except httpx.TimeoutException:
+        except (httpx.TimeoutException, httpx2.TimeoutException):
             failure = self._failure(408)
-        except (httpx.RequestError, OSError):
+        except (httpx.RequestError, httpx2.RequestError, OSError):
             failure = self._failure(500)
         else:
             if response.is_success:
                 return response
             await response.aclose()
-            failure = self._failure(response.status_code, response.headers)
+            failure = self._status_failure(response)
         raise failure
+
+
+class OpenAIResponsesClient(_ResponsesTransport, openai.AsyncOpenAI):
+    """Use the captured direct Responses identity and retry classification."""
+
+    _operation = "OpenAI Responses"
+    _client_types = (httpx.AsyncClient, httpx2.AsyncClient)
+
+    def _status_failure(self, response: httpx.Response) -> openai.APIError:
+        if response.status_code in (408, 504):
+            return self._failure(response.status_code)
+        from pr_agent.algo.ai_handlers.providers._openai_chat_completions import _redacted_openai_status_error
+
+        return _redacted_openai_status_error(
+            self._make_status_error_from_response(response), "openai", endpoint="/responses",
+        )
+
+
+class AzureResponsesClient(_ResponsesTransport, openai.AsyncAzureOpenAI):
+    """Apply the native Responses failure contract on the owned Azure client."""
+
+    _operation = "Azure Responses"
 
     async def _process_response(self, **kwargs):
         try:
@@ -108,7 +145,7 @@ class OpenAIResponsesChatModel(ChatOpenAI):
         except Exception as error:
             # LangChain attaches the live HTTPX exchange when it cannot read a received response.
             if isinstance(error, openai.APIError) or not (
-                result is not None or isinstance(getattr(error, "response", None), httpx.Response)
+                result is not None or isinstance(getattr(error, "response", None), (httpx.Response, httpx2.Response))
             ):
                 raise
             result = None
