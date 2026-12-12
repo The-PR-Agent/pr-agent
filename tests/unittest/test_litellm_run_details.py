@@ -274,7 +274,6 @@ async def test_prepared_anthropic_text_cost(monkeypatch, model, usage, call, exp
     options = {"api_key": "fixture-key", **call}
     endpoint, served = options.pop("endpoint", "https://api.anthropic.com"), options.pop("served", model)
     body_usage, sent = {**_ANTHROPIC_USAGE, **usage}, []
-
     def send(request):
         sent.append(request)
         assert str(request.url) == f"{endpoint}/v1/messages"
@@ -283,7 +282,6 @@ async def test_prepared_anthropic_text_cost(monkeypatch, model, usage, call, exp
             "content": [{"type": "text", "text": "  answer  "}], "stop_reason": "end_turn", "stop_sequence": None,
             "usage": body_usage,
         })
-
     name = f"anthropic/{model}"
     request = CompletionRequest(name, name, [{"role": "user", "content": "usr"}], 5, False, max_tokens=4096)
     result, reported = await agent_ai_handler.complete_prepared_chat(
@@ -292,6 +290,8 @@ async def test_prepared_anthropic_text_cost(monkeypatch, model, usage, call, exp
     )
     assert len(sent) == 1 and (result.text, result.finish_reason) == ("  answer  ", "stop")
     assert reported["output_tokens"] == 10000
+    for field in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+        assert result.reported_cache_tokens.get(field, 0) == max(body_usage[field] or 0, 0)
     assert result.cost_usd == (Decimal(expected) if expected is not None else None)
     assert estimate_anthropic_messages_cost(
         replace(request, streaming=True), endpoint, "fixture-key", None, {"model_name": model, "usage": body_usage},

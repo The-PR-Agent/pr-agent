@@ -34,7 +34,7 @@ if TYPE_CHECKING:
     from pr_agent.algo.ai_handlers.completion_results import CompletionResult
     from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
 
-_SONNET_DEFAULT_MAX_TOKENS = 128_000
+_DEFAULT_MAX_TOKENS = 128_000
 _MESSAGES_VERSION = "2023-06-01"
 _TOKEN_COUNTING_BETA = "token-counting-2024-11-01"
 _MAX_CACHE_BLOCKS = 4
@@ -272,9 +272,9 @@ async def complete_anthropic_messages(
     model = request.transport_model.removeprefix("anthropic/")
     max_tokens = request.max_tokens
     if max_tokens is None:
-        if model not in ("claude-sonnet-4", "claude-sonnet-5"):
+        if model not in ("claude-sonnet-4", "claude-sonnet-5", "claude-opus-4-6", "claude-opus-4-8"):
             raise ValueError("Native Anthropic Messages requires a prepared output cap for this model")
-        max_tokens = _SONNET_DEFAULT_MAX_TOKENS
+        max_tokens = _DEFAULT_MAX_TOKENS
 
     if request.cache_control_injection_points:
         try:
@@ -283,6 +283,22 @@ async def complete_anthropic_messages(
             raise APIError(str(error), request=httpx.Request("POST", request.model), body=None) from None
 
     class ReconnectingAnthropicChatModel(ChatAnthropic):
+        async def _acreate(self, payload):
+            raw = await super()._acreate(payload)
+            try:
+                parsed = await raw.parse()
+            except (TypeError, ValueError, RecursionError):
+                parsed = None
+            if not hasattr(parsed, "model_dump"):
+                request = httpx.Request("POST", "/v1/messages")
+                raise InternalServerError(
+                    "Invalid Anthropic Messages response", response=httpx.Response(500, request=request), body=None,
+                )
+            if getattr(parsed, "usage", None) is None:
+                raise APIError("Anthropic Messages response lacks usage", request=httpx.Request("POST", "/v1/messages"),
+                               body=None)
+            return raw
+
         async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
             for reconnect in (True, False):
                 try:
@@ -315,6 +331,7 @@ async def complete_anthropic_messages(
         return await complete_agent_attempt(
             request.model, messages, http_client_factory=http_client_factory, build_model=build_model,
             estimate_cost=partial(estimate_anthropic_messages_cost, request, base_url, api_key, extra_headers),
+            cache_usage_key="usage",
         )
     except (anthropic.AuthenticationError, anthropic.RateLimitError) as error:
         retry_after = error.response.headers.get("retry-after")

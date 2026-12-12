@@ -1,7 +1,7 @@
 """Plan model routes, messages, and request controls."""
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Self
 
@@ -147,6 +147,32 @@ def build_message_payload(
         ]
     messages.append({"role": "user", "content": content})
     return messages
+
+
+def split_system_prompt_for_skills_cache(
+    messages: list[dict], injection_points: list, render_prefix: Callable[[], str], *, omit_empty_suffix: bool = False,
+) -> None:
+    """Add a cache breakpoint at the end of the shared skills prefix when a system point targets the system message."""
+    system_point = next(
+        (point for point in injection_points if isinstance(point, dict) and point.get("role") == "system"), None,
+    )
+    if system_point is None:
+        return
+    system_index = next((index for index, message in enumerate(messages) if message.get("role") == "system"), None)
+    if system_index is None:
+        return
+    content = messages[system_index].get("content")
+    if not isinstance(content, str):
+        return
+    prefix = render_prefix()
+    if not prefix or not content.startswith(prefix):
+        return
+    control = system_point.get("control") or {"type": "ephemeral"}
+    suffix = content[len(prefix):]
+    blocks = [{"type": "text", "text": prefix, "cache_control": control}]
+    if suffix or not omit_empty_suffix:
+        blocks.append({"type": "text", "text": suffix, "cache_control": control})
+    messages[system_index]["content"] = blocks
 
 
 def merge_extra_body_options(kwargs: dict, extra_body: str | bytes | bytearray | None) -> dict:

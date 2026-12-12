@@ -151,11 +151,13 @@ from pr_agent.algo.ai_handlers.provider_settings import (
     PROVIDER_SETTING_ALIASES,
     PROVIDER_SETTING_PATHS,
     capture_azure_request_options,
+    capture_cache_control_injection_points,
     capture_openai_header_defaults,
     capture_openai_request_options,
     capture_request_headers,
     capture_streaming_settings,
     coerce_request_tokens,
+    coerce_string_list_config,
     configured_request_output_cap,
     configured_request_seed,
 )
@@ -175,6 +177,7 @@ from pr_agent.algo.ai_handlers.request_plan import (
     gpt6_model_name,
     output_token_limit_param,
     route_azure_model,
+    split_system_prompt_for_skills_cache,
     strip_openai_azure_prefixes,
 )
 from pr_agent.algo.instruction_context import append_protected_system_instructions
@@ -239,30 +242,6 @@ def _as_list(value) -> list:
     if isinstance(value, str):
         return [v.strip() for v in value.split(",") if v.strip()]
     return []
-
-
-def _coerce_string_list_config(value):
-    """Return a list-like config value while accepting env-style strings."""
-    if not value:
-        return []
-    if isinstance(value, list):
-        return value
-    if isinstance(value, tuple):
-        return list(value)
-    if isinstance(value, str):
-        stripped_value = value.strip()
-        if not stripped_value:
-            return []
-        if stripped_value.startswith("[") and stripped_value.endswith("]"):
-            try:
-                parsed_value = json.loads(stripped_value)
-            except json.JSONDecodeError:
-                return None
-            if isinstance(parsed_value, list):
-                return parsed_value
-            return None
-        return [model.strip() for model in stripped_value.split(",") if model.strip()]
-    return None
 
 
 def _configured_client_retries():
@@ -537,7 +516,7 @@ class LiteLLMAIHandler(BaseAiHandler):
         # deprecated-but-accepted case where the parameter still reaches a model.
         # Matched exactly or through any provider prefix, mirroring
         # additional_reasoning_effort_models.
-        no_temperature_models = _coerce_string_list_config(
+        no_temperature_models = coerce_string_list_config(
             get_settings().config.get("no_temperature_models", [])
         )
         if no_temperature_models is None:
@@ -564,7 +543,7 @@ class LiteLLMAIHandler(BaseAiHandler):
         # Config-listed models opt endpoints litellm does not know into receiving
         # reasoning_effort. Reasoning support otherwise comes from litellm's own
         # bundled model metadata (see _litellm_supports_reasoning).
-        additional_reasoning_models = _coerce_string_list_config(
+        additional_reasoning_models = coerce_string_list_config(
             get_settings().config.get("additional_reasoning_effort_models", [])
         )
         if additional_reasoning_models is None:
@@ -2683,19 +2662,9 @@ class LiteLLMAIHandler(BaseAiHandler):
         override. Returns the parsed list, or None when unset/disabled. Raises ValueError on a
         malformed value so the caller can surface it as a configuration error rather than retrying it.
         """
-        cache_control_injection_points = get_settings().get("LITELLM.CACHE_CONTROL_INJECTION_POINTS", None)
-        # Only genuinely unset/disabled values short-circuit. Other falsy-but-malformed values
-        # (e.g. 0, False, {}) fall through to type validation below and raise ValueError.
-        if cache_control_injection_points in (None, "", []):
-            return None
-        if isinstance(cache_control_injection_points, str):
-            try:
-                cache_control_injection_points = json.loads(cache_control_injection_points)
-            except json.JSONDecodeError as e:
-                raise ValueError(f"LITELLM.CACHE_CONTROL_INJECTION_POINTS contains invalid JSON: {str(e)}") from e
-        if not isinstance(cache_control_injection_points, list):
-            raise ValueError("LITELLM.CACHE_CONTROL_INJECTION_POINTS must be a JSON/TOML array")
-        return cache_control_injection_points
+        return capture_cache_control_injection_points(
+            get_settings().get("LITELLM.CACHE_CONTROL_INJECTION_POINTS", None)
+        )
 
     @staticmethod
     def _resolve_bedrock_guardrail_config():
@@ -2741,29 +2710,9 @@ class LiteLLMAIHandler(BaseAiHandler):
         """
         if not injection_points or not self._is_claude_model(model):
             return
-        system_point = next(
-            (point for point in injection_points if isinstance(point, dict) and point.get("role") == "system"),
-            None,
+        split_system_prompt_for_skills_cache(
+            messages, injection_points, lambda: render_skills_prefix(skills_context=get_skills_context()),
         )
-        if system_point is None:
-            return
-        system_index = next(
-            (index for index, message in enumerate(messages) if message.get("role") == "system"),
-            None,
-        )
-        if system_index is None:
-            return
-        content = messages[system_index].get("content")
-        if not isinstance(content, str):
-            return
-        prefix = render_skills_prefix(skills_context=get_skills_context())
-        if not prefix or not content.startswith(prefix):
-            return
-        control = system_point.get("control") or {"type": "ephemeral"}
-        messages[system_index]["content"] = [
-            {"type": "text", "text": prefix, "cache_control": control},
-            {"type": "text", "text": content[len(prefix):], "cache_control": control},
-        ]
 
     @staticmethod
     def _warn_prompt_cache_conditions(

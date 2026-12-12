@@ -19,14 +19,19 @@ from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
 from pr_agent.algo.ai_handlers.completion_errors import EmptyTruncatedResponseError
 from pr_agent.algo.ai_handlers.completion_results import CompletionResult
 from pr_agent.algo.ai_handlers.completion_retry import retry_sdk_completion
+from pr_agent.algo.ai_handlers.model_metadata import prompt_cache_min_tokens
 from pr_agent.algo.ai_handlers.provider_settings import (
+    PROVIDER_API_BASE_ENV_VARS,
     PROVIDER_API_KEY_ENV_VARS,
     PROVIDER_SETTING_ALIASES,
+    PROVIDER_SETTING_PATHS,
     capture_azure_request_options,
+    capture_cache_control_injection_points,
     capture_openai_header_defaults,
     capture_openai_request_options,
     capture_request_headers,
     coerce_request_tokens,
+    coerce_string_list_config,
     configured_request_output_cap,
     configured_request_seed,
     experimental_openai_raw_http_enabled,
@@ -48,6 +53,7 @@ from pr_agent.algo.ai_handlers.request_plan import (
     merge_extra_body_options,
     output_token_limit_param,
     route_azure_model,
+    split_system_prompt_for_skills_cache,
 )
 from pr_agent.algo.instruction_context import append_protected_system_instructions
 from pr_agent.algo.run_details import read_positive_response_cost, record_ai_call
@@ -80,6 +86,14 @@ _AZURE_GPT4O_MODEL_INFO = dict.fromkeys(
 )
 _AZURE_API_VERSION = re.compile(r"v1|\d{4}-\d{2}-\d{2}(?:-preview)?")
 _AZURE_DEPLOYMENT = re.compile(r"[A-Za-z0-9._-]+")
+# The direct Messages route verified for these models, with each one's standard-tariff pricing and cache floor.
+_ANTHROPIC_MODELS = ("claude-sonnet-5", "claude-opus-4-6", "claude-opus-4-8")
+_ANTHROPIC_ADAPTIVE_MODELS = ("claude-sonnet-5", "claude-opus-4-8")
+_ANTHROPIC_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+_ANTHROPIC_BASE_URL = "https://api.anthropic.com"
+_ANTHROPIC_CREDENTIAL = re.compile(r"[!-~]+")
+# Headers the Messages request owns. LiteLLM sends an explicit value beside its own instead of replacing it.
+_ANTHROPIC_OWNED_HEADERS = ("anthropic-beta", "anthropic-version", "authorization", "x-api-key")
 # Settings that Azure mode reproduces for the verified GPT-4o Chat Completions route.
 _AZURE_SETTINGS = ("OPENAI.API_TYPE", "OPENAI.API_VERSION", "OPENAI.DEPLOYMENT_ID", "OPENAI.FALLBACK_DEPLOYMENTS")
 # Settings whose LiteLLM request or routing effects this route does not reproduce.
@@ -163,6 +177,100 @@ def _plain_azure_deployment(value: object) -> bool:
     return isinstance(value, str) and value not in (".", "..") and _AZURE_DEPLOYMENT.fullmatch(value) is not None
 
 
+def _anthropic_model_name(model: object) -> str | None:
+    name = model.removeprefix("anthropic/") if isinstance(model, str) else None
+    return name if name in _ANTHROPIC_MODELS else None
+
+
+def _capture_anthropic_route(settings, models: tuple[str, ...], request_headers: Mapping[str, object]) -> dict:
+    """Capture the first-party Messages route verified for the supported Claude models with a captured key or bearer."""
+    if any(_anthropic_model_name(model) is None for model in models):
+        raise ValueError(f"Configured Anthropic AgentAIHandler requires {', '.join(_ANTHROPIC_MODELS)} models")
+    base = next((value for name in PROVIDER_API_BASE_ENV_VARS["anthropic"] if (value := os.environ.get(name))), None)
+    if base is not None and base.rstrip("/") != _ANTHROPIC_BASE_URL:
+        raise ValueError(f"Configured Anthropic AgentAIHandler requires the {_ANTHROPIC_BASE_URL} endpoint")
+    names = [name.lower() for name in request_headers]
+    if (
+        len(set(names)) != len(names) or not all(isinstance(value, str) for value in request_headers.values())
+        or set(names) & set(_ANTHROPIC_OWNED_HEADERS)
+    ):
+        raise ValueError("Configured Anthropic AgentAIHandler requires unique string request headers it does not own")
+    key = settings.get(PROVIDER_SETTING_PATHS["anthropic"]["api_key"], None) or next(
+        (value for name in PROVIDER_API_KEY_ENV_VARS["anthropic"] if (value := os.environ.get(name))), None,
+    )
+    # A captured key takes precedence; the bearer applies only without one.
+    token = None if key else os.environ.get("ANTHROPIC_AUTH_TOKEN") or None
+    credential = key or token
+    if (
+        not isinstance(credential, str) or not _ANTHROPIC_CREDENTIAL.fullmatch(credential)
+        or credential.startswith(("oidc/", "sk-ant-oat"))
+    ):
+        raise ValueError("Configured Anthropic AgentAIHandler requires a captured API key or literal bearer")
+    return {"api_key": key or "", "auth_token": token}
+
+
+def _listed(model: str, names) -> bool:
+    """Whether a configured model name or its provider-suffixed form is named by a model-list setting."""
+    if isinstance(names, str):
+        names = [names]
+    return any(
+        isinstance(entry, str) and entry.strip() and (model == entry.strip() or model.endswith("/" + entry.strip()))
+        for entry in names or ()
+    )
+
+
+def _capture_anthropic_controls(settings, models: tuple[str, ...], cap: int) -> dict[str, dict]:
+    """Capture each model's thinking, temperature and output-cap request controls."""
+    config = settings.config
+    switches = {}
+    for name in ("enable_claude_adaptive_thinking", "enable_claude_extended_thinking"):
+        value = config.get(name, False)
+        if value is not None and not isinstance(value, bool):
+            raise ValueError(f"Anthropic AgentAIHandler requires a boolean config.{name}")
+        switches[name] = bool(value)
+    if config.get("claude_adaptive_thinking_models_override", []) or config.get(
+        "claude_extended_thinking_models_override", [],
+    ):
+        raise ValueError("Anthropic AgentAIHandler does not support Claude thinking model overrides")
+    no_temperature = config.get("no_temperature_models", None) or []
+    if not isinstance(no_temperature, list | tuple) or not all(
+        isinstance(entry, str) and entry.strip() for entry in no_temperature
+    ):
+        raise ValueError("Anthropic AgentAIHandler requires a list of no_temperature_models names")
+    additional_reasoning = coerce_string_list_config(config.get("additional_reasoning_effort_models", None))
+    if additional_reasoning is None or not all(
+        isinstance(entry, str) and entry.strip() for entry in additional_reasoning
+    ):
+        raise ValueError("Anthropic AgentAIHandler requires a list of additional_reasoning_effort_models names")
+    effort = getattr(config, "reasoning_effort", None)
+    budget = config.get("extended_thinking_budget_tokens", 2048)
+    limit = config.get("extended_thinking_max_output_tokens", 4096)
+    controls = {}
+    for model in models:
+        name = _anthropic_model_name(model)
+        adaptive = name in _ANTHROPIC_ADAPTIVE_MODELS
+        if (not adaptive or not switches["enable_claude_adaptive_thinking"]) and _listed(
+            f"anthropic/{name}", additional_reasoning,
+        ):
+            raise ValueError("Anthropic AgentAIHandler does not support additional_reasoning_effort_models")
+        control = {"thinking": None, "output_config": None, "temperature": "caller", "max_tokens": cap or None}
+        if adaptive:
+            # Adaptive-thinking models never receive a sampling temperature.
+            control["temperature"] = None
+            if switches["enable_claude_adaptive_thinking"]:
+                control["thinking"] = {"type": "adaptive"}
+                if effort in _ANTHROPIC_EFFORTS:
+                    control["output_config"] = {"effort": effort}
+        elif switches["enable_claude_extended_thinking"]:
+            if not all(isinstance(value, int) and value > 0 for value in (budget, limit)) or limit < budget:
+                raise ValueError("Anthropic extended thinking requires positive integer budget and output limits")
+            control.update(thinking={"type": "enabled", "budget_tokens": budget}, temperature=1, max_tokens=limit)
+        elif _listed(model, no_temperature):
+            control["temperature"] = None
+        controls[model] = control
+    return controls
+
+
 async def run_agent_attempt(
     model: BaseChatModel, messages: list[dict], *, max_model_iterations: int = 1,
 ) -> list[AnyMessage]:
@@ -181,11 +289,11 @@ async def run_agent_attempt(
     return state["messages"]
 
 
-def _completion_result(model: str, response: AnyMessage) -> CompletionResult:
+def _completion_result(model: str, response: AnyMessage, cache_usage_key: str) -> CompletionResult:
     """Validate one answered model attempt and capture its reported cache usage."""
     result = CompletionResult.from_message(response)
     # Preserve the explicit cache counters recorded by the legacy Chat Completions path.
-    reported_usage = response.response_metadata.get("token_usage")
+    reported_usage = response.response_metadata.get(cache_usage_key)
     if isinstance(reported_usage, dict):
         result.reported_cache_tokens = {
             field: count for field in ("cache_read_input_tokens", "cache_creation_input_tokens")
@@ -225,6 +333,7 @@ async def complete_agent_attempt[ClientT: "httpx.AsyncClient | AsyncClient2"](
     provider: str | None = None,
     tracing: LangfuseBinding | None = None,
     temperature: float | None = None,
+    cache_usage_key: str = "token_usage",
 ) -> tuple[CompletionResult, UsageMetadata | None]:
     """Run one attempt and return its validated result and reported usage.
 
@@ -257,7 +366,7 @@ async def complete_agent_attempt[ClientT: "httpx.AsyncClient | AsyncClient2"](
         metadata = response.response_metadata
         trace_cost = observation is not None and tracing.record_success
         try:
-            result = _completion_result(model, response)
+            result = _completion_result(model, response, cache_usage_key)
         except openai.APIError:
             if trace_cost:
                 observation.cost_usd = _response_cost(metadata, estimate_cost, read_reported_cost)
@@ -537,8 +646,13 @@ async def count_prepared_input_tokens(
     return await count_once()
 
 
+def _normalize_claude_prompts(model: str, system_prompt: str, user_prompt: str) -> tuple[str, str]:
+    """Return the prompt strings the request sends, as the legacy handler does for Claude."""
+    return system_prompt or "No system prompt provided", user_prompt
+
+
 class AgentAIHandler(BaseAiHandler):
-    """Programmatic API-key Chat Completions for GPT-4o and the direct GPT-6 defaults, or configured Azure GPT-4o."""
+    """Programmatic text chat for GPT-4o and the direct GPT-6 defaults, or configured Azure GPT-4o and direct Claude."""
 
     def __init__(
         self,
@@ -571,6 +685,9 @@ class AgentAIHandler(BaseAiHandler):
         self._image_input = False
         self._account = {}
         self._azure = None
+        self._anthropic = None
+        self._cache_points = None
+        self._auth_token = None
         self._tracing = None
         self._base_url = base_url
         self._api_key = api_key
@@ -604,14 +721,18 @@ class AgentAIHandler(BaseAiHandler):
         service_tier = _capture_service_tier(settings.get("LITELLM.EXTRA_BODY", None))
         if is_azure and service_tier is not None:
             raise ValueError("Azure AgentAIHandler does not support service_tier")
+        models = tuple(dict.fromkeys(name for kind in ModelType for name in _get_all_models(kind)))
+        is_anthropic = not is_azure and any(
+            isinstance(model, str) and model.removeprefix("anthropic/").startswith("claude") for model in models
+        )
         options = capture_openai_request_options(settings, os.environ)
         request_headers = capture_request_headers(settings)
         defaults = capture_openai_header_defaults(os.environ, request_headers)
-        if (organization := options.get("organization")) and not is_azure:
+        if (organization := options.get("organization")) and not is_azure and not is_anthropic:
             request_headers = {name: value for name, value in request_headers.items() if name.lower() != _ORGANIZATION}
             request_headers["OpenAI-Organization"] = organization
-        models = tuple(dict.fromkeys(name for kind in ModelType for name in _get_all_models(kind)))
         azure = _capture_azure_route(settings, models) if is_azure else None
+        anthropic = _capture_anthropic_route(settings, models, request_headers) if is_anthropic else None
         if azure is not None:
             no_temperature = settings.get("CONFIG.NO_TEMPERATURE_MODELS", None) or []
             if not isinstance(no_temperature, list | tuple) or any(
@@ -623,6 +744,12 @@ class AgentAIHandler(BaseAiHandler):
                 raise ValueError(
                     "Langfuse model attempts require a non-streaming first-party OpenAI Chat Completions route"
                 )
+        elif anthropic is not None:
+            seed = configured_request_seed(
+                settings.config.get("seed", -1), warn=lambda message: get_logger().warning(message),
+            )
+            if service_tier is not None or tracing is not None or seed >= 0:
+                raise ValueError("Anthropic AgentAIHandler does not support service_tier, a fixed seed, or tracing")
         elif any(
             not isinstance(model, str) or model.removeprefix("openai/") not in _PROGRAMMATIC_OPENAI_REASONING_MODELS
             for model in models
@@ -633,20 +760,26 @@ class AgentAIHandler(BaseAiHandler):
         ):
             raise ValueError("AgentAIHandler supports the ultrafast service_tier only for GPT-6.1 Sol models")
         effort = getattr(settings.config, "reasoning_effort", None)
+        if azure:
+            base_url, secret = azure["api_base"], azure["api_key"] or azure["azure_ad_token"]
+        elif anthropic:
+            base_url, secret = _ANTHROPIC_BASE_URL, anthropic["api_key"] or anthropic["auth_token"]
+            if http_client_factory is httpx.AsyncClient:
+                import httpx2
+
+                http_client_factory = httpx2.AsyncClient  # The Anthropic SDK accepts only its own HTTPX client.
+        else:
+            base_url = options.get("api_base") or _DIRECT_OPENAI_CHAT_BASE_URL
+            secret = options.get("api_key") or os.environ.get("OPENAI_API_KEY") or ""
         handler = cls(
-            model="gpt-4o" if azure else models[0],
-            base_url=azure["api_base"] if azure else options.get("api_base") or _DIRECT_OPENAI_CHAT_BASE_URL,
-            api_key=(azure["api_key"] or azure["azure_ad_token"]) if azure else (
-                options.get("api_key") or os.environ.get("OPENAI_API_KEY") or ""
-            ),
-            timeout=settings.config.ai_timeout,
-            http_client_factory=http_client_factory,
+            model="gpt-4o" if azure or anthropic else models[0], base_url=base_url, api_key=secret,
+            timeout=settings.config.ai_timeout, http_client_factory=http_client_factory,
         )
         handler._models = models
         handler._tracing = tracing
         if azure:
             handler._api_key, handler._azure = azure["api_key"], azure
-        handler._reasoning_effort = None if azure else "medium" if effort is None else effort
+        handler._reasoning_effort = None if azure or anthropic else "medium" if effort is None else effort
         handler._service_tier = service_tier
         handler._send_request_user = _as_bool_setting(
             settings.config.get("add_user_to_requests", False), setting_name="CONFIG.ADD_USER_TO_REQUESTS",
@@ -656,7 +789,7 @@ class AgentAIHandler(BaseAiHandler):
             setting_name="LITELLM.ADD_SESSION_ID_TO_REQUESTS",
         )
         handler._seed_setting = settings.config.get("seed", -1)
-        handler._image_input = not azure
+        handler._image_input = not (azure or anthropic)
         handler._max_output_tokens = configured_request_output_cap(
             settings.config.get("max_output_tokens", 0), warn=lambda message: get_logger().warning(message),
         )
@@ -664,6 +797,17 @@ class AgentAIHandler(BaseAiHandler):
             "organization": defaults["organization"], "project": defaults["project"],
             "default_headers": defaults["custom_headers"], "extra_headers": request_headers,
         }
+        if anthropic:
+            if handler._send_request_user:
+                raise ValueError("Anthropic AgentAIHandler does not support user attribution")
+            handler._api_key, handler._auth_token = anthropic["api_key"], anthropic["auth_token"]
+            handler._anthropic = _capture_anthropic_controls(settings, models, handler._max_output_tokens)
+            handler._cache_points = capture_cache_control_injection_points(
+                settings.get("LITELLM.CACHE_CONTROL_INJECTION_POINTS", None),
+            )
+            handler._account = {"extra_headers": request_headers}
+            handler.get_output_token_limit = handler._anthropic_output_limit
+            handler.normalize_request_prompts = _normalize_claude_prompts
         handler.get_output_token_reserve = handler._get_configured_output_token_reserve
         return handler
 
@@ -678,8 +822,28 @@ class AgentAIHandler(BaseAiHandler):
         window = get_max_tokens(model, ignore_max_model_tokens=ignore_max_model_tokens, **options)
         return window, get_max_input_tokens(model)
 
+    def _anthropic_output_limit(self, model: str) -> int:
+        """Return the output cap this handler sends for the model, or 0 for the provider default."""
+        return (self._anthropic.get(model) or {}).get("max_tokens") or 0
+
     def _get_configured_output_token_reserve(self, model: str, default_output_tokens: int) -> int:
-        return self._max_output_tokens or coerce_request_tokens(default_output_tokens)
+        limit = self._anthropic_output_limit(model) if self._anthropic else self._max_output_tokens
+        return limit or coerce_request_tokens(default_output_tokens)
+
+    def prompt_cache_active(self, model: str, *, prompt_tokens: int | None = None) -> bool:
+        """Whether the shared system prefix is cached, so sibling chunk calls should read the first one's entry."""
+        if _anthropic_model_name(model) is None or not any(
+            isinstance(point, dict) and point.get("role") == "system" for point in self._cache_points or ()
+        ):
+            return False
+        if prompt_tokens is not None:
+            try:
+                minimum = prompt_cache_min_tokens(model)
+            except Exception:
+                return True
+            if isinstance(minimum, int) and not isinstance(minimum, bool) and 0 < minimum and prompt_tokens < minimum:
+                return False
+        return True
 
     @property
     def deployment_id(self) -> str | None:
@@ -687,6 +851,9 @@ class AgentAIHandler(BaseAiHandler):
 
     def _route(self, model: str) -> tuple[str, CompletionRoute, dict]:
         """Return the transport model, route, and request-owned endpoint inputs for one attempt."""
+        if self._anthropic:
+            name = _anthropic_model_name(model)
+            return name, CompletionRoute("anthropic", "anthropic", name), {"auth_token": self._auth_token}
         if not self._azure:
             return model, CompletionRoute("openai", "openai", model), {}
         deployment_id = self.deployment_id or None
@@ -713,7 +880,17 @@ class AgentAIHandler(BaseAiHandler):
                 raise ValueError("AgentAIHandler supports text prompts")
             messages = self.build_request_messages(model, system, user, image_path=img_path)
             return await self._chat_completion_with_retry(model, messages, temperature, img_path)
+        if self._anthropic:
+            system, _ = _normalize_claude_prompts(model, system, user)
         messages = self.build_request_messages(model, system, user)
+        if self._cache_points:
+            from pr_agent.algo.prompt_fragments import render_skills_prefix
+            from pr_agent.algo.skills_loader import get_skills_context
+
+            split_system_prompt_for_skills_cache(
+                messages, self._cache_points, lambda: render_skills_prefix(skills_context=get_skills_context()),
+                omit_empty_suffix=True,
+            )
         return await self._chat_completion_with_retry(model, messages, temperature)
 
     def build_request_messages(
@@ -732,6 +909,12 @@ class AgentAIHandler(BaseAiHandler):
             return 0  # Azure GPT-4o uses the local TokenHandler estimate.
         if model not in self._models:
             return None
+        if self._anthropic:
+            return await count_prepared_input_tokens(
+                CompletionRoute("anthropic", "anthropic", _anthropic_model_name(model)), patch,
+                base_url=self._base_url, api_key=self._api_key, timeout=self._timeout,
+                http_client_factory=self._http_client_factory, auth_token=self._auth_token,
+            )
         return await count_prepared_input_tokens(
             CompletionRoute("openai", "openai", model), patch, base_url=self._base_url, api_key=self._api_key,
             timeout=self._timeout, http_client_factory=self._http_client_factory,
@@ -741,6 +924,8 @@ class AgentAIHandler(BaseAiHandler):
         """Check a configured model using the handler's request-owned client."""
         if model not in self._models:
             raise ValueError("AgentAIHandler requires the model selected at construction")
+        if self._anthropic:
+            raise ValueError("Anthropic AgentAIHandler does not support probes")
         routed, route, credentials = self._route(model)
         request = CompletionRequest(
             model=routed, transport_model=routed, messages=[{"role": "system", "content": "Say ping"}],
@@ -761,6 +946,17 @@ class AgentAIHandler(BaseAiHandler):
         if img_path and (image_error := await image_url_error(img_path)) is not None:
             get_logger().error(image_error)
             return image_error, "error"
+        if self._anthropic:
+            routed, route, credentials = self._route(model)
+            control = self._anthropic[model]
+            request = CompletionRequest(
+                model=routed, transport_model=routed, messages=messages, timeout=get_settings().config.ai_timeout,
+                streaming=False,
+                temperature=temperature if control["temperature"] == "caller" else control["temperature"],
+                max_tokens=control["max_tokens"], thinking=control["thinking"], output_config=control["output_config"],
+                cache_control_injection_points=self._cache_points,
+            )
+            return await self._complete_and_record(model, request, route, credentials)
         effort = self._reasoning_effort
         if effort is not None:
             effort = clamp_gpt6_reasoning_effort(
@@ -785,6 +981,11 @@ class AgentAIHandler(BaseAiHandler):
             ),
         )
 
+        return await self._complete_and_record(model, request, route, credentials)
+
+    async def _complete_and_record(
+        self, model: str, request: CompletionRequest, route: CompletionRoute, credentials: dict,
+    ) -> tuple[str, str | None]:
         result, usage = await complete_prepared_chat(
             request, route, base_url=self._base_url, api_key=self._api_key,
             http_client_factory=self._http_client_factory, tracing=self._tracing, **self._request_account(),

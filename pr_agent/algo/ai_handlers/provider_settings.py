@@ -354,6 +354,30 @@ def configured_request_seed(value, *, warn: Callable[[str], None]) -> int:
         return -1
 
 
+def coerce_string_list_config(value):
+    """Return a list-like config value while accepting env-style strings."""
+    if not value:
+        return []
+    if isinstance(value, list):
+        return value
+    if isinstance(value, tuple):
+        return list(value)
+    if isinstance(value, str):
+        stripped_value = value.strip()
+        if not stripped_value:
+            return []
+        if stripped_value.startswith("[") and stripped_value.endswith("]"):
+            try:
+                parsed_value = json.loads(stripped_value)
+            except json.JSONDecodeError:
+                return None
+            if isinstance(parsed_value, list):
+                return parsed_value
+            return None
+        return [model.strip() for model in stripped_value.split(",") if model.strip()]
+    return None
+
+
 def coerce_request_tokens(value) -> int:
     """Mirror permissive integer coercion without conversion failures."""
     try:
@@ -383,6 +407,21 @@ def configured_request_output_cap(
         )
         return minimum
     return output_tokens
+
+
+def capture_cache_control_injection_points(value) -> list | None:
+    """Validate configured prompt-cache injection points, accepting the JSON-string form of an environment override."""
+    # Only genuinely unset or disabled values short-circuit; other falsy values fail type validation below.
+    if value in (None, "", []):
+        return None
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"LITELLM.CACHE_CONTROL_INJECTION_POINTS contains invalid JSON: {str(e)}") from e
+    if not isinstance(value, list):
+        raise ValueError("LITELLM.CACHE_CONTROL_INJECTION_POINTS must be a JSON/TOML array")
+    return value
 
 
 def capture_streaming_settings(
