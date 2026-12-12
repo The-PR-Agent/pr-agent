@@ -146,7 +146,6 @@ from pr_agent.algo.ai_handlers.litellm_helpers import (
     _get_azure_ad_token,
     _handle_streaming_response,
     _process_litellm_extra_body,
-    _response_field,
     get_repetition_penalty,
 )
 from pr_agent.algo.ai_handlers.openrouter_model_info import MODEL_CONTEXT_TIMEOUT, fetch_model_context
@@ -158,7 +157,7 @@ from pr_agent.algo.ai_handlers.request_plan import (
 )
 from pr_agent.algo.instruction_context import append_protected_system_instructions
 from pr_agent.algo.prompt_fragments import render_skills_prefix
-from pr_agent.algo.run_details import _as_decimal_cost, record_ai_call
+from pr_agent.algo.run_details import _response_field, read_positive_response_cost, record_ai_call
 from pr_agent.algo.run_output import get_version
 from pr_agent.algo.setting_utils import _as_bool_setting, normalize_setting_list
 from pr_agent.algo.skills_loader import get_skills_context
@@ -1946,25 +1945,7 @@ class LiteLLMAIHandler(BaseAiHandler):
         recorded_model = display_model if display_model is not None else model
         record_ai_call(usage, model=recorded_model, cost_usd=cost_usd)
 
-    @staticmethod
-    def _read_positive_response_cost(response, usage):
-        """Read a finalized inline cost, rejecting zero placeholders and invalid values."""
-        candidates = [
-            _response_field(usage, "response_cost"),
-            _response_field(usage, "cost"),
-        ]
-
-        hidden_params = _response_field(response, "_hidden_params")
-        if hasattr(hidden_params, "model_dump"):
-            hidden_params = hidden_params.model_dump()
-        if isinstance(hidden_params, dict):
-            candidates.append(hidden_params.get("response_cost"))
-
-        for candidate in candidates:
-            decimal_cost = _as_decimal_cost(candidate)
-            if decimal_cost is not None:
-                return decimal_cost
-        return None
+    _read_positive_response_cost = staticmethod(read_positive_response_cost)
 
     @staticmethod
     def _has_priceable_usage(usage) -> bool:

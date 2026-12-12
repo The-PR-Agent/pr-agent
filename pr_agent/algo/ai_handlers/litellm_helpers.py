@@ -9,6 +9,7 @@ import litellm
 import openai
 
 from pr_agent.algo.ai_handlers.completion_errors import EmptyTruncatedResponseError
+from pr_agent.algo.run_details import _response_field
 from pr_agent.algo.setting_utils import _as_bool_setting
 from pr_agent.config_loader import get_settings
 from pr_agent.log import get_logger
@@ -46,12 +47,6 @@ _LITELLM_BATCH_CALLBACK_TYPES = {
     "posthog": ("litellm.integrations.posthog", "PostHogLogger"),
     "s3_v2": ("litellm.integrations.s3_v2", "S3Logger"),
 }
-
-
-def _response_field(response, name):
-    if isinstance(response, dict):
-        return response.get(name)
-    return getattr(response, name, None)
 
 
 def _stream_usage(chunk):

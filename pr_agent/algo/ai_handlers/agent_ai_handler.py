@@ -15,7 +15,7 @@ from pr_agent.algo.ai_handlers.completion_results import CompletionResult
 from pr_agent.algo.ai_handlers.completion_retry import retry_sdk_completion
 from pr_agent.algo.ai_handlers.providers.openai_compatible import build_openai_chat_model
 from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
-from pr_agent.algo.run_details import record_ai_call
+from pr_agent.algo.run_details import read_positive_response_cost, record_ai_call
 from pr_agent.config_loader import get_settings
 
 if TYPE_CHECKING:
@@ -70,6 +70,13 @@ async def complete_agent_attempt[ClientT: "httpx.AsyncClient | AsyncClient2"](
             request=httpx.Request("POST", model),
             body=None,
         )
+    metadata = response.response_metadata
+    if "token_usage" in metadata and get_settings().get("config.output_run_cost", False):
+        try:
+            result.cost_usd = read_positive_response_cost(None, metadata.get("token_usage"))
+        except Exception:
+            # Optional cost metadata must not replace a successful completion.
+            pass
     return result, response.usage_metadata
 
 
@@ -231,6 +238,6 @@ class AgentAIHandler(BaseAiHandler):
                 "completion_tokens": usage["output_tokens"],
                 "total_tokens": usage["total_tokens"],
             } if usage is not None else None,
-            model=model,
+            model=model, cost_usd=result.cost_usd,
         )
         return result.text, result.finish_reason

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import TYPE_CHECKING
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 if TYPE_CHECKING:
     from langchain_core.messages import AIMessage
@@ -37,6 +38,7 @@ class CompletionResult(BaseModel):
 
     text: str
     finish_reason: str | None = None
+    cost_usd: Decimal | None = Field(default=None, exclude=True, repr=False)
 
     @classmethod
     def from_message(cls, message: AIMessage) -> CompletionResult:
