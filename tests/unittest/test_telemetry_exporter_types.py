@@ -11,9 +11,13 @@ import sys
 from unittest import mock
 
 import pytest
+from opentelemetry.metrics import NoOpMeter
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from opentelemetry.sdk.metrics.export import ConsoleMetricExporter
-from opentelemetry.sdk.trace.export import ConsoleSpanExporter
+from opentelemetry.sdk.trace.export import ConsoleSpanExporter, SpanExportResult
+from opentelemetry.trace import NoOpTracer
 
+from pr_agent.telemetry import langfuse_exporter
 from pr_agent.telemetry import meter as meter_module
 from pr_agent.telemetry import tracer as tracer_module
 from pr_agent.telemetry.config import VALID_EXPORTER_TYPES
@@ -21,7 +25,12 @@ from pr_agent.telemetry.meter import _create_metric_exporter
 from pr_agent.telemetry.registry import provider_registry
 from pr_agent.telemetry.tracer import _create_exporter
 from pr_agent.telemetry.types import ExporterType
-from tests.unittest._telemetry_helpers import capture_loguru, clear_telemetry_caches, make_config
+from tests.unittest._telemetry_helpers import (
+    build_in_memory_tracer,
+    capture_loguru,
+    clear_telemetry_caches,
+    make_config,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -31,61 +40,33 @@ def _reset_telemetry():
     clear_telemetry_caches()
 
 
-def test_valid_exporter_types_equals_constant_set():
-    assert VALID_EXPORTER_TYPES == {
-        ExporterType.CONSOLE, ExporterType.OTLP, ExporterType.PROMETHEUS, ExporterType.NONE
-    }
+def test_exporter_type_constants_match_the_configured_values():
+    values = (ExporterType.CONSOLE, ExporterType.OTLP, ExporterType.PROMETHEUS, ExporterType.NONE)
+    assert values == ("console", "otlp", "prometheus", "none")
+    assert VALID_EXPORTER_TYPES == set(values)
 
 
-def test_disabled_tracer_is_noop_never_global(monkeypatch):
-    """When telemetry is disabled the tracer must be an explicit no-op — not a
-    tracer from the process-global provider, which a host application embedding
-    pr-agent may have configured with a real exporter."""
-    from opentelemetry.trace import NoOpTracer
-
-    monkeypatch.setattr(tracer_module, "get_otel_config", lambda: make_config(is_enabled=False))
-    tracer_module.get_tracer.cache_clear()
-
-    assert isinstance(tracer_module.get_tracer(), NoOpTracer)
-    assert len(provider_registry) == 0, "disabled telemetry must not create a provider"
+@pytest.mark.parametrize(("module", "getter", "expected_type"), [
+    (tracer_module, tracer_module.get_tracer, NoOpTracer),
+    (meter_module, meter_module.get_meter, NoOpMeter),
+])
+def test_disabled_telemetry_uses_noop_and_leaves_registry_empty(monkeypatch, module, getter, expected_type):
+    monkeypatch.setattr(module, "get_otel_config", lambda: make_config(is_enabled=False))
+    assert isinstance(getter(), expected_type)
+    assert len(provider_registry) == 0
 
 
-def test_disabled_meter_is_noop_never_global(monkeypatch):
-    """Same as the tracer: disabled telemetry must never borrow the global meter."""
-    from opentelemetry.metrics import NoOpMeter
-
-    monkeypatch.setattr(meter_module, "get_otel_config", lambda: make_config(is_enabled=False))
-    meter_module.get_meter.cache_clear()
-
-    assert isinstance(meter_module.get_meter(), NoOpMeter)
-    assert len(provider_registry) == 0, "disabled telemetry must not create a provider"
+@pytest.mark.parametrize(("create", "console_class"), [
+    (_create_exporter, ConsoleSpanExporter), (_create_metric_exporter, ConsoleMetricExporter),
+])
+def test_console_exporter(create, console_class):
+    assert isinstance(create(make_config(exporter_type=ExporterType.CONSOLE)), console_class)
 
 
-def test_exporter_type_constant_values():
-    """The constants are the single source of truth for the literal strings
-    users put in configuration.toml."""
-    assert ExporterType.OTLP == "otlp"
-    assert ExporterType.CONSOLE == "console"
-    assert ExporterType.PROMETHEUS == "prometheus"
-    assert ExporterType.NONE == "none"
-
-
-def test_span_exporter_console():
-    exporter = _create_exporter(make_config(exporter_type=ExporterType.CONSOLE))
-    assert isinstance(exporter, ConsoleSpanExporter)
-
-
-def test_metric_exporter_console():
-    exporter = _create_metric_exporter(make_config(exporter_type=ExporterType.CONSOLE))
-    assert isinstance(exporter, ConsoleMetricExporter)
-
-
-def test_span_exporter_none():
-    assert _create_exporter(make_config(exporter_type=ExporterType.NONE)) is None
-
-
-def test_metric_exporter_none():
-    assert _create_metric_exporter(make_config(exporter_type=ExporterType.NONE)) is None
+@pytest.mark.parametrize("create", [_create_exporter, _create_metric_exporter])
+@pytest.mark.parametrize("exporter_type", [ExporterType.NONE, "bogus"])
+def test_disabled_or_unknown_exporter_returns_none(create, exporter_type):
+    assert create(make_config(exporter_type=exporter_type)) is None
 
 
 def test_span_exporter_prometheus_is_none():
@@ -104,49 +85,27 @@ def test_metric_exporter_prometheus():
     assert isinstance(exporter, PrometheusMetricExporter)
 
 
-def test_span_exporter_unknown_returns_none():
-    assert _create_exporter(make_config(exporter_type="bogus")) is None
-
-
-def test_metric_exporter_unknown_returns_none():
-    """Tracer/meter alignment: an unknown type must drop metrics, not silently
-    fall back to the console exporter (previous behavior)."""
-    assert _create_metric_exporter(make_config(exporter_type="bogus")) is None
-
-
-@pytest.mark.parametrize("endpoint,headers,expected_kwargs", [
-    # OTLP/HTTP needs the per-signal path; OTEL.OTLP_ENDPOINT is documented as the base URL.
-    ("http://collector:4318", {"x-team": "k"},
-     {"timeout": 3, "endpoint": "http://collector:4318/v1/traces", "headers": {"x-team": "k"}}),
-    ("http://collector:4318/", None, {"timeout": 3, "endpoint": "http://collector:4318/v1/traces"}),
-    # Already signal-scoped: appended once, never twice.
-    ("http://collector:4318/v1/traces", None, {"timeout": 3, "endpoint": "http://collector:4318/v1/traces"}),
-    (None, None, {"timeout": 3}),
+@pytest.mark.parametrize(("create", "signal", "cls"), [
+    (_create_exporter, "traces", "trace_exporter.OTLPSpanExporter"),
+    (_create_metric_exporter, "metrics", "metric_exporter.OTLPMetricExporter"),
 ])
-def test_span_exporter_otlp_kwargs(endpoint, headers, expected_kwargs):
-    # Patch the class in its home module — the lazy import inside _create_exporter
-    # re-resolves it at call time, and the real constructor opens a session.
-    with mock.patch("opentelemetry.exporter.otlp.proto.http.trace_exporter.OTLPSpanExporter") as otlp_cls:
-        config = make_config(exporter_type=ExporterType.OTLP, otlp_endpoint=endpoint, otlp_headers=headers)
-        exporter = _create_exporter(config)
-
-    otlp_cls.assert_called_once_with(**expected_kwargs)
-    assert exporter is otlp_cls.return_value
-
-
-@pytest.mark.parametrize("endpoint,headers,expected_kwargs", [
-    ("http://collector:4318", {"x-team": "k"},
-     {"timeout": 3, "endpoint": "http://collector:4318/v1/metrics", "headers": {"x-team": "k"}}),
-    ("http://collector:4318/", None, {"timeout": 3, "endpoint": "http://collector:4318/v1/metrics"}),
-    ("http://collector:4318/v1/metrics", None, {"timeout": 3, "endpoint": "http://collector:4318/v1/metrics"}),
-    (None, None, {"timeout": 3}),
+@pytest.mark.parametrize(("base", "headers", "scoped"), [
+    ("http://collector:4318", {"x-team": "k"}, False),
+    ("http://collector:4318/", None, False),
+    ("http://collector:4318", None, True),
+    (None, None, False),
 ])
-def test_metric_exporter_otlp_kwargs(endpoint, headers, expected_kwargs):
-    with mock.patch("opentelemetry.exporter.otlp.proto.http.metric_exporter.OTLPMetricExporter") as otlp_cls:
-        config = make_config(exporter_type=ExporterType.OTLP, otlp_endpoint=endpoint, otlp_headers=headers)
-        exporter = _create_metric_exporter(config)
-
-    otlp_cls.assert_called_once_with(**expected_kwargs)
+def test_otlp_http_exporter_kwargs(create, signal, cls, base, headers, scoped):
+    endpoint = f"{base}/v1/{signal}" if scoped else base
+    config = make_config(exporter_type=ExporterType.OTLP, otlp_endpoint=endpoint, otlp_headers=headers)
+    with mock.patch(f"opentelemetry.exporter.otlp.proto.http.{cls}") as otlp_cls:
+        exporter = create(config)
+    expected = {"timeout": 3}
+    if base is not None:
+        expected["endpoint"] = f"{base.rstrip('/')}/v1/{signal}"
+    if headers:
+        expected["headers"] = headers
+    otlp_cls.assert_called_once_with(**expected)
     assert exporter is otlp_cls.return_value
 
 
@@ -204,3 +163,44 @@ def test_get_tracer_lru_cache_identity(monkeypatch):
     tracer_module.get_tracer.cache_clear()
 
     assert tracer_module.get_tracer() is tracer_module.get_tracer()
+
+
+@pytest.mark.parametrize(("override", "expected_host", "prefix"), [
+    ("callback.invalid/prefix/", "callback.invalid", "/prefix"), ("", "root.invalid", ""),
+])
+def test_private_langfuse_exporter_targets_only_its_host(monkeypatch, override, expected_host, prefix):
+    host = {"LANGFUSE_HOST": "root.invalid", "LANGFUSE_BASE_URL": "https://sdk.invalid", "LANGFUSE_OTEL_HOST": override,
+            "LANGFUSE_PUBLIC_KEY": "pk-fixture", "LANGFUSE_SECRET_KEY": "sk-fixture"}
+    create = langfuse_exporter.LangfuseSpanExporter.from_host_environment
+    for key in ("LANGFUSE_HOST", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY"):
+        assert create(host | {key: ""}, timeout=3) is None
+    transport = mock.MagicMock()
+    tls = mock.Mock(return_value=transport)
+    monkeypatch.setattr(langfuse_exporter, "HTTPSConnection", tls)
+    monkeypatch.setenv("HTTPS_PROXY", "https://proxy.invalid")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "x-generic=unrelated")
+    exporter = create(host, timeout=3)
+    assert exporter.force_flush()
+    host["LANGFUSE_OTEL_HOST"] = "late-change.invalid"
+    tracer, buffer = build_in_memory_tracer()
+    with tracer.start_as_current_span("example"):
+        pass
+    response = transport.getresponse.return_value.__enter__.return_value
+    response.status = 200
+    assert exporter.export(buffer.get_finished_spans()) is SpanExportResult.SUCCESS
+    assert tls.call_args.args == (expected_host, 443) and tls.call_args.kwargs["timeout"] == 3
+    args, kwargs = transport.request.call_args
+    assert args == ("POST", f"{prefix}/api/public/otel/v1/traces")
+    assert kwargs["headers"] == {"Authorization": "Basic cGstZml4dHVyZTpzay1maXh0dXJl",
+                                 "Content-Type": "application/x-protobuf", "x-langfuse-ingestion-version": "4"}
+    payload = ExportTraceServiceRequest.FromString(kwargs["body"])
+    assert payload.resource_spans[0].scope_spans[0].spans[0].name == "example"
+    with capture_loguru(level="WARNING") as logs:
+        response.status, response.reason = 307, "sk-fixture"
+        assert exporter.export(buffer.get_finished_spans()) is SpanExportResult.FAILURE
+        transport.getresponse.side_effect = OSError("sk-fixture")
+        assert exporter.export(buffer.get_finished_spans()) is SpanExportResult.FAILURE
+    exporter.shutdown()
+    assert exporter.export(buffer.get_finished_spans()) is SpanExportResult.FAILURE
+    assert tls.call_count == transport.request.call_count == transport.close.call_count == 3
+    assert "sk-fixture" not in "".join(logs) + repr(exporter)
