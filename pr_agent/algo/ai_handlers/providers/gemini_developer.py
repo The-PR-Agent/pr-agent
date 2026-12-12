@@ -47,6 +47,17 @@ _STATUS_ERRORS = {
 }
 
 
+def _invalid_gemini_response(*, status: int) -> openai.APIError:
+    request = httpx.Request("POST", "/generateContent")
+    if status == 500:
+        error = openai.APIConnectionError(message="Invalid Gemini generation response", request=request)
+        error.status_code = status
+        return error
+    return openai.BadRequestError(
+        "Invalid Gemini generation response", response=httpx.Response(status, request=request), body=None,
+    )
+
+
 def _redacted_request(request: httpx.Request) -> httpx.Request:
     url = request.url.copy_with(username="", password="", query=None, fragment=None)
     return httpx.Request(request.method, url)
@@ -178,16 +189,33 @@ class _GeminiChat(BaseChatModel):
                     failure.status_code = 500
         if failure is not None:
             raise failure from cause
-        data = json.loads(response_body)
+        try:
+            data = json.loads(response_body)
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            raise _invalid_gemini_response(status=422)
         candidates = data.get("candidates") or []
-        if "blockReason" in (data.get("promptFeedback") or {}) or (
+        feedback = data.get("promptFeedback") or {}
+        if not isinstance(candidates, list) or not isinstance(feedback, dict):
+            raise _invalid_gemini_response(status=422)
+        if any(not isinstance(candidate, dict) for candidate in candidates):
+            raise _invalid_gemini_response(status=500)
+        if "blockReason" in feedback or (
             candidates and candidates[0].get("finishReason") in _BLOCKED_REASONS
         ):
             blocked = AIMessage(content="", response_metadata={"finish_reason": "content_filter"})
             return ChatResult(generations=[ChatGeneration(message=blocked)])
         decode_response = _GenerateContentResponse_from_vertex if vertex else _GenerateContentResponse_from_mldev
-        parsed = decode_response(data)
-        payload = types.GenerateContentResponse.model_validate(parsed)
+        if not vertex and ("error" in data or not candidates or not isinstance(data.get("usageMetadata"), dict)):
+            raise _invalid_gemini_response(status=422)
+        try:
+            parsed = decode_response(data)
+            payload = types.GenerateContentResponse.model_validate(parsed)
+        except (AttributeError, TypeError, ValueError):
+            payload = None
+        if payload is None:
+            raise _invalid_gemini_response(status=422)
         candidates = payload.candidates or []
         for candidate in candidates:
             if candidate.content:

@@ -3452,7 +3452,9 @@ async def test_gemini_text_transport_uses_request_local_credentials(monkeypatch,
 
 
 @pytest.mark.parametrize(("failure", "error", "sends", "wait"), (
-    *((code, openai.BadRequestError, 1, None) for code in (201, 400, 403, 409, 413)),
+    *((code, openai.BadRequestError, 1, None) for code in (201, 400, 403, 409, 413, b"{PRIVATE", b"null", b"[]", b"{}",
+                                                         b'{"usageMetadata":{},"candidates":[{"content":"PRIVATE"}]}')),
+    (b'{"candidates":[null]}', openai.APIConnectionError, 2, 0),
     (401, openai.AuthenticationError, 1, None), (404, openai.NotFoundError, 2, 0),
     (429, openai.RateLimitError, 2, 0.123),
     *((code, openai.InternalServerError, 2, 0.123) for code in (302, 500)),
@@ -3463,7 +3465,6 @@ async def test_gemini_text_transport_uses_request_local_credentials(monkeypatch,
     *((kind, openai.APIConnectionError, 2, 0.5) for kind in (httpx.ReadError, httpx.RemoteProtocolError,
                                                           httpx.WriteError, httpx.ProxyError)),
 ))
-@pytest.mark.asyncio
 async def test_gemini_developer_preserves_retry_contract(monkeypatch, failure, error, sends, wait):
     pytest.importorskip("langchain_google_genai")
     endpoint, secret, model = "https://gemini-errors.invalid/v1beta", "synthetic-error-marker", "gemini/gemini-2.5-pro"
@@ -3475,6 +3476,8 @@ async def test_gemini_developer_preserves_retry_contract(monkeypatch, failure, e
 
     def respond(request):
         captured.append(request)
+        if isinstance(failure, bytes):
+            return httpx.Response(200, content=failure.replace(b"PRIVATE", secret.encode()), request=request)
         if isinstance(failure, int):
             return httpx.Response(failure, headers={"Retry-After": "0.123", "X-Private": secret},
                                   json={"error": {"code": failure, "message": secret}}, request=request)
@@ -3501,6 +3504,9 @@ async def test_gemini_developer_preserves_retry_contract(monkeypatch, failure, e
         if error is not openai.APITimeoutError:
             assert not failure_error.response.content
             assert dict(failure_error.response.headers) == {"retry-after": "0.123"}
+    elif isinstance(failure, bytes):
+        assert failure_error.status_code == (422 if error is openai.BadRequestError else 500)
+        assert failure_error.__cause__ is None
     else:
         assert failure_error.status_code == (408 if error is openai.APITimeoutError else 500)
         cause = failure_error.__cause__
@@ -3514,7 +3520,6 @@ async def test_gemini_developer_preserves_retry_contract(monkeypatch, failure, e
 @pytest.mark.parametrize(("source", "header_key"), (
     ("environment", None), ("global", None), ("environment", "explicit-header-key"),
 ))
-@pytest.mark.asyncio
 async def test_native_gemini_executor_boundary(
     monkeypatch, model, entrypoint, initial_key, initial_base, source, header_key,
 ):
@@ -4558,7 +4563,6 @@ async def test_late_provider_routing_environment_is_rejected(
 
 
 @pytest.mark.parametrize("model", ("gemini-2.5-pro", "gemini-3-flash-preview", "gemini-3.7-flash", "gemini-3.8-flash"))
-@pytest.mark.asyncio
 async def test_late_gemini_endpoint_keeps_native_default(monkeypatch, model):
     version = "v1beta" if model == "gemini-2.5-pro" else "v1alpha"
     handler = LiteLLMAIHandler()
@@ -4967,7 +4971,6 @@ async def test_azure_ad_environment_precedence_and_snapshot(monkeypatch, initial
     ("VERTEX_LOCATION", "vertex_location", "tenant-a-location", "tenant-b-location"),
     ("VERTEXAI_API_BASE", "api_base", "https://tenant-a.example/v1", "https://tenant-b.example/v1"),
 ))
-@pytest.mark.asyncio
 async def test_vertex_environment_routing_is_snapshotted(monkeypatch, variable, parameter, original, late):
     monkeypatch.setenv("VERTEXAI_PROJECT", "tenant-a-project")
     monkeypatch.setenv(variable, original)
@@ -4982,7 +4985,6 @@ async def test_vertex_environment_routing_is_snapshotted(monkeypatch, variable, 
     assert kwargs[parameter] == original
 
 
-@pytest.mark.asyncio
 async def test_vertex_application_credentials_are_snapshotted(monkeypatch, tmp_path):
     credentials_path = tmp_path / "vertex-credentials.json"
     credentials_path.write_text('{"type": "service_account", "client_email": "tenant-a@example.com"}')
@@ -5104,7 +5106,6 @@ async def test_vertex_impersonated_adc_retains_snapshot_through_load_and_refresh
     (None, {"GCLOUD_PROJECT": "legacy"}, "legacy"),
     (None, {"GOOGLE_CLOUD_PROJECT": "", "GCLOUD_PROJECT": "legacy"}, None),
 ))
-@pytest.mark.asyncio
 async def test_vertex_project_snapshot_preserves_explicit_project_precedence(
     monkeypatch, setting, environment, expected
 ):
@@ -7216,7 +7217,6 @@ async def test_concurrent_handlers_keep_request_credentials_isolated(monkeypatch
     assert credentials == {("tenant-a", "https://a.example/v1"), ("tenant-b", "https://b.example/v1")}
 
 
-@pytest.mark.asyncio
 async def test_vertex_routing_is_request_local(monkeypatch):
     overrides = {
         "VERTEXAI.VERTEX_PROJECT": "request-project",
