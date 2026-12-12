@@ -1,4 +1,4 @@
-"""Model metadata used by the token budget."""
+"""Model metadata used by token budgeting and request preparation."""
 
 from collections.abc import Callable
 
@@ -32,3 +32,10 @@ def model_info_input_limit(model_info) -> int | None:
     except (AttributeError, TypeError, ValueError, OverflowError):
         return None
     return value if value > 0 else None
+
+
+def prompt_cache_min_tokens(model: str) -> object:
+    """Read the provider's prompt-cache threshold for the model."""
+    import litellm
+
+    return litellm.get_model_info(model).get("prompt_cache_min_tokens")

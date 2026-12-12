@@ -148,6 +148,7 @@ from pr_agent.algo.ai_handlers.litellm_helpers import (
     _process_litellm_extra_body,
     get_repetition_penalty,
 )
+from pr_agent.algo.ai_handlers.model_metadata import prompt_cache_min_tokens
 from pr_agent.algo.ai_handlers.openrouter_model_info import MODEL_CONTEXT_TIMEOUT, fetch_model_context
 from pr_agent.algo.ai_handlers.request_plan import (
     CompletionRequest,
@@ -2918,7 +2919,7 @@ class LiteLLMAIHandler(BaseAiHandler):
             return False
         if prompt_tokens is not None:
             try:
-                min_tokens = litellm.get_model_info(model).get("prompt_cache_min_tokens")
+                min_tokens = prompt_cache_min_tokens(model)
             except Exception:
                 return True
             if isinstance(min_tokens, int) and not isinstance(min_tokens, bool) and min_tokens > 0:
@@ -3052,7 +3053,7 @@ class LiteLLMAIHandler(BaseAiHandler):
             _log_anthropic_cache_warning(model, "the model does not support prompt caching")
             return
         try:
-            min_tokens = litellm.get_model_info(model).get("prompt_cache_min_tokens")
+            min_tokens = prompt_cache_min_tokens(model)
         except Exception:
             return
         if not isinstance(min_tokens, int) or isinstance(min_tokens, bool) or min_tokens <= 0:
