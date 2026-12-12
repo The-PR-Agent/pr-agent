@@ -14,11 +14,6 @@ from starlette_context import context
 from pr_agent.agent.command_registry import COMMAND_SPECS
 from pr_agent.agent.pr_agent import PRAgent, commands, parse_command
 from pr_agent.agent.request_policy import RequestOutcome
-from pr_agent.algo.ai_handlers.litellm_helpers import (
-    DEFAULT_CALLBACK_TIMEOUT_SECONDS,
-    drain_litellm_callbacks,
-    litellm_callbacks_registered,
-)
 from pr_agent.algo.artifacts import inject_artifact_context
 from pr_agent.algo.review_json_output import (
     hosted_markdown_artifact,
@@ -31,8 +26,9 @@ from pr_agent.algo.run_details import command_failed, init_run_details
 from pr_agent.algo.run_output import get_version
 from pr_agent.command_descriptions import COMMAND_DESCRIPTIONS
 from pr_agent.config_loader import get_settings, safe_request_cycle_context
-from pr_agent.doctor import DOCTOR_COMMANDS, run_doctor_checks
 from pr_agent.log import get_logger, setup_logger
+
+DOCTOR_COMMANDS = ("doctor",)
 
 log_level = os.environ.get("LOG_LEVEL", "INFO")
 setup_logger(log_level)
@@ -239,6 +235,26 @@ def set_parser():
     return parser
 
 
+async def run_doctor_checks():
+    from pr_agent.doctor import run_doctor_checks as checks
+
+    return await checks()
+
+
+def litellm_callbacks_registered():
+    if "litellm" not in sys.modules:
+        return False
+    from pr_agent.algo.ai_handlers.litellm_helpers import litellm_callbacks_registered as registered
+
+    return registered()
+
+
+async def drain_litellm_callbacks(timeout):
+    from pr_agent.algo.ai_handlers.litellm_helpers import drain_litellm_callbacks as drain
+
+    await drain(timeout)
+
+
 def run_command(pr_url, command):
     # Preparing the command
     command_args = parse_command(command.lstrip('/'))
@@ -348,6 +364,8 @@ def run(inargs=None, args=None):
             # asyncio.run() below tears down the moment this coroutine returns. Give
             # them a chance to run first, or they are silently dropped.
             if litellm_callbacks_registered():
+                from pr_agent.algo.ai_handlers.litellm_helpers import DEFAULT_CALLBACK_TIMEOUT_SECONDS
+
                 get_logger().debug("Waiting for event queue to complete")
                 await drain_litellm_callbacks(
                     get_settings().litellm.get("callback_timeout_seconds", DEFAULT_CALLBACK_TIMEOUT_SECONDS)

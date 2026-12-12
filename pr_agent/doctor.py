@@ -32,8 +32,6 @@ from pr_agent.config_loader import get_settings
 from pr_agent.git_providers.git_provider import redact_credentials
 from pr_agent.log import get_logger
 
-DOCTOR_COMMANDS = ("doctor",)
-
 # Only these constant identifiers and messages may be rendered by the Action gate.
 _WATSONX_HEADER_SOURCE = ("LITELLM.EXTRA_HEADERS.Authorization",)
 _WATSONX_TOKEN_SOURCE = ("WATSONX_TOKEN",)
