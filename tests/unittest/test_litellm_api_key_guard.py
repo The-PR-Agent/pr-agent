@@ -8555,6 +8555,92 @@ async def test_native_mantle_region(monkeypatch, auth, entrypoint, selection, en
 
 
 @pytest.mark.usefixtures("native_endpoint_runtime")
+@pytest.mark.parametrize(("failure", "error_type", "status", "sends", "waits"), (
+    *((code, openai.BadRequestError, code, 1, []) for code in (400, 402, 413)),
+    (401, openai.AuthenticationError, 401, 1, []), (403, openai.PermissionDeniedError, 403, 1, []),
+    (404, openai.NotFoundError, 404, 2, [0]), (429, openai.RateLimitError, 429, 3, [0.123, 0.123]),
+    ((429, "31"), openai.RateLimitError, 429, 3, [0.5, 0.5]), ("error", openai.APIError, None, 2, [0]),
+    *((code, openai.APIStatusError, {302: 500, 500: 503}.get(code, code), 3, [0.123] * 2) for code in (302, 500, 529)),
+    *((kind, openai.APITimeoutError, None, 2, [0]) for kind in (408, 504, httpx.ReadTimeout, httpx.ConnectTimeout)),
+    *((kind, openai.APITimeoutError, None, 1, []) for kind in (408, 504, httpx.ReadTimeout)),
+    (httpx.ConnectError, openai.APIConnectionError, None, 6, [0.5, 0.5]),
+    ("redirect", None, None, 2, []),
+    *((kind, openai.APIConnectionError, None, 2, [0]) for kind in (httpx.DecodingError, OSError)),
+    *((kind, openai.APIConnectionError, None, 3, [0.5, 0.5]) for kind in (httpx.ReadError, httpx.ProxyError)),
+))
+async def test_prepared_mantle_bearer_preserves_failure_contract(
+    monkeypatch, caplog, failure, error_type, status, sends, waits,
+):
+    secret, model, captured = "synthetic-error-marker", "bedrock_mantle/openai.gpt-oss-120b", []
+    monkeypatch.setenv("AWS_USE_IMDS", "false")
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "owned-bearer")
+    settings = _make_settings()
+    settings.config.get = {"num_retries": 2, "retry_same_model_on_timeout": bool(waits)}.get
+    for module in (litellm_handler, litellm_helpers):
+        monkeypatch.setattr(module, "get_settings", lambda: settings)
+    handler = LiteLLMAIHandler()
+    plans, routes = _record_prepared_chat(monkeypatch, handler)
+    graphs, legacy_sleep, candidate_sleep = AsyncMock(wraps=run_agent_attempt), AsyncMock(), AsyncMock()
+    monkeypatch.setattr(agent_ai_handler, "run_agent_attempt", graphs)
+    monkeypatch.setattr(handler._chat_completion_with_retry.retry, "sleep", legacy_sleep)
+    monkeypatch.setattr(completion_retry, "wait_random_exponential", lambda **kwargs: lambda state: 0.5)
+    code, retry_after = failure if isinstance(failure, tuple) else (failure, "0.123")
+
+    def send(request):
+        captured.append(request)
+        if code == "redirect":
+            if request.url.path.endswith("/chat/completions"):
+                return httpx.Response(307, headers={"Location": "/redirected"}, request=request)
+            return _sdk_chat_response(request, model="openai.gpt-oss-120b")
+        if code == "error":
+            return httpx.Response(200, request=request, json={"error": {"code": 500, "message": secret}})
+        if isinstance(code, int):
+            return httpx.Response(code, headers={"Retry-After": retry_after, "X-Private": secret},
+                                  json={"error": {"message": secret}})
+        raise code(secret, request=request) if issubclass(code, httpx.RequestError) else code(secret)
+
+    transport = httpx.MockTransport(send)
+    with monkeypatch.context() as legacy, (pytest.raises(openai.APIError) if error_type else nullcontext()):
+        legacy.setattr(httpx.AsyncClient, "_transport_for_url", lambda client, url: transport)
+        legacy_result = await handler.chat_completion(model, "sys", "usr")
+    params = handler._get_provider_request_params(model)
+    clients = [httpx.AsyncClient(transport=transport, auth=("foreign", "foreign")) for _ in waits + [0]]
+
+    @completion_retry.retry_sdk_completion(lambda: settings)
+    async def attempt():
+        return await complete_prepared_chat(
+            plans[0], routes[0], base_url="", api_key="", auth_token=params["api_key"],
+            mantle_region=params["aws_region_name"], extra_headers=_prepared_sdk_headers(params),
+            http_client_factory=factory,
+        )
+
+    factory = iter(clients).__next__
+    attempt.retry.sleep = candidate_sleep
+    caplog.set_level("DEBUG")
+    caplog.clear()
+    with (pytest.raises(error_type) if error_type else nullcontext()) as caught:
+        candidate_result, _ = await attempt()
+    assert len(captured) == 2 * sends and graphs.await_count == len(clients) and all(c.is_closed for c in clients)
+    assert [call.args[0] for sleep in (legacy_sleep, candidate_sleep) for call in sleep.await_args_list] == waits * 2
+    assert {json.dumps(json.loads(request.content), sort_keys=True) for request in captured} == {
+        json.dumps(json.loads(captured[0].content), sort_keys=True)}
+    assert all(request.headers.get("authorization") == "Bearer owned-bearer" for request in captured)
+    if not caught:
+        assert (candidate_result.text, candidate_result.finish_reason) == legacy_result == ("ok", "stop")
+        return
+    assert getattr(caught.value, "status_code", None) == status
+    links = [caught.value]
+    while links[-1].__cause__ or links[-1].__context__:
+        links.append(links[-1].__cause__ or links[-1].__context__)
+    assert all(not x.request.headers.get("authorization") for x in links)
+    shown = caplog.text + "".join(f"{x!r}{x.request.headers}{x.request.content}{getattr(x, 'body', '')}" for x in links)
+    assert secret not in shown and "owned-bearer" not in shown
+    assert all(set(x.response.headers) <= {"retry-after"} and not x.response.content
+               for x in links if hasattr(x, "response"))
+
+
+@pytest.mark.usefixtures("native_endpoint_runtime")
 @pytest.mark.parametrize(("model", "selection"), (
     ("volcengine/doubao-pro-32k", "volcengine"),
     ("volcengine/doubao-pro-32k", "both"),

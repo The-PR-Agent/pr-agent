@@ -120,7 +120,7 @@ def _build_named_compatible_chat(
     return build_openai_compatible_model(
         model=model, base_url=base_url, api_key=api_key, http_async_client=http_async_client,
         timeout=request.timeout, temperature=request.temperature, reasoning_effort=reasoning_effort,
-        extra_headers=extra_headers, extra_body=extra_body,
+        extra_headers=extra_headers, extra_body=extra_body, mantle=provider == "bedrock_mantle",
     )
 
 
@@ -245,6 +245,7 @@ def build_openai_compatible_model(
     azure_api_version: str | None = None,
     azure_ad_token: str | None = None,
     use_responses_api: bool = False,
+    mantle: bool = False,
 ) -> ChatOpenAI:
     """Use Chat Completions with the caller's request-scoped HTTP client."""
     from langchain_openai import ChatOpenAI
@@ -252,6 +253,7 @@ def build_openai_compatible_model(
     from pr_agent.algo.ai_handlers.providers._openai_chat_completions import (
         AzureChatCompletionsClient,
         AzureProbeCompletionsClient,
+        BedrockMantleChatCompletionsClient,
         OpenAIChatCompletionsClient,
         OpenAIProbeCompletionsClient,
         OpenAIStreamingChatModel,
@@ -264,7 +266,9 @@ def build_openai_compatible_model(
         "max_retries": 2 if probe else 0,
     }
     if azure_api_version is None or azure_api_version in _AZURE_V1_API_VERSIONS:
-        client_class = OpenAIProbeCompletionsClient if probe else OpenAIChatCompletionsClient
+        client_class = OpenAIProbeCompletionsClient if probe else (
+            BedrockMantleChatCompletionsClient if mantle else OpenAIChatCompletionsClient
+        )
         client = client_class(base_url=base_url, **client_options)
     else:
         from openai.lib.azure import API_KEY_SENTINEL

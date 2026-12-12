@@ -12,12 +12,26 @@ from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
 from langchain_core.messages import AIMessageChunk, BaseMessage
 from langchain_core.outputs import ChatGenerationChunk
 from langchain_openai import ChatOpenAI
-from openai import APIError, AsyncAzureOpenAI, AsyncOpenAI, BadRequestError, InternalServerError
+from openai import (
+    APIConnectionError,
+    APIError,
+    APIStatusError,
+    APITimeoutError,
+    AsyncAzureOpenAI,
+    AsyncOpenAI,
+    AuthenticationError,
+    BadRequestError,
+    InternalServerError,
+    NotFoundError,
+    PermissionDeniedError,
+    RateLimitError,
+)
 from openai._legacy_response import LegacyAPIResponse
 from openai.types.chat import ChatCompletion
 
 from pr_agent.algo.ai_handlers.completion_errors import InterruptedStreamError
 from pr_agent.algo.ai_handlers.completion_results import normalize_finish_reason
+from pr_agent.algo.ai_handlers.completion_retry import retry_after_seconds
 
 if TYPE_CHECKING:
     from openai import AsyncStream, Stream
@@ -131,6 +145,64 @@ class OpenAIProbeCompletionsClient(OpenAIChatCompletionsClient):
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}],
             }
         return OpenAIChatCompletionsClient._normalize_chat_completion(data, response)
+
+
+class BedrockMantleChatCompletionsClient(OpenAIChatCompletionsClient):
+    """Fix the Mantle failure messages and details, and keep the legacy single reconnect."""
+
+    _STATUS_ERRORS = {401: AuthenticationError, 403: PermissionDeniedError, 404: NotFoundError, 429: RateLimitError}
+
+    def __init__(self, **options):
+        # Without this hook the SDK would send through the unsanitized request path.
+        if not hasattr(AsyncOpenAI, "_send_request"):
+            raise RuntimeError("The installed OpenAI SDK cannot isolate Bedrock Mantle failures")
+        if not isinstance(options.get("http_client"), httpx.AsyncClient):
+            raise ValueError("Bedrock Mantle requires a request-owned HTTPX client")
+        super().__init__(**options)
+
+    async def _send_request(self, request: httpx.Request, *, stream: bool, **kwargs) -> httpx.Response:
+        failure = cause = None
+        clean = httpx.Request("POST", "/chat/completions")
+        kwargs.update(auth=None, follow_redirects=True)
+        try:
+            try:
+                response = await super()._send_request(request, stream=stream, **kwargs)
+            except httpx.ConnectError:
+                # The legacy transport opens one fresh connection before any response.
+                response = await super()._send_request(request, stream=stream, **kwargs)
+        except (httpx.RequestError, OSError) as error:
+            kind = type(error) if isinstance(error, httpx.RequestError) else httpx.RequestError
+            cause = kind("Bedrock Mantle transport failed", request=clean)
+            timed_out = isinstance(error, httpx.TimeoutException)
+            failure = (APITimeoutError if timed_out else APIConnectionError)(request=clean)
+        else:
+            if not response.is_success:
+                await response.aclose()
+                status = response.status_code
+                if status in (408, 504):
+                    failure = APITimeoutError(request=clean)
+                else:
+                    # The legacy transport reports a 500 as 503 and an unresolved redirect as a server failure.
+                    status = {500: 503}.get(status, 500 if status < 400 else status)
+                    error_type = self._STATUS_ERRORS.get(status, BadRequestError if status < 500 else APIStatusError)
+                    retry_after = retry_after_seconds(response.headers) and response.headers["retry-after"]
+                    failure = error_type(
+                        "Bedrock Mantle request failed", body=None,
+                        response=httpx.Response(status, request=clean, headers={"Retry-After": retry_after}
+                                                if retry_after else {}),
+                    )
+        if failure is not None:
+            raise failure from cause
+        return response
+
+    async def _process_response(self, **kwargs):
+        try:
+            return await super()._process_response(**kwargs)
+        except APIError:
+            failure = APIError(
+                "Invalid Chat Completions response", request=httpx.Request("POST", "/chat/completions"), body=None,
+            )
+        raise failure
 
 
 class AzureChatCompletionsClient(OpenAIChatCompletionsClient, AsyncAzureOpenAI):

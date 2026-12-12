@@ -130,8 +130,14 @@ async def _call(handler, model="bedrock/anthropic.claude-sonnet-4-5"):
     return mock_call.call_args.kwargs
 
 
-@pytest.mark.asyncio
-async def test_bedrock_runtime_endpoint_is_request_local(monkeypatch):
+@pytest.mark.parametrize("model", (
+    "bedrock/anthropic.claude-sonnet-4-5",
+    pytest.param("bedrock_mantle/openai.gpt-oss-120b", marks=pytest.mark.skipif(
+        litellm_handler.BedrockMantleAuthMixin is None,
+        reason="Installed LiteLLM does not provide BedrockMantleAuthMixin",
+    )),
+))
+async def test_bedrock_runtime_endpoint_is_request_local(monkeypatch, model):
     endpoint = "https://vpce.example.com"
     monkeypatch.setattr(
         litellm_handler,
@@ -139,13 +145,12 @@ async def test_bedrock_runtime_endpoint_is_request_local(monkeypatch):
         lambda: _static_aws_settings(overrides={"aws.AWS_BEDROCK_RUNTIME_ENDPOINT": endpoint}),
     )
 
-    kwargs = await _call(LiteLLMAIHandler())
+    kwargs = await _call(LiteLLMAIHandler(), model)
 
     assert kwargs["aws_bedrock_runtime_endpoint"] == endpoint
     assert "AWS_BEDROCK_RUNTIME_ENDPOINT" not in os.environ
 
 
-@pytest.mark.asyncio
 async def test_bedrock_runtime_endpoint_setting_overrides_ambient_env(monkeypatch):
     monkeypatch.setenv("AWS_BEDROCK_RUNTIME_ENDPOINT", "https://environment.example.com")
     monkeypatch.setattr(
@@ -162,7 +167,6 @@ async def test_bedrock_runtime_endpoint_setting_overrides_ambient_env(monkeypatc
     assert os.environ["AWS_BEDROCK_RUNTIME_ENDPOINT"] == "https://environment.example.com"
 
 
-@pytest.mark.asyncio
 async def test_bedrock_runtime_endpoint_environment_is_request_local(monkeypatch):
     monkeypatch.setenv("AWS_BEDROCK_RUNTIME_ENDPOINT", "https://tenant-a.example.com")
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "request-key")
@@ -177,26 +181,6 @@ async def test_bedrock_runtime_endpoint_environment_is_request_local(monkeypatch
     assert os.environ["AWS_BEDROCK_RUNTIME_ENDPOINT"] == "https://tenant-b.example.com"
 
 
-@pytest.mark.asyncio
-@pytest.mark.skipif(
-    litellm_handler.BedrockMantleAuthMixin is None,
-    reason="Installed LiteLLM does not provide BedrockMantleAuthMixin",
-)
-async def test_bedrock_mantle_runtime_endpoint_is_request_local(monkeypatch):
-    endpoint = "https://vpce.example.com"
-    monkeypatch.setattr(
-        litellm_handler,
-        "get_settings",
-        lambda: _static_aws_settings(overrides={"aws.AWS_BEDROCK_RUNTIME_ENDPOINT": endpoint}),
-    )
-
-    kwargs = await _call(LiteLLMAIHandler(), model="bedrock_mantle/openai.gpt-oss-120b")
-
-    assert kwargs["aws_bedrock_runtime_endpoint"] == endpoint
-    assert "AWS_BEDROCK_RUNTIME_ENDPOINT" not in os.environ
-
-
-@pytest.mark.asyncio
 async def test_static_credentials_are_forwarded_without_mutating_env(monkeypatch):
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _static_aws_settings(session_token="STATIC-TOKEN"))
     monkeypatch.setenv("AWS_SESSION_TOKEN", "ambient-token")
@@ -229,7 +213,6 @@ async def test_static_credentials_are_forwarded_without_mutating_env(monkeypatch
         ),
     ),
 ))
-@pytest.mark.asyncio
 async def test_static_credentials_are_forwarded_to_additional_aws_providers(monkeypatch, model):
     monkeypatch.setattr(litellm_handler, "get_settings", _static_aws_settings)
     monkeypatch.setenv("AWS_SESSION_TOKEN", "ambient-token")
@@ -243,36 +226,36 @@ async def test_static_credentials_are_forwarded_to_additional_aws_providers(monk
     assert os.environ["AWS_SESSION_TOKEN"] == "ambient-token"
 
 
+async def _sign_through_mantle(handler, model, sign_arguments):
+    from litellm.llms.bedrock_mantle.chat.transformation import BedrockMantleChatConfig
+
+    aws_signer = MagicMock()
+    aws_signer._sign_request.return_value = ({}, None)
+    config = BedrockMantleChatConfig(aws_signer=aws_signer)
+
+    async def capture_call(**kwargs):
+        config.sign_request(headers={}, request_data={}, **sign_arguments(kwargs))
+        return _mock_response()
+
+    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", side_effect=capture_call):
+        await handler.chat_completion(model=model, system="sys", user="usr")
+    return aws_signer
+
+
 @pytest.mark.asyncio
 @pytest.mark.skipif(
     litellm_handler.BedrockMantleAuthMixin is None,
     reason="Installed LiteLLM does not provide BedrockMantleAuthMixin",
 )
 async def test_bedrock_mantle_signer_receives_request_local_credentials(monkeypatch):
-    from litellm.llms.bedrock_mantle.chat.transformation import BedrockMantleChatConfig
-
     monkeypatch.setattr(litellm_handler, "get_settings", _static_aws_settings)
     monkeypatch.setenv("BEDROCK_MANTLE_API_BASE", "https://bedrock-mantle.eu-west-1.api.aws")
     handler = LiteLLMAIHandler()
-    aws_signer = MagicMock()
-    aws_signer._sign_request.return_value = ({}, None)
-    config = BedrockMantleChatConfig(aws_signer=aws_signer)
 
-    async def capture_call(**kwargs):
-        config.sign_request(
-            headers={},
-            optional_params={"aws_access_key_id": None, "aws_region_name": None, "unrelated": "value"},
-            request_data={},
-            api_base=f"{kwargs['api_base']}/v1/chat/completions",
-        )
-        return _mock_response()
-
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", side_effect=capture_call):
-        await handler.chat_completion(
-            model="bedrock_mantle/openai.gpt-oss-120b",
-            system="sys",
-            user="usr",
-        )
+    aws_signer = await _sign_through_mantle(handler, "bedrock_mantle/openai.gpt-oss-120b", lambda kwargs: {
+        "optional_params": {"aws_access_key_id": None, "aws_region_name": None, "unrelated": "value"},
+        "api_base": f"{kwargs['api_base']}/v1/chat/completions",
+    })
 
     assert aws_signer._sign_request.call_args.kwargs["optional_params"] == {
         "aws_access_key_id": "STATIC-KEY",
@@ -347,26 +330,15 @@ async def test_concurrent_bedrock_mantle_signers_keep_credentials_isolated(monke
     reason="Installed LiteLLM does not provide BedrockMantleAuthMixin",
 )
 async def test_custom_bedrock_mantle_provider_uses_request_local_signer(monkeypatch):
-    from litellm.llms.bedrock_mantle.chat.transformation import BedrockMantleChatConfig
-
     settings = _static_aws_settings()
     settings.litellm.custom_llm_provider = "bedrock_mantle"
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
-    aws_signer = MagicMock()
-    aws_signer._sign_request.return_value = ({}, None)
-    config = BedrockMantleChatConfig(aws_signer=aws_signer)
 
-    async def capture_call(**kwargs):
-        config.sign_request(
-            headers={},
-            optional_params={},
-            request_data={},
-            api_base="https://bedrock-mantle.us-east-1.api.aws/v1/chat/completions",
-        )
-        return _mock_response()
-
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", side_effect=capture_call):
-        await LiteLLMAIHandler().chat_completion(model="hosted-model", system="sys", user="usr")
+    aws_signer = await _sign_through_mantle(
+        LiteLLMAIHandler(), "hosted-model", lambda kwargs: {
+            "optional_params": {}, "api_base": "https://bedrock-mantle.us-east-1.api.aws/v1/chat/completions",
+        },
+    )
 
     assert aws_signer._sign_request.call_args.kwargs["optional_params"]["aws_access_key_id"] == "STATIC-KEY"
 
@@ -377,33 +349,17 @@ async def test_custom_bedrock_mantle_provider_uses_request_local_signer(monkeypa
     reason="Installed LiteLLM does not provide BedrockMantleAuthMixin",
 )
 async def test_bedrock_mantle_blocks_residual_key_without_disabling_sigv4(monkeypatch):
-    from litellm.llms.bedrock_mantle.chat.transformation import BedrockMantleChatConfig
-
     monkeypatch.setattr(litellm_handler, "get_settings", _static_aws_settings)
     monkeypatch.setattr(litellm, "api_key", "another-request-key")
     handler = LiteLLMAIHandler()
     monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "late-request-token")
-    aws_signer = MagicMock()
-    aws_signer._sign_request.return_value = ({}, None)
-    config = BedrockMantleChatConfig(aws_signer=aws_signer)
 
-    async def capture_call(**kwargs):
+    def sign_arguments(kwargs):
         assert kwargs["api_key"] == litellm_handler.DUMMY_LITELLM_API_KEY
-        config.sign_request(
-            headers={},
-            optional_params={},
-            request_data={},
-            api_base="https://bedrock-mantle.us-east-1.api.aws/v1/chat/completions",
-            api_key=kwargs["api_key"],
-        )
-        return _mock_response()
+        url = "https://bedrock-mantle.us-east-1.api.aws/v1/chat/completions"
+        return {"optional_params": {}, "api_base": url, "api_key": kwargs["api_key"]}
 
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", side_effect=capture_call):
-        await handler.chat_completion(
-            model="bedrock_mantle/openai.gpt-oss-120b",
-            system="sys",
-            user="usr",
-        )
+    aws_signer = await _sign_through_mantle(handler, "bedrock_mantle/openai.gpt-oss-120b", sign_arguments)
 
     assert aws_signer._sign_request.call_args.kwargs["api_key"] == ""
     assert litellm_handler._bedrock_mantle_request_credentials.get() is None
@@ -453,7 +409,6 @@ async def test_bedrock_mantle_real_dispatch_blocks_residual_bearer(monkeypatch):
     assert litellm_handler._bedrock_mantle_block_bearer.get() is False
 
 
-@pytest.mark.asyncio
 async def test_bedrock_sigv4_ignores_residual_litellm_api_key(monkeypatch):
     monkeypatch.setattr(litellm_handler, "get_settings", _static_aws_settings)
     monkeypatch.setattr(litellm, "api_key", "another-request-key")
@@ -487,7 +442,6 @@ async def native_bedrock_clients(monkeypatch):
 
 @pytest.mark.parametrize("timing", ("absent", "initial", "late", "executor"))
 @pytest.mark.parametrize("entrypoint", ("chat", "probe"))
-@pytest.mark.asyncio
 async def test_native_classic_bedrock_generic_key(monkeypatch, native_bedrock_clients, timing, entrypoint):
     from litellm.litellm_core_utils import logging_worker
 
@@ -606,7 +560,6 @@ def test_bedrock_mantle_signer_bridge_fails_closed_without_optional_params(monke
     sign_request.assert_not_called()
 
 
-@pytest.mark.asyncio
 async def test_health_probe_refreshes_imds_credentials_once(monkeypatch):
     handler = LiteLLMAIHandler()
     handler._aws_use_imds = True
@@ -1037,16 +990,13 @@ async def test_incomplete_aws_environment_does_not_block_static_credentials(monk
     assert kwargs["aws_region_name"] == "us-east-1"
 
 
-@pytest.mark.parametrize("missing_variable", ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"))
+@pytest.mark.parametrize("ambient", (
+    ("AWS_ACCESS_KEY_ID",), ("AWS_SECRET_ACCESS_KEY",), ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"),
+))
 @pytest.mark.asyncio
-async def test_bedrock_mantle_bearer_ignores_incomplete_sigv4_environment(monkeypatch, missing_variable):
-    values = {
-        "AWS_ACCESS_KEY_ID": "ambient-key",
-        "AWS_SECRET_ACCESS_KEY": "ambient-secret",
-    }
-    values.pop(missing_variable)
-    for variable, value in values.items():
-        monkeypatch.setenv(variable, value)
+async def test_bedrock_mantle_bearer_ignores_sigv4_environment(monkeypatch, ambient):
+    for variable in ambient:
+        monkeypatch.setenv(variable, "ambient-value")
     monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "request-bearer-token")
 
     kwargs = await _call(LiteLLMAIHandler(), model="bedrock_mantle/openai.gpt-oss-120b")
@@ -1054,20 +1004,8 @@ async def test_bedrock_mantle_bearer_ignores_incomplete_sigv4_environment(monkey
     assert kwargs["api_key"] == "request-bearer-token"
     assert "aws_access_key_id" not in kwargs
     assert "aws_secret_access_key" not in kwargs
-
-
-@pytest.mark.asyncio
-async def test_bedrock_mantle_bearer_ignores_complete_sigv4_environment_without_region(monkeypatch):
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "request-key")
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "request-secret")
-    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "request-bearer-token")
-
-    kwargs = await _call(LiteLLMAIHandler(), model="bedrock_mantle/openai.gpt-oss-120b")
-
-    assert kwargs["api_key"] == "request-bearer-token"
-    assert "aws_access_key_id" not in kwargs
-    assert "aws_secret_access_key" not in kwargs
-    assert kwargs["aws_region_name"] == "us-east-1"
+    if len(ambient) == 2:
+        assert kwargs["aws_region_name"] == "us-east-1"
 
 
 @pytest.mark.parametrize("variable", (
@@ -1084,56 +1022,32 @@ async def test_imds_mantle_bearer_rejects_uncaptured_region(monkeypatch, aws_ses
         await _call(handler, model="bedrock_mantle/openai.gpt-oss-120b")
 
 
+@pytest.mark.parametrize(
+    ("model", "region"), (("bedrock/model", "us-east-1"), ("bedrock_mantle/openai.gpt-oss-120b", None)),
+)
 @pytest.mark.parametrize("probe", (False, True))
 @pytest.mark.asyncio
-async def test_bedrock_mantle_bearer_uses_request_token_without_imds_refresh(monkeypatch, aws_session, probe):
+async def test_bedrock_bearer_uses_request_token_without_imds_refresh(monkeypatch, aws_session, probe, model, region):
     monkeypatch.setenv("AWS_USE_IMDS", "true")
     monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "request-bearer-token")
+    if region:
+        monkeypatch.setenv("AWS_REGION_NAME", region)
     handler = LiteLLMAIHandler()
     refresh = MagicMock(side_effect=AssertionError("SigV4 refresh should not run for bearer authentication"))
     monkeypatch.setattr(handler, "_refresh_aws_imds_credentials", refresh)
 
     if probe:
         completion = AsyncMock(return_value=_mock_response())
-        await handler.probe_completion(
-            "bedrock_mantle/openai.gpt-oss-120b",
-            _completion=completion,
-        )
+        await handler.probe_completion(model, _completion=completion)
         kwargs = completion.call_args.kwargs
     else:
-        kwargs = await _call(handler, model="bedrock_mantle/openai.gpt-oss-120b")
+        kwargs = await _call(handler, model=model)
 
     aws_session.get_credentials.assert_called_once_with()
     refresh.assert_not_called()
     assert kwargs["api_key"] == "request-bearer-token"
-    assert "aws_access_key_id" not in kwargs
-    assert "aws_secret_access_key" not in kwargs
-
-
-@pytest.mark.parametrize("probe", (False, True))
-@pytest.mark.asyncio
-async def test_bedrock_bearer_uses_request_token_without_imds_refresh(monkeypatch, aws_session, probe):
-    monkeypatch.setenv("AWS_USE_IMDS", "true")
-    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "request-bearer-token")
-    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
-    handler = LiteLLMAIHandler()
-    refresh = MagicMock(side_effect=AssertionError("SigV4 refresh should not run for bearer authentication"))
-    monkeypatch.setattr(handler, "_refresh_aws_imds_credentials", refresh)
-
-    if probe:
-        completion = AsyncMock(return_value=_mock_response())
-        await handler.probe_completion(
-            "bedrock/model",
-            _completion=completion,
-        )
-        kwargs = completion.call_args.kwargs
-    else:
-        kwargs = await _call(handler, model="bedrock/model")
-
-    aws_session.get_credentials.assert_called_once_with()
-    refresh.assert_not_called()
-    assert kwargs["api_key"] == "request-bearer-token"
-    assert kwargs["aws_region_name"] == "us-east-1"
+    if region:
+        assert kwargs["aws_region_name"] == region
     assert "aws_access_key_id" not in kwargs
     assert "aws_secret_access_key" not in kwargs
 
