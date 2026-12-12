@@ -4,6 +4,7 @@ import asyncio
 import atexit
 import json
 import os
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import unquote
@@ -1174,66 +1175,49 @@ async def test_imds_mode_does_not_rediscover_late_environment_credentials(monkey
     session_factory.assert_not_called()
 
 
-@pytest.mark.parametrize("environment_variable", litellm_handler.AWS_CREDENTIAL_CHAIN_ENV_VARS)
-@pytest.mark.parametrize("use_environment_credentials", (False, True))
-@pytest.mark.asyncio
-async def test_imds_mode_rejects_late_credential_chain_environment(
-    monkeypatch,
-    aws_session,
-    environment_variable,
-    use_environment_credentials,
+@pytest.mark.parametrize(("environment_variable", "use_explicit_credentials", "late_value"), (
+    *((name, explicit, "another-request-value")
+      for name in litellm_handler.AWS_CREDENTIAL_CHAIN_ENV_VARS for explicit in (False, True)),
+    *((name, False, "https://another-request.example.com")
+      for name in ("AWS_ENDPOINT_URL_BEDROCK_RUNTIME", "AWS_ENDPOINT_URL_SAGEMAKER_RUNTIME")),
+))
+async def test_imds_rejects_late_credential_chain_environment(
+    monkeypatch, aws_session, environment_variable, use_explicit_credentials, late_value,
 ):
     monkeypatch.setenv("AWS_USE_IMDS", "true")
-    if use_environment_credentials:
+    if use_explicit_credentials:
         monkeypatch.setenv("AWS_ACCESS_KEY_ID", "tenant-a-key")
         monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "tenant-a-secret")
     handler = LiteLLMAIHandler()
-    monkeypatch.setenv(environment_variable, "another-request-value")
+    monkeypatch.setenv(environment_variable, late_value)
 
     with patch("boto3.Session") as session_factory:
         with pytest.raises(ValueError, match="Refusing changed AWS credential-chain environment"):
             await _call(handler)
-
     session_factory.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "environment_variable",
-    ("AWS_ENDPOINT_URL_BEDROCK_RUNTIME", "AWS_ENDPOINT_URL_SAGEMAKER_RUNTIME"),
-)
-@pytest.mark.asyncio
-async def test_imds_mode_rejects_late_service_endpoint_environment(monkeypatch, aws_session, environment_variable):
-    monkeypatch.setenv("AWS_USE_IMDS", "true")
-    handler = LiteLLMAIHandler()
-    monkeypatch.setenv(environment_variable, "https://another-request.example.com")
-
-    with patch("boto3.Session") as session_factory:
-        with pytest.raises(ValueError, match="Refusing changed AWS credential-chain environment"):
-            await _call(handler)
-
-    session_factory.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    ("model", "environment_variable"),
-    (
-        ("bedrock/anthropic.claude-sonnet-4-5", "AWS_ENDPOINT_URL"),
-        ("bedrock/anthropic.claude-sonnet-4-5", "AWS_ENDPOINT_URL_BEDROCK_RUNTIME"),
-        ("sagemaker/my-endpoint", "AWS_ENDPOINT_URL_SAGEMAKER_RUNTIME"),
-    ),
-)
-@pytest.mark.asyncio
-async def test_static_mode_rejects_late_aws_request_endpoint_environment(
-    monkeypatch,
-    model,
-    environment_variable,
-):
+@pytest.mark.parametrize(("model", "environment_variable", "use_fallback"), (
+    ("bedrock/anthropic.claude-sonnet-4-5", "AWS_ENDPOINT_URL", False),
+    *(("bedrock/anthropic.claude-sonnet-4-5", "AWS_ENDPOINT_URL_BEDROCK_RUNTIME", fallback)
+      for fallback in (False, True)),
+    *(("sagemaker/my-endpoint", "AWS_ENDPOINT_URL_SAGEMAKER_RUNTIME", fallback) for fallback in (False, True)),
+))
+async def test_static_aws_rejects_late_request_endpoint(monkeypatch, model, environment_variable, use_fallback):
     monkeypatch.setattr(litellm_handler, "get_settings", _static_aws_settings)
-    handler = LiteLLMAIHandler()
-    monkeypatch.setenv(environment_variable, "https://another-request.example.com")
-
-    with pytest.raises(ValueError, match="Refusing changed AWS request endpoint environment"):
-        await _call(handler, model=model)
+    session_factory = nullcontext()
+    if use_fallback:
+        monkeypatch.setenv("AWS_USE_IMDS", "true")
+        session = MagicMock(region_name=None)
+        session.get_credentials.side_effect = CredentialRetrievalError(provider="imds", error_msg="unreachable")
+        session_factory = patch("boto3.Session", return_value=session)
+    with session_factory:
+        handler = LiteLLMAIHandler()
+        if use_fallback:
+            await _call(handler, model=model)
+        monkeypatch.setenv(environment_variable, "https://another-request.example.com")
+        with pytest.raises(ValueError, match="Refusing changed AWS request endpoint environment"):
+            await _call(handler, model=model)
 
 
 @pytest.mark.parametrize("environment_variable", ("AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE"))
@@ -1527,34 +1511,6 @@ async def test_imds_resolution_failure_uses_request_local_static_fallback(monkey
     assert "AWS_ACCESS_KEY_ID" not in os.environ
 
 
-@pytest.mark.parametrize(
-    ("model", "environment_variable"),
-    (
-        ("bedrock/anthropic.claude-sonnet-4-5", "AWS_ENDPOINT_URL_BEDROCK_RUNTIME"),
-        ("sagemaker/my-endpoint", "AWS_ENDPOINT_URL_SAGEMAKER_RUNTIME"),
-    ),
-)
-@pytest.mark.asyncio
-async def test_static_fallback_rejects_late_aws_request_endpoint_environment(
-    monkeypatch,
-    model,
-    environment_variable,
-):
-    monkeypatch.setenv("AWS_USE_IMDS", "true")
-    monkeypatch.setattr(litellm_handler, "get_settings", _static_aws_settings)
-    session = MagicMock()
-    session.get_credentials.side_effect = CredentialRetrievalError(provider="imds", error_msg="unreachable")
-    session.region_name = None
-
-    with patch("boto3.Session", return_value=session):
-        handler = LiteLLMAIHandler()
-        await _call(handler, model=model)
-        monkeypatch.setenv(environment_variable, "https://another-request.example.com")
-
-        with pytest.raises(ValueError, match="Refusing changed AWS request endpoint environment"):
-            await _call(handler, model=model)
-
-
 @pytest.mark.asyncio
 async def test_imds_session_creation_failure_uses_request_local_static_fallback(monkeypatch):
     monkeypatch.setenv("AWS_USE_IMDS", "true")
@@ -1594,34 +1550,14 @@ async def test_imds_credential_snapshot_oserror_uses_request_local_static_fallba
     assert "AWS_ACCESS_KEY_ID" not in os.environ
 
 
+@pytest.mark.parametrize("token", ("ROTATED-TOKEN", None))
 @pytest.mark.asyncio
-async def test_imds_refresh_updates_request_credentials(monkeypatch):
+async def test_imds_refresh_updates_and_forwards_request_credentials(monkeypatch, token):
     monkeypatch.setenv("AWS_USE_IMDS", "true")
     credentials = MagicMock()
     credentials.get_frozen_credentials.side_effect = (
         _frozen_creds(),
-        _frozen_creds("ROTATED-KEY", "ROTATED-SECRET", "ROTATED-TOKEN"),
-    )
-    session = MagicMock()
-    session.get_credentials.return_value = credentials
-    session.region_name = "us-east-1"
-
-    with patch("boto3.Session", return_value=session):
-        handler = LiteLLMAIHandler()
-        await _call(handler)
-
-    assert handler._aws_active_creds["aws_access_key_id"] == "ROTATED-KEY"
-    assert handler._aws_active_creds["aws_session_token"] == "ROTATED-TOKEN"
-    assert "AWS_ACCESS_KEY_ID" not in os.environ
-
-
-@pytest.mark.asyncio
-async def test_bedrock_call_refreshes_and_forwards_imds_credentials(monkeypatch):
-    monkeypatch.setenv("AWS_USE_IMDS", "true")
-    credentials = MagicMock()
-    credentials.get_frozen_credentials.side_effect = (
-        _frozen_creds(),
-        _frozen_creds("ROTATED-KEY", "ROTATED-SECRET"),
+        _frozen_creds("ROTATED-KEY", "ROTATED-SECRET", token),
     )
     session = MagicMock()
     session.get_credentials.return_value = credentials
@@ -1631,9 +1567,12 @@ async def test_bedrock_call_refreshes_and_forwards_imds_credentials(monkeypatch)
         handler = LiteLLMAIHandler()
         kwargs = await _call(handler)
 
-    assert kwargs["aws_access_key_id"] == "ROTATED-KEY"
-    assert kwargs["aws_secret_access_key"] == "ROTATED-SECRET"
-    assert kwargs["aws_session_token"] == ""
+    assert handler._aws_active_creds["aws_access_key_id"] == "ROTATED-KEY"
+    assert handler._aws_active_creds["aws_session_token"] == (token or "")
+    assert "AWS_ACCESS_KEY_ID" not in os.environ
+    assert [kwargs[key] for key in ("aws_access_key_id", "aws_secret_access_key", "aws_session_token")] == [
+        "ROTATED-KEY", "ROTATED-SECRET", token or "",
+    ]
 
 
 @pytest.mark.asyncio

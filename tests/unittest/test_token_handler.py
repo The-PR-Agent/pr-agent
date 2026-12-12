@@ -2,6 +2,7 @@ import asyncio
 import json
 import threading
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from functools import partial
 from math import ceil
 from types import SimpleNamespace
@@ -12,7 +13,11 @@ import pytest
 
 from pr_agent.algo import token_handler
 from pr_agent.algo.ai_handlers.agent_ai_handler import AgentAIHandler, count_prepared_input_tokens
+from pr_agent.algo.ai_handlers.providers import bedrock_sigv4
 from pr_agent.algo.ai_handlers.request_plan import CompletionRoute
+
+_SIGV4 = partial(bedrock_sigv4.BedrockSigV4Credentials, region="us-east-1", access_key_id="owned-access",
+                 secret_access_key="owned-secret")
 
 
 def _settings(model="primary-model", estimate_factor=0, openai_key=None, anthropic_key=None,
@@ -202,6 +207,8 @@ def test_force_accurate_routes_to_litellm_acount_tokens(
       (200, 201, 307, 400, 404, "boolean", "string", "bad-json", "reconnect", "read-timeout", "deadline")),
     *((f"vertex_ai/{model}", outcome) for model in ("claude-sonnet-4-6@20250505", "meta/llama-3.3-70b-instruct-maas")
       for outcome in (200, 201, 307, 429, "global", "eu", "string", "boolean", "deadline", "reconnect")),
+    *((f"bedrock/{sku}", outcome) for sku in ("anthropic.claude-sonnet-4-6", "us.anthropic.claude-sonnet-4-6")
+      for outcome in (200, "pair", 307, 400, 404, 401, 403, 408, 429, 500, "reconnect", "read-timeout", "deadline")),
 ])
 def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatch, model, outcome):
     import httpx2
@@ -215,6 +222,8 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
     publishers = {"claude-sonnet-4-6@20250505": "anthropic", "meta/llama-3.3-70b-instruct-maas": "meta"}
     publisher = publishers.get(sku) if vertex else None
     google = provider == "gemini" or (vertex and not publisher)
+    sigv4 = bedrock and sku.endswith("claude-sonnet-4-6")
+    region, session = ("us-east-1", None if outcome == "pair" else "owned-session") if sigv4 else ("us-west-2", None)
     timeout, wire_timeout = 3.5, 30 if publisher or bedrock else 3.5
     patch = "" if outcome == "empty" else "  synthetic patch—text\n"
     key_only = "sk-ant-oat-synthetic" if outcome == "oauth-key" else "owned-key"
@@ -222,16 +231,14 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
     bearer = "sk-ant-oat-synthetic" if outcome == "oauth-bearer" else "owned-bearer"
     endpoint = "https://api.openai.com" if sku.startswith("gpt-6") else f"https://{provider}-count.invalid/custom"
     endpoint = {
-        "azure_ai": "https://foundry-count.invalid", "bedrock": "https://bedrock-runtime.us-west-2.amazonaws.com",
+        "azure_ai": "https://foundry-count.invalid", "bedrock": f"https://bedrock-runtime.{region}.amazonaws.com",
     }.get(provider, endpoint)
     suffixes = {"versioned": "/anthropic/v1/", "messages-base": "/anthropic/v1/messages/",
                 "bearer": "" if foundry else "/v1/messages/v1/"}
     base = endpoint + ("/v1" if provider == "openai" else suffixes.get(outcome, ""))
-    settings = _settings(
-        model=model, openai_api_base=base, estimate_factor=0.3,
-        ai_timeout=(0.25 if bedrock else 0.05) if outcome == "deadline" else 10,
-        **({} if vertex or foundry or bedrock else {f"{provider}_key": key}),
-    )
+    settings = _settings(model=model, openai_api_base=base, estimate_factor=0.3,
+                         ai_timeout=(0.25 if bedrock else 0.05) if outcome == "deadline" else 10,
+                         **({} if vertex or foundry or bedrock else {f"{provider}_key": key}))
     monkeypatch.setattr(token_handler, "get_settings", lambda: settings)
     monkeypatch.setattr(litellm, "request_timeout", timeout)
     requests, clients, canceled, outbound_headers = [], [], [], []
@@ -240,7 +247,8 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
     response_key = "inputTokens" if bedrock else "input_tokens"
     project, location = "fixture-project", outcome if outcome in ("eu", "global") else "us-east5"
     checked_headers = ("authorization", "content-type", "openai-organization", "openai-project", "x-foreign",
-                       "x-api-key", "anthropic-version", "anthropic-beta", "traceparent", "x-goog-api-key", "api-key")
+                       "x-api-key", "anthropic-version", "anthropic-beta", "traceparent", "x-goog-api-key", "api-key",
+                       "x-amz-date", "x-amz-security-token")
 
     async def send(request, http=httpx):
         if (foundry or bedrock) and clients:
@@ -278,6 +286,9 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
         return clients[-1]
 
     access_token = AsyncMock(return_value=(bearer, project))
+    moment, ticks = datetime(2026, 12, 12, 12, 34, tzinfo=UTC), iter(range(56, 60))
+    monkeypatch.setattr("botocore.auth.get_current_datetime", lambda: moment.replace(second=56))
+    monkeypatch.setattr(bedrock_sigv4, "get_current_datetime", lambda: moment.replace(second=next(ticks)))
     with monkeypatch.context() as legacy:
         legacy.setattr(httpx.AsyncClient, "_transport_for_url", lambda client, url: httpx.MockTransport(send))
         environment = {}
@@ -291,18 +302,23 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
                 environment = {"ANTHROPIC_API_BASE": base, "ANTHROPIC_AUTH_TOKEN": bearer,
                                "ANTHROPIC_API_KEY": "foreign-key" if key else ""}
         elif bedrock:
-            environment = {"AWS_REGION_NAME": "us-west-2", "AWS_BEARER_TOKEN_BEDROCK": bearer}
+            environment = {"AWS_REGION_NAME": region, "AWS_BEARER_TOKEN_BEDROCK": bearer}
+            if sigv4:
+                environment = {"AWS_REGION_NAME": region, "AWS_ACCESS_KEY_ID": "owned-access",
+                               "AWS_SECRET_ACCESS_KEY": "owned-secret", "AWS_SESSION_TOKEN": session,
+                               "AWS_CONFIG_FILE": "/dev/null", "AWS_SHARED_CREDENTIALS_FILE": "/dev/null"}
         elif vertex:
             legacy.setattr(VertexBase, "_ensure_access_token_async", access_token)
             if publisher:
                 legacy.setattr(litellm, "token_counter", lambda **_: 123)
             environment = {"VERTEXAI_PROJECT": project, "VERTEXAI_LOCATION": location}
         for name, value in environment.items():
-            legacy.setenv(name, value)
+            if value is not None:
+                legacy.setenv(name, value)
         handler = token_handler.TokenHandler(model=model)
         fallback = ceil(handler.count_tokens(patch) * (1 if provider == "openai" else 1.3))
         exact = (200, "no-content-type", "reconnect", "bearer", "oauth-key", "oauth-bearer", "empty", "eu", "global",
-                 "versioned", "messages-base", "dual-auth")
+                 "versioned", "messages-base", "dual-auth", "pair")
         exact += (201, "decimal") if google else ("decimal", "string") if bedrock or publisher else ()
         expected = 42 if outcome in exact else fallback
         if (foundry or bedrock or publisher) and outcome == "boolean":
@@ -318,12 +334,11 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
                         "CUSTOM_HEADERS": "Authorization: Bearer foreign\nX-Foreign: foreign\nX-Api-Key: foreign",
                         "OPEN_TELEMETRY_TRACES_CONTENT_MODE": "content"}.items():
         monkeypatch.setenv(f"{env_prefix}_{name}", value)
-    if foundry:
-        monkeypatch.setenv("AZURE_AD_TOKEN", "foreign-ad-token")
-    if bedrock:
-        monkeypatch.setenv("AWS_REGION_NAME", "eu-west-1")
-        monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "foreign-bearer")
-        monkeypatch.setenv("AWS_BEDROCK_RUNTIME_ENDPOINT", "https://foreign.invalid")
+    for name, value in ({"AZURE_AD_TOKEN": "foreign-ad-token"} if foundry else {
+            "AWS_REGION_NAME": "eu-west-1", "AWS_BEARER_TOKEN_BEDROCK": "foreign-bearer", "AWS_PROFILE": "foreign",
+            "AWS_ACCESS_KEY_ID": "foreign", "AWS_SECRET_ACCESS_KEY": "foreign", "AWS_SESSION_TOKEN": "foreign",
+            "AWS_BEDROCK_RUNTIME_ENDPOINT": "https://foreign.invalid"} if bedrock else {}).items():
+        monkeypatch.setenv(name, value)
     unused = _patch_acount_tokens(monkeypatch, AsyncMock(side_effect=AssertionError("unexpected legacy count")))
     messages = [{"role": "user", "content": patch}]
     if provider == "openai":
@@ -338,10 +353,11 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
                 return await count_prepared_input_tokens(
                     CompletionRoute(provider, provider, model), patch,
                     base_url="" if google or bedrock or vertex else base,
-                    api_key=key, auth_token=None if provider == "gemini" or (foundry and key and outcome != "dual-auth")
+                    api_key=key, timeout=timeout, http_client_factory=make_client,
+                    auth_token=None if provider == "gemini" or sigv4 or (foundry and key and outcome != "dual-auth")
                     else bearer,
-                    timeout=timeout, http_client_factory=make_client,
-                    bedrock_region="us-west-2" if bedrock else None,
+                    bedrock_region=region if bedrock else None,
+                    bedrock_credentials=_SIGV4(session_token=session) if sigv4 else None,
                     **({"vertex_project": project, "vertex_location": location} if vertex else {}),
                 )
 
@@ -369,8 +385,14 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
         payload = {"generateContentRequest": {"model": f"models/{sku}", **payload}}
         auth_headers = {"x-goog-api-key": key}
     if bedrock:
-        url = endpoint + "/model/amazon.nova-pro-v1%3A0/count-tokens"
+        url = f"{endpoint}/model/{sku.removeprefix('us.').replace(':', '%3A')}/count-tokens"
         auth_headers = {"authorization": f"Bearer {bearer}"}
+        if sigv4:
+            signature, signed = requests[0][3]["authorization"], ";x-amz-security-token" if session else ""
+            assert signature.startswith("AWS4-HMAC-SHA256 Credential=owned-access/20261212/us-east-1/bedrock/aws4_"
+                                        f"request, SignedHeaders=content-type;host;x-amz-date{signed}, Signature=")
+            auth_headers = {"authorization": signature, "x-amz-date": "20261212T123456Z",
+                            **({"x-amz-security-token": session} if session else {})}
         payload = {"input": {"converse": {
             "messages": [{"role": "user", "content": [{"text": patch}]}], "system": [{"text": "system"}],
         }}}
@@ -380,12 +402,40 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
     assert len(clients) == sends and all(client.is_closed for client in clients)
     wire = (url, phase_timeouts, payload, {"content-type": "application/json", **auth_headers})
     if redirect:
-        redirected_headers = wire[3] if foundry else {"content-type": "application/json"}
+        redirected_headers = {name: value for name, value in wire[3].items() if foundry or name != "authorization"}
         assert requests.pop(1) == ("https://foreign.invalid/count", phase_timeouts, payload, redirected_headers)
+    if sigv4 and outcome in (400, 404):  # The legacy Mantle fallback is excluded from the prepared route.
+        assert requests.pop(1)[0] == "https://bedrock-mantle.us-east-1.api.aws/anthropic/v1/messages/count_tokens"
     assert requests == [wire] * (2 * sends)
     if foundry or bedrock:
         assert outbound_headers == [set(wire[3]) | {"host", "content-length"}] * sends
     assert len(canceled) == (2 if outcome == "deadline" else 0)
+
+
+@pytest.mark.parametrize(("model", "region", "kwargs"), (
+    *(("amazon.nova-pro-v1:0", "us-west-2", kwargs) for kwargs in (
+        {}, {"auth_token": "owned bearer"}, {"bedrock_credentials": _SIGV4(region="us-west-2")},
+        {"auth_token": "owned-bearer", "bedrock_credentials": _SIGV4(region="us-west-2")})),
+    *(("us.anthropic.claude-sonnet-4-6", "us-east-1", kwargs) for kwargs in (
+        {}, {"auth_token": "owned-bearer"}, {"auth_token": "owned-bearer", "bedrock_credentials": _SIGV4()},
+        *({"bedrock_credentials": _SIGV4(**change)} for change in (
+            {"region": "us-west-2"}, {"access_key_id": "owned access"}, {"secret_access_key": ""},
+            {"session_token": "owned session"})))),
+    *((model, region, {"bedrock_credentials": _SIGV4(region=region)} if "claude" in model
+       else {"auth_token": "owned-bearer"}) for model, region in (
+        ("amazon.nova-pro-v1:0", "us-east-1"), ("us.amazon.nova-pro-v1:0", "us-west-2"), ("amazon.nova-pro-v1:0", None),
+        ("anthropic.claude-sonnet-4-6", "us-west-2"), ("eu.anthropic.claude-sonnet-4-6", "us-east-1"),
+        ("anthropic.claude-sonnet-4-5", "us-east-1"))),
+    ("gemini/gemini-2.5-pro", None, {"bedrock_credentials": _SIGV4()}),
+))
+def test_bedrock_count_refuses_unverified_models_regions_and_auth(model, region, kwargs):
+    provider, _, sku = (model if "/" in model else f"bedrock/{model}").partition("/")
+    with pytest.raises(ValueError, match="^Bedrock"):
+        asyncio.run(count_prepared_input_tokens(
+            CompletionRoute(provider, provider, f"{provider}/{sku}"), "patch", base_url="", api_key="", timeout=1,
+            bedrock_region=region, http_client_factory=MagicMock(side_effect=AssertionError("unexpected client")),
+            **kwargs,
+        ))
 
 
 @pytest.mark.parametrize("outcome", ["local", "azure", "failure", "timeout", "oversized"])

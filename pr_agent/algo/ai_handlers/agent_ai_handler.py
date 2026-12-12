@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from langchain_core.messages import AnyMessage, UsageMetadata
 
     from pr_agent.algo.ai_handlers.providers.azure_oidc import AzureOIDCExchange
-    from pr_agent.algo.ai_handlers.providers.bedrock_converse import BedrockSigV4Credentials
+    from pr_agent.algo.ai_handlers.providers.bedrock_sigv4 import BedrockSigV4Credentials
     from pr_agent.algo.ai_handlers.providers.vertex_adc import VertexAuthorizedUserADC
 
 _PROGRAMMATIC_OPENAI_REASONING_MODELS = ("gpt-6.1-sol", "gpt-6-luna")
@@ -282,6 +282,7 @@ async def count_prepared_input_tokens(
     vertex_project: str | None = None,
     vertex_location: str | None = None,
     bedrock_region: str | None = None,
+    bedrock_credentials: BedrockSigV4Credentials | None = None,
 ) -> int:
     """Count a prepared direct input with one provider request and an optional reconnect."""
     from pydantic import TypeAdapter
@@ -298,12 +299,13 @@ async def count_prepared_input_tokens(
         from pr_agent.algo.ai_handlers.providers.bedrock_token_count import count_bedrock_input_tokens
 
         if base_url or api_key or vertex_project is not None or vertex_location is not None:
-            raise ValueError("Bedrock CountTokens uses a first-party endpoint and bearer authentication")
+            raise ValueError("Bedrock CountTokens uses a first-party endpoint and bearer or SigV4 authentication")
         return await count_bedrock_input_tokens(
-            model, patch, region=bedrock_region, auth_token=auth_token, http_client_factory=http_client_factory,
+            model, patch, region=bedrock_region, auth_token=auth_token, credentials=bedrock_credentials,
+            http_client_factory=http_client_factory,
         )
-    if bedrock_region is not None:
-        raise ValueError("Bedrock region requires a Bedrock input count route")
+    if bedrock_region is not None or bedrock_credentials is not None:
+        raise ValueError("Bedrock region and credentials require a Bedrock input count route")
     if route.transport == "vertex_ai":
         from pr_agent.algo.ai_handlers.providers.gemini_token_count import count_vertex_input_tokens
 
