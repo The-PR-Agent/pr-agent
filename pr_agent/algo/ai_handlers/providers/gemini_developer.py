@@ -1,9 +1,11 @@
-"""Run a prepared Gemini Developer API text request."""
+"""Run prepared text requests for the Gemini Developer API and Vertex AI."""
 
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping
+import re
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
@@ -49,27 +51,71 @@ def _redacted_request(request: httpx.Request) -> httpx.Request:
     return httpx.Request(request.method, url)
 
 
-class _GeminiDeveloperChat(BaseChatModel):
+class _GeminiChat(BaseChatModel):
     http_client: httpx.AsyncClient = Field(exclude=True, repr=False)
-    api_key: SecretStr = Field(exclude=True)
+    api_key: SecretStr | None = Field(exclude=True)
+    access_token: SecretStr | None = Field(exclude=True)
+    vertex_project: str | None
+    vertex_location: str | None
     base_url: str
     model_name: str
     api_version: str
     request_headers: dict[str, str] = Field(exclude=True, repr=False)
-    timeout_ms: int | None
+    timeout: float | None
     generation_config: dict[str, object]
 
     @property
     def _llm_type(self) -> str:
-        return "gemini-developer"
+        return "vertex-gemini" if self.vertex_project else "gemini-developer"
 
     def _generate(self, messages: list[BaseMessage], **kwargs) -> ChatResult:
-        raise NotImplementedError("Gemini Developer API uses an asynchronous request client")
+        raise NotImplementedError("Gemini uses an asynchronous request client")
+
+    @asynccontextmanager
+    async def _request_sender(
+        self, path: str, body: dict[str, object],
+    ) -> AsyncIterator[Callable[[], Awaitable[str]]]:
+        if self.access_token is not None:
+            from google.genai.errors import APIError
+
+            url = (
+                f"{self.base_url}/{self.api_version}/projects/{self.vertex_project}/locations/{self.vertex_location}"
+                f"/publishers/google/{path}"
+            )
+            headers = {**self.request_headers, "Authorization": f"Bearer {self.access_token.get_secret_value()}"}
+
+            async def send_vertex():
+                response = await self.http_client.post(url, json=body, headers=headers, timeout=self.timeout, auth=None)
+                await APIError.raise_for_async_response(response)
+                return response.text
+
+            yield send_vertex
+            return
+
+        from google.genai import Client, types
+
+        options = types.HttpOptions(
+            base_url=self.base_url,
+            api_version=self.api_version,
+            headers=self.request_headers,
+            httpx_async_client=self.http_client,
+            timeout=int(self.timeout * 1000) if self.timeout is not None else None,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        )
+        assert self.api_key is not None
+        with Client(vertexai=False, api_key=self.api_key.get_secret_value(), http_options=options) as client:
+            async with client.aio as sdk:
+                async def send_developer():
+                    # Use the SDK transport without reserializing the prepared wire fields.
+                    response = await sdk._api_client.async_request("post", path, body)
+                    return response.body
+
+                yield send_developer
 
     async def _agenerate(self, messages: list[BaseMessage], **kwargs) -> ChatResult:
-        from google.genai import Client, types
+        from google.genai import types
         from google.genai.errors import APIError as GeminiAPIError
-        from google.genai.models import _GenerateContentResponse_from_mldev
+        from google.genai.models import _GenerateContentResponse_from_mldev, _GenerateContentResponse_from_vertex
         from langchain_core.messages import AIMessage
         from langchain_core.outputs import ChatGeneration, ChatResult
         from langchain_google_genai.chat_models import _response_to_result
@@ -80,74 +126,66 @@ class _GeminiDeveloperChat(BaseChatModel):
             "contents": [{"role": "user", "parts": [{"text": user.content}]}],
             "generationConfig": self.generation_config,
         }
-        options = types.HttpOptions(
-            base_url=self.base_url,
-            api_version=self.api_version,
-            headers=self.request_headers,
-            httpx_async_client=self.http_client,
-            timeout=self.timeout_ms,
-            retry_options=types.HttpRetryOptions(attempts=1),
-        )
         path = f"models/{self.model_name}:generateContent"
+        vertex = self.access_token is not None
+        label = "Vertex AI" if vertex else "Gemini Developer API"
         failure = cause = None
-        with Client(vertexai=False, api_key=self.api_key.get_secret_value(), http_options=options) as client:
-            async with client.aio as sdk:
-                # Use the SDK transport without reserializing the prepared Developer API fields.
-                send = sdk._api_client.async_request
+        async with self._request_sender(path, body) as send:
+            try:
                 try:
-                    try:
-                        response = await send("post", path, body)
-                    except httpx.ConnectError:
-                        # The legacy POST transport reconnected once before any response.
-                        response = await send("post", path, body)
-                except GeminiAPIError as error:
-                    upstream = error.response
-                    request = (
-                        _redacted_request(upstream.request) if isinstance(upstream, httpx.Response)
-                        else httpx.Request("POST", path)
+                    response_body = await send()
+                except httpx.ConnectError:
+                    # The legacy POST transport reconnected once before any response.
+                    response_body = await send()
+            except GeminiAPIError as error:
+                upstream = error.response
+                request = (
+                    _redacted_request(upstream.request) if isinstance(upstream, httpx.Response)
+                    else httpx.Request("POST", path)
+                )
+                status = error.code
+                details = error.details.get("error") if isinstance(error.details, dict) else None
+                body_code = details.get("code") if isinstance(details, dict) else None
+                if isinstance(error.message, str) and "API key not valid." in error.message:
+                    status = 401
+                elif 500 <= status < 600 and body_code == 429:
+                    status = 429
+                elif 200 <= status < 300:
+                    status = 422
+                elif 300 <= status < 400:
+                    status = 500
+                if status in (408, 504):
+                    failure = openai.APITimeoutError(request=request)
+                    failure.status_code = status
+                else:
+                    default = openai.BadRequestError if status < 500 else openai.APIStatusError
+                    error_type = openai.BadRequestError if status == 403 and body_code == 403 else (
+                        _STATUS_ERRORS.get(status, default)
                     )
-                    status = error.code
-                    details = error.details.get("error") if isinstance(error.details, dict) else None
-                    body_code = details.get("code") if isinstance(details, dict) else None
-                    if isinstance(error.message, str) and "API key not valid." in error.message:
-                        status = 401
-                    elif 500 <= status < 600 and body_code == 429:
-                        status = 429
-                    elif 200 <= status < 300:
-                        status = 422
-                    elif 300 <= status < 400:
-                        status = 500
-                    if status in (408, 504):
-                        failure = openai.APITimeoutError(request=request)
-                        failure.status_code = status
-                    else:
-                        default = openai.BadRequestError if status < 500 else openai.APIStatusError
-                        error_type = openai.BadRequestError if status == 403 and body_code == 403 else (
-                            _STATUS_ERRORS.get(status, default)
-                        )
-                        headers = upstream.headers if isinstance(upstream, httpx.Response) else {}
-                        retry_after = {"Retry-After": headers["retry-after"]} if retry_after_seconds(headers) else {}
-                        clean = httpx.Response(status, request=request, headers=retry_after)
-                        failure = error_type("Gemini Developer API request failed", response=clean, body=None)
-                except httpx.TransportError as error:
-                    request = _redacted_request(error.request)
-                    cause = type(error)("Gemini Developer API transport failed", request=request)
-                    if isinstance(error, httpx.TimeoutException):
-                        failure = openai.APITimeoutError(request=request)
-                        failure.status_code = 408
-                    else:
-                        failure = openai.APIConnectionError(request=request)
-                        failure.status_code = 500
+                    headers = upstream.headers if isinstance(upstream, httpx.Response) else {}
+                    retry_after = {"Retry-After": headers["retry-after"]} if retry_after_seconds(headers) else {}
+                    clean = httpx.Response(status, request=request, headers=retry_after)
+                    failure = error_type(f"{label} request failed", response=clean, body=None)
+            except httpx.TransportError as error:
+                request = _redacted_request(error.request)
+                cause = type(error)(f"{label} transport failed", request=request)
+                if isinstance(error, httpx.TimeoutException):
+                    failure = openai.APITimeoutError(request=request)
+                    failure.status_code = 408
+                else:
+                    failure = openai.APIConnectionError(request=request)
+                    failure.status_code = 500
         if failure is not None:
             raise failure from cause
-        data = json.loads(response.body)
+        data = json.loads(response_body)
         candidates = data.get("candidates") or []
         if "blockReason" in (data.get("promptFeedback") or {}) or (
             candidates and candidates[0].get("finishReason") in _BLOCKED_REASONS
         ):
             blocked = AIMessage(content="", response_metadata={"finish_reason": "content_filter"})
             return ChatResult(generations=[ChatGeneration(message=blocked)])
-        parsed = _GenerateContentResponse_from_mldev(data)
+        decode_response = _GenerateContentResponse_from_vertex if vertex else _GenerateContentResponse_from_mldev
+        parsed = decode_response(data)
         payload = types.GenerateContentResponse.model_validate(parsed)
         candidates = payload.candidates or []
         for candidate in candidates:
@@ -176,33 +214,61 @@ class _GeminiDeveloperChat(BaseChatModel):
         return result
 
 
-async def complete_gemini_developer(
+async def complete_gemini(
     request: CompletionRequest,
     route: CompletionRoute,
     *,
     base_url: str,
     api_key: str,
+    auth_token: str | None,
+    vertex_project: str | None,
+    vertex_location: str | None,
     extra_headers: Mapping[str, str] | None,
     http_client_factory: Callable[[], httpx.AsyncClient],
 ) -> tuple[CompletionResult, UsageMetadata | None]:
-    """Send one native Developer API attempt with its resolved API key."""
+    """Send one native Gemini attempt using its resolved route and authentication."""
     from pr_agent.algo.ai_handlers.agent_ai_handler import complete_agent_attempt
 
-    model = request.transport_model.removeprefix("gemini/")
-    minimum_level = _GEMINI_3_MIN_THINKING_LEVEL.get(model)
-    api_version = "v1beta" if model == _GEMINI_25_PRO else "v1alpha"
+    vertex = route.transport == "vertex_ai"
+    provider = "vertex_ai" if vertex else "gemini"
+    model = request.transport_model.removeprefix(f"{provider}/")
+    if route.provider != provider or route.transport_model != request.transport_model:
+        raise ValueError("Expected a resolved Gemini route")
+
     path = urlsplit(base_url)
-    if (
-        route.provider != "gemini"
-        or route.transport_model != request.transport_model
-        or (model != _GEMINI_25_PRO and minimum_level is None)
-        or path.scheme not in ("http", "https")
-        or not path.hostname
-        or path.query
-        or path.fragment
-        or not path.path.rstrip("/").endswith(f"/{api_version}")
-    ):
-        raise ValueError("Expected a supported Gemini Developer API model and version")
+    invalid_base = path.scheme not in ("http", "https") or not path.hostname or path.query or path.fragment
+    headers = {name.lower(): value for name, value in (extra_headers or {}).items()}
+    minimum_level = _GEMINI_3_MIN_THINKING_LEVEL.get(model)
+    if vertex:
+        api_version = "v1"
+        if model != _GEMINI_25_PRO or (
+            base_url and (invalid_base or path.username is not None or path.path.rstrip("/") not in ("", "/v1"))
+        ):
+            raise ValueError("Expected a Gemini 2.5 Pro Vertex AI v1 route")
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", vertex_project or "") or not re.fullmatch(
+            r"[a-z][a-z0-9-]*", vertex_location or ""
+        ):
+            raise ValueError("Vertex AI requires a resolved project and location")
+        if api_key or not auth_token or not auth_token.strip() or headers.keys() & {"authorization", "x-goog-api-key"}:
+            raise ValueError("Vertex AI requires a resolved bearer token")
+        if not base_url:
+            if vertex_location == "global":
+                base_url = "https://aiplatform.googleapis.com"
+            elif "-" in vertex_location:
+                base_url = f"https://{vertex_location}-aiplatform.googleapis.com"
+            else:
+                base_url = f"https://aiplatform.{vertex_location}.rep.googleapis.com"
+    else:
+        api_version = "v1beta" if model == _GEMINI_25_PRO else "v1alpha"
+        if (
+            (model != _GEMINI_25_PRO and minimum_level is None)
+            or invalid_base
+            or not path.path.rstrip("/").endswith(f"/{api_version}")
+        ):
+            raise ValueError("Expected a supported Gemini Developer API model and version")
+        api_key = headers.pop("x-goog-api-key", api_key)
+        if not api_key.strip() or auth_token is not None or "authorization" in headers:
+            raise ValueError("Gemini Developer API requires API-key authentication")
 
     effort = request.reasoning_effort
     thinking_config: dict[str, object]
@@ -227,12 +293,8 @@ async def complete_gemini_developer(
             request.thinking_token_budget,
         ))
     ):
-        raise ValueError("Gemini Developer API requires a prepared non-streaming text request with supported reasoning")
+        raise ValueError("Gemini requires a prepared non-streaming text request with supported reasoning")
 
-    headers = {name.lower(): value for name, value in (extra_headers or {}).items()}
-    api_key = headers.pop("x-goog-api-key", api_key)
-    if not api_key.strip() or "authorization" in headers:
-        raise ValueError("Gemini Developer API requires API-key authentication")
     config: dict[str, object] = {"thinkingConfig": thinking_config}
     if request.temperature is not None:
         config["temperature"] = request.temperature
@@ -240,14 +302,17 @@ async def complete_gemini_developer(
         config["max_output_tokens"] = request.max_tokens
 
     async def build_model(http_client):
-        return _GeminiDeveloperChat(
+        return _GeminiChat(
             http_client=http_client,
-            api_key=SecretStr(api_key),
+            api_key=SecretStr(api_key) if api_key else None,
+            access_token=SecretStr(auth_token) if auth_token else None,
+            vertex_project=vertex_project if vertex else None,
+            vertex_location=vertex_location if vertex else None,
             base_url=base_url.rstrip("/").removesuffix(f"/{api_version}"),
             model_name=model,
             api_version=api_version,
             request_headers=headers,
-            timeout_ms=int(request.timeout * 1000) if request.timeout is not None else None,
+            timeout=request.timeout,
             generation_config=config,
         )
 

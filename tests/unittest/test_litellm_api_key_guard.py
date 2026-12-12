@@ -20,6 +20,8 @@ import litellm
 import openai
 import pytest
 from dynaconf import Dynaconf
+from google.auth.transport.requests import Request
+from google.oauth2 import credentials as user_credentials
 from litellm.exceptions import MidStreamFallbackError
 from litellm.litellm_core_utils.core_helpers import _FINISH_REASON_MAP
 
@@ -3247,18 +3249,29 @@ async def test_manus_responses_transport_uses_request_local_credentials(monkeypa
     ("gemini-3.7-flash", "handler-palm-key", 0, None, ("STOP", "stop")),
     ("gemini-3.7-flash", "handler-palm-key", 8192, "none", ("STOP", "stop")),
     ("gemini-3.8-flash", "handler-palm-key", 8192, "max", ("STOP", "stop")),
+    ("vertex_ai/gemini-2.5-pro", "captured-adc-token", 8192, None, ("STOP", "stop")),
     *(("gemini-2.5-pro", "handler-palm-key", 0, None, stop)
       for stop in (("MAX_TOKENS", "length"), ("MALFORMED_FUNCTION_CALL", "stop"),
                    ("OTHER", "content_filter"), ("SAFETY", None))),
 ))
 @pytest.mark.asyncio
-async def test_gemini_palm_transport_uses_request_local_credentials(monkeypatch, name, initial_key, cap, effort, stop):
+async def test_gemini_text_transport_uses_request_local_credentials(monkeypatch, tmp_path, name, initial_key, cap,
+                                                                   effort, stop):
     reason, finish = stop
-    version = "v1beta" if name == "gemini-2.5-pro" else "v1alpha"
-    model, endpoint = f"gemini/{name}", f"https://gemini-palm.invalid/{version}"
-    monkeypatch.setenv("GEMINI_API_BASE", endpoint)
-    if initial_key:
-        monkeypatch.setenv("PALM_API_KEY", initial_key)
+    vertex = name.startswith("vertex_ai/")
+    model = name if vertex else f"gemini/{name}"
+    name = model.split("/", 1)[1]
+    version = "v1" if vertex else ("v1beta" if name == "gemini-2.5-pro" else "v1alpha")
+    endpoint, resource = f"https://gemini-palm.invalid/{version}", ""
+    monkeypatch.setenv("CLOUDSDK_CONFIG", str(tmp_path))
+    if vertex:
+        _mock_vertex_default_adc(monkeypatch, tmp_path, initial_key, quota_project="unrelated-quota-project")
+        monkeypatch.setenv("VERTEXAI_API_BASE", endpoint)
+        resource = "projects/owned-project/locations/us-central1/publishers/google/"
+    else:
+        monkeypatch.setenv("GEMINI_API_BASE", endpoint)
+        if initial_key:
+            monkeypatch.setenv("PALM_API_KEY", initial_key)
     settings = _make_settings()
     settings.config.reasoning_effort = effort
     settings.config.get = {"max_output_tokens": cap}.get
@@ -3269,8 +3282,11 @@ async def test_gemini_palm_transport_uses_request_local_credentials(monkeypatch,
     captured = []
 
     def respond(request):
-        assert (request.method, str(request.url)) == ("POST", f"{endpoint}/models/{name}:generateContent")
-        assert request.headers.get_list("x-goog-api-key") == [initial_key or DUMMY_LITELLM_API_KEY]
+        assert (request.method, str(request.url)) == ("POST", f"{endpoint}/{resource}models/{name}:generateContent")
+        assert request.headers.get_list("authorization") == ([f"Bearer {initial_key}"] if vertex else [])
+        assert request.headers.get_list("x-goog-api-key") == ([] if vertex else [initial_key or DUMMY_LITELLM_API_KEY])
+        assert "x-goog-user-project" not in request.headers
+        assert not vertex or set(request.extensions["timeout"].values()) == {30}
         captured.append(request.content)
         parts = [{"text": "  first\n"}, {"text": "private thought", "thought": True}, {"text": "\nsecond\nline  \n"}]
         candidate = {"content": {"role": "model", "parts": parts}, "finishReason": reason, "index": 0}
@@ -3292,13 +3308,22 @@ async def test_gemini_palm_transport_uses_request_local_credentials(monkeypatch,
     pytest.importorskip("langchain_google_genai")
     monkeypatch.setenv("GOOGLE_API_KEY", "late-google-key")
     prepared = handler._get_provider_request_params(model)
+    if vertex:
+        monkeypatch.setattr("google.auth.default", MagicMock(side_effect=AssertionError("Unexpected ambient ADC")))
+        monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "late-project")
+        monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "late-location")
+    attempt = AsyncMock(wraps=run_agent_attempt)
+    monkeypatch.setattr(agent_ai_handler, "run_agent_attempt", attempt)
     with outcome:
         result, usage = await complete_prepared_chat(
-            plans[0], routes[0], base_url=prepared["api_base"], api_key=prepared["api_key"],
+            plans[0], routes[0], base_url=prepared["api_base"], api_key=prepared.get("api_key", ""),
+            auth_token=initial_key if vertex else None,
+            vertex_project=prepared.get("vertex_project"), vertex_location=prepared.get("vertex_location"),
             http_client_factory=lambda: httpx.AsyncClient(transport=transport),
         )
         assert (result.text, result.finish_reason) == legacy
         assert [usage[key] for key in ("input_tokens", "output_tokens", "total_tokens")] == [2, 1, 3]
+    attempt.assert_awaited_once()
     assert len(captured) == legacy_sends + 1
     assert all(json.loads(body) == json.loads(captured[0]) for body in captured[1:])
 
@@ -4964,33 +4989,24 @@ async def test_azure_ad_environment_precedence_and_snapshot(monkeypatch, initial
     assert kwargs["azure_ad_token"] == expected and kwargs["api_key"] == DUMMY_LITELLM_API_KEY
 
 
-@pytest.mark.parametrize("location_variable", ("VERTEXAI_LOCATION", "VERTEX_LOCATION"))
+@pytest.mark.parametrize(("variable", "parameter", "original", "late"), (
+    ("VERTEXAI_LOCATION", "vertex_location", "tenant-a-location", "tenant-b-location"),
+    ("VERTEX_LOCATION", "vertex_location", "tenant-a-location", "tenant-b-location"),
+    ("VERTEXAI_API_BASE", "api_base", "https://tenant-a.example/v1", "https://tenant-b.example/v1"),
+))
 @pytest.mark.asyncio
-async def test_vertex_environment_routing_is_snapshotted(monkeypatch, location_variable):
+async def test_vertex_environment_routing_is_snapshotted(monkeypatch, variable, parameter, original, late):
     monkeypatch.setenv("VERTEXAI_PROJECT", "tenant-a-project")
-    monkeypatch.setenv(location_variable, "tenant-a-location")
+    monkeypatch.setenv(variable, original)
     handler = LiteLLMAIHandler()
     monkeypatch.setenv("VERTEXAI_PROJECT", "tenant-b-project")
-    monkeypatch.setenv("VERTEXAI_LOCATION", "tenant-b-location")
+    late_variable = "VERTEXAI_LOCATION" if variable == "VERTEX_LOCATION" else variable
+    monkeypatch.setenv(late_variable, late)
 
     kwargs = await _call(handler, "vertex_ai/gemini-2.5-pro")
 
     assert kwargs["vertex_project"] == "tenant-a-project"
-    assert kwargs["vertex_location"] == "tenant-a-location"
-
-
-@pytest.mark.asyncio
-async def test_vertex_endpoint_is_snapshotted_with_environment_routing(monkeypatch):
-    monkeypatch.setenv("VERTEXAI_API_BASE", "https://tenant-a.example/v1")
-    monkeypatch.setenv("VERTEXAI_PROJECT", "tenant-a-project")
-    handler = LiteLLMAIHandler()
-    monkeypatch.setenv("VERTEXAI_API_BASE", "https://tenant-b.example/v1")
-    monkeypatch.setenv("VERTEXAI_PROJECT", "tenant-b-project")
-
-    kwargs = await _call(handler, "vertex_ai/gemini-2.5-pro")
-
-    assert kwargs["api_base"] == "https://tenant-a.example/v1"
-    assert kwargs["vertex_project"] == "tenant-a-project"
+    assert kwargs[parameter] == original
 
 
 @pytest.mark.asyncio
@@ -5447,8 +5463,6 @@ async def test_vertex_executable_cache_replacement_after_lock_wait_is_rejected(m
 def vertex_native_adc_http(monkeypatch):
     from urllib.parse import parse_qs
 
-    from google.auth.transport.requests import Request
-
     calls = []
 
     def request(self, url, method="GET", body=None, headers=None, **kwargs):
@@ -5602,8 +5616,6 @@ def vertex_test_service_account_key():
 async def test_vertex_gac_native_factory_and_quota_precedence(
     monkeypatch, tmp_path, vertex_test_service_account_key, credential_type, source, quota_override,
 ):
-    from google.auth.transport.requests import Request
-    from google.oauth2 import credentials as user_credentials
     from google.oauth2 import service_account
     from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 
@@ -5673,21 +5685,8 @@ def _write_vertex_sdk_adc(tmp_path, quota_project):
     return path, project_config
 
 
-@pytest.mark.parametrize("use_async", (False, True))
-@pytest.mark.parametrize("explicit_sdk_path", (False, True))
-@pytest.mark.parametrize("quota_project", (None, "billing-project"))
-@pytest.mark.asyncio
-async def test_vertex_non_executable_default_adc_preserves_refresh_and_cache(
-    monkeypatch, tmp_path, use_async, explicit_sdk_path, quota_project,
-):
-    from google.auth import pluggable
-    from google.oauth2 import credentials as user_credentials
-    from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
-
-    path, project_config = _write_vertex_sdk_adc(tmp_path, quota_project)
-    monkeypatch.setenv("CLOUDSDK_CONFIG", str(tmp_path))
-    if explicit_sdk_path:
-        monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(path))
+@pytest.fixture
+def vertex_sdk_adc_refresh(monkeypatch, quota_project):
     refreshed = []
 
     def refresh(credentials, request):
@@ -5697,6 +5696,23 @@ async def test_vertex_non_executable_default_adc_preserves_refresh_and_cache(
         credentials.expiry = datetime.now(UTC).replace(tzinfo=None) + timedelta(hours=1)
 
     monkeypatch.setattr(user_credentials.Credentials, "refresh", refresh)
+    return refreshed
+
+
+@pytest.mark.parametrize("use_async", (False, True))
+@pytest.mark.parametrize("explicit_sdk_path", (False, True))
+@pytest.mark.parametrize("quota_project", (None, "billing-project"))
+@pytest.mark.asyncio
+async def test_vertex_non_executable_default_adc_preserves_refresh_and_cache(
+    monkeypatch, tmp_path, use_async, explicit_sdk_path, quota_project, vertex_sdk_adc_refresh,
+):
+    from google.auth import pluggable
+    from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+
+    path, project_config = _write_vertex_sdk_adc(tmp_path, quota_project)
+    monkeypatch.setenv("CLOUDSDK_CONFIG", str(tmp_path))
+    if explicit_sdk_path:
+        monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(path))
     vertex = VertexBase()
     unrelated = pluggable.Credentials.from_info(_external_vertex_adc("123", "executable", None))
     vertex._credentials_project_mapping[("unrelated", "other-project")] = (unrelated, "other-project")
@@ -5715,7 +5731,7 @@ async def test_vertex_non_executable_default_adc_preserves_refresh_and_cache(
         ) == (
             "authorized-user-token", "sdk-project",
         )
-    assert len(refreshed) == 1
+    assert len(vertex_sdk_adc_refresh) == 1
     assert not litellm_handler._vertex_request_active.get()
 
 
@@ -5723,9 +5739,8 @@ async def test_vertex_non_executable_default_adc_preserves_refresh_and_cache(
 @pytest.mark.parametrize("quota_project", (None, "billing-project"))
 @pytest.mark.asyncio
 async def test_vertex_explicit_sdk_adc_public_entrypoints_preserve_project_and_cache(
-    monkeypatch, tmp_path, entrypoint, quota_project,
+    monkeypatch, tmp_path, entrypoint, quota_project, vertex_sdk_adc_refresh,
 ):
-    from google.oauth2 import credentials as user_credentials
     from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 
     path, project_config = _write_vertex_sdk_adc(tmp_path, quota_project)
@@ -5733,15 +5748,6 @@ async def test_vertex_explicit_sdk_adc_public_entrypoints_preserve_project_and_c
     monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(path))
     handler = LiteLLMAIHandler()
     project_config.write_text("[core]\nproject = later-sdk-project\n")
-    refreshed = []
-
-    def refresh(credentials, request):
-        assert credentials.quota_project_id == quota_project
-        refreshed.append(credentials)
-        credentials.token = "authorized-user-token"
-        credentials.expiry = datetime.now(UTC).replace(tzinfo=None) + timedelta(hours=1)
-
-    monkeypatch.setattr(user_credentials.Credentials, "refresh", refresh)
     vertex = VertexBase()
     observed = []
 
@@ -5760,11 +5766,11 @@ async def test_vertex_explicit_sdk_adc_public_entrypoints_preserve_project_and_c
         else:
             await handler.probe_completion("vertex_ai/gemini-2.5-pro", _completion=completion)
     assert observed == [("authorized-user-token", "sdk-project")] * 2
-    assert len(refreshed) == 1
+    assert len(vertex_sdk_adc_refresh) == 1
     # LiteLLM caches aliases with both the requested and resolved project.
     assert vertex._credentials_project_mapping
     assert all(
-        credentials is refreshed[0] and project == "sdk-project"
+        credentials is vertex_sdk_adc_refresh[0] and project == "sdk-project"
         for credentials, project in vertex._credentials_project_mapping.values()
     )
     assert not litellm_handler._vertex_request_active.get()
@@ -5837,7 +5843,6 @@ async def test_vertex_explicit_sdk_adc_selector_precedence(monkeypatch, tmp_path
 @pytest.mark.asyncio
 async def test_vertex_default_adc_does_not_adopt_another_cloud_sdk_identity(monkeypatch, tmp_path):
     from google.auth import _cloud_sdk
-    from google.oauth2 import credentials as user_credentials
     from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings({
@@ -5881,7 +5886,6 @@ async def test_vertex_default_adc_does_not_adopt_another_cloud_sdk_identity(monk
 async def test_vertex_default_adc_captures_resource_project_separately_from_quota(
     monkeypatch, tmp_path, project_source,
 ):
-    from google.oauth2 import credentials as user_credentials
     from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 
     directory = tmp_path / "sdk"
@@ -6035,7 +6039,6 @@ async def test_vertex_default_adc_snapshot_error_cannot_adopt_a_repaired_file(mo
 @pytest.mark.parametrize("explicit_project", (None, "explicit-project"))
 @pytest.mark.asyncio
 async def test_vertex_default_adc_keeps_project_snapshot_error(monkeypatch, tmp_path, explicit_project):
-    from google.oauth2 import credentials as user_credentials
     from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 
     (tmp_path / "application_default_credentials.json").write_text(json.dumps({
@@ -6073,7 +6076,6 @@ async def test_vertex_default_adc_keeps_project_snapshot_error(monkeypatch, tmp_
 @pytest.mark.asyncio
 async def test_vertex_absent_default_adc_does_not_adopt_a_later_file(monkeypatch, tmp_path):
     from google.auth import _default
-    from google.oauth2 import credentials as user_credentials
     from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 
     monkeypatch.setenv("CLOUDSDK_CONFIG", str(tmp_path))
@@ -6451,24 +6453,19 @@ async def test_vertex_wif_cancelled_load_keeps_worker_context_isolated(monkeypat
 
 
 @pytest.mark.parametrize("environment_variable", ("VERTEXAI_CREDENTIALS", "GOOGLE_APPLICATION_CREDENTIALS"))
+@pytest.mark.parametrize("stale", (False, True))
 @pytest.mark.asyncio
-async def test_late_vertex_credentials_are_rejected(monkeypatch, environment_variable):
+async def test_late_and_stale_vertex_credentials_are_rejected(monkeypatch, tmp_path, environment_variable, stale):
+    if stale:
+        monkeypatch.setenv(environment_variable, str(tmp_path / "missing-vertex-credentials.json"))
     handler = LiteLLMAIHandler()
-    monkeypatch.setenv(environment_variable, "another-request-credentials")
-
-    with pytest.raises(ValueError, match="Refusing live Vertex credential environment fallback"):
-        await _call(handler, "vertex_ai/model")
-
-
-@pytest.mark.parametrize("environment_variable", ("VERTEXAI_CREDENTIALS", "GOOGLE_APPLICATION_CREDENTIALS"))
-@pytest.mark.asyncio
-async def test_stale_vertex_credentials_only_fail_vertex_requests(monkeypatch, tmp_path, environment_variable):
-    credentials_path = tmp_path / "missing-vertex-credentials.json"
-    monkeypatch.setenv(environment_variable, str(credentials_path))
-    handler = LiteLLMAIHandler()
-
-    await _call(handler, "anthropic/claude-x")
-    with pytest.raises(ValueError, match="Unable to snapshot explicit Vertex credentials: FileNotFoundError"):
+    if stale:
+        await _call(handler, "anthropic/claude-x")
+        error = "Unable to snapshot explicit Vertex credentials: FileNotFoundError"
+    else:
+        monkeypatch.setenv(environment_variable, "another-request-credentials")
+        error = "Refusing live Vertex credential environment fallback"
+    with pytest.raises(ValueError, match=error):
         await _call(handler, "vertex_ai/model")
 
 
@@ -8272,19 +8269,13 @@ async def test_native_initial_endpoint(monkeypatch, model, ignored, effective, d
         assert seen[1].headers.get_list(header) == seen[0].headers.get_list(header)
 
 
-@pytest.mark.usefixtures("native_endpoint_runtime")
-@pytest.mark.parametrize("selection", ("absent", "ignored", "effective", "both", "ignored_late"))
-@pytest.mark.parametrize("entrypoint", ("chat", "probe"))
-@pytest.mark.asyncio
-async def test_native_vertex_initial_endpoint(monkeypatch, tmp_path, selection, entrypoint):
+def _mock_vertex_default_adc(monkeypatch, tmp_path, token, quota_project=None):
     import importlib
 
     import google.auth
-    from google.auth.transport.requests import Request
-    from google.oauth2.credentials import Credentials
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexLLM
 
-    credentials = Credentials("owned-token")
+    credentials = user_credentials.Credentials(token, quota_project_id=quota_project)
     monkeypatch.setattr(credentials, "refresh", lambda request: None)
     monkeypatch.setenv("CLOUDSDK_CONFIG", str(tmp_path))
     monkeypatch.setattr(google.auth, "default", lambda *args, **kwargs: (credentials, "owned-project"))
@@ -8300,6 +8291,14 @@ async def test_native_vertex_initial_endpoint(monkeypatch, tmp_path, selection, 
     monkeypatch.setattr(Request, "__call__", deny_auth)
     monkeypatch.setenv("VERTEXAI_PROJECT", "owned-project")
     monkeypatch.setenv("VERTEXAI_LOCATION", "us-central1")
+
+
+@pytest.mark.usefixtures("native_endpoint_runtime")
+@pytest.mark.parametrize("selection", ("absent", "ignored", "effective", "both", "ignored_late"))
+@pytest.mark.parametrize("entrypoint", ("chat", "probe"))
+@pytest.mark.asyncio
+async def test_native_vertex_initial_endpoint(monkeypatch, tmp_path, selection, entrypoint):
+    _mock_vertex_default_adc(monkeypatch, tmp_path, "owned-token")
     if selection in ("ignored", "both"):
         monkeypatch.setenv("VERTEX_API_BASE", "https://ignored.example")
     if selection in ("effective", "both"):

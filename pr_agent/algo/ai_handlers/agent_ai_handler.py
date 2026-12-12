@@ -71,6 +71,8 @@ async def complete_prepared_chat(
     api_key: str,
     http_client_factory: Callable[[], httpx.AsyncClient | AsyncClient2],
     auth_token: str | None = None,
+    vertex_project: str | None = None,
+    vertex_location: str | None = None,
     extra_headers: Mapping[str, str] | None = None,
 ) -> tuple[CompletionResult, UsageMetadata | None]:
     """Run the prepared route with request-owned endpoint and authentication."""
@@ -81,14 +83,15 @@ async def complete_prepared_chat(
             request, route, base_url=base_url, api_key=api_key, auth_token=auth_token,
             extra_headers=extra_headers, http_client_factory=http_client_factory,
         )
-    if route.transport == "gemini":
-        from pr_agent.algo.ai_handlers.providers.gemini_developer import complete_gemini_developer
+    if route.transport in ("gemini", "vertex_ai"):
+        from pr_agent.algo.ai_handlers.providers.gemini_developer import complete_gemini
 
-        if auth_token is not None:
+        if route.transport == "gemini" and auth_token is not None:
             raise ValueError("Gemini Developer API uses API-key authentication")
-        return await complete_gemini_developer(
-            request, route, base_url=base_url, api_key=api_key, extra_headers=extra_headers,
-            http_client_factory=http_client_factory,
+        return await complete_gemini(
+            request, route, base_url=base_url, api_key=api_key, auth_token=auth_token,
+            vertex_project=vertex_project, vertex_location=vertex_location,
+            extra_headers=extra_headers, http_client_factory=http_client_factory,
         )
     if route.transport not in ("openai", "vercel_ai_gateway"):
         raise ValueError("Expected a prepared OpenAI, Vercel, Anthropic, or Gemini route")
