@@ -6959,7 +6959,7 @@ async def test_prepared_native_openrouter_wire_and_reported_cost(
     model = "google/gemini-2.5-pro:floor" if floor else "openrouter/auto"
     endpoint = "https://openrouter-fixture.invalid/api/v1"
     settings = _make_settings({
-        "OPENROUTER.KEY": "owned-key", "OPENROUTER.API_BASE": endpoint, "config.output_run_cost": True,
+        "OPENROUTER.KEY": "owned-key", "OPENROUTER.API_BASE": endpoint, "config.output_run_cost": floor,
         "LITELLM.EXTRA_HEADERS": '{"http-referer":"https://owned.invalid","X-Title":"Legacy",'
                                '"x-openrouter-title":"Owned","X-Owned":"captured"}',
         "openrouter": {"provider_only": ["google"], "reasoning_max_tokens": 2048, "max_tokens": 8192} if floor else {},
@@ -6974,7 +6974,7 @@ async def test_prepared_native_openrouter_wire_and_reported_cost(
     plans, routes = _record_prepared_chat(monkeypatch, handler)
     dispatch = AsyncMock(wraps=handler._acompletion)
     monkeypatch.setattr(handler, "_acompletion", dispatch)
-    captured, messages = [], []
+    captured = []
     http_status, error_code = status if isinstance(status, tuple) else (status, status)
 
     def send(request):
@@ -7000,12 +7000,6 @@ async def test_prepared_native_openrouter_wire_and_reported_cost(
         monkeypatch.setenv(f"OPENROUTER_{field}", "foreign")
     monkeypatch.setenv("LANGSMITH_TRACING", "true")
 
-    async def capture_attempt(*args, **kwargs):
-        response = await run_agent_attempt(*args, **kwargs)
-        messages.append(response[-1])
-        return response
-
-    monkeypatch.setattr(agent_ai_handler, "run_agent_attempt", capture_attempt)
     args = dispatch.await_args.kwargs
     clients = [httpx.AsyncClient(transport=transport, auth=("foreign", "foreign")) for _ in range(len(waits) + 1)]
     client_factory = iter(clients).__next__
@@ -7035,7 +7029,8 @@ async def test_prepared_native_openrouter_wire_and_reported_cost(
         assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (
             run.prompt_tokens, run.completion_tokens, run.total_tokens,
         ) == (10, 2, 12)
-        assert Decimal(str(messages[0].response_metadata["cost"])) == run.total_cost_usd == Decimal("0.0042")
+        assert run.total_cost_usd == (Decimal("0.0042") if floor else Decimal(0))
+        assert output.cost_usd == (run.total_cost_usd if floor else None)
     assert all(client.is_closed for client in clients)
     assert not any(value in caplog.text for value in ("owned-key", "owned answer", "synthetic-prompt",
                                                        "upstream private detail", "private header"))

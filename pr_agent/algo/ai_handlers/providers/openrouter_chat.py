@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Mapping
+from functools import partial
 from typing import TYPE_CHECKING
 
 import httpx
@@ -15,6 +16,7 @@ from openrouter.errors import OpenRouterError
 from openrouter.utils import RetryConfig
 
 from pr_agent.algo.ai_handlers.completion_retry import retry_after_seconds
+from pr_agent.algo.run_details import read_positive_response_cost
 
 if TYPE_CHECKING:
     from langchain_core.messages import UsageMetadata
@@ -185,6 +187,7 @@ async def complete_openrouter_chat(
         try:
             return await complete_agent_attempt(
                 request.model, request.messages, http_client_factory=http_client_factory, build_model=build_model,
+                estimate_cost=partial(read_positive_response_cost, None),
             )
         except OpenRouterError as error:
             failure = _response_error(error.status_code)

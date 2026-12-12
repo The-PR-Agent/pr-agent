@@ -90,7 +90,7 @@ async def complete_agent_attempt[ClientT: "httpx.AsyncClient | AsyncClient2"](
             body=None,
         )
     metadata = response.response_metadata
-    if "token_usage" in metadata and get_settings().get("config.output_run_cost", False):
+    if ("token_usage" in metadata or estimate_cost is not None) and get_settings().get("config.output_run_cost", False):
         try:
             result.cost_usd = read_positive_response_cost(None, reported_usage)
             if result.cost_usd is None and estimate_cost is not None:
