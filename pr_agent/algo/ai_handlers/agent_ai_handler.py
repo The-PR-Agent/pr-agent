@@ -17,6 +17,7 @@ from pr_agent.algo.ai_handlers.completion_errors import EmptyTruncatedResponseEr
 from pr_agent.algo.ai_handlers.completion_results import CompletionResult
 from pr_agent.algo.ai_handlers.completion_retry import retry_sdk_completion
 from pr_agent.algo.ai_handlers.providers.bedrock_mantle_cost import estimate_mantle_chat_cost
+from pr_agent.algo.ai_handlers.providers.mistral_chat_cost import estimate_mistral_chat_cost
 from pr_agent.algo.ai_handlers.providers.openai_chat_cost import estimate_openai_chat_cost
 from pr_agent.algo.ai_handlers.providers.openai_compatible import (
     COMPATIBLE_CHAT_BASE_URLS,
@@ -208,10 +209,11 @@ async def complete_prepared_chat(
             api_version=api_version, azure_ad_token=azure_ad_token, azure_oidc=azure_oidc, mantle_region=mantle_region,
         )
 
-    estimate_cost = (
-        partial(estimate_mantle_chat_cost, request, route, base_url, mantle_region)
-        if route.transport == "bedrock_mantle" else partial(estimate_openai_chat_cost, request, route, base_url)
-    )
+    if route.transport == "bedrock_mantle":
+        estimate_cost = partial(estimate_mantle_chat_cost, request, route, base_url, mantle_region)
+    else:
+        price_chat = estimate_mistral_chat_cost if route.transport == "mistral" else estimate_openai_chat_cost
+        estimate_cost = partial(price_chat, request, route, base_url)
     xai_base = COMPATIBLE_CHAT_BASE_URLS["xai"]
     direct_xai = (
         route.transport == "xai"

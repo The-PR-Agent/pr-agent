@@ -108,7 +108,7 @@ class OpenAIChatCompletionsClient(AsyncOpenAI):
         return super()._process_response_data(data=data, cast_to=cast_to, response=response)
 
     @staticmethod
-    def _normalize_chat_completion(data: object, response: httpx.Response) -> object:
+    def _normalize_chat_completion(data: object, response: httpx.Response) -> dict:
         if not isinstance(data, dict):
             raise _chat_response_error("Invalid Chat Completions response", response, InternalServerError)
         error = data.get("error")
@@ -134,11 +134,32 @@ class OpenAIChatCompletionsClient(AsyncOpenAI):
         }
 
 
+class MistralChatCompletionsClient(OpenAIChatCompletionsClient):
+    """Keep verified text usage before the OpenAI SDK coerces provider fields."""
+
+    @staticmethod
+    def _normalize_chat_completion(data: object, response: httpx.Response) -> dict:
+        from pr_agent.algo.ai_handlers.providers.mistral_chat_cost import (
+            MISTRAL_STANDARD_TEXT_COUNTS,
+            mistral_standard_text_counts,
+        )
+        from pr_agent.algo.ai_handlers.providers.openai_compatible import COMPATIBLE_CHAT_BASE_URLS
+
+        parsed = OpenAIChatCompletionsClient._normalize_chat_completion(data, response)
+        usage = parsed.get("usage")
+        if isinstance(usage, dict):
+            actual_url = str(response.request.url)
+            direct_url = f"{COMPATIBLE_CHAT_BASE_URLS['mistral']}/chat/completions"
+            counts = mistral_standard_text_counts(usage) if actual_url == direct_url else None
+            parsed["usage"] = {**usage, MISTRAL_STANDARD_TEXT_COUNTS: counts}
+        return parsed
+
+
 class OpenAIProbeCompletionsClient(OpenAIChatCompletionsClient):
     """Represent a successful probe with no choices as an empty agent message."""
 
     @staticmethod
-    def _normalize_chat_completion(data: object, response: httpx.Response) -> object:
+    def _normalize_chat_completion(data: object, response: httpx.Response) -> dict:
         if isinstance(data, dict) and data.get("choices") == []:
             data = {
                 **data,

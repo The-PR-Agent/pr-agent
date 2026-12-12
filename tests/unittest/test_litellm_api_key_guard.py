@@ -1669,7 +1669,6 @@ async def test_native_azure_ad_responses_rejects_implicit_discovery(monkeypatch,
 
 
 @pytest.mark.parametrize("guard_key", (False, True))
-@pytest.mark.asyncio
 async def test_native_azure_ad_responses_propagates_companion_failure(monkeypatch, native_azure_oidc, guard_key):
     import azure.identity
 
@@ -1691,7 +1690,6 @@ async def test_native_azure_ad_responses_propagates_companion_failure(monkeypatc
 @pytest.mark.parametrize("source", ("client_secret", "password"))
 @pytest.mark.parametrize("timing", ("late", "initial"))
 @pytest.mark.parametrize("guard_key", (False, True))
-@pytest.mark.asyncio
 async def test_native_azure_oidc_auth_sources(monkeypatch, native_azure_oidc, transport, source, timing, guard_key):
     import azure.identity
 
@@ -1742,7 +1740,6 @@ async def test_native_azure_oidc_auth_sources(monkeypatch, native_azure_oidc, tr
 @pytest.mark.parametrize("transport", ("v1", "responses"))
 @pytest.mark.parametrize("source", ("client_secret", "password"))
 @pytest.mark.parametrize("warm", (False, True))
-@pytest.mark.asyncio
 async def test_native_azure_oidc_companion_authority(monkeypatch, native_azure_oidc, transport, source, warm):
     from azure.core.credentials import AccessTokenInfo
     from azure.identity import ClientSecretCredential, UsernamePasswordCredential
@@ -1801,7 +1798,6 @@ async def test_native_azure_oidc_companion_authority(monkeypatch, native_azure_o
 
 @pytest.mark.parametrize("source", ("client_secret", "password"))
 @pytest.mark.parametrize("captured", (None, ""))
-@pytest.mark.asyncio
 async def test_native_azure_oidc_companion_authority_default(monkeypatch, native_azure_oidc, source, captured):
     from azure.core.credentials import AccessTokenInfo
     from azure.identity import ClientSecretCredential, UsernamePasswordCredential
@@ -1838,7 +1834,6 @@ async def test_native_azure_oidc_companion_authority_default(monkeypatch, native
 
 @pytest.mark.parametrize("identity", ("same", "authority", "scope"))
 @pytest.mark.parametrize("version", ("2024-06-01", "v1"))
-@pytest.mark.asyncio
 async def test_native_azure_oidc_bridge_sdk_cache(monkeypatch, native_azure_oidc, identity, version):
     from litellm.llms.azure import common_utils as azure_common
 
@@ -1880,7 +1875,6 @@ async def test_native_azure_oidc_bridge_sdk_cache(monkeypatch, native_azure_oidc
 
 
 @pytest.mark.parametrize("stream", (False, True))
-@pytest.mark.asyncio
 async def test_native_azure_oidc_bridge_text(monkeypatch, native_azure_oidc, stream):
     state = native_azure_oidc
     state.response_kind, state.stream = "text", stream
@@ -1912,7 +1906,6 @@ async def test_native_azure_oidc_bridge_text(monkeypatch, native_azure_oidc, str
     ("cloudflare", "setting"), ("cloudflare", "header"), ("responses", "setting"),
 ))
 @pytest.mark.parametrize("api_key", ("owned-key", "dummy_key"))
-@pytest.mark.asyncio
 async def test_native_azure_oidc_bridge_api_key_winner(monkeypatch, native_azure_oidc, transport, key_source, api_key):
     state = native_azure_oidc
     endpoint = "https://owned.openai.azure.com"
@@ -1941,7 +1934,6 @@ async def test_native_azure_oidc_bridge_api_key_winner(monkeypatch, native_azure
 
 
 @pytest.mark.parametrize("action", ("outside", "alias", "error"))
-@pytest.mark.asyncio
 async def test_native_azure_oidc_bridge_context(monkeypatch, native_azure_oidc, action):
     from litellm.llms.azure import azure as azure_module
     from litellm.llms.azure import common_utils as azure_common
@@ -2210,12 +2202,15 @@ async def test_legacy_provider_transport_uses_request_local_credentials(monkeypa
 
 _TOGETHER_CHAT = ("together_ai/meta-llama/Llama-3.3-70B-Instruct-Turbo", "TOGETHERAI", "TOGETHER_AI_API_BASE")
 _XAI_CHAT = ("xai/grok-3-mini", "XAI", "XAI_API_BASE")
+_MISTRAL_CHAT = ("mistral/mistral-small-latest", "MISTRAL", "MISTRAL_AZURE_API_BASE")
+_MISTRAL_SMALL_4 = "mistral-small-2603"
+_MISTRAL_STANDARD = ".00000135"
 
 
 @pytest.mark.parametrize(("model", "key_prefix", "base_env", "variant", "entrypoint", "with_headers",
-                          "extra_usage", "costs"), (
-    *((*case, variant, "chat", True, {}, None) for case, variant in product((
-        ("mistral/mistral-small-latest", "MISTRAL", "MISTRAL_AZURE_API_BASE"),
+                          "extra_usage", "costs", "served_model"), (
+    *((*case, variant, "chat", True, {}, None, None) for case, variant in product((
+        _MISTRAL_CHAT,
         ("deepseek/deepseek-chat", "DEEPSEEK", "DEEPSEEK_API_BASE"),
         _TOGETHER_CHAT,
         ("fireworks_ai/accounts/fireworks/models/llama-v3p3-70b-instruct", "FIREWORKS_AI", "FIREWORKS_API_BASE"),
@@ -2224,7 +2219,7 @@ _XAI_CHAT = ("xai/grok-3-mini", "XAI", "XAI_API_BASE")
         ("cerebras/llama-3.3-70b", "CEREBRAS", "CEREBRAS_API_BASE"),
         ("volcengine/doubao-pro-32k", "VOLCENGINE", "VOLCENGINE_API_BASE"),
     ), ("default", "override", "full")) if not (case[1] == "MISTRAL" and variant == "full")),
-    *((*case, variant, "chat", True, reported, expected) for case, variant, reported, expected in (
+    *((*case, variant, "chat", True, reported, expected, None) for case, variant, reported, expected in (
         (_XAI_CHAT, "default", {"cost_in_usd_ticks": 37756000, "cost": .03}, (".0037756", ".0037756")),
         (_XAI_CHAT, "direct", {"cost_in_usd_ticks": 123456789012345678},
          ("12345678.901234567", "12345678.9012345678")),
@@ -2240,22 +2235,47 @@ _XAI_CHAT = ("xai/grok-3-mini", "XAI", "XAI_API_BASE")
         (_XAI_CHAT, "cost_disabled", {"cost_in_usd_ticks": 10000}, (None, None)),
         (_TOGETHER_CHAT, "default", {"cost_in_usd_ticks": 10000, "cost": .03}, (".03", ".03")),
     )),
-    *((f"{name}/model", name.upper(), f"{name.upper()}_API_BASE", variant, "chat", True, {}, None)
+    *((*_MISTRAL_CHAT, location, "chat", True, reported, expected, served)
+      for location, reported, expected, served in (
+        *((location, {"service_tier": "standard"}, (_MISTRAL_STANDARD, _MISTRAL_STANDARD), _MISTRAL_SMALL_4)
+          for location in ("default", "mistral_origin", "mistral_versioned")),
+        ("default", {"service_tier": "standard"}, (_MISTRAL_STANDARD, None), None),
+        ("mistral_foreign_reply", {"service_tier": "standard"}, (_MISTRAL_STANDARD, None), _MISTRAL_SMALL_4),
+        ("mistral_tier_conflict", {"service_tier": "standard"}, (_MISTRAL_STANDARD, None), _MISTRAL_SMALL_4),
+        ("default", {"service_tier": "priority", "_mistral_standard_text_counts": [1, 2]},
+         (_MISTRAL_STANDARD, None), _MISTRAL_SMALL_4),
+        ("override", {"service_tier": "standard"}, (_MISTRAL_STANDARD, None), _MISTRAL_SMALL_4),
+        ("default", {}, (_MISTRAL_STANDARD, None), _MISTRAL_SMALL_4),
+        ("default", {"service_tier": "priority"}, (_MISTRAL_STANDARD, None), _MISTRAL_SMALL_4),
+        ("default", {"service_tier": "standard", "total_tokens": 4},
+         (_MISTRAL_STANDARD, None), _MISTRAL_SMALL_4),
+        *(("default", {"service_tier": "standard", "prompt_tokens_details": details},
+           (_MISTRAL_STANDARD, None), _MISTRAL_SMALL_4) for details in ({"audio_tokens": 1}, {"cached_tokens": False})),
+        ("default", {"service_tier": "standard", "prompt_tokens_details": {"cached_tokens": 64},
+                     "prompt_tokens": 100, "total_tokens": 102}, (".0000075600000000000005", None), _MISTRAL_SMALL_4),
+        ("default", {"service_tier": "standard", "completion_tokens_details": {"reasoning_tokens": 1}},
+         (_MISTRAL_STANDARD, _MISTRAL_STANDARD), _MISTRAL_SMALL_4),
+        ("default", {"service_tier": "priority", "cost": .03}, (".03", ".03"), _MISTRAL_SMALL_4),
+        ("cost_disabled", {"service_tier": "standard", "cost": .03}, (None, None), _MISTRAL_SMALL_4),
+    )),
+    *((f"{name}/model", name.upper(), f"{name.upper()}_API_BASE", variant, "chat", True, {}, None, None)
       for name, variant in product(
         ("hosted_vllm", "lm_studio", "llamafile", "docker_model_runner"),
         ("override", "full", "keyless", "guarded", "default", "double_slash"),
     ) if (variant != "default" or name in ("llamafile", "docker_model_runner"))
        and (variant != "double_slash" or name != "hosted_vllm")),
-    *((*_TOGETHER_CHAT, "together", entrypoint, with_headers, {}, None)
+    *((*_TOGETHER_CHAT, "together", entrypoint, with_headers, {}, None, None)
       for entrypoint, with_headers in product(("chat", "probe"), (False, True))),
-    ("vendor/model", "OPENAI", "OPENAI_API_BASE", "full", "chat", True, {}, None),
-    ("custom_openai/my-model", "OPENAI", "OPENAI_API_BASE", "double_slash", "chat", True, {}, None),
+    ("vendor/model", "OPENAI", "OPENAI_API_BASE", "full", "chat", True, {}, None, None),
+    ("custom_openai/my-model", "OPENAI", "OPENAI_API_BASE", "double_slash", "chat", True, {}, None, None),
 ))
 @pytest.mark.usefixtures("native_endpoint_runtime")
 async def test_named_compatible_chat_wire(monkeypatch, model, key_prefix, base_env, variant, entrypoint, with_headers,
-                                          extra_usage, costs):
+                                          extra_usage, costs, served_model):
     base_url = {"default": None, "cost_disabled": None, "direct": "https://api.x.ai/v1",
                 "direct_terminal": "https://api.x.ai/v1/chat/completions/",
+                "mistral_origin": "https://api.mistral.ai", "mistral_versioned": "https://api.mistral.ai/v1/",
+                "mistral_foreign_reply": None, "mistral_tier_conflict": None,
                 "full": "https://owned.invalid/relay/chat/completions/",
                 "together": "https://owned.invalid/v1", "double_slash": "https://owned.invalid/v1//"
                 }.get(variant, "https://owned.invalid/gateway/v2")
@@ -2291,23 +2311,26 @@ async def test_named_compatible_chat_wire(monkeypatch, model, key_prefix, base_e
     if base_url is not None:
         monkeypatch.setenv(base_env, "https://another-handler.invalid/v1")
     sent = []
-    transport = httpx.MockTransport(lambda request: _sdk_chat_response(
-        request, model=model.partition("/")[2], content=" visible result ", completion_tokens=2, **extra_usage,
-    ))
 
     def respond(request):
         sent.append((str(request.url), request.method, json.loads(request.content), request.extensions["timeout"],
                      [request.headers.get_list(name) for name in (
                          "authorization", "x-request", "openai-organization", "openai-project", "x-sdk", "x-foreign",
                      )]))
-        request.url = request.url.copy_with(host="owned.invalid")
-        return transport.handle_request(request)
+        response = _sdk_chat_response(
+            request, model=served_model or model.partition("/")[2], content=" visible result ", completion_tokens=2,
+            **extra_usage,
+        )
+        if variant == "mistral_foreign_reply" and len(sent) > 1:
+            response.request = httpx.Request(request.method, request.url.copy_with(host="foreign.invalid"),
+                                            headers=request.headers)
+        if variant == "mistral_tier_conflict":
+            response = httpx.Response(200, request=request, json={**response.json(), "service_tier": "priority"})
+        return response
 
-    async def send(client, request, **kwargs):
-        return respond(request)
-
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
-    monkeypatch.setattr(httpx.Client, "send", lambda client, request, **kwargs: respond(request))
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(httpx.AsyncClient, "send", lambda client, request, **_: transport.handle_async_request(request))
+    monkeypatch.setattr(httpx.Client, "send", lambda client, request, **_: transport.handle_request(request))
     run = init_run_details()
     legacy = await _invoke_chat_or_probe(handler, model, entrypoint)
     assert len(sent) == 1
@@ -2315,8 +2338,9 @@ async def test_named_compatible_chat_wire(monkeypatch, model, key_prefix, base_e
         model.partition("/")[0], "dummy_key"), "guarded": "dummy_key"}.get(variant, "handler-key")
     account_headers = [["captured-org"], ["captured-project"], ["captured-sdk"]] if custom else [[], [], []]
     assert sent[0][-1] == [[f"Bearer {bearer}"], ["handler-value"] if with_headers else [], *account_headers, []]
-    if variant == "together":
-        assert sent[0][0] == "https://owned.invalid/v1/chat/completions"
+    if variant in ("together", "mistral_origin", "mistral_versioned"):
+        host = "owned.invalid" if variant == "together" else "api.mistral.ai"
+        assert sent[0][0] == f"https://{host}/v1/chat/completions"
     if entrypoint == "probe":
         return
     assert legacy == (" visible result ", "stop")
@@ -2333,7 +2357,9 @@ async def test_named_compatible_chat_wire(monkeypatch, model, key_prefix, base_e
     )
     assert len(sent) == 2 and sent[0] == sent[1]
     assert (result.text, result.finish_reason) == legacy
-    assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (1, 2, 3)
+    assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (
+        extra_usage.get("prompt_tokens", 1), 2, extra_usage.get("total_tokens", 3),
+    )
     if costs is not None:
         legacy_cost, candidate_cost = (Decimal(cost) if cost is not None else None for cost in costs)
         assert (run.known_cost_call_count, run.total_cost_usd) == (bool(legacy_cost), legacy_cost or Decimal(0))
@@ -2351,6 +2377,8 @@ async def test_named_compatible_chat_wire(monkeypatch, model, key_prefix, base_e
     ("custom_openai", "https://owned.invalid/v1", {}),
     ("custom_openai/my-model", "https://owned.invalid/v1", {"default_headers": {"API-Key": "foreign"}}),
     ("mistral-small-latest", "https://owned.invalid/v1", {"route_provider": "mistral"}),
+    (_MISTRAL_CHAT[0], "", {"service_tier": "auto"}),
+    (_MISTRAL_CHAT[0], "", {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": "x"}]}]}),
     ("openai/responses/gpt-5.2", "", {"reasoning_effort": "medium"}),
     *(("openai/responses/gpt-6.1-sol", "", {"reasoning_effort": effort}) for effort in ("none", "minimal", None)),
     *(("openai/responses/o3", "", {"reasoning_effort": "low", **option}) for option in (
@@ -2579,18 +2607,13 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
                 _sdk_chat_event(counts=(1, 2, 3), model=model_id), b"data: [DONE]\n\n",
             ))
             return httpx.Response(200, request=request, headers={"content-type": "text/event-stream"}, content=body)
+        usage = dict(prompt_tokens=4, total_tokens=6, cache_read_input_tokens=1, cache_creation_input_tokens=2)
         response = _sdk_chat_response(request, model=model_id, content=content, finish_reason=finish_reason,
-                                      completion_tokens=2)
+                                      completion_tokens=2, **(usage if programmatic else {}))
         if probe_body is not None:
             body = response.json() if status == 200 else {}
             body.pop("choices", None)
             return httpx.Response(status, request=request, json=body | probe_body, headers={"retry-after": "0.01"})
-        if programmatic:
-            body = response.json()
-            body["usage"].update(
-                prompt_tokens=4, total_tokens=6, cache_read_input_tokens=1, cache_creation_input_tokens=2,
-            )
-            return httpx.Response(200, request=request, json=body)
         return response
 
     model = model_id if model_id.startswith("gpt-6") else f"{provider}/{model_id}"
@@ -8267,7 +8290,7 @@ async def native_endpoint_runtime(monkeypatch):
 
 @pytest.mark.usefixtures("native_endpoint_runtime")
 @pytest.mark.parametrize(("model", "ignored", "effective", "default_url"), (
-    ("mistral/mistral-small-latest", "MISTRAL_API_BASE", "MISTRAL_AZURE_API_BASE",
+    (_MISTRAL_CHAT[0], "MISTRAL_API_BASE", _MISTRAL_CHAT[2],
      "https://api.mistral.ai/v1/chat/completions"),
     ("baseten/Qwen3-Coder", "BASETEN_API_BASE", None,
      "https://inference.baseten.co/v1/chat/completions"),
@@ -8277,30 +8300,41 @@ async def native_endpoint_runtime(monkeypatch):
      "https://ark.cn-beijing.volces.com/api/v3/chat/completions"),
     ("volcengine/responses/doubao-pro-32k", "ARK_API_BASE", "VOLCENGINE_API_BASE",
      "https://ark.cn-beijing.volces.com/api/v3/responses"),
+    ("vertex_ai/gemini-2.5-flash", "VERTEX_API_BASE", "VERTEXAI_API_BASE",
+     "https://us-central1-aiplatform.googleapis.com/v1/projects/owned-project/locations/us-central1/"
+     "publishers/google/models/gemini-2.5-flash:generateContent"),
 ))
 @pytest.mark.parametrize("selection", ("absent", "ignored", "effective", "both", "ignored_late"))
 @pytest.mark.parametrize("entrypoint", ("chat", "probe"))
-@pytest.mark.asyncio
-async def test_native_initial_endpoint(monkeypatch, model, ignored, effective, default_url, selection, entrypoint):
+async def test_native_initial_endpoint(monkeypatch, tmp_path, model, ignored, effective, default_url,
+                                       selection, entrypoint):
     if effective is None and selection in ("effective", "both"):
         pytest.skip("No separate effective environment endpoint for this native provider")
-    provider = model.split("/", 1)[0]
-    monkeypatch.setenv(provider.upper() + "_API_KEY", "owned-key")
+    provider = model.partition("/")[0]
+    vertex = provider == "vertex_ai"
+    if vertex:
+        _mock_vertex_default_adc(monkeypatch, tmp_path, "owned-token")
+    else:
+        monkeypatch.setenv(provider.upper() + "_API_KEY", "owned-key")
+    base_path = "" if vertex else "/v1"
     if selection in ("ignored", "both"):
-        monkeypatch.setenv(ignored, "https://ignored.example/v1")
+        monkeypatch.setenv(ignored, f"https://ignored.example{base_path}")
     if selection in ("effective", "both"):
-        monkeypatch.setenv(effective, "https://effective.example/v1")
+        monkeypatch.setenv(effective, f"https://effective.example{base_path}")
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings())
     seen = _intercept_native_send(monkeypatch)
     with pytest.raises(_TransportReached):
         await litellm.acompletion(model=model, messages=[{"role": "user", "content": "usr"}])
-    suffix = "/api/v3/responses" if default_url.endswith("/responses") else "/chat/completions"
-    expected = "https://effective.example/v1" + suffix if selection in ("effective", "both") else default_url
-    assert str(seen[0].url) == expected
-    assert seen[0].headers["Authorization"] == "Bearer owned-key"
+    if vertex:
+        effective_url = str(httpx.URL(default_url).copy_with(host="effective.example"))
+    else:
+        suffix = "/api/v3/responses" if default_url.endswith("/responses") else "/chat/completions"
+        effective_url = f"https://effective.example/v1{suffix}"
+    assert str(seen[0].url) == (effective_url if selection in ("effective", "both") else default_url)
+    assert seen[0].headers["Authorization"] == ("Bearer owned-token" if vertex else "Bearer owned-key")
     handler = LiteLLMAIHandler()
     if selection == "ignored_late":
-        monkeypatch.setenv(ignored, "https://ignored.example/v1")
+        monkeypatch.setenv(ignored, f"https://ignored.example{base_path}")
     with pytest.raises(_TransportReached):
         await _invoke_chat_or_probe(handler, model, entrypoint)
     assert len(seen) == 2
@@ -8352,36 +8386,6 @@ def _mock_vertex_default_adc(monkeypatch, tmp_path, token, quota_project=None):
     monkeypatch.setattr(Request, "__call__", deny_auth)
     monkeypatch.setenv("VERTEXAI_PROJECT", "owned-project")
     monkeypatch.setenv("VERTEXAI_LOCATION", "us-central1")
-
-
-@pytest.mark.usefixtures("native_endpoint_runtime")
-@pytest.mark.parametrize("selection", ("absent", "ignored", "effective", "both", "ignored_late"))
-@pytest.mark.parametrize("entrypoint", ("chat", "probe"))
-async def test_native_vertex_initial_endpoint(monkeypatch, tmp_path, selection, entrypoint):
-    _mock_vertex_default_adc(monkeypatch, tmp_path, "owned-token")
-    if selection in ("ignored", "both"):
-        monkeypatch.setenv("VERTEX_API_BASE", "https://ignored.example")
-    if selection in ("effective", "both"):
-        monkeypatch.setenv("VERTEXAI_API_BASE", "https://effective.example")
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings())
-    seen = _intercept_native_send(monkeypatch)
-    model = "vertex_ai/gemini-2.5-flash"
-    with pytest.raises(_TransportReached):
-        await litellm.acompletion(model=model, messages=[{"role": "user", "content": "usr"}])
-    host = "effective.example" if selection in ("effective", "both") else "us-central1-aiplatform.googleapis.com"
-    assert seen[0].url.host == host
-    assert seen[0].url.path == (
-        "/v1/projects/owned-project/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent"
-    )
-    assert seen[0].headers["Authorization"] == "Bearer owned-token"
-    handler = LiteLLMAIHandler()
-    if selection == "ignored_late":
-        monkeypatch.setenv("VERTEX_API_BASE", "https://ignored.example")
-    with pytest.raises(_TransportReached):
-        await _invoke_chat_or_probe(handler, model, entrypoint)
-    assert len(seen) == 2
-    assert seen[1].url == seen[0].url
-    assert seen[1].headers.get_list("Authorization") == seen[0].headers.get_list("Authorization")
 
 
 @pytest.mark.parametrize(("route", "resource"), (
@@ -8684,28 +8688,24 @@ async def test_native_volcengine_key_precedence(monkeypatch, model, selection, e
 
 @pytest.mark.usefixtures("native_endpoint_runtime")
 @pytest.mark.parametrize("entrypoint", ("chat", "probe"))
-async def test_volcengine_responses_rejects_late_ark_key(monkeypatch, entrypoint):
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings())
-    handler = LiteLLMAIHandler()
-    monkeypatch.setenv("ARK_API_KEY", "foreign-ark-key")
-    seen = _intercept_native_send(monkeypatch)
-    with pytest.raises(ValueError, match="Refusing Volcengine ARK API key added after handler initialization"):
-        await _invoke_chat_or_probe(handler, "volcengine/responses/doubao-pro-32k", entrypoint)
-    assert not seen
-
-
-@pytest.mark.usefixtures("native_endpoint_runtime")
-@pytest.mark.parametrize("entrypoint", ("chat", "probe"))
-async def test_volcengine_chat_ignores_ark_only_key(monkeypatch, entrypoint):
-    monkeypatch.setenv("ARK_API_KEY", "owned-ark-key")
+@pytest.mark.parametrize("responses", (False, True))
+async def test_native_volcengine_disallows_unowned_ark_key(monkeypatch, entrypoint, responses):
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings())
     seen = _intercept_native_send(monkeypatch)
-    model = "volcengine/doubao-pro-32k"
-    with pytest.raises(litellm.InternalServerError, match="Missing credentials"):
-        await litellm.acompletion(model=model, messages=[{"role": "user", "content": "usr"}])
-    handler = LiteLLMAIHandler()
-    assert "api_key" not in handler._get_provider_request_params(model)
-    with pytest.raises(litellm.InternalServerError, match="Missing credentials"):
+    if responses:
+        model = "volcengine/responses/doubao-pro-32k"
+        handler = LiteLLMAIHandler()
+        monkeypatch.setenv("ARK_API_KEY", "foreign-ark-key")
+        error, match = ValueError, "Refusing Volcengine ARK API key added after handler initialization"
+    else:
+        model = "volcengine/doubao-pro-32k"
+        monkeypatch.setenv("ARK_API_KEY", "owned-ark-key")
+        error, match = litellm.InternalServerError, "Missing credentials"
+        with pytest.raises(error, match=match):
+            await litellm.acompletion(model=model, messages=[{"role": "user", "content": "usr"}])
+        handler = LiteLLMAIHandler()
+        assert "api_key" not in handler._get_provider_request_params(model)
+    with pytest.raises(error, match=match):
         await _invoke_chat_or_probe(handler, model, entrypoint)
     assert not seen
 
