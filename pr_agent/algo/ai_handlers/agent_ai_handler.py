@@ -25,7 +25,7 @@ from pr_agent.algo.ai_handlers.providers.openai_compatible import (
     read_xai_chat_cost,
     request_openai_input_count,
 )
-from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
+from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute, output_token_limit_param
 from pr_agent.algo.run_details import read_positive_response_cost, record_ai_call
 from pr_agent.config_loader import get_settings
 from pr_agent.telemetry.model_attempt import model_attempt
@@ -399,8 +399,7 @@ class AgentAIHandler(BaseAiHandler):
         request = CompletionRequest(
             model=model, transport_model=model, messages=[{"role": "system", "content": "Say ping"}],
             timeout=timeout, streaming=False,
-            max_tokens=max_tokens if self._reasoning_effort is None else None,
-            max_completion_tokens=max_tokens if self._reasoning_effort is not None else None,
+            **{output_token_limit_param(model, "openai"): max_tokens},
         )
         await probe_prepared_chat(
             request, CompletionRoute("openai", "openai", model), base_url=self._base_url, api_key=self._api_key,

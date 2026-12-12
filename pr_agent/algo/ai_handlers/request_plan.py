@@ -5,6 +5,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Self
 
+from pr_agent.algo import GPT6_MODELS, GPT6_PROVIDER_BRIDGE_MODELS
+
 
 @dataclass(frozen=True)
 class CompletionRoute:
@@ -70,6 +72,40 @@ class CompletionRequest:
             openrouter_reasoning=extra_body.get("reasoning") if isinstance(extra_body, dict) else None,
             openrouter_provider=extra_body.get("provider") if isinstance(extra_body, dict) else None,
         )
+
+
+def strip_openai_azure_prefixes(model: str) -> str:
+    """Strip stacked OpenAI/Azure routing prefixes, which Azure mode can prepend to a configured one."""
+    while model.startswith(("openai/", "azure/")):
+        model = model.removeprefix("openai/").removeprefix("azure/")
+    return model
+
+
+def gpt6_model_name(model: str) -> str | None:
+    """Return the supported native GPT-6 model name without changing gateway model IDs."""
+    if model.startswith(("azure_ai/", "aiohttp_openai/")):
+        provider_model = model.split("/", 1)[1].removesuffix("_thinking")
+        return provider_model if provider_model in GPT6_PROVIDER_BRIDGE_MODELS else None
+    model = strip_openai_azure_prefixes(model).removesuffix("_thinking")
+    return model if model in GPT6_MODELS else None
+
+
+def output_token_limit_param(model: str, provider: str | None = None) -> str:
+    """Return the completion-limit parameter used by the normalized request model."""
+    if provider in ("azure_text", "text-completion-openai"):
+        return "max_tokens"
+    if (
+        provider not in (None, "openai", "azure", "azure_ai", "openrouter")
+        and gpt6_model_name(model) in GPT6_PROVIDER_BRIDGE_MODELS
+    ):
+        return "max_tokens"
+    if model.startswith("openrouter/"):
+        return (
+            "max_completion_tokens"
+            if gpt6_model_name(model.removeprefix("openrouter/")) == "gpt-6-astra"
+            else "max_tokens"
+        )
+    return "max_completion_tokens" if gpt6_model_name(model) else "max_tokens"
 
 
 def route_azure_model(

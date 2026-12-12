@@ -159,7 +159,10 @@ from pr_agent.algo.ai_handlers.request_plan import (
     CompletionRequest,
     CompletionRoute,
     build_message_payload,
+    gpt6_model_name,
+    output_token_limit_param,
     route_azure_model,
+    strip_openai_azure_prefixes,
 )
 from pr_agent.algo.instruction_context import append_protected_system_instructions
 from pr_agent.algo.prompt_fragments import render_skills_prefix
@@ -219,13 +222,6 @@ def _first_environment_value(environment_variables):
         if value:
             return value
     return None
-
-
-def _strip_openai_azure_prefixes(model: str) -> str:
-    """Strip stacked OpenAI/Azure routing prefixes, which Azure mode can prepend to a configured one."""
-    while model.startswith(("openai/", "azure/")):
-        model = model.removeprefix("openai/").removeprefix("azure/")
-    return model
 
 
 def _as_bool(value, default: bool) -> bool:
@@ -1308,37 +1304,13 @@ class LiteLLMAIHandler(BaseAiHandler):
             return None
         return model if model.startswith("openrouter/") else f"openrouter/{model}"
 
-    @staticmethod
-    def _gpt6_model_name(model: str) -> str | None:
-        """Return the supported native GPT-6 model name without changing gateway model IDs."""
-        if model.startswith(("azure_ai/", "aiohttp_openai/")):
-            provider_model = model.split("/", 1)[1].removesuffix("_thinking")
-            return provider_model if provider_model in GPT6_PROVIDER_BRIDGE_MODELS else None
-        model = _strip_openai_azure_prefixes(model).removesuffix("_thinking")
-        return model if model in GPT6_MODELS else None
-
-    @classmethod
-    def _output_token_limit_param(cls, model: str, provider: str | None = None) -> str:
-        """Return the completion-limit parameter used by the normalized request model."""
-        if provider in ("azure_text", "text-completion-openai"):
-            return "max_tokens"
-        if (
-            provider not in (None, "openai", "azure", "azure_ai", "openrouter")
-            and cls._gpt6_model_name(model) in GPT6_PROVIDER_BRIDGE_MODELS
-        ):
-            return "max_tokens"
-        if model.startswith("openrouter/"):
-            return (
-                "max_completion_tokens"
-                if cls._gpt6_model_name(model.removeprefix("openrouter/")) == "gpt-6-astra"
-                else "max_tokens"
-            )
-        return "max_completion_tokens" if cls._gpt6_model_name(model) else "max_tokens"
+    _gpt6_model_name = staticmethod(gpt6_model_name)
+    _output_token_limit_param = staticmethod(output_token_limit_param)
 
     @staticmethod
     def _is_gpt5_model(model: str) -> bool:
         """Return whether a routed model belongs to the GPT-5 family."""
-        model_base = _strip_openai_azure_prefixes(model.removeprefix("openrouter/"))
+        model_base = strip_openai_azure_prefixes(model.removeprefix("openrouter/"))
         return model_base.startswith("gpt-5")
 
     def _captured_terra_api_base(self, model: str, custom_llm_provider: str) -> str | None:
@@ -1400,7 +1372,7 @@ class LiteLLMAIHandler(BaseAiHandler):
             and self._gpt6_model_name(model) in GPT6_PROVIDER_BRIDGE_MODELS
         ):
             return model.replace("_thinking", "")
-        model_base = _strip_openai_azure_prefixes(model)
+        model_base = strip_openai_azure_prefixes(model)
         if not model_base.startswith("gpt-5") and model_base.removesuffix("_thinking") not in GPT6_MODELS:
             return model
         if custom_llm_provider:
@@ -1780,9 +1752,9 @@ class LiteLLMAIHandler(BaseAiHandler):
 
     def _requires_streaming(self, model: str) -> bool:
         """Return whether this model requires streaming after OpenAI/Azure routing."""
-        normalized_model = _strip_openai_azure_prefixes(model)
+        normalized_model = strip_openai_azure_prefixes(model)
         return any(
-            _strip_openai_azure_prefixes(candidate) == normalized_model
+            strip_openai_azure_prefixes(candidate) == normalized_model
             for candidate in self.streaming_required_models
         )
 
@@ -3166,7 +3138,7 @@ class LiteLLMAIHandler(BaseAiHandler):
                 if is_gpt5_model or is_gpt6_model:
                     # Use configured reasoning_effort or default to MEDIUM.
                     effort = self._validate_reasoning_effort(self._default_reasoning_effort)
-                    lookup_model = _strip_openai_azure_prefixes(
+                    lookup_model = strip_openai_azure_prefixes(
                         family_model.removeprefix("openrouter/")
                     ).removesuffix("_thinking")
 
