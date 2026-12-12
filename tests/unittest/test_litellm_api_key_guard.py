@@ -5711,15 +5711,15 @@ async def test_vertex_gac_native_factory_and_quota_precedence(
         assert resolved_project == (project or "credential-project")
 
 
-def _write_vertex_sdk_adc(tmp_path, quota_project):
+def _write_vertex_sdk_adc(tmp_path, quota_project, *, client_id="test-client", project="sdk-project"):
     path = tmp_path / "application_default_credentials.json"
     path.write_text(json.dumps({
-        "type": "authorized_user", "client_id": "test-client", "client_secret": "test-secret",
+        "type": "authorized_user", "client_id": client_id, "client_secret": "test-secret",
         "refresh_token": "test-refresh", "quota_project_id": quota_project,
     }))
     (tmp_path / "configurations").mkdir()
     project_config = tmp_path / "configurations" / "config_default"
-    project_config.write_text("[core]\nproject = sdk-project\n")
+    project_config.write_text(f"[core]\nproject = {project}\n")
     return path, project_config
 
 
@@ -5919,35 +5919,28 @@ async def test_vertex_default_adc_does_not_adopt_another_cloud_sdk_identity(monk
     assert observed == ["token-tenant-a", "token-tenant-b"] * 2
 
 
-@pytest.mark.parametrize("project_source", ("default", "active_file", "active_environment", "project_environment"))
-@pytest.mark.asyncio
+@pytest.mark.parametrize(("selector", "expected_project"), (
+    (None, "default-project"), ("file", "named-project"),
+    ("CLOUDSDK_ACTIVE_CONFIG_NAME", "named-project"), ("CLOUDSDK_CORE_PROJECT", "environment-project"),
+))
 async def test_vertex_default_adc_captures_resource_project_separately_from_quota(
-    monkeypatch, tmp_path, project_source,
+    monkeypatch, tmp_path, selector, expected_project,
 ):
     from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 
-    directory = tmp_path / "sdk"
-    directory.mkdir()
-    (directory / "configurations").mkdir()
-    (directory / "configurations" / "config_default").write_text("[core]\nproject = default-project\n")
-    (directory / "configurations" / "config_named").write_text("[core]\nproject = named-project\n")
-    if project_source == "active_file":
-        (directory / "active_config").write_text("named")
-    elif project_source == "active_environment":
-        monkeypatch.setenv("CLOUDSDK_ACTIVE_CONFIG_NAME", "named")
-    elif project_source == "project_environment":
-        monkeypatch.setenv("CLOUDSDK_CORE_PROJECT", "environment-project")
-    path = directory / "application_default_credentials.json"
-    path.write_text(json.dumps({
-        "type": "authorized_user", "client_id": "original-client", "client_secret": "test-secret",
-        "refresh_token": "test-refresh", "quota_project_id": "file-quota",
-    }))
-    monkeypatch.setenv("CLOUDSDK_CONFIG", str(directory))
+    path, config = _write_vertex_sdk_adc(tmp_path, "file-quota", client_id="original-client", project="default-project")
+    named_config = tmp_path / "configurations" / "config_named"
+    named_config.write_text("[core]\nproject = named-project\n")
+    if selector == "file":
+        (tmp_path / "active_config").write_text("named")
+    elif selector:
+        monkeypatch.setenv(selector, "named" if selector == "CLOUDSDK_ACTIVE_CONFIG_NAME" else "environment-project")
+    monkeypatch.setenv("CLOUDSDK_CONFIG", str(tmp_path))
     monkeypatch.setenv("GOOGLE_CLOUD_QUOTA_PROJECT", "snapshot-quota")
     handler = LiteLLMAIHandler()
     path.unlink()
-    (directory / "configurations" / "config_default").write_text("[core]\nproject = late-project\n")
-    (directory / "configurations" / "config_named").write_text("[core]\nproject = late-project\n")
+    for fixture_config in (config, named_config):
+        fixture_config.write_text("[core]\nproject = late-project\n")
     monkeypatch.setenv("CLOUDSDK_CONFIG", str(tmp_path / "other-sdk"))
     monkeypatch.setenv("CLOUDSDK_CORE_PROJECT", "late-project")
     monkeypatch.setenv("GOOGLE_CLOUD_QUOTA_PROJECT", "late-quota")
@@ -5960,17 +5953,30 @@ async def test_vertex_default_adc_captures_resource_project_separately_from_quot
 
     monkeypatch.setattr(user_credentials.Credentials, "refresh", refresh)
     vertex = VertexBase()
-    expected_project = {
-        "default": "default-project", "active_file": "named-project",
-        "active_environment": "named-project", "project_environment": "environment-project",
-    }[project_source]
+    model = "vertex_ai/gemini-2.5-pro"
 
     async def completion(**kwargs):
         return await vertex.get_access_token_async(kwargs["vertex_credentials"], None)
 
-    assert await handler._acompletion(_completion=completion, model="vertex_ai/gemini-2.5-pro") == (
-        "original-token", expected_project,
+    assert await handler._acompletion(_completion=completion, model=model) == ("original-token", expected_project)
+
+    pytest.importorskip("langchain_google_genai")
+    base = "https://vertex-adc.invalid"
+    plan = CompletionRequest(model, model, [{"role": "system", "content": "sys"}, {"role": "user", "content": "usr"}],
+                             30, False, reasoning_effort="medium")
+
+    def respond(request):
+        path = f"/v1/projects/{expected_project}/locations/us-central1/publishers/google/models/gemini-2.5-pro"
+        assert request.url == httpx.URL(f"{base}{path}:generateContent")
+        assert request.headers["authorization"] == "Bearer original-token"
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "ok"}]}}]})
+
+    result, _ = await complete_prepared_chat(
+        plan, CompletionRoute("vertex_ai", "vertex_ai", model), base_url=base, api_key="",
+        vertex_location="us-central1", vertex_adc_snapshot=handler._vertex_default_adc,
+        http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
     )
+    assert (result.text, result.finish_reason) == ("ok", "stop")
 
 
 @pytest.mark.parametrize(("configuration", "legacy", "expected"), (
@@ -6075,16 +6081,10 @@ async def test_vertex_default_adc_snapshot_error_cannot_adopt_a_repaired_file(mo
 
 
 @pytest.mark.parametrize("explicit_project", (None, "explicit-project"))
-@pytest.mark.asyncio
 async def test_vertex_default_adc_keeps_project_snapshot_error(monkeypatch, tmp_path, explicit_project):
     from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 
-    (tmp_path / "application_default_credentials.json").write_text(json.dumps({
-        "type": "authorized_user", "client_id": "original-client", "client_secret": "test-secret",
-        "refresh_token": "test-refresh",
-    }))
-    (tmp_path / "configurations").mkdir()
-    config = tmp_path / "configurations" / "config_default"
+    _, config = _write_vertex_sdk_adc(tmp_path, None, client_id="original-client")
     config.write_text("invalid configuration")
     monkeypatch.setenv("CLOUDSDK_CONFIG", str(tmp_path))
     handler = LiteLLMAIHandler()

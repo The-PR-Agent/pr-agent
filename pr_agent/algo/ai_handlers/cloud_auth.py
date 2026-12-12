@@ -26,6 +26,12 @@ from urllib.parse import urlparse
 import litellm
 import openai
 
+from pr_agent.algo.ai_handlers.providers.vertex_adc import (
+    VERTEX_ADC_SCOPE,
+    load_captured_vertex_user_adc,
+    resolve_vertex_adc_project,
+)
+
 try:
     from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 except ImportError:
@@ -1509,7 +1515,7 @@ def _load_vertex_default_adc(snapshot, project_id):
     if snapshot["error"]:
         raise ValueError(f"Unable to snapshot default Vertex credentials: {snapshot['error']}")
     info = snapshot["info"]
-    scopes = ["https://www.googleapis.com/auth/cloud-platform"]
+    scopes = [VERTEX_ADC_SCOPE]
     credential_project = None
     if info is None:
         # Skip file-based discovery permanently when no file was captured.
@@ -1527,9 +1533,7 @@ def _load_vertex_default_adc(snapshot, project_id):
     else:
         credential_type = info.get("type")
         if credential_type == "authorized_user":
-            from google.oauth2.credentials import Credentials
-
-            loaded = Credentials.from_authorized_user_info(info, scopes=scopes)
+            return load_captured_vertex_user_adc(snapshot, project_id)
         elif credential_type == "service_account":
             from google.oauth2.service_account import Credentials
 
@@ -1573,14 +1577,7 @@ def _load_vertex_default_adc(snapshot, project_id):
         and not project_id and not snapshot["sdk_project"]
     ):
         credential_project = loaded.get_project_id(request=Request())
-    resolved_project = project_id or credential_project or snapshot["sdk_project"]
-    if not resolved_project:
-        if snapshot["sdk_project_error"]:
-            raise ValueError(f"Unable to snapshot Cloud SDK project: {snapshot['sdk_project_error']}")
-        raise ValueError("Could not resolve project_id")
-    if not isinstance(resolved_project, str):
-        raise TypeError("Expected project_id to be a str")
-    return loaded, resolved_project
+    return loaded, resolve_vertex_adc_project(snapshot, project_id, credential_project)
 
 
 def _install_vertex_default_adc_bridge():
