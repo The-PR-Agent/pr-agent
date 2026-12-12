@@ -16,6 +16,12 @@ from pr_agent.algo import (
     GPT6_PROVIDER_BRIDGE_MODELS,
     MAX_TOKENS,
 )
+from pr_agent.algo.ai_handlers.model_metadata import (
+    MODEL_INFO_LOOKUP_NAME,
+    MODEL_INFO_SOURCE,
+    model_info_input_limit,
+    prepare_model_info_lookup,
+)
 from pr_agent.algo.token_handler import TokenEncoder, TokenHandler
 from pr_agent.config_loader import get_settings
 from pr_agent.log import get_logger
@@ -160,7 +166,7 @@ def _resolve_max_tokens(model, ignore_max_model_tokens=False, *, custom_llm_prov
     (2) If the model is in './pr_agent/algo/__init__.py', use the value from there.
     (3) else if 'config.custom_model_max_tokens' is set to a positive value, use it.
     (4) Resolve a supported GPT-5.x/GPT-6 alias to its registered base-model value.
-    (5) else, query LiteLLM for provider-qualified and bare alias bases before the original model.
+    (5) else, query model metadata for provider-qualified and bare alias bases before the original model.
     (6) else, return None so callers can prepare a provider-specific context window.
 
     For all cases, we further limit the number of tokens to 'config.max_model_tokens' if it is set.
@@ -176,7 +182,7 @@ def _resolve_max_tokens(model, ignore_max_model_tokens=False, *, custom_llm_prov
         model, settings, custom_llm_provider, route_api_base=route_api_base,
         native_route_override=native_route_override,
     )
-    # Use custom or LiteLLM metadata limits for non-native Terra routes.
+    # Use custom or model metadata limits for non-native Terra routes.
     use_registered_context = native_gpt6_route or model_base != "gpt-6.1-terra"
     # Resolve supported aliases while preserving custom limits on non-native routes.
     if (
@@ -187,7 +193,7 @@ def _resolve_max_tokens(model, ignore_max_model_tokens=False, *, custom_llm_prov
     # Normalize GPT-5.x _thinking aliases before token-limit lookup to match
     # LiteLLMAIHandler request normalization.
     model_for_max_tokens = model
-    litellm_lookup_models = (model,)
+    lookup_models = (model,)
     verify_gateway_alias = False
     if model_base == "gpt-6.1-terra" and not native_gpt6_route:
         # Never infer a gateway's context limit from native Terra metadata.
@@ -200,17 +206,17 @@ def _resolve_max_tokens(model, ignore_max_model_tokens=False, *, custom_llm_prov
             and model.startswith(("openrouter/", "azure/", "azure_ai/"))
         ):
             # Native router/Azure model records cannot establish a custom endpoint's limit.
-            litellm_lookup_models = ()
+            lookup_models = ()
         elif provider and provider not in ("openai", "aiohttp_openai"):
             # Custom deployments must use exact provider-qualified metadata.
             qualified_alias = model if model.startswith(f"{provider}/") else f"{provider}/{model}"
             verify_gateway_alias = True
-            litellm_lookup_models = (qualified_alias,)
+            lookup_models = (qualified_alias,)
         else:
             # Only use metadata specific to the gateway deployment; native Terra
             # and its normal OpenAI-qualified identity do not establish a gateway limit.
             verify_gateway_alias = True
-            litellm_lookup_models = (
+            lookup_models = (
                 (model,) if model != model_base and model != f"openai/{model_base}" else ()
             )
     if isinstance(model, str):
@@ -229,7 +235,7 @@ def _resolve_max_tokens(model, ignore_max_model_tokens=False, *, custom_llm_prov
             else:
                 provider_prefix = "openai/"
             provider_model = provider_prefix + model_for_max_tokens
-            litellm_lookup_models = tuple(dict.fromkeys((provider_model, model_for_max_tokens, model)))
+            lookup_models = tuple(dict.fromkeys((provider_model, model_for_max_tokens, model)))
     if model in GPT6_MAX_INPUT_TOKENS and not native_gpt6_route and custom_max_tokens > 0:
         max_tokens_model = custom_max_tokens
     elif model in MAX_TOKENS and use_registered_context:
@@ -239,25 +245,18 @@ def _resolve_max_tokens(model, ignore_max_model_tokens=False, *, custom_llm_prov
     elif model_for_max_tokens in MAX_TOKENS and use_registered_context:
         max_tokens_model = MAX_TOKENS[model_for_max_tokens]
     else:
-        # Fallback: ask LiteLLM for the model's metadata before giving up.
         max_tokens_model = 0
-        if model_info_lookup is None:
-            import litellm
-            model_info_lookup = litellm.get_model_info
-        if verify_gateway_alias:
-            import litellm
-            litellm_lookup_models = tuple(
-                m for m in litellm_lookup_models
-                if _model_info_input_limit(litellm.model_cost.get(m)) is not None
-            )
+        lookup_models, model_info_lookup = prepare_model_info_lookup(
+            lookup_models, model_info_lookup, require_exact=verify_gateway_alias,
+        )
         # Try provider-qualified and bare bases before the raw alias.
-        for lookup_model in litellm_lookup_models:
+        for lookup_model in lookup_models:
             try:
                 model_info = model_info_lookup(lookup_model)
             except Exception:
-                get_logger().debug(f"litellm.get_model_info could not resolve model '{lookup_model}'")
+                get_logger().debug(f"{MODEL_INFO_LOOKUP_NAME} could not resolve model '{lookup_model}'")
                 model_info = None
-            parsed_max_tokens = _model_info_input_limit(model_info)
+            parsed_max_tokens = model_info_input_limit(model_info)
             if parsed_max_tokens is not None:
                 max_tokens_model = parsed_max_tokens
                 get_logger().debug(f"Resolved token limit for '{model}': {max_tokens_model}")
@@ -272,20 +271,10 @@ def _resolve_max_tokens(model, ignore_max_model_tokens=False, *, custom_llm_prov
     return max_tokens_model
 
 
-def _model_info_input_limit(model_info) -> int | None:
-    if not model_info:
-        return None
-    try:
-        value = int(model_info.get("max_input_tokens"))
-    except (AttributeError, TypeError, ValueError, OverflowError):
-        return None
-    return value if value > 0 else None
-
-
 def _raise_unresolved_model_limit(model: str):
     message = (
         f"Unable to resolve a positive input-token limit for model '{model}' from PR-Agent's built-in limits"
-        " or LiteLLM metadata. Set config.custom_model_max_tokens to a verified positive input-token limit."
+        f" or {MODEL_INFO_SOURCE}. Set config.custom_model_max_tokens to a verified positive input-token limit."
         " config.max_model_tokens only caps a resolved limit; it cannot supply a missing model limit."
     )
     get_logger().error(message)
