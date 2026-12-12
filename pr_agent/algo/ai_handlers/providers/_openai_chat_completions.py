@@ -69,7 +69,7 @@ def _chat_response_error(
     return status_error(message, response=clean_response, body=None)
 
 
-def _chat_403_error_type(error: APIStatusError, provider: Literal["openai", "azure"]) -> type[APIStatusError]:
+def _classify_openai_status_error(error: APIStatusError, provider: Literal["openai", "azure"]) -> type[APIStatusError]:
     body = error.body if isinstance(error.body, dict) else {}
     nested = body.get("error")
     payload = nested if isinstance(nested, dict) else body
@@ -115,6 +115,9 @@ def _chat_403_error_type(error: APIStatusError, provider: Literal["openai", "azu
     invalid_request = "invalid_request_error" in text
     if invalid_request and "model_not_found" in text:
         return NotFoundError
+    if error.status_code != 403 and "A timeout occurred" in text:
+        # Preserve validation-status retries when timeout wording precedes a generic size error.
+        return APIStatusError
     if (
         (invalid_request and "content_policy_violation" in text)
         or ("Invalid prompt" in text and "violating our usage policy" in text)
@@ -140,7 +143,7 @@ def _redacted_openai_status_error(
     status = error.status_code
     error_type = type(error)
     if status == 403:
-        error_type = _chat_403_error_type(error, provider)
+        error_type = _classify_openai_status_error(error, provider)
         if error_type is RateLimitError:
             # The pinned direct OpenAI route uses a synthetic 429 for provider rate-limit replies.
             status = 429
@@ -156,12 +159,20 @@ def _redacted_openai_status_error(
             "maximum context length", "input is too long", "too many tokens",
         )):
             message += ": maximum context length exceeded"
+    elif provider == "openai" and status in (400, 409, 413):
+        # Some validation envelopes are rate limits, including capacity and size messages.
+        classified = _classify_openai_status_error(error, provider)
+        if classified is RateLimitError:
+            error_type, status = RateLimitError, 429
+        elif classified is BadRequestError and "Request too large" in f"{error.message} {error.body!r}":
+            # A terminal invalid request or context-limit marker takes precedence over a size message.
+            error_type = BadRequestError
     if error.code == "insufficient_quota" or any(phrase in detail for phrase in (
         "credit balance is too low", "insufficient credits", "insufficient balance", "insufficient_quota",
     )):
         message += ": insufficient_quota"
 
-    if isinstance(error, BadRequestError):
+    if isinstance(error, BadRequestError) or (status in (409, 413) and error_type is BadRequestError):
         # Preserve the fixed LangChain markers without adding a reviewer reason for a different phrase.
         if error.code == "context_length_exceeded" or "context_length_exceeded" in str(error):
             message += ": context_length_exceeded"

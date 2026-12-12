@@ -3044,6 +3044,11 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeyp
       for version, field in product(
           (None, "2025-04-01-preview", "v1"),
           ("error", "output", "content", "usage", "incomplete_details", "list", "text", "json"))),
+    *((None, status, detail, "Chat Completions request failed", 5) for status, detail in product(
+        (400, 409, 413), ("Rate limit reached", "Request too large", "Service tier capacity exceeded"),
+    )),
+    (None, 409, "Request too large. A timeout occurred", "Chat Completions request failed", 2),
+    (None, 413, "Request too large. Maximum context length is 10", "maximum context length exceeded", 1),
     (None, 200, "deep-json", "OpenAI Responses request failed", 2),
     (None, 200, "request", "Expected a text-only Responses request", 0),
     (None, 307, "redirect", "OpenAI Responses request failed", 2),
@@ -3059,8 +3064,7 @@ async def test_prepared_chat_status_preserves_safe_classification(monkeypatch, v
         target = body["output"][0] if detail == "content" else body
         target[detail] = {"code": "unknown", "message": "fixture-secret"} if detail == "error" else "fixture-secret"
     headers = {"Retry-After": "7", "X-Private": "fixture-secret"}
-    if detail == "redirect":
-        headers["Location"] = "https://other.invalid"
+    headers |= {"Location": "https://other.invalid"} if detail == "redirect" else {}
     if detail in ("json", "deep-json"):
         headers["Content-Type"] = "application/json"
     raw_bodies = {"text": b"fixture-secret", "json": b"fixture-secret", "deep-json": b"[" * 100_000 + b"]" * 100_000}
@@ -3082,14 +3086,14 @@ async def test_prepared_chat_status_preserves_safe_classification(monkeypatch, v
         await complete(request, route, base_url=endpoint, api_key="fixture-key", api_version=version,
                        http_client_factory=factory)
     assert [call.args[0].url.host for call in respond.call_args_list] == [httpx.URL(endpoint).host] * sends
-    assert respond.call_count == sends and [call.args for call in wait.await_args_list] == [(0.0,)] * (sends - 1)
+    assert [call.args for call in wait.await_args_list] == [((7.0 if sends == 5 else 0.0),)] * (sends - 1)
     if not sends:
         return
     error = caught.value.__cause__ or caught.value
     if detail == "timeout":
         assert isinstance(error, openai.APITimeoutError)
     else:
-        assert error.status_code == status and not error.response.content
+        assert error.status_code == (429 if sends == 5 else status) and not error.response.content
         assert dict(error.response.headers) == ({} if status == 200 else {"retry-after": "7.0"})
     assert error.__cause__ is error.__context__ is error.body is None
     assert str(error.request.url) == ("/responses" if responses else "/chat/completions") and not error.request.content
@@ -6811,6 +6815,7 @@ async def test_non_openai_request_does_not_inspect_responses_model_info(monkeypa
     ("gpt-5-pro", "deployment", "custom-deployment", True, True),
     ("custom-deployment", "deployment", "gpt-5-pro", False, False),
     ("custom-deployment", "deployment", "GPT-5-Pro", False, False),
+    ("azure/openai/gpt-5-pro", None, None, False, False),
 ))
 async def test_responses_routing_controls_sdk_headers(monkeypatch, model, setting, value, sdk_headers, foreign_header):
     if setting == "experiment":
@@ -6823,6 +6828,8 @@ async def test_responses_routing_controls_sdk_headers(monkeypatch, model, settin
     if foreign_header:
         monkeypatch.setattr(litellm, "headers", {"X-Another-Request": "secret"})
     kwargs = await _call(LiteLLMAIHandler(), model)
+    if model == "azure/openai/gpt-5-pro":
+        assert kwargs["model"] == "azure/gpt-5-pro"
     if setting == "deployment":
         assert kwargs["deployment_id"] == value
     if sdk_headers:
@@ -6914,13 +6921,6 @@ async def test_prepared_responses_matches_legacy(monkeypatch, reason, finish_rea
     assert (sent[0][0].get("reasoning"), "temperature" in sent[0][0]) == (effort and {"effort": effort}, not effort)
     assert (result.text, result.finish_reason) == expected == (" partial ", finish_reason)
     assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (1, 2, 3)
-
-
-async def test_stacked_azure_openai_gpt5_prefix_selects_responses_header_guard():
-    kwargs = await _call(LiteLLMAIHandler(), "azure/openai/gpt-5-pro")
-
-    assert kwargs["model"] == "azure/gpt-5-pro"
-    assert "headers" not in kwargs
 
 
 async def test_openai_request_merges_explicit_extra_headers(monkeypatch):
