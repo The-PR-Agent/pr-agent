@@ -836,8 +836,9 @@ jira_requirements_field = "customfield_10127"
 
 @pytest.mark.parametrize(("section", "key", "allowed"), [
     ("linear", "team_keys", ["ENG"]), ("asana", "project_gids", ["42"]),
+    *(("litellm", key, ["otel"]) for key in ("success_callback", "failure_callback", "service_callback")),
 ])
-def test_external_ticket_scope_is_host_only(monkeypatch, settings_snapshot, section, key, allowed):
+def test_provider_list_settings_are_host_only(monkeypatch, settings_snapshot, section, key, allowed):
     provider = FakeGitProvider(repo_settings_bytes=f'[{section}]\n{key} = ["*"]\n'.encode())
     _install_provider(monkeypatch, provider)
     settings = get_settings()
