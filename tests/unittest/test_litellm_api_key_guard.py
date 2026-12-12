@@ -39,6 +39,7 @@ from pr_agent.algo.ai_handlers.litellm_ai_handler import DUMMY_LITELLM_API_KEY, 
 from pr_agent.algo.ai_handlers.providers import azure_oidc
 from pr_agent.algo.ai_handlers.providers.azure_oidc import AzureOIDCExchange
 from pr_agent.algo.ai_handlers.providers.openai_compatible import build_openai_chat_model, build_openai_compatible_model
+from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
 from pr_agent.algo.run_details import init_run_details
 
 
@@ -343,10 +344,7 @@ async def _assert_native_azure_ad_auth(
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     async with _native_chat_logging_worker(monkeypatch):
         async def invoke(selected):
-            if entrypoint == "chat":
-                await selected.chat_completion("azure/gpt-4o", "sys", "usr")
-            else:
-                await selected.probe_completion("azure/gpt-4o")
+            await _invoke_chat_or_probe(selected, "azure/gpt-4o", entrypoint)
 
         if concurrent_handlers:
             async with asyncio.TaskGroup() as group:
@@ -3305,6 +3303,62 @@ async def test_gemini_palm_transport_uses_request_local_credentials(monkeypatch,
     assert all(json.loads(body) == json.loads(captured[0]) for body in captured[1:])
 
 
+@pytest.mark.parametrize(("failure", "error", "sends", "wait"), (
+    *((code, openai.BadRequestError, 1, None) for code in (201, 400, 403, 409, 413)),
+    (401, openai.AuthenticationError, 1, None), (404, openai.NotFoundError, 2, 0),
+    (429, openai.RateLimitError, 2, 0.123),
+    *((code, openai.InternalServerError, 2, 0.123) for code in (302, 500)),
+    *((code, openai.APIStatusError, 2, 0.123) for code in (502, 503)),
+    *((kind, openai.APITimeoutError, 2, 0) for kind in (408, 504, httpx.ReadTimeout, httpx.ConnectTimeout,
+                                                     httpx.WriteTimeout, httpx.PoolTimeout)),
+    (httpx.ReadTimeout, openai.APITimeoutError, 1, None), (httpx.ConnectError, openai.APIConnectionError, 4, 0.5),
+    *((kind, openai.APIConnectionError, 2, 0.5) for kind in (httpx.ReadError, httpx.RemoteProtocolError,
+                                                          httpx.WriteError, httpx.ProxyError)),
+))
+@pytest.mark.asyncio
+async def test_gemini_developer_preserves_retry_contract(monkeypatch, failure, error, sends, wait):
+    pytest.importorskip("langchain_google_genai")
+    endpoint, secret, model = "https://gemini-errors.invalid/v1beta", "synthetic-error-marker", "gemini/gemini-2.5-pro"
+    plan = CompletionRequest(model, model, [{"role": "system", "content": "sys"}, {"role": "user", "content": "usr"}],
+                             7.25, False, temperature=0.3, reasoning_effort="medium")
+    settings, sleep, captured = _make_settings(), AsyncMock(), []
+    settings.config.get = {"num_retries": 1, "retry_same_model_on_timeout": wait is not None}.get
+    monkeypatch.setattr(completion_retry, "wait_random_exponential", lambda **kwargs: lambda state: 0.5)
+
+    def respond(request):
+        captured.append(request)
+        if isinstance(failure, int):
+            return httpx.Response(failure, headers={"Retry-After": "0.123", "X-Private": secret},
+                                  json={"error": {"code": failure, "message": secret}}, request=request)
+        raise failure(secret, request=request)
+
+    @completion_retry.retry_sdk_completion(lambda: settings)
+    async def attempt():
+        await complete_prepared_chat(
+            plan, CompletionRoute("gemini", "gemini", model), base_url=endpoint, api_key=secret,
+            http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+        )
+
+    attempt.retry.sleep = sleep
+    with pytest.raises(error) as caught:
+        await attempt()
+    failure_error = caught.value
+    assert type(failure_error) is error and failure_error.body is None and failure_error.__context__ is None
+    assert "x-goog-api-key" not in failure_error.request.headers and not failure_error.request.content
+    assert secret not in str(failure_error)
+    assert len(captured) == sends and all(set(r.extensions["timeout"].values()) == {7.25} for r in captured)
+    assert [entry.args for entry in sleep.await_args_list] == ([] if wait is None else [(wait,)])
+    if isinstance(failure, int):
+        assert failure_error.status_code == {201: 422, 302: 500}.get(failure, failure)
+        if error is not openai.APITimeoutError:
+            assert not failure_error.response.content
+            assert dict(failure_error.response.headers) == {"retry-after": "0.123"}
+    else:
+        assert failure_error.status_code == (408 if error is openai.APITimeoutError else 500)
+        cause = failure_error.__cause__
+        assert type(cause) is failure and secret not in str(cause) and "x-goog-api-key" not in cause.request.headers
+
+
 @pytest.mark.parametrize("model", ("gemini-2.5-pro", "gemini-3-flash-preview"))
 @pytest.mark.parametrize("entrypoint", ("chat", "probe", "stream"))
 @pytest.mark.parametrize("initial_key", (None, "owned-key"))
@@ -3473,89 +3527,35 @@ async def test_native_openai_key_is_forwarded_explicitly(monkeypatch):
     assert litellm.api_key == "another-request-key"
 
 
+@pytest.mark.parametrize(("env", "overrides", "globals_", "key", "base"), (
+    pytest.param({"OPENAI_LIKE_API_KEY": "owned"}, {}, {"api_key": "foreign"}, "owned", None, id="native-vs-global"),
+    pytest.param({"OPENAI_LIKE_API_KEY": "owned", "OPENAI_API_KEY": "foreign"}, {}, {}, "owned", None,
+                 id="native-vs-openai-env"),
+    pytest.param({"OPENAI_LIKE_API_KEY": "owned"},
+                 {"OPENAI.KEY": "foreign", "OPENAI.API_BASE": "https://gateway.example/v1"},
+                 {}, "owned", "https://gateway.example/v1", id="native-vs-config"),
+    pytest.param({"OPENAI_LIKE_API_BASE": "https://openai-like.example/v1"}, {"OPENAI.KEY": "foreign"}, {},
+                 DUMMY_LITELLM_API_KEY, "https://openai-like.example/v1", id="native-endpoint-vs-config"),
+    pytest.param({"OPENAI_LIKE_API_BASE": "https://gateway.example/v1"},
+                 {"OPENAI.KEY": "owned", "OPENAI.API_BASE": "https://gateway.example/v1"},
+                 {}, "owned", "https://gateway.example/v1", id="matching-config"),
+    pytest.param({}, {}, {}, None, None, id="keyless"),
+    *(pytest.param({}, {}, {name: "foreign"}, DUMMY_LITELLM_API_KEY, None, id=name)
+      for name in ("api_key", "openai_key")),
+    pytest.param({"OPENAI_API_KEY": "foreign"}, {}, {}, DUMMY_LITELLM_API_KEY, None, id="unrelated-openai-env"),
+))
 @pytest.mark.asyncio
-async def test_native_openai_like_key_is_not_shadowed_by_placeholder(monkeypatch):
-    monkeypatch.setenv("OPENAI_LIKE_API_KEY", "native-openai-like-key")
-    monkeypatch.setattr(litellm, "api_key", "another-request-key")
-
-    kwargs = await _call(LiteLLMAIHandler(), "openai_like/my-model")
-
-    assert kwargs["api_key"] == "native-openai-like-key"
-    assert litellm.api_key == "another-request-key"
-
-
-@pytest.mark.asyncio
-async def test_native_openai_key_does_not_override_openai_like_key(monkeypatch):
-    monkeypatch.setenv("OPENAI_API_KEY", "native-openai-key")
-    monkeypatch.setenv("OPENAI_LIKE_API_KEY", "native-openai-like-key")
-
-    kwargs = await _call(LiteLLMAIHandler(), "openai_like/my-model")
-
-    assert kwargs["api_key"] == "native-openai-like-key"
-
-
-@pytest.mark.asyncio
-async def test_configured_openai_key_does_not_override_openai_like_key(monkeypatch):
-    overrides = {
-        "OPENAI.KEY": "configured-openai-key",
-        "OPENAI.API_BASE": "https://gateway.example/v1",
-    }
+async def test_openai_like_keeps_request_local_endpoint_and_key(monkeypatch, env, overrides, globals_, key, base):
+    for variable, value in env.items():
+        monkeypatch.setenv(variable, value)
+    for name, value in globals_.items():
+        monkeypatch.setattr(litellm, name, value)
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
-    monkeypatch.setenv("OPENAI_LIKE_API_KEY", "native-openai-like-key")
-
     kwargs = await _call(LiteLLMAIHandler(), "openai_like/my-model")
-
-    assert kwargs["api_base"] == "https://gateway.example/v1"
-    assert kwargs["api_key"] == "native-openai-like-key"
-
-
-@pytest.mark.asyncio
-async def test_configured_openai_key_is_not_sent_to_native_openai_like_endpoint(monkeypatch):
-    overrides = {"OPENAI.KEY": "configured-openai-key"}
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
-    monkeypatch.setenv("OPENAI_LIKE_API_BASE", "https://openai-like.example/v1")
-
-    kwargs = await _call(LiteLLMAIHandler(), "openai_like/my-model")
-
-    assert kwargs["api_base"] == "https://openai-like.example/v1"
-    assert kwargs["api_key"] == DUMMY_LITELLM_API_KEY
-
-
-@pytest.mark.asyncio
-async def test_configured_openai_key_reaches_same_native_openai_like_endpoint(monkeypatch):
-    overrides = {
-        "OPENAI.KEY": "configured-openai-key",
-        "OPENAI.API_BASE": "https://gateway.example/v1",
-    }
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
-    monkeypatch.setenv("OPENAI_LIKE_API_BASE", "https://gateway.example/v1")
-
-    kwargs = await _call(LiteLLMAIHandler(), "openai_like/my-model")
-
-    assert kwargs["api_base"] == "https://gateway.example/v1"
-    assert kwargs["api_key"] == "configured-openai-key"
-
-
-@pytest.mark.asyncio
-async def test_keyless_openai_like_does_not_receive_placeholder():
-    kwargs = await _call(LiteLLMAIHandler(), "openai_like/my-model")
-
-    assert "api_key" not in kwargs
-
-
-@pytest.mark.parametrize("fallback", ("litellm_api_key", "litellm_openai_key", "openai_environment"))
-@pytest.mark.asyncio
-async def test_openai_like_blocks_unrelated_openai_fallback(monkeypatch, fallback):
-    if fallback == "litellm_api_key":
-        monkeypatch.setattr(litellm, "api_key", "unrelated-openai-key")
-    elif fallback == "litellm_openai_key":
-        monkeypatch.setattr(litellm, "openai_key", "unrelated-openai-key")
-    else:
-        monkeypatch.setenv("OPENAI_API_KEY", "unrelated-openai-key")
-
-    kwargs = await _call(LiteLLMAIHandler(), "openai_like/my-model")
-
-    assert kwargs["api_key"] == DUMMY_LITELLM_API_KEY
+    assert ("api_key" in kwargs) is (key is not None) and kwargs.get("api_key") == key
+    if base is not None:
+        assert kwargs["api_base"] == base
+    assert all(getattr(litellm, name) == value for name, value in globals_.items())
 
 
 @pytest.mark.parametrize(("model", "environment_variable"), (

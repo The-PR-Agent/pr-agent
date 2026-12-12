@@ -8,8 +8,11 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 import httpx
+import openai
 from langchain_core.language_models import BaseChatModel
 from pydantic import Field, SecretStr
+
+from pr_agent.algo.ai_handlers.completion_retry import retry_after_seconds
 
 if TYPE_CHECKING:
     from langchain_core.messages import BaseMessage, UsageMetadata
@@ -26,6 +29,20 @@ _BLOCKED_REASONS = frozenset({
 _CONTENT_FILTER_REASONS = _BLOCKED_REASONS | {
     "LANGUAGE", "OTHER", "NO_IMAGE", "IMAGE_RECITATION", "IMAGE_OTHER", "ESCALATION",
 }
+_STATUS_ERRORS = {
+    400: openai.BadRequestError,
+    401: openai.AuthenticationError,
+    403: openai.PermissionDeniedError,
+    404: openai.NotFoundError,
+    429: openai.RateLimitError,
+    500: openai.InternalServerError,
+    503: openai.APIStatusError,
+}
+
+
+def _redacted_request(request: httpx.Request) -> httpx.Request:
+    url = request.url.copy_with(username="", password="", query=None, fragment=None)
+    return httpx.Request(request.method, url)
 
 
 class _GeminiDeveloperChat(BaseChatModel):
@@ -45,6 +62,7 @@ class _GeminiDeveloperChat(BaseChatModel):
 
     async def _agenerate(self, messages: list[BaseMessage], **kwargs) -> ChatResult:
         from google.genai import Client, types
+        from google.genai.errors import APIError as GeminiAPIError
         from google.genai.models import _GenerateContentResponse_from_mldev
         from langchain_core.messages import AIMessage
         from langchain_core.outputs import ChatGeneration, ChatResult
@@ -64,10 +82,58 @@ class _GeminiDeveloperChat(BaseChatModel):
             timeout=self.timeout_ms,
             retry_options=types.HttpRetryOptions(attempts=1),
         )
+        path = f"models/{_MODEL}:generateContent"
+        failure = cause = None
         with Client(vertexai=False, api_key=self.api_key.get_secret_value(), http_options=options) as client:
             async with client.aio as sdk:
                 # Use the SDK transport without reserializing the prepared Developer API fields.
-                response = await sdk._api_client.async_request("post", f"models/{_MODEL}:generateContent", body)
+                send = sdk._api_client.async_request
+                try:
+                    try:
+                        response = await send("post", path, body)
+                    except httpx.ConnectError:
+                        # The legacy POST transport reconnected once before any response.
+                        response = await send("post", path, body)
+                except GeminiAPIError as error:
+                    upstream = error.response
+                    request = (
+                        _redacted_request(upstream.request) if isinstance(upstream, httpx.Response)
+                        else httpx.Request("POST", path)
+                    )
+                    status = error.code
+                    details = error.details.get("error") if isinstance(error.details, dict) else None
+                    body_code = details.get("code") if isinstance(details, dict) else None
+                    if isinstance(error.message, str) and "API key not valid." in error.message:
+                        status = 401
+                    elif 500 <= status < 600 and body_code == 429:
+                        status = 429
+                    elif 200 <= status < 300:
+                        status = 422
+                    elif 300 <= status < 400:
+                        status = 500
+                    if status in (408, 504):
+                        failure = openai.APITimeoutError(request=request)
+                        failure.status_code = status
+                    else:
+                        default = openai.BadRequestError if status < 500 else openai.APIStatusError
+                        error_type = openai.BadRequestError if status == 403 and body_code == 403 else (
+                            _STATUS_ERRORS.get(status, default)
+                        )
+                        headers = upstream.headers if isinstance(upstream, httpx.Response) else {}
+                        retry_after = {"Retry-After": headers["retry-after"]} if retry_after_seconds(headers) else {}
+                        clean = httpx.Response(status, request=request, headers=retry_after)
+                        failure = error_type("Gemini Developer API request failed", response=clean, body=None)
+                except httpx.TransportError as error:
+                    request = _redacted_request(error.request)
+                    cause = type(error)("Gemini Developer API transport failed", request=request)
+                    if isinstance(error, httpx.TimeoutException):
+                        failure = openai.APITimeoutError(request=request)
+                        failure.status_code = 408
+                    else:
+                        failure = openai.APIConnectionError(request=request)
+                        failure.status_code = 500
+        if failure is not None:
+            raise failure from cause
         data = json.loads(response.body)
         candidates = data.get("candidates") or []
         if "blockReason" in (data.get("promptFeedback") or {}) or (
