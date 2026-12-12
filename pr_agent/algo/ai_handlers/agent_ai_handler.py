@@ -57,7 +57,7 @@ from pr_agent.algo.ai_handlers.request_plan import (
 )
 from pr_agent.algo.instruction_context import append_protected_system_instructions
 from pr_agent.algo.run_details import read_positive_response_cost, record_ai_call
-from pr_agent.algo.setting_utils import _as_bool_setting, normalize_setting_list
+from pr_agent.algo.setting_utils import _as_bool, _as_bool_setting, _as_list, normalize_setting_list
 from pr_agent.algo.url_safety import image_url_error
 from pr_agent.config_loader import get_settings
 from pr_agent.log import get_logger
@@ -111,6 +111,21 @@ _GEMINI_EFFORTS = {
     }),
 }
 _GEMINI_TEMPERATURE_MODELS = ("gemini-2.5-pro", "gemini-3-flash-preview")
+# The first-party OpenRouter slugs verified for this route, each with a built-in context budget. Adaptive Claude
+# models never receive a sampling temperature.
+_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+_OPENROUTER_ROUTERS = ("auto", "free", "fusion", "pareto-code")
+_OPENROUTER_SAMPLED = (
+    *_OPENROUTER_ROUTERS, "deepseek/deepseek-chat", "anthropic/claude-opus-4.6", "anthropic/claude-sonnet-4.5",
+    "anthropic/claude-sonnet-4.6",
+)
+_OPENROUTER_ADAPTIVE = tuple(f"anthropic/claude-{name}" for name in (
+    "fable-5", "fable-5.1", "fable-5.2", "haiku-5.5", "opus-4.7", "opus-4.8", "opus-5", "opus-5.5", "sonnet-5",
+    "sonnet-5.5",
+))
+_OPENROUTER_FINISH = ("stop", "length", "tool_calls", "content_filter", "function_call")
+_OPENROUTER_TAILS = (":nitro", ":floor", ":online", ":exacto")
+_OPENROUTER_ATTRIBUTION = (("OR_SITE_URL", "https://github.com/the-pr-agent/pr-agent"), ("OR_APP_NAME", "PR-Agent"))
 # Headers the Messages request owns. LiteLLM sends an explicit value beside its own instead of replacing it.
 _ANTHROPIC_OWNED_HEADERS = ("anthropic-beta", "anthropic-version", "authorization", "x-api-key")
 # Settings that Azure mode reproduces for the verified GPT-4o Chat Completions route.
@@ -272,6 +287,120 @@ def _capture_gemini_route(settings, models: tuple[str, ...], request_headers: Ma
             "temperature": name in _GEMINI_TEMPERATURE_MODELS and not _listed(model, no_temperature),
         }
     return {"api_key": key, "controls": controls}
+
+
+def _openrouter_slug(model: object) -> tuple[str, str] | None:
+    """Split a configured model into its verified slug and routing tail, or None when this route does not verify it."""
+    if not isinstance(model, str) or not model.startswith("openrouter/"):
+        return None
+    slug = model.removeprefix("openrouter/")
+    base = slug.removesuffix(next((tail for tail in _OPENROUTER_TAILS if slug.endswith(tail)), ""))
+    tail = slug[len(base):]
+    verified = base in (*_OPENROUTER_SAMPLED, *_OPENROUTER_ADAPTIVE) and not (tail and base in _OPENROUTER_ROUTERS)
+    return (base, tail) if verified else None
+
+
+def _openrouter_attribution_headers(request_headers: Mapping[str, str]) -> dict[str, str]:
+    """Add the HTTP-Referer, X-OpenRouter-Title and X-Title attribution headers without replacing explicit values."""
+    named = {name.lower(): value for name, value in request_headers.items()}
+    values = []
+    for variable, default in _OPENROUTER_ATTRIBUTION:
+        value = os.environ.get(variable) or ""
+        # LiteLLM reads these as secrets: a "true" would become a boolean header and a "false" the default.
+        if value.strip().lower() == "true" or not (value.isascii() and value.isprintable()):
+            raise ValueError(f"Configured OpenRouter AgentAIHandler requires a plain-text {variable}")
+        values.append(default if value.strip().lower() == "false" else value or default)
+    site = named["http-referer"] if "http-referer" in named else values[0]
+    title = named.get("x-openrouter-title", named.get("x-title", values[1]))
+    others = {name: value for name, value in request_headers.items() if name.lower() not in (
+        "http-referer", "x-openrouter-title", "x-title",
+    )}
+    return {**others, "HTTP-Referer": site, "X-OpenRouter-Title": title, "X-Title": title}
+
+
+def _capture_openrouter_controls(settings) -> dict:
+    """Capture OpenRouter provider routing, reasoning and the output cap with the legacy handler's precedence."""
+    from pr_agent.algo.utils import ReasoningEffort
+
+    section = settings.get("openrouter", {}) or {}
+    only, order = _as_list(section.get("provider_only", [])), _as_list(section.get("provider_order", []))
+    provider = {"only": only} if only else (
+        {"order": order, "allow_fallbacks": _as_bool(section.get("allow_fallbacks", True), default=True)}
+        if order else None
+    )
+    effort = str(section.get("reasoning_effort", "") or "").strip().lower()
+    try:
+        ReasoningEffort(effort) if effort else None
+    except ValueError:
+        get_logger().warning(f"Ignoring invalid openrouter.reasoning_effort '{effort}'.")
+        effort = ""
+    tokens = coerce_request_tokens(section.get("reasoning_max_tokens", 0))
+    if effort == "none":
+        reasoning = {"enabled": False}
+    elif tokens > 0:
+        reasoning = {"max_tokens": tokens}
+    else:
+        reasoning = {"effort": "xhigh" if effort == "max" else effort} if effort else None
+    cap = max(0, coerce_request_tokens(section.get("max_tokens", 0)))
+    return {"provider": provider, "reasoning": reasoning, "max_tokens": cap}
+
+
+def _capture_openrouter_route(settings, models: tuple[str, ...], request_headers: Mapping[str, object]) -> dict:
+    """Capture the first-party OpenRouter route verified for the supported models with a captured API key."""
+    from pr_agent.algo.token_budget import _resolve_max_tokens
+
+    slugs = [_openrouter_slug(model) for model in models]
+    if None in slugs:
+        raise ValueError("Configured OpenRouter AgentAIHandler requires verified openrouter/ models")
+    base = settings.get("OPENROUTER.API_BASE", None) or next(
+        (value for name in PROVIDER_API_BASE_ENV_VARS["openrouter"] if (value := os.environ.get(name))), None,
+    )
+    if base is not None and base.rstrip("/") != _OPENROUTER_BASE_URL:
+        raise ValueError(f"Configured OpenRouter AgentAIHandler requires the {_OPENROUTER_BASE_URL} endpoint")
+    names = [name.lower() for name in request_headers]
+    if (
+        len(set(names)) != len(names) or not all(isinstance(value, str) for value in request_headers.values())
+        or "authorization" in names
+    ):
+        raise ValueError("Configured OpenRouter AgentAIHandler requires unique string headers and no authorization")
+    key = settings.get(PROVIDER_SETTING_PATHS["openrouter"]["api_key"], None) or next(
+        (value for name in PROVIDER_API_KEY_ENV_VARS["openrouter"] if (value := os.environ.get(name))), None,
+    )
+    if not isinstance(key, str) or not _CREDENTIAL.fullmatch(key):
+        raise ValueError("Configured OpenRouter AgentAIHandler requires a captured OpenRouter API key")
+    config = settings.config
+    no_temperature = _capture_no_temperature_models(config)
+    additional = coerce_string_list_config(config.get("additional_reasoning_effort_models", None))
+    if additional is None or not all(isinstance(entry, str) and entry.strip() for entry in additional):
+        raise ValueError("OpenRouter AgentAIHandler requires a list of additional_reasoning_effort_models names")
+    thinking = config.get("enable_claude_adaptive_thinking", False) or config.get(
+        "enable_claude_extended_thinking", False,
+    )
+    overrides = config.get("claude_adaptive_thinking_models_override", []) or config.get(
+        "claude_extended_thinking_models_override", [],
+    )
+    if overrides or thinking and any(slug.startswith("anthropic/") for slug, _ in slugs):
+        raise ValueError("OpenRouter AgentAIHandler does not support Claude thinking settings")
+    if capture_cache_control_injection_points(settings.get("LITELLM.CACHE_CONTROL_INJECTION_POINTS", None)) and any(
+        slug.startswith("anthropic/") for slug, _ in slugs
+    ):
+        raise ValueError("OpenRouter AgentAIHandler does not support prompt cache injection points for Claude")
+    controls = {}
+    for model, (slug, tail) in zip(models, slugs, strict=True):
+        family = model.removesuffix(tail) if tail in (":nitro", ":floor") else model
+        if _listed(model.removesuffix(tail), additional):
+            raise ValueError("OpenRouter AgentAIHandler does not support additional_reasoning_effort_models")
+        if _resolve_max_tokens(
+            model, True, custom_llm_provider="openrouter", model_info_lookup=lambda _: None,
+            route_api_base=_OPENROUTER_BASE_URL,
+        ) is None:
+            raise ValueError("OpenRouter AgentAIHandler requires a built-in or custom_model_max_tokens context limit")
+        controls[model] = {
+            "transport_model": f"openrouter/{model}" if slug in _OPENROUTER_ROUTERS else model,
+            "temperature": slug in _OPENROUTER_SAMPLED and not any(_listed(c, no_temperature) for c in (model, family)),
+        }
+    return {"api_key": key, "headers": _openrouter_attribution_headers(request_headers), "models": controls,
+            **_capture_openrouter_controls(settings)}
 
 
 def _listed(model: str, names) -> bool:
@@ -536,10 +665,12 @@ async def complete_prepared_chat(
 
         if auth_token is not None:
             raise ValueError("OpenRouter Chat Completions uses API-key authentication")
-        return await complete_openrouter_chat(
+        result = await complete_openrouter_chat(
             request, route, base_url=base_url, api_key=api_key, extra_headers=extra_headers,
             http_client_factory=http_client_factory,
         )
+        assert result is not None
+        return result
     if route.transport == "bedrock_mantle":
         if not auth_token or api_key or any(
             value is not None for value in (bedrock_credentials, vertex_project, vertex_location)
@@ -721,8 +852,15 @@ def _normalize_claude_prompts(model: str, system_prompt: str, user_prompt: str) 
     return system_prompt or "No system prompt provided", user_prompt
 
 
+def _normalize_openrouter_prompts(model: str, system_prompt: str, user_prompt: str) -> tuple[str, str]:
+    """Return the prompt strings the request sends: only a Claude slug replaces an empty system prompt."""
+    return _normalize_claude_prompts(model, system_prompt, user_prompt) if "claude" in model else (
+        system_prompt, user_prompt,
+    )
+
+
 class AgentAIHandler(BaseAiHandler):
-    """Programmatic text chat for GPT-4o and the direct GPT-6 defaults, or configured Azure GPT-4o, Claude or Gemini."""
+    """Programmatic text chat for GPT-4o and the GPT-6 defaults, or configured Azure, Claude, Gemini or OpenRouter."""
 
     def __init__(
         self,
@@ -757,6 +895,7 @@ class AgentAIHandler(BaseAiHandler):
         self._azure = None
         self._anthropic = None
         self._gemini = None
+        self._openrouter = None
         self._cache_points = None
         self._auth_token = None
         self._tracing = None
@@ -797,15 +936,22 @@ class AgentAIHandler(BaseAiHandler):
             isinstance(model, str) and model.removeprefix("anthropic/").startswith("claude") for model in models
         )
         is_gemini = not is_azure and any(isinstance(model, str) and model.startswith("gemini/") for model in models)
+        is_openrouter = not is_azure and any(
+            isinstance(model, str) and model.startswith("openrouter/") for model in models
+        )
         options = capture_openai_request_options(settings, os.environ)
         request_headers = capture_request_headers(settings)
         defaults = capture_openai_header_defaults(os.environ, request_headers)
-        if (organization := options.get("organization")) and not is_azure and not is_anthropic and not is_gemini:
+        if (
+            (organization := options.get("organization"))
+            and not (is_azure or is_anthropic or is_gemini or is_openrouter)
+        ):
             request_headers = {name: value for name, value in request_headers.items() if name.lower() != _ORGANIZATION}
             request_headers["OpenAI-Organization"] = organization
         azure = _capture_azure_route(settings, models) if is_azure else None
         anthropic = _capture_anthropic_route(settings, models, request_headers) if is_anthropic else None
         gemini = _capture_gemini_route(settings, models, request_headers) if is_gemini else None
+        openrouter = _capture_openrouter_route(settings, models, request_headers) if is_openrouter else None
         if azure is not None:
             no_temperature = settings.get("CONFIG.NO_TEMPERATURE_MODELS", None) or []
             if not isinstance(no_temperature, list | tuple) or any(
@@ -817,7 +963,7 @@ class AgentAIHandler(BaseAiHandler):
                 raise ValueError(
                     "Langfuse model attempts require a non-streaming first-party OpenAI Chat Completions route"
                 )
-        elif anthropic is not None or gemini is not None:
+        elif anthropic is not None or gemini is not None or openrouter is not None:
             seed = configured_request_seed(
                 settings.config.get("seed", -1), warn=lambda message: get_logger().warning(message),
             )
@@ -843,18 +989,23 @@ class AgentAIHandler(BaseAiHandler):
                 http_client_factory = httpx2.AsyncClient  # The Anthropic SDK accepts only its own HTTPX client.
         elif gemini:
             base_url, secret = _GEMINI_ORIGIN, gemini["api_key"]
+        elif openrouter:
+            base_url, secret = _OPENROUTER_BASE_URL, openrouter["api_key"]
         else:
             base_url = options.get("api_base") or _DIRECT_OPENAI_CHAT_BASE_URL
             secret = options.get("api_key") or os.environ.get("OPENAI_API_KEY") or ""
         handler = cls(
-            model="gpt-4o" if azure or anthropic or gemini else models[0], base_url=base_url, api_key=secret,
+            model="gpt-4o" if azure or anthropic or gemini or openrouter else models[0], base_url=base_url,
+            api_key=secret,
             timeout=settings.config.ai_timeout, http_client_factory=http_client_factory,
         )
         handler._models = models
         handler._tracing = tracing
         if azure:
             handler._api_key, handler._azure = azure["api_key"], azure
-        handler._reasoning_effort = None if azure or anthropic or gemini else "medium" if effort is None else effort
+        handler._reasoning_effort = (
+            None if azure or anthropic or gemini or openrouter else "medium" if effort is None else effort
+        )
         handler._service_tier = service_tier
         handler._send_request_user = _as_bool_setting(
             settings.config.get("add_user_to_requests", False), setting_name="CONFIG.ADD_USER_TO_REQUESTS",
@@ -864,7 +1015,7 @@ class AgentAIHandler(BaseAiHandler):
             setting_name="LITELLM.ADD_SESSION_ID_TO_REQUESTS",
         )
         handler._seed_setting = settings.config.get("seed", -1)
-        handler._image_input = not (azure or anthropic or gemini)
+        handler._image_input = not (azure or anthropic or gemini or openrouter)
         handler._max_output_tokens = configured_request_output_cap(
             settings.config.get("max_output_tokens", 0), warn=lambda message: get_logger().warning(message),
         )
@@ -888,6 +1039,11 @@ class AgentAIHandler(BaseAiHandler):
             handler._account = {"extra_headers": request_headers}
             # LiteLLM validates these points for Gemini but never sends them.
             capture_cache_control_injection_points(settings.get("LITELLM.CACHE_CONTROL_INJECTION_POINTS", None))
+        if openrouter:
+            handler._api_key, handler._openrouter = openrouter["api_key"], openrouter
+            handler._account = {"extra_headers": openrouter["headers"]}
+            handler.get_output_token_limit = handler._openrouter_output_limit
+            handler.normalize_request_prompts = _normalize_openrouter_prompts
         handler.get_output_token_reserve = handler._get_configured_output_token_reserve
         return handler
 
@@ -897,15 +1053,31 @@ class AgentAIHandler(BaseAiHandler):
 
         info = _AZURE_GPT4O_MODEL_INFO if self._azure else _GEMINI_MODEL_INFO if self._gemini else {}
         options = {"model_info_lookup": info.get} if model in info else {}
+        route = {}
+        if self._openrouter:
+            # The built-in and custom limits are the only ones available without LiteLLM or an OpenRouter lookup.
+            route = {"custom_llm_provider": "openrouter", "route_api_base": _OPENROUTER_BASE_URL}
+            options = {**route, "model_info_lookup": lambda _: None}
         window = get_max_tokens(model, ignore_max_model_tokens=ignore_max_model_tokens, **options)
-        return window, get_max_input_tokens(model)
+        return window, get_max_input_tokens(model, **route)
 
     def _anthropic_output_limit(self, model: str) -> int:
         """Return the output cap this handler sends for the model, or 0 for the provider default."""
         return (self._anthropic.get(model) or {}).get("max_tokens") or 0
 
+    def _openrouter_output_limit(self, model: str) -> int:
+        """Return the lower of config.max_output_tokens and openrouter.max_tokens, or 0 for the provider default."""
+        return min((cap for cap in (self._max_output_tokens, self._openrouter["max_tokens"]) if cap > 0), default=0)
+
     def _get_configured_output_token_reserve(self, model: str, default_output_tokens: int) -> int:
         limit = self._anthropic_output_limit(model) if self._anthropic else self._max_output_tokens
+        if self._openrouter:
+            if limit := self._openrouter_output_limit(model):
+                return limit
+            # Without a cap the answer shares the window with the reasoning token budget.
+            return coerce_request_tokens(default_output_tokens) + (self._openrouter["reasoning"] or {}).get(
+                "max_tokens", 0,
+            )
         return limit or coerce_request_tokens(default_output_tokens)
 
     def prompt_cache_active(self, model: str, *, prompt_tokens: int | None = None) -> bool:
@@ -934,6 +1106,9 @@ class AgentAIHandler(BaseAiHandler):
             return name, CompletionRoute("anthropic", "anthropic", name), {"auth_token": self._auth_token}
         if self._gemini:
             return model, CompletionRoute("gemini", "gemini", model), {}
+        if self._openrouter:
+            routed = self._openrouter["models"][model]["transport_model"]
+            return routed, CompletionRoute("openrouter", "openrouter", routed), {}
         if not self._azure:
             return model, CompletionRoute("openai", "openai", model), {}
         deployment_id = self.deployment_id or None
@@ -960,8 +1135,8 @@ class AgentAIHandler(BaseAiHandler):
                 raise ValueError("AgentAIHandler supports text prompts")
             messages = self.build_request_messages(model, system, user, image_path=img_path)
             return await self._chat_completion_with_retry(model, messages, temperature, img_path)
-        if self._anthropic:
-            system, _ = _normalize_claude_prompts(model, system, user)
+        if self._anthropic or self._openrouter:
+            system, _ = self.normalize_request_prompts(model, system, user)
         messages = self.build_request_messages(model, system, user)
         if self._cache_points:
             from pr_agent.algo.prompt_fragments import render_skills_prefix
@@ -985,8 +1160,8 @@ class AgentAIHandler(BaseAiHandler):
 
     async def count_input_tokens(self, model: str, patch: str) -> int | None:
         """Count input for a model selected at construction."""
-        if self._azure:
-            return 0  # Azure GPT-4o uses the local TokenHandler estimate.
+        if self._azure or self._openrouter:
+            return 0  # Azure GPT-4o and OpenRouter use the local TokenHandler estimate.
         if model not in self._models:
             return None
         if self._anthropic or self._gemini:
@@ -1025,6 +1200,19 @@ class AgentAIHandler(BaseAiHandler):
             )
             return
         routed, route, credentials = self._route(model)
+        if self._openrouter:
+            from pr_agent.algo.ai_handlers.providers.openrouter_chat import complete_openrouter_chat
+
+            request = CompletionRequest(
+                model=routed, transport_model=routed, messages=[{"role": "system", "content": "Say ping"}],
+                timeout=timeout, streaming=False, max_tokens=max_tokens,
+            )
+            await complete_openrouter_chat(
+                request, route, base_url=self._base_url, api_key=self._api_key,
+                extra_headers=self._request_account().get("extra_headers"),
+                http_client_factory=self._http_client_factory, probe=True,
+            )
+            return
         request = CompletionRequest(
             model=routed, transport_model=routed, messages=[{"role": "system", "content": "Say ping"}],
             timeout=timeout, streaming=False,
@@ -1064,6 +1252,18 @@ class AgentAIHandler(BaseAiHandler):
                 max_tokens=self._max_output_tokens or None,
             )
             return await self._complete_and_record(model, request, route, credentials, base_url=control["base_url"])
+        if self._openrouter:
+            from pr_agent.git_providers.git_provider import redact_credentials
+
+            routed, route, credentials = self._route(model)
+            request = CompletionRequest(
+                model=routed, transport_model=routed, messages=messages, timeout=self._timeout, streaming=False,
+                temperature=temperature if self._openrouter["models"][model]["temperature"] else None,
+                max_tokens=self._openrouter_output_limit(model) or None,
+                user=(request_user_field(redact_url=redact_credentials) or None) if self._send_request_user else None,
+                openrouter_reasoning=self._openrouter["reasoning"], openrouter_provider=self._openrouter["provider"],
+            )
+            return await self._complete_and_record(model, request, route, credentials)
         effort = self._reasoning_effort
         if effort is not None:
             effort = clamp_gpt6_reasoning_effort(
@@ -1101,7 +1301,7 @@ class AgentAIHandler(BaseAiHandler):
         )
         cache_tokens = dict(result.reported_cache_tokens)
         if self._gemini and usage is not None:
-            # Gemini reports its cache reads in the usage details, not in the response metadata.
+            # This route reports its cache reads in the usage details, not in the response metadata.
             if cache_read := run_details._read_token_field(usage.get("input_token_details"), "cache_read"):
                 cache_tokens["cache_read_input_tokens"] = cache_read
         record_ai_call(
@@ -1113,4 +1313,7 @@ class AgentAIHandler(BaseAiHandler):
             } if usage is not None else None,
             model=model, cost_usd=result.cost_usd,
         )
-        return result.text, result.finish_reason
+        finish_reason = result.finish_reason
+        if self._openrouter and finish_reason is not None and finish_reason not in _OPENROUTER_FINISH:
+            finish_reason = "stop"
+        return result.text, finish_reason

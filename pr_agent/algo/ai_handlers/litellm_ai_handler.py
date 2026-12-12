@@ -184,7 +184,7 @@ from pr_agent.algo.instruction_context import append_protected_system_instructio
 from pr_agent.algo.prompt_fragments import render_skills_prefix
 from pr_agent.algo.run_details import _response_field, read_positive_response_cost, record_ai_call
 from pr_agent.algo.run_output import get_version
-from pr_agent.algo.setting_utils import _as_bool_setting, normalize_setting_list
+from pr_agent.algo.setting_utils import _as_bool, _as_bool_setting, _as_list, normalize_setting_list
 from pr_agent.algo.skills_loader import get_skills_context
 from pr_agent.algo.token_budget import _gpt6_budget_model
 from pr_agent.algo.url_safety import image_url_error
@@ -228,20 +228,6 @@ def _first_environment_value(environment_variables):
         if value:
             return value
     return None
-
-
-def _as_bool(value, default: bool) -> bool:
-    """Preserve the old invalid-string fallback while accepting integer flags."""
-    return _as_bool_setting(value, default=False if isinstance(value, str) else default)
-
-
-def _as_list(value) -> list:
-    """Parse a config value that may arrive as an list[str] (toml) or a string (env override)."""
-    if isinstance(value, (list, tuple)):
-        return [str(v).strip() for v in value if str(v).strip()]
-    if isinstance(value, str):
-        return [v.strip() for v in value.split(",") if v.strip()]
-    return []
 
 
 def _configured_client_retries():

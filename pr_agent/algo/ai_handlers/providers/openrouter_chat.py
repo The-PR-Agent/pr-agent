@@ -88,9 +88,10 @@ def _stream_provider_error(error: object) -> openai.APIError:
 class _OpenRouterHTTPClient:
     """Keep the prepared usage request and replay policy on the owned HTTP client."""
 
-    def __init__(self, client: httpx.AsyncClient, headers: Mapping[str, str]):
+    def __init__(self, client: httpx.AsyncClient, headers: Mapping[str, str], *, probe: bool = False):
         self._client = client
         self._headers = headers
+        self._probe = probe
 
     def build_request(self, method, url, *, content, headers, **kwargs) -> httpx.Request:
         payload = json.loads(content)
@@ -154,9 +155,15 @@ class _OpenRouterHTTPClient:
             raise _response_error(_provider_status(provider_error))
         if payload.get("choices") is None:
             raise _response_error(500)
-        if not payload["choices"]:
+        empty_probe = self._probe and payload["choices"] == []
+        if empty_probe:
+            # Legacy health checks accept an answered request with no choice. The graph needs an assistant message.
+            payload["choices"] = [{
+                "index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "stop",
+            }]
+        elif not payload["choices"]:
             raise _response_error(None)
-        if response.status_code == 200 and {"id", "system_fingerprint"} <= payload.keys():
+        if not empty_probe and response.status_code == 200 and {"id", "system_fingerprint"} <= payload.keys():
             return response
         # Keep successful responses accepted by the prior transport when optional details are absent.
         payload.setdefault("id", "")
@@ -252,9 +259,10 @@ async def complete_openrouter_chat(
     api_key: str,
     extra_headers: Mapping[str, str] | None,
     http_client_factory: Callable[[], httpx.AsyncClient],
-) -> tuple[CompletionResult, UsageMetadata | None]:
-    """Use the prepared OpenRouter model, controls, and captured request identity."""
-    from pr_agent.algo.ai_handlers.agent_ai_handler import complete_agent_attempt
+    probe: bool = False,
+) -> tuple[CompletionResult, UsageMetadata | None] | None:
+    """Use the prepared OpenRouter model and captured request identity, or run one unrecorded probe step."""
+    from pr_agent.algo.ai_handlers.agent_ai_handler import complete_agent_attempt, run_agent_attempt
 
     # Strip only the handler namespace so router-native slugs such as openrouter/auto survive.
     model = request.transport_model.removeprefix("openrouter/")
@@ -282,7 +290,7 @@ async def complete_openrouter_chat(
         async def build_model(client):
             sdk = OpenRouter(
                 api_key=api_key, server_url=base_url, timeout_ms=timeout_ms,
-                client=sync_client, async_client=_OpenRouterHTTPClient(client, headers),
+                client=sync_client, async_client=_OpenRouterHTTPClient(client, headers, probe=probe),
                 retry_config=RetryConfig("none", None, False),
                 http_referer="", x_open_router_title="", x_open_router_categories="",
                 debug_logger=logging.Logger(__name__, level=logging.CRITICAL + 1),
@@ -296,6 +304,10 @@ async def complete_openrouter_chat(
             )
 
         try:
+            if probe:
+                async with http_client_factory() as client:
+                    await run_agent_attempt(await build_model(client), request.messages)
+                return None
             return await complete_agent_attempt(
                 request.model, request.messages, http_client_factory=http_client_factory, build_model=build_model,
                 estimate_cost=partial(read_positive_response_cost, None),
