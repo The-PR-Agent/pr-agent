@@ -123,11 +123,8 @@ async def run_agent_attempt(
     return state["messages"]
 
 
-def _completion_result(
-    model: str, response: AnyMessage, estimate_cost: Callable[[dict], Decimal | None] | None,
-    read_reported_cost: Callable[[object], Decimal | None] | None,
-) -> CompletionResult:
-    """Validate one answered model attempt and attach its usage-derived cost."""
+def _completion_result(model: str, response: AnyMessage) -> CompletionResult:
+    """Validate one answered model attempt and capture its reported cache usage."""
     result = CompletionResult.from_message(response)
     # Preserve the explicit cache counters recorded by the legacy Chat Completions path.
     reported_usage = response.response_metadata.get("token_usage")
@@ -143,19 +140,20 @@ def _completion_result(
             request=httpx.Request("POST", model),
             body=None,
         )
-    metadata = response.response_metadata
-    if ("token_usage" in metadata or estimate_cost is not None) and get_settings().get("config.output_run_cost", False):
-        try:
-            result.cost_usd = (
-                read_positive_response_cost(None, reported_usage) if read_reported_cost is None
-                else read_reported_cost(reported_usage)
-            )
-            if result.cost_usd is None and estimate_cost is not None:
-                result.cost_usd = estimate_cost(metadata)
-        except Exception:
-            # Optional cost metadata must not replace a successful completion.
-            pass
     return result
+
+
+def _response_cost(
+    metadata: dict, estimate_cost: Callable[[dict], Decimal | None] | None,
+    read_reported_cost: Callable[[object], Decimal | None] | None,
+) -> Decimal | None:
+    try:
+        usage = metadata.get("token_usage")
+        cost = read_positive_response_cost(None, usage) if read_reported_cost is None else read_reported_cost(usage)
+        return estimate_cost(metadata) if cost is None and estimate_cost is not None else cost
+    except Exception:
+        # Optional cost metadata must not replace the model outcome.
+        return None
 
 
 async def complete_agent_attempt[ClientT: "httpx.AsyncClient | AsyncClient2"](
@@ -198,10 +196,24 @@ async def complete_agent_attempt[ClientT: "httpx.AsyncClient | AsyncClient2"](
                 if observation is not None:
                     observation.response = response
 
+        metadata = response.response_metadata
+        trace_cost = observation is not None and tracing.record_success
         try:
-            result = _completion_result(model, response, estimate_cost, read_reported_cost)
-            if observation is not None:
-                observation.cost_usd = result.cost_usd
+            result = _completion_result(model, response)
+        except openai.APIError:
+            if trace_cost:
+                observation.cost_usd = _response_cost(metadata, estimate_cost, read_reported_cost)
+            raise
+        else:
+            report_cost = ("token_usage" in metadata or estimate_cost is not None) and get_settings().get(
+                "config.output_run_cost", False,
+            )
+            if trace_cost or report_cost:
+                cost = _response_cost(metadata, estimate_cost, read_reported_cost)
+                if trace_cost:
+                    observation.cost_usd = cost
+                if report_cost:
+                    result.cost_usd = cost
         finally:
             # The provider answered. Local response validation cannot make that generation fail.
             trace_scope.close()

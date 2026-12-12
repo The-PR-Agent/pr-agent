@@ -2,7 +2,7 @@ import asyncio
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import openai
@@ -15,6 +15,7 @@ from pr_agent.algo.ai_handlers.providers.anthropic_messages_cost import estimate
 from pr_agent.algo.ai_handlers.providers.openai_chat_cost import estimate_openai_chat_cost
 from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
 from pr_agent.algo.run_details import get_run_details, init_run_details
+from pr_agent.telemetry.langfuse_attempt import LangfuseBinding
 
 
 @dataclass(eq=False)
@@ -36,11 +37,10 @@ class _Response:
 
 def _set_cost_collection(monkeypatch, enabled, base_models=None):
     values = {"config.output_run_cost": enabled, "litellm.base_models": base_models}
-    settings = SimpleNamespace(
-        get=lambda key, default=None: values.get(key, default),
-        litellm=SimpleNamespace(get=lambda key, default=None: default),
-    )
+    settings = SimpleNamespace(config={}, get=values.get,
+                               litellm=SimpleNamespace(get=lambda key, default=None: default))
     monkeypatch.setattr("pr_agent.algo.ai_handlers.litellm_ai_handler.get_settings", lambda: settings)
+    monkeypatch.setattr(agent_ai_handler, "get_settings", lambda **_: settings)
 
 
 def test_record_completion_metadata_accumulates_usage():
@@ -117,8 +117,7 @@ def test_record_completion_metadata_inline_cost_without_catalog_lookup(monkeypat
 async def test_agent_chat_collects_only_finalized_provider_usage_cost(monkeypatch, fields, enabled, expected):
     pytest.importorskip("langchain.agents")
     pytest.importorskip("langchain_openai")
-    settings = SimpleNamespace(config={}, get={"config.output_run_cost": enabled}.get)
-    monkeypatch.setattr(agent_ai_handler, "get_settings", lambda **_: settings)
+    _set_cost_collection(monkeypatch, enabled)
     endpoint, sent = "https://reported-cost.invalid/v1", []
 
     def send(request):
@@ -146,6 +145,7 @@ async def test_agent_chat_collects_only_finalized_provider_usage_cost(monkeypatc
     assert details.cost_status == ("complete" if expected else "unavailable")
 
 
+@pytest.mark.parametrize("report_cost", (True, False))
 @pytest.mark.parametrize(("model", "tier", "requested", "prompt", "inline_cost", "direct", "expected", "long_writes"), (
     ("gpt-6.1-sol", "default", "flex", 272000, None, True, "0.597", None),
     ("gpt-6.1-sol", "priority", None, 272001, None, True, "2.288008", None),
@@ -169,53 +169,54 @@ async def test_agent_chat_collects_only_finalized_provider_usage_cost(monkeypatc
     )),
     ("responses/gpt-6-luna", "default", None, 272001, None, False, None, 12000),
 ))
-async def test_prepared_openai_text_cost(
-    monkeypatch, model, tier, requested, prompt, inline_cost, direct, expected, long_writes,
-):
+async def test_prepared_openai_text_cost(monkeypatch, model, tier, requested, prompt, inline_cost, direct,
+                                         expected, long_writes, report_cost):
     pytest.importorskip("langchain.agents")
     pytest.importorskip("langchain_openai")
-    settings = SimpleNamespace(config={}, get={"config.output_run_cost": True}.get)
-    monkeypatch.setattr(agent_ai_handler, "get_settings", lambda **_: settings)
+    _set_cost_collection(monkeypatch, report_cost)
     endpoint = "https://api.openai.com/v1" if direct else "https://pricing-gateway.invalid/v1"
     responses = model.startswith("responses/")
     transport_model = f"openai/{model}" if responses else model
     billed_model = model.removeprefix("responses/")
-    sent = []
+    tracer = Mock()
+    tracing = (LangfuseBinding(tracer=tracer, environment=None, record_success=True, record_failure=True)
+               if direct and model in ("gpt-6.1-sol", "gpt-6-luna") else None)
     details = {"cached_tokens": 30000, "cache_write_tokens": 20000}
     if long_writes is not None:
         details["cache_write_tokens_details"] = {"ttl_30m_tokens": 20000 - long_writes, "ttl_12h_tokens": long_writes}
+    common = {"model": billed_model, **({"service_tier": tier} if tier is not None else {})}
     usage = {"total_tokens": prompt + 10000}
-    tier_field = {"service_tier": tier} if tier is not None else {}
 
     def send(request):
-        sent.append(request)
+        assert str(request.url) == f"{endpoint}/{'responses' if responses else 'chat/completions'}"
         if responses:
-            assert str(request.url) == f"{endpoint}/responses"
             return httpx.Response(200, json={
-                "id": "resp_cost", "created_at": 0, "object": "response", "status": "completed", "model": billed_model,
+                "id": "resp_cost", "created_at": 0, "object": "response", "status": "completed", **common,
                 "output": [{"id": "msg_cost", "type": "message", "role": "assistant", "status": "completed",
                             "content": [{"type": "output_text", "text": "  answer  ", "annotations": []}]}],
                 "usage": usage | {"input_tokens": prompt, "output_tokens": 10000, "input_tokens_details": details,
-                                  "output_tokens_details": {"reasoning_tokens": 5000}}, **tier_field,
+                                  "output_tokens_details": {"reasoning_tokens": 5000}},
             })
-        assert str(request.url) == f"{endpoint}/chat/completions"
         return httpx.Response(200, json={
-            "id": "cost-fixture", "created": 0, "object": "chat.completion", "model": billed_model,
+            "id": "cost-fixture", "created": 0, "object": "chat.completion", **common,
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "  answer  "},
-                         "finish_reason": "stop"}], **tier_field,
+                         "finish_reason": "stop"}],
             "usage": usage | {"prompt_tokens": prompt, "completion_tokens": 10000, "prompt_tokens_details": details,
                               "completion_tokens_details": {"reasoning_tokens": 5000}, "response_cost": inline_cost},
         })
 
     request = CompletionRequest(model, transport_model, [{"role": "user", "content": "usr"}], 5, False,
                                 service_tier=requested, reasoning_effort="high" if responses else None)
+    respond = Mock(side_effect=send)
     result, actual_usage = await agent_ai_handler.complete_prepared_chat(
         request, CompletionRoute("openai", "openai", transport_model), base_url=endpoint, api_key="fixture-key",
-        http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(send)),
+        http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(respond)), tracing=tracing,
     )
-    assert len(sent) == 1 and (result.text, result.finish_reason) == ("  answer  ", "stop")
+    assert respond.call_count == 1 and (result.text, result.finish_reason) == ("  answer  ", "stop")
     assert actual_usage["total_tokens"] == prompt + 10000
-    assert result.cost_usd == (Decimal(expected) if expected is not None else None)
+    assert result.cost_usd == (Decimal(expected) if report_cost and expected is not None else None)
+    costs = [call.kwargs["attributes"].get("llm.cost.total") for call in tracer.start_span.call_args_list]
+    assert costs == ([float(expected) if expected is not None else None] if tracing else [])
 
 
 _IMAGE_QUESTION = [{"type": "text", "text": "q"}, {"type": "image_url", "image_url": {"url": "https://image.test/q"}}]
@@ -269,8 +270,7 @@ async def test_prepared_anthropic_text_cost(monkeypatch, model, usage, call, exp
     pytest.importorskip("langchain.agents")
     pytest.importorskip("langchain_anthropic")
     httpx2 = pytest.importorskip("httpx2")
-    settings = SimpleNamespace(config={}, get={"config.output_run_cost": True}.get)
-    monkeypatch.setattr(agent_ai_handler, "get_settings", lambda **_: settings)
+    _set_cost_collection(monkeypatch, True)
     options = {"api_key": "fixture-key", **call}
     endpoint, served = options.pop("endpoint", "https://api.anthropic.com"), options.pop("served", model)
     body_usage, sent = {**_ANTHROPIC_USAGE, **usage}, []
