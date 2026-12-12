@@ -13,7 +13,7 @@ from decimal import Decimal
 from itertools import product
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
 import litellm
@@ -35,6 +35,7 @@ from pr_agent.algo.ai_handlers.cloud_auth import _CapturedSDKHeader
 from pr_agent.algo.ai_handlers.completion_errors import EmptyTruncatedResponseError, InterruptedStreamError
 from pr_agent.algo.ai_handlers.completion_results import normalize_finish_reason
 from pr_agent.algo.ai_handlers.litellm_ai_handler import DUMMY_LITELLM_API_KEY, LiteLLMAIHandler
+from pr_agent.algo.ai_handlers.providers.azure_oidc import AzureOIDCExchange
 from pr_agent.algo.ai_handlers.providers.openai_compatible import build_openai_chat_model, build_openai_compatible_model
 from pr_agent.algo.run_details import init_run_details
 
@@ -450,21 +451,6 @@ async def test_azure_header_adapter_does_not_touch_other_transports(model):
     assert completion.call_args.kwargs == kwargs
 
 
-@pytest.mark.asyncio
-async def test_azure_oidc_exchange_failure_cannot_use_guard_key(monkeypatch, native_azure_oidc):
-    from litellm.llms.azure import common_utils as azure_common
-
-    state = native_azure_oidc
-    handler = LiteLLMAIHandler()
-    exchange = MagicMock(side_effect=RuntimeError("exchange failed"))
-    monkeypatch.setattr(azure_common.HTTPHandler, "post", staticmethod(exchange))
-    with pytest.raises(litellm.APIError, match="exchange failed"):
-        await state.invoke(handler)
-    exchange.assert_called_once()
-    assert state.sent == []
-    assert litellm.api_key == "foreign-global-key"
-
-
 @pytest.fixture
 async def native_azure_oidc(monkeypatch):
     from litellm.caching.caching import DualCache
@@ -502,6 +488,7 @@ async def native_azure_oidc(monkeypatch):
     )
     state.response_kind = "chat"
     state.stream = False
+    state.native_post, state.native_send = azure_common.HTTPHandler.post, httpx.AsyncClient.send
 
     def exchange(url, *, data):
         if state.ambient is not None:
@@ -563,7 +550,7 @@ async def native_azure_oidc(monkeypatch):
             assert litellm_handler._azure_ad_responses_request.get() is None
         return state.sent[-1].headers.get("Authorization")
 
-    state.invoke = invoke
+    state.invoke, state.send = invoke, send
     monkeypatch.setattr(azure_common.HTTPHandler, "post", staticmethod(exchange))
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     async with _native_chat_logging_worker(monkeypatch):
@@ -572,6 +559,142 @@ async def native_azure_oidc(monkeypatch):
         finally:
             litellm_handler._azure_oidc_entra_provider.cache_clear()
             assert native.__globals__["os"] is os
+
+
+def _record_prepared_chat(monkeypatch, handler):
+    plans, routes = [], []
+
+    def record(method, results):
+        def observe(*args):
+            result = method(*args)
+            results.append(result)
+            return result
+        return observe
+
+    for name, results in (("_prepare_chat_dispatch", plans), ("_resolve_completion_route", routes)):
+        monkeypatch.setattr(handler, name, record(getattr(handler, name), results))
+    return plans, routes
+
+
+def _prepared_sdk_headers(prepared):
+    headers = litellm_handler._merge_sdk_headers(prepared.get("headers", {}), prepared.get("extra_headers", {}))
+    return {name: value for name, value in headers.items() if not isinstance(value, _CapturedSDKHeader)}
+
+
+@pytest.mark.parametrize("version", ("2024-06-01", "v1"))
+@pytest.mark.parametrize(("case", "scope"), (
+    ("token", None), ("key", ""), ("header", "owned-scope"),
+    ("401", None), ("missing_token", None), ("missing_expiry", None),
+))
+@pytest.mark.asyncio
+async def test_paired_native_azure_oidc_cold(monkeypatch, native_azure_oidc, version, case, scope):
+    from litellm.llms.azure import common_utils as azure_common
+
+    state = native_azure_oidc
+    endpoint, authority = "https://azure-oidc.invalid", "https://entra.invalid"
+    path = ("/openai/v1/chat/completions" if version == "v1"
+            else f"/openai/deployments/deployed-blue/chat/completions?api-version={version}")
+    state.expected_url = endpoint + path
+    explicit_headers = {"authorization": "Bearer explicit-token"} if case == "header" else {}
+    settings = _make_settings({"OPENAI.API_TYPE": "azure", "OPENAI.API_BASE": endpoint, "OPENAI.API_VERSION": version,
+                               "OPENAI.DEPLOYMENT_ID": "deployed-blue", "OPENAI.KEY": "" if case == "token" else "key",
+                               "LITELLM.EXTRA_HEADERS": json.dumps(explicit_headers)})
+    monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
+    monkeypatch.setattr(litellm, "request_timeout", 11.0)
+    monkeypatch.setenv("AZURE_AUTHORITY_HOST", authority)
+    if scope is None:
+        monkeypatch.delenv("AZURE_SCOPE")
+    else:
+        monkeypatch.setenv("AZURE_SCOPE", scope)
+    monkeypatch.setenv("AZURE_OPENAI_AD_TOKEN", "oidc/env/PR_AGENT_TEST_FOREIGN_ASSERTION")
+    handler = LiteLLMAIHandler()
+    plans, routes = _record_prepared_chat(monkeypatch, handler)
+    prepared, exchanged = {}, []
+    dispatch = handler._acompletion
+
+    async def capture(**kwargs):
+        prepared.update(kwargs)
+        return await dispatch(**kwargs)
+
+    monkeypatch.setattr(handler, "_acompletion", capture)
+    monkeypatch.setenv("AZURE_AD_TOKEN", "oidc/env/PR_AGENT_TEST_FOREIGN_ASSERTION")
+    monkeypatch.setenv("PR_AGENT_TEST_OIDC_ASSERTION", "rotated-assertion")
+    for name in state.inputs:
+        monkeypatch.setenv(name, "https://foreign.invalid" if name.endswith("_HOST") else "foreign")
+
+    def exchange(request):
+        assert request.method == "POST" and request.url == httpx.URL(f"{authority}/owned-tenant/oauth2/v2.0/token")
+        assert len(state.sent) == (0 if error else len(exchanged))
+        assert set(request.extensions["timeout"].values()) == {11.0}
+        exchanged.append(request.content)
+        assert parse_qs(request.content.decode(), keep_blank_values=True) == {
+            "client_id": ["owned-client"], "grant_type": ["client_credentials"],
+            "scope": ["https://cognitiveservices.azure.com/.default" if scope is None else scope],
+            "client_assertion_type": ["urn:ietf:params:oauth:client-assertion-type:jwt-bearer"],
+            "client_assertion": ["rotated-assertion"],
+        }
+        assert "authorization" not in request.headers and "api-key" not in request.headers
+        if error == 401:
+            return httpx.Response(401, request=request, json={"error": "invalid_client"})
+        data = {"expires_in": 3600, "access_token": "exchanged-token-1"}
+        data.pop({"missing_token": "access_token", "missing_expiry": "expires_in"}.get(case), None)
+        return httpx.Response(200, request=request, json=data)
+
+    error = {"401": 401, "missing_token": 422, "missing_expiry": 422}.get(case)
+    error_type = openai.AuthenticationError if error == 401 else openai.BadRequestError
+    token_transport = httpx.MockTransport(exchange)
+    monkeypatch.setattr(azure_common.HTTPHandler, "post", state.native_post)
+    monkeypatch.setattr(httpx.Client, "_transport_for_url", lambda *_: token_transport)
+    if error:
+        with pytest.raises(error_type) as legacy_error:
+            await state.invoke(handler, "chat")
+        assert legacy_error.value.status_code == error and not state.sent
+        assert not litellm_handler._should_retry_same_model(legacy_error.value)
+    else:
+        await state.invoke(handler, "chat")
+    assert len(exchanged) == len(plans) == len(routes) == 1
+    if not error:
+        pytest.importorskip("langchain.agents")
+        pytest.importorskip("langchain_openai")
+    monkeypatch.setattr(httpx.AsyncClient, "send", state.native_send)
+    snapshot = handler._azure_oidc_environment
+    token_exchange = AzureOIDCExchange(
+        snapshot["AZURE_CLIENT_ID"], snapshot["AZURE_TENANT_ID"], snapshot["AZURE_AUTHORITY_HOST"],
+        snapshot["AZURE_SCOPE"], lambda: httpx.AsyncClient(transport=token_transport, timeout=11.0),
+    )
+
+    async def build_model(client):
+        return await build_openai_chat_model(
+            plans[0], routes[0], base_url=prepared["api_base"], api_version=prepared["api_version"],
+            api_key="" if prepared.get("_azure_oidc_guard") else prepared["api_key"],
+            azure_ad_token=prepared["azure_ad_token"], extra_headers=_prepared_sdk_headers(prepared),
+            http_async_client=client, azure_oidc=token_exchange,
+        )
+
+    async def send(request):
+        assert len(exchanged) == 2
+        return await state.send(None, request)
+
+    model_transport = httpx.MockTransport(send)
+    attempt = complete_agent_attempt(plans[0].model, plans[0].messages, build_model=build_model,
+                                     http_client_factory=lambda: httpx.AsyncClient(transport=model_transport))
+    if error:
+        with pytest.raises(error_type) as raised:
+            await attempt
+        assert (raised.value.status_code, raised.value.body, raised.value.request.content) == (error, None, b"")
+        assert not completion_retry.should_retry_same_model(raised.value, get_settings=lambda: settings)
+        assert not state.sent
+    else:
+        result, usage = await attempt
+        baseline, candidate = state.sent
+        assert (result.text, result.finish_reason, usage["total_tokens"]) == ("ok", "stop", 2)
+        assert baseline.extensions["timeout"] == candidate.extensions["timeout"]
+        assert set(candidate.extensions["timeout"].values()) == {prepared["timeout"]}
+        expected = explicit_headers.get("authorization", "Bearer key" if version == "v1" and case == "key"
+                                        else "Bearer exchanged-token-1")
+        assert candidate.headers.get_list("authorization") == baseline.headers.get_list("authorization") == [expected]
+        assert json.loads(candidate.content) == {"stream": False, **json.loads(baseline.content)}
+    assert exchanged[0] == exchanged[1]
 
 
 @pytest.mark.parametrize("field", ("AZURE_CLIENT_ID", "AZURE_TENANT_ID", "AZURE_AUTHORITY_HOST", "AZURE_SCOPE"))
@@ -770,7 +893,7 @@ async def test_native_azure_oidc_assertion_rotation(monkeypatch, native_azure_oi
 
 
 @pytest.mark.parametrize("failure", (
-    "assertion", "exchange", "interface", "interface_kind", "interface_default", "snapshot",
+    "assertion", "exchange", "network", "interface", "interface_kind", "interface_default", "snapshot",
 ))
 @pytest.mark.asyncio
 async def test_native_azure_oidc_fail_closed(monkeypatch, native_azure_oidc, failure):
@@ -784,6 +907,10 @@ async def test_native_azure_oidc_fail_closed(monkeypatch, native_azure_oidc, fai
     elif failure == "exchange":
         state.status = 401
         error, message = litellm.AuthenticationError, "exchanged-token"
+    elif failure == "network":
+        exchange = MagicMock(side_effect=RuntimeError("exchange failed"))
+        monkeypatch.setattr(azure_common.HTTPHandler, "post", staticmethod(exchange))
+        error, message = litellm.APIError, "exchange failed"
     elif failure == "snapshot":
         del handler._azure_oidc_environment["AZURE_SCOPE"]
         error, message = RuntimeError, "Azure OIDC exchange snapshot is incomplete"
@@ -805,8 +932,15 @@ async def test_native_azure_oidc_fail_closed(monkeypatch, native_azure_oidc, fai
         error, message = RuntimeError, "(?i)azure|oidc|incompatible"
     with pytest.raises(error, match=message):
         await state.invoke(handler)
-    assert len(state.exchanged) == (1 if failure == "exchange" else 0)
-    assert state.sent == []
+    assert len(state.exchanged) == (1 if failure == "exchange" else 0) and not state.sent
+    if failure == "network":
+        exchange.assert_called_once()
+        client = AsyncMock()
+        request = httpx.Request("POST", "https://entra.invalid", content=b"owned-assertion")
+        client.__aenter__.return_value.post.side_effect = httpx.ConnectError("network", request=request)
+        with pytest.raises(openai.APIError) as raised:
+            await AzureOIDCExchange("test", "tenant", None, None, lambda: client).resolve(os.environ["AZURE_AD_TOKEN"])
+        assert raised.value.__context__ is None and raised.value.request.content == b""
 
 
 @pytest.mark.parametrize("mutation", ("changed", "removed"))
@@ -2163,15 +2297,7 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
 
         monkeypatch.setattr(handler, "_acompletion", capture_dispatch)
 
-        def observe_result(method, results):
-            def observe(*args):
-                result = method(*args)
-                results.append(result)
-                return result
-            return observe
-
-        for name, results in (("_prepare_chat_dispatch", plans), ("_resolve_completion_route", routes)):
-            monkeypatch.setattr(handler, name, observe_result(getattr(handler, name), results))
+        plans, routes = _record_prepared_chat(monkeypatch, handler)
         if body_controls:
             add_session = handler._add_request_session_id
 
@@ -2327,8 +2453,7 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         pytest.importorskip("langchain.agents")
         pytest.importorskip("langchain_openai")
         defaults = handler._sdk_header_defaults
-        headers = litellm_handler._merge_sdk_headers(prepared.get("headers", {}), prepared.get("extra_headers", {}))
-        headers = {name: value for name, value in headers.items() if not isinstance(value, _CapturedSDKHeader)}
+        headers = _prepared_sdk_headers(prepared)
         if is_azure:
             for name, value in (("AZURE_OPENAI_API_KEY", "foreign-key"), ("AZURE_OPENAI_AD_TOKEN", "foreign-token"),
                                 ("AZURE_OPENAI_ENDPOINT", "https://foreign.invalid"),
@@ -2340,10 +2465,10 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
             api_key="" if is_azure and prepared.get("_azure_ad_guard") else prepared["api_key"],
         )
 
-        def build_model(client):
+        async def build_model(client):
             if entrypoint == "chat":
                 assert len(plans) == len(routes) == 1
-                return build_openai_chat_model(
+                return await build_openai_chat_model(
                     plans[0], routes[0], http_async_client=client, api_version=prepared.get("api_version"),
                     azure_ad_token=prepared.get("azure_ad_token"), **credentials,
                 )
@@ -2369,7 +2494,7 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
             )
         else:
             async with httpx.AsyncClient(transport=transport) as client:
-                response = (await observe_agent(build_model(client), messages))[-1]
+                response = (await observe_agent(await build_model(client), messages))[-1]
             result, usage = CompletionResult.from_message(response), response.usage_metadata
         assert len(captured) == 2
         baseline, candidate = captured
@@ -6218,40 +6343,18 @@ async def test_openai_sdk_request_blocks_residual_organization_and_headers(monke
         "perplexity/perplexity/glm-5.2",
     ),
 )
+@pytest.mark.parametrize("late_headers", (False, True))
 @pytest.mark.asyncio
-async def test_raw_http_request_rejects_residual_headers_without_omit_values(monkeypatch, model):
+async def test_raw_http_request_header_isolation(monkeypatch, model, late_headers):
     handler = LiteLLMAIHandler()
-    monkeypatch.setattr(litellm, "headers", {"X-Another-Request": "secret"})
-    monkeypatch.setenv("OPENAI_PROJECT_ID", "another-request-project")
+    if late_headers:
+        monkeypatch.setattr(litellm, "headers", {"X-Another-Request": "secret"})
+        monkeypatch.setenv("OPENAI_PROJECT_ID", "another-request-project")
+        with pytest.raises(ValueError, match="Refusing process-wide LiteLLM headers fallback"):
+            await _call(handler, model)
+        return
 
-    with pytest.raises(ValueError, match="Refusing process-wide LiteLLM headers fallback"):
-        await _call(handler, model)
-
-
-@pytest.mark.parametrize(
-    "model",
-    (
-        "aiohttp_openai/gpt-4o",
-        "openai_like/model",
-        "openrouter/model",
-        "deepseek/model",
-        "groq/model",
-        "opencode_go/deepseek-v4.1-flash",
-        "gpt-5-pro",
-        "azure/codex-mini",
-        "azure/responses/custom-deployment",
-        "openai/responses/gpt-4o",
-        "chatgpt/gpt-5.2",
-        "github/gpt-5-pro",
-        "litellm_proxy/gpt-5-pro",
-        "perplexity/openai/gpt-5.2",
-        "perplexity/perplexity/glm-5.2",
-    ),
-)
-@pytest.mark.asyncio
-async def test_raw_http_request_does_not_forward_omit_headers(model):
-    kwargs = await _call(LiteLLMAIHandler(), model)
-
+    kwargs = await _call(handler, model)
     if model == "openrouter/model":
         assert kwargs["headers"] == {
             "HTTP-Referer": "https://github.com/the-pr-agent/pr-agent",
@@ -6306,33 +6409,12 @@ async def test_unrecognized_experimental_handler_values_keep_sdk_omit_headers(mo
     assert isinstance(kwargs["headers"]["OpenAI-Project"], openai.Omit)
 
 
+@pytest.mark.parametrize("model", (
+    "text-completion-openai/gpt-3.5-turbo-instruct", "gpt-3.5-turbo-instruct",
+    "ft:babbage-002:acme::abc", "ft:davinci-002:acme::abc",
+))
 @pytest.mark.asyncio
-async def test_text_completion_openai_prefix_ignores_experimental_chat_handler(monkeypatch):
-    monkeypatch.setenv("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", "true")
-    monkeypatch.setattr(litellm, "headers", {"X-Another-Request": "secret"})
-
-    kwargs = await _call(LiteLLMAIHandler(), "text-completion-openai/gpt-3.5-turbo-instruct")
-
-    assert isinstance(kwargs["headers"]["OpenAI-Organization"], openai.Omit)
-    assert isinstance(kwargs["headers"]["OpenAI-Project"], openai.Omit)
-    assert "X-Another-Request" not in kwargs["headers"]
-
-
-@pytest.mark.asyncio
-async def test_bare_text_completion_model_ignores_experimental_chat_handler(monkeypatch):
-    monkeypatch.setenv("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", "true")
-    monkeypatch.setattr(litellm, "headers", {"X-Another-Request": "secret"})
-
-    kwargs = await _call(LiteLLMAIHandler(), "gpt-3.5-turbo-instruct")
-
-    assert isinstance(kwargs["headers"]["OpenAI-Organization"], openai.Omit)
-    assert isinstance(kwargs["headers"]["OpenAI-Project"], openai.Omit)
-    assert "X-Another-Request" not in kwargs["headers"]
-
-
-@pytest.mark.parametrize("model", ("ft:babbage-002:acme::abc", "ft:davinci-002:acme::abc"))
-@pytest.mark.asyncio
-async def test_fine_tuned_text_completion_model_ignores_experimental_chat_handler(monkeypatch, model):
+async def test_text_completion_ignores_experimental_chat_handler(monkeypatch, model):
     monkeypatch.setenv("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", "true")
     monkeypatch.setattr(litellm, "headers", {"X-Another-Request": "secret"})
 
@@ -6343,23 +6425,16 @@ async def test_fine_tuned_text_completion_model_ignores_experimental_chat_handle
     assert "X-Another-Request" not in kwargs["headers"]
 
 
+@pytest.mark.parametrize(("model", "uses_sdk_headers"), (("gpt-4o", False), ("gpt-3.5-turbo-instruct", True)))
 @pytest.mark.asyncio
-async def test_route_all_openai_to_responses_does_not_forward_omit_headers(monkeypatch):
+async def test_route_all_openai_to_responses_applies_only_to_chat_headers(monkeypatch, model, uses_sdk_headers):
     monkeypatch.setattr(litellm, "route_all_chat_openai_to_responses", True)
-
-    kwargs = await _call(LiteLLMAIHandler(), "gpt-4o")
-
-    assert "headers" not in kwargs
-
-
-@pytest.mark.asyncio
-async def test_route_all_openai_to_responses_keeps_text_completion_sdk_headers(monkeypatch):
-    monkeypatch.setattr(litellm, "route_all_chat_openai_to_responses", True)
-
-    kwargs = await _call(LiteLLMAIHandler(), "gpt-3.5-turbo-instruct")
-
-    assert isinstance(kwargs["headers"]["OpenAI-Organization"], openai.Omit)
-    assert isinstance(kwargs["headers"]["OpenAI-Project"], openai.Omit)
+    kwargs = await _call(LiteLLMAIHandler(), model)
+    if uses_sdk_headers:
+        assert isinstance(kwargs["headers"]["OpenAI-Organization"], openai.Omit)
+        assert isinstance(kwargs["headers"]["OpenAI-Project"], openai.Omit)
+    else:
+        assert "headers" not in kwargs
 
 
 @pytest.mark.asyncio
@@ -6598,46 +6673,18 @@ async def test_openai_gateway_base_does_not_redirect_native_provider_context(
     assert expected_params.items() <= kwargs.items()
 
 
+@pytest.mark.parametrize(("model", "api_base"), (
+    ("together_ai/model", "https://gateway.example/v1"),
+    ("openrouter/mistralai/devstral-small", "https://openrouter.ai/api/v1"),
+    ("xiaomi_mimo/mimo-v2-flash", "https://gateway.example/v1"),
+))
 @pytest.mark.asyncio
-async def test_openai_gateway_credentials_reach_compatible_provider(monkeypatch):
-    overrides = {
-        "OPENAI.KEY": "gateway-key",
-        "OPENAI.API_BASE": "https://gateway.example/v1",
-    }
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
-
-    kwargs = await _call(LiteLLMAIHandler(), "together_ai/model")
-
+async def test_openai_gateway_credentials_reach_compatible_provider(monkeypatch, model, api_base):
+    monkeypatch.setattr(litellm_handler, "get_settings",
+                        lambda: _make_settings({"OPENAI.KEY": "gateway-key", "OPENAI.API_BASE": api_base}))
+    kwargs = await _call(LiteLLMAIHandler(), model)
     assert kwargs["api_key"] == "gateway-key"
-    assert kwargs["api_base"] == "https://gateway.example/v1"
-
-
-@pytest.mark.asyncio
-async def test_mosaico_gateway_credentials_reach_openrouter(monkeypatch):
-    overrides = {
-        "OPENAI.KEY": "gateway-key",
-        "OPENAI.API_BASE": "https://openrouter.ai/api/v1",
-    }
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
-
-    kwargs = await _call(LiteLLMAIHandler(), "openrouter/mistralai/devstral-small")
-
-    assert kwargs["api_key"] == "gateway-key"
-    assert kwargs["api_base"] == "https://openrouter.ai/api/v1"
-
-
-@pytest.mark.asyncio
-async def test_openai_gateway_credentials_reach_json_provider(monkeypatch):
-    overrides = {
-        "OPENAI.KEY": "gateway-key",
-        "OPENAI.API_BASE": "https://gateway.example/v1",
-    }
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
-
-    kwargs = await _call(LiteLLMAIHandler(), "xiaomi_mimo/mimo-v2-flash")
-
-    assert kwargs["api_key"] == "gateway-key"
-    assert kwargs["api_base"] == "https://gateway.example/v1"
+    assert kwargs["api_base"] == api_base
 
 
 @pytest.mark.asyncio
@@ -6675,33 +6722,19 @@ async def test_opencode_go_key_is_not_replaced_by_openai_guard(monkeypatch):
     assert kwargs["api_key"] == "native-opencode-key"
 
 
+@pytest.mark.parametrize("configured", (False, True))
 @pytest.mark.asyncio
-async def test_native_compatible_provider_environment_ignores_openai_gateway(monkeypatch):
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "native-deepseek-key")
-    overrides = {
-        "OPENAI.KEY": "gateway-key",
-        "OPENAI.API_BASE": "https://gateway.example/v1",
-    }
+async def test_native_compatible_provider_key_ignores_openai_gateway(monkeypatch, configured):
+    overrides = {"OPENAI.KEY": "gateway-key", "OPENAI.API_BASE": "https://gateway.example/v1"}
+    key = "configured-deepseek-key" if configured else "native-deepseek-key"
+    if configured:
+        overrides["DEEPSEEK.KEY"] = key
+    else:
+        monkeypatch.setenv("DEEPSEEK_API_KEY", key)
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
 
     kwargs = await _call(LiteLLMAIHandler(), "deepseek/deepseek-chat")
-
-    assert kwargs["api_key"] == "native-deepseek-key"
-    assert "api_base" not in kwargs
-
-
-@pytest.mark.asyncio
-async def test_native_compatible_provider_setting_ignores_openai_gateway(monkeypatch):
-    overrides = {
-        "DEEPSEEK.KEY": "configured-deepseek-key",
-        "OPENAI.KEY": "gateway-key",
-        "OPENAI.API_BASE": "https://gateway.example/v1",
-    }
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
-
-    kwargs = await _call(LiteLLMAIHandler(), "deepseek/deepseek-chat")
-
-    assert kwargs["api_key"] == "configured-deepseek-key"
+    assert kwargs["api_key"] == key
     assert "api_base" not in kwargs
 
 
@@ -6718,34 +6751,19 @@ async def test_openai_gateway_base_does_not_override_compatible_provider_environ
     assert "api_base" not in kwargs
 
 
-@pytest.mark.parametrize("openrouter_api_base", (None, ""))
+@pytest.mark.parametrize(("api_base", "environment_key"), ((None, False), ("", False), (None, True)))
 @pytest.mark.asyncio
-async def test_empty_openrouter_api_base_uses_openrouter_default(monkeypatch, openrouter_api_base):
-    overrides = {
-        "OPENROUTER.KEY": "openrouter-key",
-        "OPENROUTER.API_BASE": openrouter_api_base,
-        "OPENAI.API_BASE": "https://gateway.example/v1",
-    }
+async def test_openrouter_credentials_use_default_endpoint(monkeypatch, api_base, environment_key):
+    overrides = {"OPENAI.API_BASE": "https://gateway.example/v1"}
+    key = "native-openrouter-key" if environment_key else "openrouter-key"
+    if environment_key:
+        monkeypatch.setenv("OPENROUTER_API_KEY", key)
+    else:
+        overrides.update({"OPENROUTER.KEY": key, "OPENROUTER.API_BASE": api_base})
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
 
     kwargs = await _call(LiteLLMAIHandler(), "openrouter/model")
-
-    assert kwargs["api_key"] == "openrouter-key"
-    assert kwargs["api_base"] == "https://openrouter.ai/api/v1"
-
-
-@pytest.mark.asyncio
-async def test_native_openrouter_key_uses_openrouter_default(monkeypatch):
-    monkeypatch.setenv("OPENROUTER_API_KEY", "native-openrouter-key")
-    monkeypatch.setattr(
-        litellm_handler,
-        "get_settings",
-        lambda: _make_settings({"OPENAI.API_BASE": "https://gateway.example/v1"}),
-    )
-
-    kwargs = await _call(LiteLLMAIHandler(), "openrouter/model")
-
-    assert kwargs["api_key"] == "native-openrouter-key"
+    assert kwargs["api_key"] == key
     assert kwargs["api_base"] == "https://openrouter.ai/api/v1"
 
 
@@ -6784,36 +6802,18 @@ async def test_azure_endpoint_is_not_used_for_non_azure_fallback(monkeypatch, mo
         assert "api_key" not in kwargs
 
 
-@pytest.mark.parametrize("model", ("gpt-4o", "openai/gpt-4o"))
+@pytest.mark.parametrize(("model", "deployment_id"), (
+    ("gpt-4o", "fallback-deployment"), ("openai/gpt-4o", "fallback-deployment"), ("gpt-4o", ""),
+))
 @pytest.mark.asyncio
-async def test_deployment_id_follows_the_current_fallback_attempt(monkeypatch, model):
-    overrides = {
-        "OPENAI.API_TYPE": "azure",
-        "OPENAI.DEPLOYMENT_ID": "primary-deployment",
-    }
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
-    handler = LiteLLMAIHandler()
-    overrides["OPENAI.DEPLOYMENT_ID"] = "fallback-deployment"
-
-    kwargs = await _call(handler, model)
-
-    assert kwargs["model"] == "azure/gpt-4o"
-    assert kwargs["deployment_id"] == "fallback-deployment"
-
-
-@pytest.mark.parametrize("deployment_id", ("fallback-deployment", ""))
-@pytest.mark.asyncio
-async def test_empty_deployment_id_is_not_forwarded(monkeypatch, deployment_id):
-    overrides = {
-        "OPENAI.API_TYPE": "azure",
-        "OPENAI.DEPLOYMENT_ID": "primary-deployment",
-    }
+async def test_deployment_id_follows_the_current_fallback_attempt(monkeypatch, model, deployment_id):
+    overrides = {"OPENAI.API_TYPE": "azure", "OPENAI.DEPLOYMENT_ID": "primary-deployment"}
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
     handler = LiteLLMAIHandler()
     overrides["OPENAI.DEPLOYMENT_ID"] = deployment_id
 
-    kwargs = await _call(handler, "gpt-4o")
-
+    kwargs = await _call(handler, model)
+    assert kwargs["model"] == "azure/gpt-4o"
     if deployment_id:
         assert kwargs["deployment_id"] == deployment_id
     else:

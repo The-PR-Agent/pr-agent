@@ -11,13 +11,14 @@ if TYPE_CHECKING:
     from langchain_openai import ChatOpenAI
     from openai import Omit
 
+    from pr_agent.algo.ai_handlers.providers.azure_oidc import AzureOIDCExchange
     from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
 
 _AZURE_DEFAULT_API_VERSION = "2025-02-01-preview"
 _AZURE_V1_API_VERSIONS = {"preview", "latest", "v1"}
 
 
-def build_openai_chat_model(
+async def build_openai_chat_model(
     request: CompletionRequest,
     route: CompletionRoute,
     *,
@@ -30,13 +31,18 @@ def build_openai_chat_model(
     extra_headers: Mapping[str, str | Omit] | None = None,
     api_version: str | None = None,
     azure_ad_token: str | None = None,
+    azure_oidc: AzureOIDCExchange | None = None,
 ) -> ChatOpenAI:
     """Build a native Chat Completions model from a prepared request and owned credentials."""
     azure_api_version = None
     if route.transport == "azure":
         if route.provider != "azure" or not route.transport_model or not base_url:
             raise ValueError("Expected a resolved native Azure chat route")
-        if (not api_key and not azure_ad_token) or (azure_ad_token and azure_ad_token.startswith("oidc/")):
+        if azure_ad_token and azure_ad_token.startswith("oidc/"):
+            if azure_oidc is None:
+                raise ValueError("Azure chat requires a captured API key or literal Entra token")
+            azure_ad_token = await azure_oidc.resolve(azure_ad_token)
+        if not api_key and not azure_ad_token:
             raise ValueError("Azure chat requires a captured API key or literal Entra token")
 
         model = route.transport_model.removeprefix("azure/")

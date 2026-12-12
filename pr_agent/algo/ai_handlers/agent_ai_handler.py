@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from math import isfinite
 from typing import TYPE_CHECKING
 
@@ -44,11 +44,12 @@ async def complete_agent_attempt(
     messages: list[dict],
     *,
     http_client_factory: Callable[[], httpx.AsyncClient],
-    build_model: Callable[[httpx.AsyncClient], BaseChatModel],
+    build_model: Callable[[httpx.AsyncClient], Awaitable[BaseChatModel]],
 ) -> tuple[CompletionResult, UsageMetadata | None]:
     """Run one attempt and return its validated result and reported usage."""
     async with http_client_factory() as http_client:
-        response = (await run_agent_attempt(build_model(http_client), messages))[-1]
+        chat_model = await build_model(http_client)
+        response = (await run_agent_attempt(chat_model, messages))[-1]
 
     result = CompletionResult.from_message(response)
     if not result.text or result.text.isspace():
@@ -110,8 +111,8 @@ class AgentAIHandler(BaseAiHandler):
         )
         route = CompletionRoute("openai", "openai", model)
 
-        def build_model(http_client):
-            return build_openai_chat_model(
+        async def build_model(http_client):
+            return await build_openai_chat_model(
                 request, route, base_url=self._base_url, api_key=self._api_key, http_async_client=http_client,
             )
 
