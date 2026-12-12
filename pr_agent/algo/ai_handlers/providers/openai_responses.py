@@ -10,6 +10,7 @@ from langchain_openai import ChatOpenAI
 from openai.types.responses import Response
 
 from pr_agent.algo.ai_handlers.completion_retry import retry_after_seconds
+from pr_agent.algo.ai_handlers.providers.openai_chat_cost import read_responses_cost_usage
 
 try:
     import httpx2
@@ -82,6 +83,20 @@ class OpenAIResponsesClient(_ResponsesTransport, openai.AsyncOpenAI):
     _operation = "OpenAI Responses"
     _client_types = (httpx.AsyncClient, httpx2.AsyncClient)
 
+    _cost_usage: dict | None = None
+
+    async def _process_response(self, **kwargs):
+        self._cost_usage = None
+        response = kwargs["response"]
+        if str(response.request.url) == "https://api.openai.com/v1/responses":
+            try:
+                payload = response.json()
+            except (TypeError, ValueError, RecursionError):
+                pass
+            else:
+                self._cost_usage = read_responses_cost_usage(payload)
+        return await super()._process_response(**kwargs)
+
     def _status_failure(self, response: httpx.Response) -> openai.APIError:
         if response.status_code in (408, 504):
             return self._failure(response.status_code)
@@ -152,6 +167,8 @@ class OpenAIResponsesChatModel(ChatOpenAI):
         if result is None:
             response = httpx.Response(200, request=httpx.Request("POST", "/responses"))
             raise openai.APIStatusError("OpenAI Responses request failed", response=response, body=None)
+        if isinstance(self.root_async_client, OpenAIResponsesClient) and self.root_async_client._cost_usage is not None:
+            metadata["openai_responses_cost_usage"] = self.root_async_client._cost_usage
         if incomplete_reason == "content_filter":
             metadata["finish_reason"] = "content_filter"
         elif incomplete_reason is not None or metadata.get("status") == "incomplete":

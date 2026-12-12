@@ -1,4 +1,4 @@
-"""USD tariff for prepared direct OpenAI text Chat Completions."""
+"""USD tariff for prepared direct OpenAI text completions."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 # Standard text rates per million tokens, verified 2026-12-12.
 # https://developers.openai.com/api/docs/models/gpt-6.1-sol
 # https://developers.openai.com/api/docs/models/gpt-6-luna
+# https://developers.openai.com/api/docs/guides/prompt-caching#cache-lifetime
 _STANDARD_RATES = {
     "gpt-6.1-sol": (Decimal(2), Decimal("0.10"), Decimal(10)),
     "gpt-6-luna": (Decimal("0.10"), Decimal("0.01"), Decimal("0.50")),
@@ -28,11 +29,43 @@ _TIER_MULTIPLIERS = {
 }
 
 
+def read_responses_cost_usage(payload: object) -> dict | None:
+    """Capture only raw text token counters needed for direct Responses pricing."""
+    usage = payload.get("usage") if isinstance(payload, dict) else None
+    if not isinstance(usage, dict):
+        return None
+
+    keys = ("input_tokens", "output_tokens", "total_tokens")
+    counts = {key: usage.get(key) for key in keys}
+    if any(type(value) is not int for value in counts.values()):
+        return None
+    prompt = usage.get("input_tokens_details")
+    if prompt is None:
+        return counts
+    if not isinstance(prompt, dict):
+        return None
+
+    details = {key: prompt[key] for key in ("cached_tokens", "cache_write_tokens") if key in prompt}
+    if any(type(value) is not int for value in details.values()):
+        return None
+    split = prompt.get("cache_write_tokens_details")
+    if split is not None:
+        if not isinstance(split, dict):
+            return None
+        lifetimes = {key: split.get(key) for key in ("ttl_30m_tokens", "ttl_12h_tokens")}
+        if any(type(value) is not int for value in lifetimes.values()):
+            return None
+        details["cache_write_tokens_details"] = lifetimes
+    return {**counts, "input_tokens_details": details}
+
+
 def estimate_openai_chat_cost(
     request: CompletionRequest, route: CompletionRoute, base_url: str, metadata: dict,
 ) -> Decimal | None:
-    """Estimate a finalized direct chat response using the legacy tier precedence."""
+    """Estimate a finalized direct response using the legacy tier precedence."""
     model = request.transport_model.removeprefix("openai/")
+    responses = model.startswith("responses/")
+    model = model.removeprefix("responses/")
     rates = _STANDARD_RATES.get(model)
     if (
         rates is None or route.provider != "openai" or route.transport != "openai"
@@ -42,7 +75,7 @@ def estimate_openai_chat_cost(
     ):
         return None
 
-    usage = metadata.get("token_usage")
+    usage = metadata.get("openai_responses_cost_usage" if responses else "token_usage")
     if not isinstance(usage, dict):
         return None
     served_tier = metadata.get("service_tier")
@@ -57,27 +90,44 @@ def estimate_openai_chat_cost(
         return None
     factor = _TIER_MULTIPLIERS.get(tier, _TIER_MULTIPLIERS["standard"])
 
-    prompt = usage.get("prompt_tokens_details")
+    prompt = usage.get("input_tokens_details" if responses else "prompt_tokens_details")
     if prompt is not None and not isinstance(prompt, dict):
         return None
     prompt = prompt or {}
     reads, writes = (prompt.get(key) for key in ("cached_tokens", "cache_write_tokens"))
-    if writes is None:
+    if writes is None and not responses:
         writes = prompt.get("cache_creation_tokens")
     reads = 0 if reads is None else reads
     writes = 0 if writes is None else writes
     input_tokens, output_tokens, total_tokens = (
-        usage.get(key) for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+        usage.get(key) for key in (
+            ("input_tokens", "output_tokens", "total_tokens") if responses
+            else ("prompt_tokens", "completion_tokens", "total_tokens")
+        )
     )
     if any(type(value) is not int or value < 0 for value in (input_tokens, output_tokens, total_tokens, reads, writes)):
         return None
     if input_tokens + output_tokens != total_tokens or reads + writes > input_tokens:
         return None
 
+    # Chat Completions uses 30-minute writes. Responses can report both lifetimes.
+    long_writes = 0
+    if responses and (split := prompt.get("cache_write_tokens_details")) is not None:
+        if not isinstance(split, dict):
+            return None
+        short_writes, long_writes = split.get("ttl_30m_tokens"), split.get("ttl_12h_tokens")
+        if any(type(value) is not int or value < 0 for value in (short_writes, long_writes)):
+            return None
+        if short_writes + long_writes != writes:
+            return None
+    elif responses and writes:
+        return None
+
     input_rate, read_rate, output_rate = rates
-    # Chat Completions uses 30-minute writes, and reasoning is included in output tokens.
     ordinary_tokens = input_tokens - reads - writes
-    input_cost = ordinary_tokens * input_rate + reads * read_rate + writes * input_rate * Decimal("1.25")
+    input_cost = ordinary_tokens * input_rate + reads * read_rate
+    input_cost += (writes + long_writes) * input_rate * Decimal("1.25")
+    # Reasoning is already included in output tokens.
     output_cost = output_tokens * output_rate
     if input_tokens > 272_000:
         input_cost *= 2
