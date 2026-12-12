@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from openai import APIError, AuthenticationError, RateLimitError
@@ -11,7 +12,8 @@ from openai import APIError, AuthenticationError, RateLimitError
 from pr_agent.log import get_logger
 
 if TYPE_CHECKING:
-    from httpx2 import AsyncClient
+    from anthropic import AsyncAnthropic
+    from httpx2 import AsyncClient, Response
     from langchain_core.messages import UsageMetadata
 
     from pr_agent.algo.ai_handlers.completion_results import CompletionResult
@@ -19,6 +21,7 @@ if TYPE_CHECKING:
 
 _SONNET_DEFAULT_MAX_TOKENS = 128_000
 _MESSAGES_VERSION = "2023-06-01"
+_TOKEN_COUNTING_BETA = "token-counting-2024-11-01"
 _MAX_CACHE_BLOCKS = 4
 
 
@@ -65,6 +68,59 @@ def _insert_cache_points(messages: list[dict], points: list[object]) -> None:
             messages[index]["content"] = [*blocks[:-1], {**blocks[-1], "cache_control": control}]
             marked[index] = 1
             used += 1
+
+
+def _build_owned_client(
+    *, base_url: str, api_key: str, auth_token: str | None, timeout: float | None,
+    extra_headers: Mapping[str, str] | None, http_client: AsyncClient,
+) -> AsyncAnthropic:
+    import anthropic
+
+    sdk = anthropic.AsyncAnthropic(
+        base_url=base_url, api_key=api_key or None, auth_token=None if api_key else auth_token,
+        webhook_key="", timeout=timeout, max_retries=0, http_client=http_client,
+        open_telemetry={"propagation": False, "traces": False},
+    )
+    headers: dict[str, str | anthropic.Omit] = {
+        name.lower(): value for name, value in (extra_headers or {}).items()
+    }
+    headers.setdefault("anthropic-version", _MESSAGES_VERSION)
+    if api_key:
+        headers.setdefault("x-api-key", api_key)
+        headers.setdefault("authorization", anthropic.Omit())
+    # Explicit SDK defaults still inherit ANTHROPIC_CUSTOM_HEADERS at construction.
+    sdk._custom_headers = headers
+    return sdk
+
+
+async def request_anthropic_input_count(
+    model: str, patch: str, *, base_url: str, api_key: str, auth_token: str | None,
+    timeout: float, http_client: AsyncClient,
+) -> Response:
+    """Send one direct Anthropic CountTokens request with captured static credentials."""
+    if api_key.startswith("oidc/") or (not api_key and (not auth_token or auth_token.startswith("oidc/"))):
+        raise ValueError("Anthropic CountTokens requires a captured API key or literal bearer")
+    beta = _TOKEN_COUNTING_BETA
+    if api_key.startswith("sk-ant-oat"):
+        auth_token, api_key = api_key, ""
+        beta = f"oauth-2025-04-20,{beta}"
+
+    parts = urlsplit(base_url)
+    if not parts.scheme or not parts.netloc:
+        raise ValueError("Anthropic CountTokens requires a resolved base URL")
+    path = parts.path.rstrip("/")
+    while path.endswith(("/v1/messages", "/v1")):
+        suffix = "/v1/messages" if path.endswith("/v1/messages") else "/v1"
+        path = path.removesuffix(suffix).rstrip("/")
+    count_base = urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+    sdk = _build_owned_client(
+        base_url=count_base, api_key=api_key, auth_token=auth_token, timeout=timeout,
+        http_client=http_client, extra_headers={"anthropic-beta": beta},
+    )
+    response = await sdk.messages.with_raw_response.count_tokens(
+        model=model, messages=[{"role": "user", "content": patch}], system="system",
+    )
+    return response.http_response
 
 
 async def complete_anthropic_messages(
@@ -128,20 +184,10 @@ async def complete_anthropic_messages(
         chat_model = AnthropicStreamingChatModel
 
     async def build_model(client):
-        sdk = anthropic.AsyncAnthropic(
-            base_url=base_url, api_key=api_key or None, auth_token=None if api_key else auth_token,
-            webhook_key="", timeout=request.timeout, max_retries=0, http_client=client,
-            open_telemetry={"propagation": False, "traces": False},
+        sdk = _build_owned_client(
+            base_url=base_url, api_key=api_key, auth_token=auth_token, timeout=request.timeout,
+            extra_headers=extra_headers, http_client=client,
         )
-        headers: dict[str, str | anthropic.Omit] = {
-            name.lower(): value for name, value in (extra_headers or {}).items()
-        }
-        headers.setdefault("anthropic-version", _MESSAGES_VERSION)
-        if api_key:
-            headers.setdefault("x-api-key", api_key)
-            headers.setdefault("authorization", anthropic.Omit())
-        # Explicit SDK defaults still inherit ANTHROPIC_CUSTOM_HEADERS at construction.
-        sdk._custom_headers = headers
         return chat_model(
             model=model, max_tokens=max_tokens, temperature=request.temperature,
             thinking=request.thinking, output_config=request.output_config,

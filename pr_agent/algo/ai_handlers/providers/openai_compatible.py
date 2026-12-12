@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
-    from httpx import AsyncClient
+    from httpx import AsyncClient, Response
     from langchain_openai import ChatOpenAI
     from openai import AsyncOpenAI, Omit
 
@@ -304,33 +304,18 @@ def _set_request_headers(
     return sdk_names
 
 
-async def count_openai_input_tokens(
-    model: str, patch: str, *, base_url: str, api_key: str, timeout: float,
-    http_client_factory: Callable[[], AsyncClient],
-) -> int:
-    """Use the Responses input count without invoking a generation API."""
-    import httpx
+async def request_openai_input_count(
+    model: str, patch: str, *, base_url: str, api_key: str, timeout: float, http_client: AsyncClient,
+) -> Response:
+    """Send one Responses input count without invoking a generation API."""
     import openai
-    from pydantic import TypeAdapter
 
-    async def count_once() -> int:
-        async with http_client_factory() as http_client:
-            client = openai.AsyncOpenAI(
-                base_url=base_url, api_key=api_key, admin_api_key="", organization="", project="", webhook_secret="",
-                http_client=http_client, timeout=timeout, max_retries=0,
-            )
-            _set_request_headers(client, None, None)
-            response = await client.responses.input_tokens.with_raw_response.count(
-                model=model, input=[{"role": "user", "content": patch}], instructions="system",
-            )
-            if response.status_code != 200:
-                return 0
-            return TypeAdapter(int).validate_python(response.http_response.json().get("input_tokens", 0))
-
-    try:
-        return await count_once()
-    except openai.APIConnectionError as error:
-        # The legacy HTTP client opens a fresh connection on this error alone.
-        if not isinstance(error.__cause__, httpx.ConnectError):
-            raise
-    return await count_once()
+    client = openai.AsyncOpenAI(
+        base_url=base_url, api_key=api_key, admin_api_key="", organization="", project="", webhook_secret="",
+        http_client=http_client, timeout=timeout, max_retries=0,
+    )
+    _set_request_headers(client, None, None)
+    response = await client.responses.input_tokens.with_raw_response.count(
+        model=model, input=[{"role": "user", "content": patch}], instructions="system",
+    )
+    return response.http_response

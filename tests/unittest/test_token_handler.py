@@ -1,6 +1,7 @@
 import asyncio
 import json
 import threading
+from math import ceil
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -8,7 +9,8 @@ import httpx
 import pytest
 
 from pr_agent.algo import token_handler
-from pr_agent.algo.ai_handlers.agent_ai_handler import AgentAIHandler
+from pr_agent.algo.ai_handlers.agent_ai_handler import AgentAIHandler, count_prepared_input_tokens
+from pr_agent.algo.ai_handlers.request_plan import CompletionRoute
 
 
 def _settings(model="primary-model", estimate_factor=0, openai_key=None, anthropic_key=None,
@@ -281,143 +283,141 @@ def test_force_accurate_routes_to_litellm_acount_tokens(
     ("gpt-4o", 200), ("openai/gpt-4o", 200), ("gpt-4o", 201), ("gpt-4o", 401), ("gpt-4o", 429), ("gpt-4o", 500),
     ("gpt-4o", "bad-json"), ("gpt-4o", "missing"), ("gpt-4o", "no-content-type"),
     ("gpt-4o", "read-timeout"), ("gpt-4o", "deadline"), ("gpt-4o", "reconnect"),
+    *(("anthropic/claude-sonnet-4-6", outcome) for outcome in (
+        200, "bearer", "oauth-key", "oauth-bearer", 201, 401, 429, 500, "bad-json", "missing",
+        "no-content-type", "read-timeout", "deadline", "reconnect",
+    )),
+    ("claude-sonnet-4-6", "empty"),
 ])
-def test_programmatic_openai_token_count_matches_legacy_wire_and_fallback(monkeypatch, model, outcome):
+def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatch, model, outcome):
+    import httpx2
     import litellm
 
-    patch, endpoint, timeout = "  synthetic patch—text\n", "https://openai-count.invalid/custom/v1", 3.5
-    settings = _settings(
-        model=model, openai_key="owned-key", openai_api_base=endpoint, estimate_factor=0.3,
-        ai_timeout=0.02 if outcome == "deadline" else 2,
-    )
+    is_openai = model.endswith("gpt-4o")
+    provider = "openai" if is_openai else "anthropic"
+    endpoint, timeout = f"https://{provider}-count.invalid/custom", 3.5
+    patch = "" if outcome == "empty" else "  synthetic patch—text\n"
+    key = "" if "bearer" in str(outcome) else "sk-ant-oat-synthetic" if outcome == "oauth-key" else "owned-key"
+    bearer = "sk-ant-oat-synthetic" if outcome == "oauth-bearer" else "owned-bearer"
+    base = endpoint + ("/v1" if is_openai else "/v1/messages/v1/" if outcome == "bearer" else "")
+    settings = _settings(model=model, openai_key=key if is_openai else None, openai_api_base=base,
+                         anthropic_key=key if not is_openai else None, estimate_factor=0.3,
+                         ai_timeout=0.05 if outcome == "deadline" else 10)
     monkeypatch.setattr(token_handler, "get_settings", lambda: settings)
     monkeypatch.setattr(litellm, "request_timeout", timeout)
-    requests, clients = [], []
+    requests, clients, canceled = [], [], []
     sends = 2 if outcome == "reconnect" else 1
+    checked_headers = (
+        "authorization", "content-type", "openai-organization", "openai-project", "x-foreign",
+        "x-api-key", "anthropic-version", "anthropic-beta", "traceparent",
+    )
 
-    async def send(request):
+    async def send(request, http=httpx):
         requests.append((
             request.method, str(request.url), json.loads(request.content), request.extensions["timeout"],
-            tuple(request.headers.get(name) for name in (
-                "authorization", "content-type", "openai-organization", "openai-project", "x-foreign",
-            )),
+            tuple(request.headers.get(name) for name in checked_headers),
         ))
         if outcome == "deadline":
-            await asyncio.sleep(1)
+            try:
+                await asyncio.sleep(1)
+            finally:
+                canceled.append(True)
         if outcome == "reconnect" and len(requests) % 2:
-            raise httpx.ConnectError("synthetic first connection failed", request=request)
+            raise http.ConnectError("synthetic first connection failed", request=request)
         if outcome == "read-timeout":
-            raise httpx.ReadTimeout("synthetic read timeout", request=request)
+            raise http.ReadTimeout("synthetic read timeout", request=request)
         if outcome == "bad-json":
-            return httpx.Response(200, content=b"malformed")
+            return http.Response(200, content=b"malformed")
         if outcome == "missing":
-            return httpx.Response(200, json={})
+            return http.Response(200, json={})
         if outcome == "no-content-type":
-            return httpx.Response(200, content=b'{"input_tokens": 42}')
-        return httpx.Response(outcome if isinstance(outcome, int) else 200, json={"input_tokens": "42"})
+            return http.Response(200, content=b'{"input_tokens": 42}')
+        return http.Response(outcome if isinstance(outcome, int) else 200, json={"input_tokens": "42"})
 
-    transport = httpx.MockTransport(send)
+    async def send_anthropic(request):
+        return await send(request, httpx2)
 
     def make_client():
-        clients.append(httpx.AsyncClient(transport=transport))
+        http = httpx if is_openai else httpx2
+        clients.append(http.AsyncClient(transport=http.MockTransport(send if is_openai else send_anthropic)))
         return clients[-1]
 
     with monkeypatch.context() as legacy:
-        legacy.setattr(httpx.AsyncClient, "_transport_for_url", lambda client, url: transport)
+        legacy.setattr(httpx.AsyncClient, "_transport_for_url", lambda client, url: httpx.MockTransport(send))
+        if not is_openai:
+            legacy.setattr(litellm, "anthropic_key", None)
+            legacy.setattr(litellm, "api_key", None)
+            legacy.setenv("ANTHROPIC_API_BASE", base)
+            legacy.setenv("ANTHROPIC_AUTH_TOKEN", bearer)
+            legacy.setenv("ANTHROPIC_API_KEY", "foreign-key" if key else "")
         handler = token_handler.TokenHandler(model=model)
         local = handler.count_tokens(patch)
-        expected = 42 if outcome in (200, "no-content-type", "reconnect") else local
+        fallback = local if is_openai else ceil(local * 1.3)
+        successful = outcome in (200, "no-content-type", "reconnect", "bearer", "oauth-key", "oauth-bearer", "empty")
+        expected = 42 if successful else fallback
         assert handler.count_tokens(patch, force_accurate=True) == expected
+
     for name, value in {
         "API_KEY": "foreign-key", "BASE_URL": "https://foreign.invalid/v1",
-        "ORG_ID": "foreign-org", "PROJECT_ID": "foreign-project",
-        "CUSTOM_HEADERS": "Authorization: Bearer foreign\nX-Foreign: foreign",
+        "ORG_ID": "foreign-org", "PROJECT_ID": "foreign-project", "AUTH_TOKEN": "foreign-bearer",
+        "CUSTOM_HEADERS": "Authorization: Bearer foreign\nX-Foreign: foreign\nX-Api-Key: foreign",
+        "OPEN_TELEMETRY_TRACES_CONTENT_MODE": "content",
     }.items():
-        monkeypatch.setenv(f"OPENAI_{name}", value)
+        monkeypatch.setenv(f"{provider.upper()}_{name}", value)
     unused = _patch_acount_tokens(monkeypatch, AsyncMock(side_effect=AssertionError("unexpected legacy count")))
-    agent = AgentAIHandler(
-        model=model, base_url=endpoint, api_key="owned-key", timeout=timeout, http_client_factory=make_client,
-    )
-    handler = token_handler.TokenHandler(model=model, ai_handler=agent)
+    messages = [{"role": "user", "content": patch}]
+    if is_openai:
+        handler.ai_handler = AgentAIHandler(
+            model=model, base_url=base, api_key=key, timeout=timeout, http_client_factory=make_client,
+        )
+        path, payload = "/responses/input_tokens", {"input": messages, "instructions": "system"}
+        auth_headers = ("Bearer owned-key", "application/json", None, None, None, None, None, None, None)
+    else:
+        class PreparedCount:
+            async def count_input_tokens(self, model, patch):
+                return await count_prepared_input_tokens(
+                    CompletionRoute("anthropic", "anthropic", model), patch, base_url=base,
+                    api_key=key, auth_token=bearer, timeout=timeout, http_client_factory=make_client,
+                )
+
+        handler.ai_handler = PreparedCount()
+        path, payload = "/v1/messages/count_tokens", {"messages": messages, "system": "system"}
+        header = f"Bearer {key if outcome == 'oauth-key' else bearer}" if not key or outcome == "oauth-key" else None
+        beta = ("oauth-2025-04-20," if outcome == "oauth-key" else "") + "token-counting-2024-11-01"
+        auth_headers = (header, "application/json", None, None, None, key if not header else None,
+                        "2023-06-01", beta, None)
+
     assert handler.count_tokens(patch, force_accurate=True) == expected
     unused.assert_not_awaited()
     assert len(clients) == sends and all(client.is_closed for client in clients)
-    assert requests == [(
-        "POST", f"{endpoint}/responses/input_tokens",
-        {"model": "gpt-4o", "input": [{"role": "user", "content": patch}], "instructions": "system"},
-        dict.fromkeys(("connect", "read", "write", "pool"), timeout),
-        ("Bearer owned-key", "application/json", None, None, None),
-    )] * (2 * sends)
+    native_model = model.removeprefix(f"{provider}/")
+    url = (base if is_openai else endpoint) + path
+    assert requests == [("POST", url, {"model": native_model, **payload},
+                         dict.fromkeys(("connect", "read", "write", "pool"), timeout), auth_headers)] * (2 * sends)
+    assert len(canceled) == (2 if outcome == "deadline" else 0)
 
 
-def test_force_accurate_local_tokenizer_estimate_applies_factor(monkeypatch):
+@pytest.mark.parametrize("outcome", ["local", "azure", "failure", "timeout"])
+def test_force_accurate_retains_legacy_fallback_policy(monkeypatch, outcome):
+    model = "gpt-4o" if outcome == "azure" else "claude-opus-4-8"
     settings = _settings(
-        model="claude-opus-4-8",
-        estimate_factor=0.3,
-        anthropic_key="test-key",
+        model=model, estimate_factor=0.3, ai_timeout=0.01 if outcome == "timeout" else None,
+        openai_key="azure-settings-key" if outcome == "azure" else None,
+        azure_api_type="azure" if outcome == "azure" else None, anthropic_key="test-key",
     )
     monkeypatch.setattr(token_handler, "get_settings", lambda use_context=True: settings)
-    _patch_acount_tokens(
-        monkeypatch,
-        acount_tokens=AsyncMock(
-            return_value=SimpleNamespace(tokenizer_type="local_tokenizer", total_tokens=999)
-        ),
-    )
-    handler = _handler("claude-opus-4-8")
 
-    assert handler.count_tokens("patch", force_accurate=True) == 13
+    async def count(**_kwargs):
+        if outcome == "failure":
+            raise RuntimeError("boom")
+        if outcome == "timeout":
+            await asyncio.sleep(1)
+            return SimpleNamespace(tokenizer_type="anthropic_api", total_tokens=99)
+        return SimpleNamespace(tokenizer_type="local_tokenizer", total_tokens=999)
 
-
-def test_force_accurate_azure_local_fallback_keeps_exact_openai_count(monkeypatch):
-    settings = _settings(
-        model="gpt-4o",
-        estimate_factor=0.3,
-        openai_key="azure-settings-key",
-        azure_api_type="azure",
-    )
-    monkeypatch.setattr(token_handler, "get_settings", lambda use_context=True: settings)
-    _patch_acount_tokens(
-        monkeypatch,
-        acount_tokens=AsyncMock(
-            return_value=SimpleNamespace(tokenizer_type="local_tokenizer", total_tokens=999)
-        ),
-    )
-    handler = _handler("gpt-4o")
-
-    assert handler.count_tokens("patch", force_accurate=True) == 10
-
-
-def test_force_accurate_acount_tokens_error_falls_back_to_factor(monkeypatch):
-    settings = _settings(
-        model="claude-opus-4-8",
-        estimate_factor=0.3,
-        anthropic_key="test-key",
-    )
-    monkeypatch.setattr(token_handler, "get_settings", lambda use_context=True: settings)
-    mock = _patch_acount_tokens(monkeypatch, acount_tokens=AsyncMock(side_effect=RuntimeError("boom")))
-    handler = _handler("claude-opus-4-8")
-
-    assert handler.count_tokens("patch", force_accurate=True) == 13
+    mock = _patch_acount_tokens(monkeypatch, AsyncMock(side_effect=count))
+    assert _handler(model).count_tokens("patch", force_accurate=True) == (10 if outcome == "azure" else 13)
     mock.assert_awaited_once()
-
-
-def test_force_accurate_acount_tokens_timeout_falls_back_to_factor(monkeypatch):
-    settings = _settings(
-        model="claude-opus-4-8",
-        estimate_factor=0.3,
-        anthropic_key="test-key",
-        ai_timeout=0.01,
-    )
-    monkeypatch.setattr(token_handler, "get_settings", lambda use_context=True: settings)
-
-    async def _slow_count(**kwargs):
-        await asyncio.sleep(1)
-        return SimpleNamespace(tokenizer_type="anthropic_api", total_tokens=99)
-
-    _patch_acount_tokens(monkeypatch, acount_tokens=_slow_count)
-    handler = _handler("claude-opus-4-8")
-
-    assert handler.count_tokens("patch", force_accurate=True) == 13
 
 
 def test_await_coroutine_propagates_context_to_worker():

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
+from functools import partial
 from math import isfinite
 from typing import TYPE_CHECKING
 
@@ -17,7 +18,7 @@ from pr_agent.algo.ai_handlers.completion_retry import retry_sdk_completion
 from pr_agent.algo.ai_handlers.providers.openai_compatible import (
     COMPATIBLE_CHAT_BASE_URLS,
     build_openai_chat_model,
-    count_openai_input_tokens,
+    request_openai_input_count,
 )
 from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
 from pr_agent.algo.run_details import read_positive_response_cost, record_ai_call
@@ -207,6 +208,52 @@ async def probe_prepared_chat(
         await run_agent_attempt(chat_model, request.messages or [])
 
 
+async def count_prepared_input_tokens(
+    route: CompletionRoute,
+    patch: str,
+    *,
+    base_url: str,
+    api_key: str,
+    timeout: float,
+    http_client_factory: Callable[[], httpx.AsyncClient | AsyncClient2],
+    auth_token: str | None = None,
+) -> int:
+    """Count a prepared direct input with one SDK request and an optional reconnect."""
+    from pydantic import TypeAdapter
+
+    if route.provider != route.transport or route.transport not in ("openai", "anthropic"):
+        raise ValueError("Expected a direct OpenAI or Anthropic input count route")
+    if route.transport == "anthropic":
+        from anthropic import APIConnectionError
+        from httpx2 import ConnectError
+
+        from pr_agent.algo.ai_handlers.providers.anthropic_messages import request_anthropic_input_count
+
+        send = partial(request_anthropic_input_count, auth_token=auth_token)
+        sdk_connection_error, transport_connect_error = APIConnectionError, ConnectError
+    else:
+        send = request_openai_input_count
+        sdk_connection_error, transport_connect_error = openai.APIConnectionError, httpx.ConnectError
+    model = route.transport_model.removeprefix(f"{route.transport}/")
+
+    async def count_once() -> int:
+        async with http_client_factory() as http_client:
+            response = await send(
+                model, patch, base_url=base_url, api_key=api_key, timeout=timeout, http_client=http_client,
+            )
+            if response.status_code != 200:
+                return 0
+            return TypeAdapter(int).validate_python(response.json().get("input_tokens", 0))
+
+    try:
+        return await count_once()
+    except sdk_connection_error as error:
+        # The legacy HTTP client opens a fresh connection on this error alone.
+        if not isinstance(error.__cause__, transport_connect_error):
+            raise
+    return await count_once()
+
+
 class AgentAIHandler(BaseAiHandler):
     """Programmatic API-key handler for GPT-4o on Chat Completions."""
 
@@ -250,8 +297,8 @@ class AgentAIHandler(BaseAiHandler):
         """Count input for the configured direct OpenAI model, if supported."""
         if model != self._model:
             return None
-        return await count_openai_input_tokens(
-            model.removeprefix("openai/"), patch, base_url=self._base_url, api_key=self._api_key,
+        return await count_prepared_input_tokens(
+            CompletionRoute("openai", "openai", model), patch, base_url=self._base_url, api_key=self._api_key,
             timeout=self._timeout, http_client_factory=self._http_client_factory,
         )
 
