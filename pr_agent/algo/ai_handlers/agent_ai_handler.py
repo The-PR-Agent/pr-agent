@@ -21,6 +21,7 @@ from pr_agent.algo.ai_handlers.providers.openai_chat_cost import estimate_openai
 from pr_agent.algo.ai_handlers.providers.openai_compatible import (
     COMPATIBLE_CHAT_BASE_URLS,
     build_openai_chat_model,
+    read_xai_chat_cost,
     request_openai_input_count,
 )
 from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
@@ -65,6 +66,7 @@ async def complete_agent_attempt[ClientT: "httpx.AsyncClient | AsyncClient2"](
     http_client_factory: Callable[[], ClientT],
     build_model: Callable[[ClientT], Awaitable[BaseChatModel]],
     estimate_cost: Callable[[dict], Decimal | None] | None = None,
+    read_reported_cost: Callable[[object], Decimal | None] | None = None,
     provider: str | None = None,
 ) -> tuple[CompletionResult, UsageMetadata | None]:
     """Run one attempt and return its validated result and reported usage.
@@ -101,7 +103,10 @@ async def complete_agent_attempt[ClientT: "httpx.AsyncClient | AsyncClient2"](
     metadata = response.response_metadata
     if ("token_usage" in metadata or estimate_cost is not None) and get_settings().get("config.output_run_cost", False):
         try:
-            result.cost_usd = read_positive_response_cost(None, reported_usage)
+            result.cost_usd = (
+                read_positive_response_cost(None, reported_usage) if read_reported_cost is None
+                else read_reported_cost(reported_usage)
+            )
             if result.cost_usd is None and estimate_cost is not None:
                 result.cost_usd = estimate_cost(metadata)
         except Exception:
@@ -207,9 +212,14 @@ async def complete_prepared_chat(
         partial(estimate_mantle_chat_cost, request, route, base_url, mantle_region)
         if route.transport == "bedrock_mantle" else partial(estimate_openai_chat_cost, request, route, base_url)
     )
+    xai_base = COMPATIBLE_CHAT_BASE_URLS["xai"]
+    direct_xai = (
+        route.transport == "xai"
+        and (base_url or xai_base).rstrip("/").removesuffix("/chat/completions") == xai_base
+    )
     return await complete_agent_attempt(
         request.model, request.messages or [], http_client_factory=http_client_factory, build_model=build_model,
-        estimate_cost=estimate_cost,
+        estimate_cost=estimate_cost, read_reported_cost=read_xai_chat_cost if direct_xai else None,
         provider=route.provider if route.transport in ("openai", "vercel_ai_gateway") else None,
     )
 

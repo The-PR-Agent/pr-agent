@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from decimal import Decimal
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
+
+from pr_agent.algo.run_details import read_positive_response_cost
 
 if TYPE_CHECKING:
     from httpx import AsyncClient, Response
@@ -41,6 +44,16 @@ _KEYLESS_API_KEYS = {
     "hosted_vllm": "dummy_key", "lm_studio": "dummy_key", "llamafile": "fake-api-key",
     "docker_model_runner": "dummy-key",
 }
+
+
+def read_xai_chat_cost(usage: object) -> Decimal | None:
+    """Read finalized xAI billing in USD, preserving the common positive-cost policy."""
+    if isinstance(usage, dict):
+        ticks = usage.get("cost_in_usd_ticks")
+        if type(ticks) is int and ticks >= 0:
+            # One USD is 10 billion ticks. https://docs.grok.com/developers/cost-tracking
+            usage = {**usage, "cost": Decimal(f"{ticks}e-10")}
+    return read_positive_response_cost(None, usage)
 
 
 def _build_named_compatible_chat(

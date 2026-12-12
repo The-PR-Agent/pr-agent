@@ -81,12 +81,13 @@ def _mock_response():
     return mock
 
 
-def _sdk_chat_response(request, *, model="gpt-4o", content="ok", finish_reason="stop", completion_tokens=1):
+def _sdk_chat_response(request, *, model="gpt-4o", content="ok", finish_reason="stop", completion_tokens=1, **usage):
     return httpx.Response(200, request=request, json={
         "id": "test", "object": "chat.completion", "created": 0, "model": model,
         "choices": [{"index": 0, "message": {"role": "assistant", "content": content},
                      "finish_reason": finish_reason}],
-        "usage": {"prompt_tokens": 1, "completion_tokens": completion_tokens, "total_tokens": 1 + completion_tokens},
+        "usage": {"prompt_tokens": 1, "completion_tokens": completion_tokens,
+                  "total_tokens": 1 + completion_tokens, **usage},
     })
 
 
@@ -2125,9 +2126,8 @@ def test_moved_text_completion_transport_helper_remains_exposed_on_handler():
 
 async def _invoke_chat_or_probe(handler, model, entrypoint):
     if entrypoint == "chat":
-        await handler.chat_completion(model, "sys", "usr")
-    else:
-        await handler.probe_completion(model)
+        return await handler.chat_completion(model, "sys", "usr")
+    return await handler.probe_completion(model)
 
 
 def _observe_openai_sdk_clients(monkeypatch):
@@ -2227,36 +2227,61 @@ async def test_legacy_provider_transport_uses_request_local_credentials(monkeypa
 
 
 _TOGETHER_CHAT = ("together_ai/meta-llama/Llama-3.3-70B-Instruct-Turbo", "TOGETHERAI", "TOGETHER_AI_API_BASE")
+_XAI_CHAT = ("xai/grok-3-mini", "XAI", "XAI_API_BASE")
 
 
-@pytest.mark.parametrize(("model", "key_prefix", "base_env", "variant", "entrypoint", "with_headers"), (
-    *((*case, variant, "chat", True) for case, variant in product((
+@pytest.mark.parametrize(("model", "key_prefix", "base_env", "variant", "entrypoint", "with_headers",
+                          "extra_usage", "costs"), (
+    *((*case, variant, "chat", True, {}, None) for case, variant in product((
         ("mistral/mistral-small-latest", "MISTRAL", "MISTRAL_AZURE_API_BASE"),
         ("deepseek/deepseek-chat", "DEEPSEEK", "DEEPSEEK_API_BASE"),
         _TOGETHER_CHAT,
         ("fireworks_ai/accounts/fireworks/models/llama-v3p3-70b-instruct", "FIREWORKS_AI", "FIREWORKS_API_BASE"),
-        ("xai/grok-3-mini", "XAI", "XAI_API_BASE"),
+        _XAI_CHAT,
         ("perplexity/sonar", "PERPLEXITYAI", "PERPLEXITY_API_BASE"),
         ("cerebras/llama-3.3-70b", "CEREBRAS", "CEREBRAS_API_BASE"),
         ("volcengine/doubao-pro-32k", "VOLCENGINE", "VOLCENGINE_API_BASE"),
     ), ("default", "override", "full")) if not (case[1] == "MISTRAL" and variant == "full")),
-    *((f"{name}/model", name.upper(), f"{name.upper()}_API_BASE", variant, "chat", True) for name, variant in product(
+    *((*case, variant, "chat", True, reported, expected) for case, variant, reported, expected in (
+        (_XAI_CHAT, "default", {"cost_in_usd_ticks": 37756000, "cost": .03}, (".0037756", ".0037756")),
+        (_XAI_CHAT, "direct", {"cost_in_usd_ticks": 123456789012345678},
+         ("12345678.901234567", "12345678.9012345678")),
+        (_XAI_CHAT, "direct", {"cost_in_usd_ticks": 1}, (".0000000001", ".0000000001")),
+        (_XAI_CHAT, "direct_terminal", {"cost_in_usd_ticks": 0, "cost": .03}, (None, None)),
+        (_XAI_CHAT, "direct_terminal", {"cost_in_usd_ticks": 10000}, (".000001", ".000001")),
+        (_XAI_CHAT, "default", {"cost_in_usd_ticks": 1, "response_cost": .02, "cost": .03}, (".02", ".02")),
+        (_XAI_CHAT, "default", {"cost": .03}, (".03", ".03")),
+        *((_XAI_CHAT, "default", {"cost_in_usd_ticks": tick, "cost": .03}, (".03", ".03"))
+          for tick in (True, -1, "1", 1.25)),
+        (_XAI_CHAT, "override", {"cost_in_usd_ticks": 10000}, (".000001", None)),
+        (_XAI_CHAT, "override", {"cost_in_usd_ticks": 10000, "cost": .03}, (".000001", ".03")),
+        (_XAI_CHAT, "cost_disabled", {"cost_in_usd_ticks": 10000}, (None, None)),
+        (_TOGETHER_CHAT, "default", {"cost_in_usd_ticks": 10000, "cost": .03}, (".03", ".03")),
+    )),
+    *((f"{name}/model", name.upper(), f"{name.upper()}_API_BASE", variant, "chat", True, {}, None)
+      for name, variant in product(
         ("hosted_vllm", "lm_studio", "llamafile", "docker_model_runner"),
         ("override", "full", "keyless", "guarded", "default", "double_slash"),
     ) if (variant != "default" or name in ("llamafile", "docker_model_runner"))
        and (variant != "double_slash" or name != "hosted_vllm")),
-    *((*_TOGETHER_CHAT, "together", entrypoint, with_headers)
+    *((*_TOGETHER_CHAT, "together", entrypoint, with_headers, {}, None)
       for entrypoint, with_headers in product(("chat", "probe"), (False, True))),
 ))
 @pytest.mark.usefixtures("native_endpoint_runtime")
-async def test_named_compatible_chat_wire(monkeypatch, model, key_prefix, base_env, variant, entrypoint, with_headers):
-    settings = _make_settings({"LITELLM.EXTRA_HEADERS": '{"X-Request":"handler-value"}' if with_headers else None})
+async def test_named_compatible_chat_wire(monkeypatch, model, key_prefix, base_env, variant, entrypoint, with_headers,
+                                          extra_usage, costs):
+    settings = _make_settings({
+        "LITELLM.EXTRA_HEADERS": '{"X-Request":"handler-value"}' if with_headers else None,
+        "config.output_run_cost": costs is not None and variant != "cost_disabled",
+    })
     settings.config.reasoning_effort = "medium" if variant != "together" else None
     settings.config.get = {"max_output_tokens": 4096 if variant in ("override", "full") else 0}.get
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
-    monkeypatch.setattr(litellm_helpers, "get_settings", lambda: settings)
+    for module in (litellm_handler, litellm_helpers, agent_ai_handler):
+        monkeypatch.setattr(module, "get_settings", lambda **_: settings)
     monkeypatch.setattr(litellm_handler, "fetch_model_context", AsyncMock(return_value=None))
-    base_url = {"default": None, "full": "https://owned.invalid/relay/chat/completions/",
+    base_url = {"default": None, "cost_disabled": None, "direct": "https://api.x.ai/v1",
+                "direct_terminal": "https://api.x.ai/v1/chat/completions/",
+                "full": "https://owned.invalid/relay/chat/completions/",
                 "together": "https://owned.invalid/v1", "double_slash": "https://owned.invalid/v1//"
                 }.get(variant, "https://owned.invalid/gateway/v2")
     key_env = f"{key_prefix}_API_KEY"
@@ -2272,7 +2297,7 @@ async def test_named_compatible_chat_wire(monkeypatch, model, key_prefix, base_e
         monkeypatch.setenv(base_env, "https://another-handler.invalid/v1")
     sent = []
     transport = httpx.MockTransport(lambda request: _sdk_chat_response(
-        request, model=model.partition("/")[2], content=" visible result ", completion_tokens=2,
+        request, model=model.partition("/")[2], content=" visible result ", completion_tokens=2, **extra_usage,
     ))
 
     def respond(request):
@@ -2288,8 +2313,8 @@ async def test_named_compatible_chat_wire(monkeypatch, model, key_prefix, base_e
 
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     monkeypatch.setattr(httpx.Client, "send", lambda client, request, **kwargs: respond(request))
-    legacy = (await handler.probe_completion(model) if entrypoint == "probe"
-              else await handler.chat_completion(model, "sys", "usr"))
+    run = init_run_details()
+    legacy = await _invoke_chat_or_probe(handler, model, entrypoint)
     assert len(sent) == 1
     bearer = {"keyless": {"llamafile": "fake-api-key", "docker_model_runner": "dummy-key"}.get(
         model.partition("/")[0], "dummy_key"), "guarded": "dummy_key"}.get(variant, "handler-key")
@@ -2310,6 +2335,10 @@ async def test_named_compatible_chat_wire(monkeypatch, model, key_prefix, base_e
     assert len(sent) == 2 and sent[0] == sent[1]
     assert (result.text, result.finish_reason) == legacy
     assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (1, 2, 3)
+    if costs is not None:
+        legacy_cost, candidate_cost = (Decimal(cost) if cost is not None else None for cost in costs)
+        assert (run.known_cost_call_count, run.total_cost_usd) == (bool(legacy_cost), legacy_cost or Decimal(0))
+        assert result.cost_usd == candidate_cost
 
 
 @pytest.mark.parametrize(("model", "base_url", "options"), (
@@ -4353,37 +4382,23 @@ async def test_unknown_provider_blocks_residual_openai_credentials(monkeypatch, 
     assert kwargs["api_key"] == DUMMY_LITELLM_API_KEY
 
 
-@pytest.mark.asyncio
-async def test_unknown_provider_blocks_openai_environment_added_after_handler_creation(monkeypatch):
-    monkeypatch.setattr(
-        litellm_handler,
-        "get_settings",
-        lambda: _make_settings({"OPENAI.API_BASE": "https://gateway.example/v1"}),
-    )
-    handler = LiteLLMAIHandler()
-    monkeypatch.setenv("OPENAI_API_KEY", "another-request-key")
-
-    kwargs = await _call(handler, "future_provider/model")
-
-    assert kwargs["api_base"] == "https://gateway.example/v1"
-    assert kwargs["api_key"] == DUMMY_LITELLM_API_KEY
-
-
-@pytest.mark.parametrize(("model", "api_key"), (
-    ("future_provider/model", None),
-    *product(("hosted_vllm/model", "lm_studio/model"), (None, "gateway-key")),
+@pytest.mark.parametrize(("model", "api_key", "late_key"), (
+    ("future_provider/model", None, None),
+    ("future_provider/model", None, "another-request-key"),
+    *((model, api_key, None) for model, api_key in product(
+        ("hosted_vllm/model", "lm_studio/model"), (None, "gateway-key"),
+    )),
 ))
-@pytest.mark.asyncio
-async def test_gateway_uses_request_local_openai_key_or_placeholder(monkeypatch, model, api_key):
+async def test_gateway_uses_request_local_openai_key_or_placeholder(monkeypatch, model, api_key, late_key):
     if api_key is not None:
         monkeypatch.setenv("OPENAI_API_KEY", api_key)
-    monkeypatch.setattr(
-        litellm_handler,
-        "get_settings",
-        lambda: _make_settings({"OPENAI.API_BASE": "https://gateway.example/v1"}),
-    )
+    monkeypatch.setattr(litellm_handler, "get_settings",
+                        lambda: _make_settings({"OPENAI.API_BASE": "https://gateway.example/v1"}))
+    handler = LiteLLMAIHandler()
+    if late_key is not None:
+        monkeypatch.setenv("OPENAI_API_KEY", late_key)
 
-    kwargs = await _call(LiteLLMAIHandler(), model)
+    kwargs = await _call(handler, model)
 
     assert kwargs["api_base"] == "https://gateway.example/v1"
     assert kwargs["api_key"] == (api_key or DUMMY_LITELLM_API_KEY)
@@ -4443,34 +4458,19 @@ async def test_known_unmapped_provider_blocks_residual_generic_global(monkeypatc
     assert kwargs["api_key"] == DUMMY_LITELLM_API_KEY
 
 
-@pytest.mark.asyncio
-async def test_keyless_custom_openai_placeholder_is_request_local(monkeypatch):
-    monkeypatch.setattr(
-        litellm_handler,
-        "get_settings",
-        lambda: _make_settings({"OPENAI.API_BASE": "https://gateway.example/v1"}),
-    )
+@pytest.mark.parametrize(("overrides", "key", "base"), (
+    ({"OPENAI.API_BASE": "https://gateway.example/v1"}, DUMMY_LITELLM_API_KEY, "https://gateway.example/v1"),
+    ({"OPENAI.KEY": "openai-key"}, "openai-key", litellm_handler.OPENAI_DEFAULT_API_BASE),
+))
+async def test_custom_openai_key_or_guard_preserves_base(monkeypatch, overrides, key, base):
+    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
 
     kwargs = await _call(LiteLLMAIHandler(), "custom_openai/my-model")
 
-    assert kwargs["api_key"] == DUMMY_LITELLM_API_KEY
-    assert kwargs["api_base"] == "https://gateway.example/v1"
-    assert litellm.api_key is None
-    assert litellm.openai_key is None
-
-
-@pytest.mark.asyncio
-async def test_custom_openai_key_is_forwarded_without_gateway_base(monkeypatch):
-    monkeypatch.setattr(
-        litellm_handler,
-        "get_settings",
-        lambda: _make_settings({"OPENAI.KEY": "openai-key"}),
-    )
-
-    kwargs = await _call(LiteLLMAIHandler(), "custom_openai/my-model")
-
-    assert kwargs["api_key"] == "openai-key"
-    assert kwargs["api_base"] == litellm_handler.OPENAI_DEFAULT_API_BASE
+    assert kwargs["api_key"] == key
+    assert kwargs["api_base"] == base
+    if key == DUMMY_LITELLM_API_KEY:
+        assert litellm.api_key is litellm.openai_key is None
 
 
 @pytest.mark.parametrize("model", ("gpt-4o", "custom_openai/my-model"))
