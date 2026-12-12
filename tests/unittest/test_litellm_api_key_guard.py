@@ -538,10 +538,7 @@ async def native_azure_oidc(monkeypatch):
         environment = dict(os.environ)
         state.ambient = environment
         try:
-            if entrypoint == "chat":
-                await handler.chat_completion(model, "sys", "usr")
-            else:
-                await handler.probe_completion(model)
+            await _invoke_chat_or_probe(handler, model, entrypoint)
         finally:
             assert dict(os.environ) == environment
             assert azure_common.azure_ad_cache is cache
@@ -551,7 +548,11 @@ async def native_azure_oidc(monkeypatch):
             assert litellm_handler._azure_ad_responses_request.get() is None
         return state.sent[-1].headers.get("Authorization")
 
-    state.invoke, state.send = invoke, send
+    def use_responses():
+        state.response_kind = "responses"
+        state.expected_url = "https://owned.openai.azure.com/openai/v1/responses?api-version=preview"
+
+    state.invoke, state.send, state.use_responses = invoke, send, use_responses
     monkeypatch.setattr(azure_common.HTTPHandler, "post", staticmethod(exchange))
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     async with _native_chat_logging_worker(monkeypatch):
@@ -580,6 +581,68 @@ def _record_prepared_chat(monkeypatch, handler):
 def _prepared_sdk_headers(prepared):
     headers = litellm_handler._merge_sdk_headers(prepared.get("headers", {}), prepared.get("extra_headers", {}))
     return {name: value for name, value in headers.items() if not isinstance(value, _CapturedSDKHeader)}
+
+
+@pytest.mark.parametrize(("separate_loops", "case", "post_count"), (
+    (False, "cancel", 1), (False, "first", 2), (True, "first", 2), (False, "all", 3), (True, "all", 2),
+))
+@pytest.mark.asyncio
+async def test_pending_azure_oidc_exchange(monkeypatch, separate_loops, case, post_count):
+    monkeypatch.setenv("PR_AGENT_TEST_OIDC_ASSERTION", "owned-assertion")
+    monkeypatch.setattr(azure_oidc, "_exchange_tokens", azure_oidc._AzureTokenCache())
+    monkeypatch.setattr(azure_oidc, "_exchange_flights", azure_oidc._ExchangeFlights())
+    entered, joined, release = (asyncio.Event() for _ in range(3))
+    loop, send_count, futures = asyncio.get_running_loop(), 0, []
+
+    def observe_waiter(future):
+        futures.append(future)
+        if len(futures) >= 3:
+            loop.call_soon_threadsafe(joined.set)
+        return asyncio.wrap_future(future)
+
+    monkeypatch.setattr(azure_oidc, "wrap_future", observe_waiter)
+
+    async def send(request):
+        nonlocal send_count
+        assert str(request.url) == "https://entra.invalid/tenant/oauth2/v2.0/token"
+        send_count += 1
+        first = send_count == 1
+        if first:
+            entered.set()
+            await release.wait()
+        if case == "all" or (case == "first" and first):
+            return httpx.Response(401, request=request)
+        return httpx.Response(200, request=request, json={"access_token": "owned-token", "expires_in": 30})
+
+    transport = httpx.MockTransport(send)
+    exchange = AzureOIDCExchange("client", "tenant", "https://entra.invalid", None,
+                                lambda: httpx.AsyncClient(transport=transport))
+    selector = "oidc/env/PR_AGENT_TEST_OIDC_ASSERTION"
+
+    async def join():
+        if separate_loops:
+            return await asyncio.to_thread(lambda: asyncio.run(exchange.resolve(selector)))
+        return await exchange.resolve(selector)
+
+    leader = asyncio.create_task(exchange.resolve(selector))
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    waiters = [asyncio.create_task(join()) for _ in range(2)]
+    try:
+        await asyncio.wait_for(joined.wait(), timeout=5)
+        if case == "cancel":
+            leader.cancel()
+            await asyncio.sleep(0)
+            assert not leader.done() and not any(waiter.done() for waiter in waiters)
+    finally:
+        release.set()
+    results = await asyncio.wait_for(asyncio.gather(leader, *waiters, return_exceptions=True), timeout=5)
+    if case == "all":
+        assert all(isinstance(result, openai.AuthenticationError) for result in results)
+    else:
+        error_type = asyncio.CancelledError if case == "cancel" else openai.AuthenticationError
+        assert isinstance(results[0], error_type)
+        assert results[1:] == ["owned-token", "owned-token"]
+    assert send_count == post_count
 
 
 @pytest.mark.parametrize("version", ("2024-06-01", "v1"))
@@ -893,8 +956,7 @@ async def test_native_azure_oidc_assertion_rotation(monkeypatch, native_azure_oi
     state = native_azure_oidc
     # Responses executes token selection per request, so this exercises the
     # token cache independently of native SDK client reuse (covered below).
-    state.response_kind = "responses"
-    state.expected_url = "https://owned.openai.azure.com/openai/v1/responses?api-version=preview"
+    state.use_responses()
     model = "azure/responses/gpt-4o"
     if refresh == "expiry":
         state.ttl = -1
@@ -970,8 +1032,7 @@ async def test_native_azure_oidc_bridge_responses(monkeypatch, native_azure_oidc
     from litellm.llms.azure import common_utils as azure_common
 
     state = native_azure_oidc
-    state.response_kind = "responses"
-    state.expected_url = "https://owned.openai.azure.com/openai/v1/responses?api-version=preview"
+    state.use_responses()
     handler = LiteLLMAIHandler()
     for field in ("AZURE_CLIENT_ID", "AZURE_TENANT_ID"):
         if mutation == "removed":
@@ -997,8 +1058,7 @@ async def test_native_azure_oidc_bridge_responses(monkeypatch, native_azure_oidc
 @pytest.mark.asyncio
 async def test_native_azure_ad_responses_guard(monkeypatch, native_azure_oidc, entrypoint, key, ambient):
     state = native_azure_oidc
-    state.response_kind = "responses"
-    state.expected_url = "https://owned.openai.azure.com/openai/v1/responses?api-version=preview"
+    state.use_responses()
     state.expected_api_key = key
     monkeypatch.setenv("AZURE_AD_TOKEN", "owned-ad-token")
     monkeypatch.setattr(litellm, "enable_azure_ad_token_refresh", False)
@@ -1028,8 +1088,7 @@ async def test_native_azure_ad_responses_companion(monkeypatch, native_azure_oid
     import azure.identity
 
     state = native_azure_oidc
-    state.response_kind = "responses"
-    state.expected_url = "https://owned.openai.azure.com/openai/v1/responses?api-version=preview"
+    state.use_responses()
     monkeypatch.setenv("AZURE_AD_TOKEN", "owned-ad-token")
     monkeypatch.setattr(litellm, "enable_azure_ad_token_refresh", refresh)
     fields = {"AZURE_CLIENT_SECRET": "owned-secret"} if source == "client_secret" else {
@@ -1076,8 +1135,7 @@ async def test_native_azure_ad_responses_scopes_companion_client_cache(monkeypat
     import azure.identity
 
     state = native_azure_oidc
-    state.response_kind = "responses"
-    state.expected_url = "https://owned.openai.azure.com/openai/v1/responses?api-version=preview"
+    state.use_responses()
     monkeypatch.setenv("AZURE_AD_TOKEN", "shared-ad-token")
     monkeypatch.setenv("AZURE_CLIENT_SECRET", "first-secret")
     monkeypatch.setattr(litellm, "enable_azure_ad_token_refresh", True)
@@ -1553,8 +1611,7 @@ async def test_native_azure_ad_responses_context(monkeypatch, native_azure_oidc,
     from litellm.llms.azure import common_utils as azure_common
 
     state = native_azure_oidc
-    state.response_kind = "responses"
-    state.expected_url = "https://owned.openai.azure.com/openai/v1/responses?api-version=preview"
+    state.use_responses()
     monkeypatch.setattr(litellm, "enable_azure_ad_token_refresh", False)
     handlers = []
     for token in ("first-token", "second-token"):
@@ -1660,8 +1717,7 @@ async def test_native_azure_oidc_auth_sources(monkeypatch, native_azure_oidc, tr
     monkeypatch.setattr(azure.identity, "get_bearer_token_provider", provider)
     model = "azure/gpt-4o"
     if transport == "responses":
-        state.response_kind = "responses"
-        state.expected_url = "https://owned.openai.azure.com/openai/v1/responses?api-version=preview"
+        state.use_responses()
         model = "azure/responses/gpt-4o"
     expected = "provider-token" if timing == "initial" and transport in {"v1", "responses"} else "exchanged-token-1"
     assert await state.invoke(handler, guard_key=guard_key, model=model) == f"Bearer {expected}"
@@ -1721,8 +1777,7 @@ async def test_native_azure_oidc_companion_authority(monkeypatch, native_azure_o
         }))
         state.expected_url = "https://owned.openai.azure.com/openai/v1/chat/completions"
     else:
-        state.response_kind = "responses"
-        state.expected_url = "https://owned.openai.azure.com/openai/v1/responses?api-version=preview"
+        state.use_responses()
         model = "azure/responses/gpt-4o"
     first = LiteLLMAIHandler()
     monkeypatch.setenv("AZURE_AUTHORITY_HOST", "https://foreign-authority.example")
@@ -1764,8 +1819,7 @@ async def test_native_azure_oidc_companion_authority_default(monkeypatch, native
 
     monkeypatch.setattr(ClientSecretCredential, "get_token_info", acquire_token)
     monkeypatch.setattr(UsernamePasswordCredential, "get_token_info", acquire_token)
-    state.response_kind = "responses"
-    state.expected_url = "https://owned.openai.azure.com/openai/v1/responses?api-version=preview"
+    state.use_responses()
     handler = LiteLLMAIHandler()
     monkeypatch.setenv("AZURE_AUTHORITY_HOST", "https://foreign-authority.example")
     if captured == "":
@@ -2047,6 +2101,28 @@ def test_moved_text_completion_transport_helper_remains_exposed_on_handler():
     assert not helper("gpt-4o", "openai")
 
 
+async def _invoke_chat_or_probe(handler, model, entrypoint):
+    if entrypoint == "chat":
+        await handler.chat_completion(model, "sys", "usr")
+    else:
+        await handler.probe_completion(model)
+
+
+def _observe_openai_sdk_clients(monkeypatch):
+    from litellm.llms.openai.openai import OpenAIChatCompletion
+
+    clients = []
+    native_factory = OpenAIChatCompletion._get_openai_client
+
+    def observe_client(self, *args, **kwargs):
+        client = native_factory(self, *args, **kwargs)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(OpenAIChatCompletion, "_get_openai_client", observe_client)
+    return clients
+
+
 @asynccontextmanager
 async def _native_chat_logging_worker(monkeypatch):
     from litellm.litellm_core_utils import logging_worker
@@ -2227,8 +2303,6 @@ async def test_copilot_transport_preserves_native_headers(monkeypatch, tmp_path,
 ))
 @pytest.mark.asyncio
 async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, scenario, model_id):
-    from litellm.llms.openai.openai import OpenAIChatCompletion
-
     is_azure = provider == "azure"
     version, _, azure_auth = scenario.removeprefix("langchain_").partition("_")
     classic = is_azure and version == "classic"
@@ -2335,18 +2409,10 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
     if scenario in ("late_accounts", "warm_accounts") or shadow:
         monkeypatch.setenv("OPENAI_ORG_ID", "another-org")
         monkeypatch.setenv("OPENAI_PROJECT_ID", "another-project")
-    captured, clients = [], []
+    captured, clients = [], _observe_openai_sdk_clients(monkeypatch)
     details = init_run_details()
     content = "  ok  " if entrypoint == "chat" else ""
     finish_reason = "length" if entrypoint == "chat" else "stop"
-    native_factory = OpenAIChatCompletion._get_openai_client
-
-    def observe_client(self, *args, **kwargs):
-        client = native_factory(self, *args, **kwargs)
-        clients.append(client)
-        return client
-
-    monkeypatch.setattr(OpenAIChatCompletion, "_get_openai_client", observe_client)
 
     async def send(client, request, **kwargs):
         captured.append(request)
@@ -2844,8 +2910,6 @@ async def test_native_text_sdk_headers_survive_delayed_stream(monkeypatch, azure
 
 @pytest.mark.asyncio
 async def test_concurrent_sdk_requests_isolate_cached_default_headers(monkeypatch):
-    from litellm.llms.openai.openai import OpenAIChatCompletion
-
     settings = _make_settings({
         "OPENAI.KEY": "shared-handler-key", "OPENAI.API_BASE": "https://concurrent-sdk.example/v1",
     })
@@ -2855,14 +2919,8 @@ async def test_concurrent_sdk_requests_isolate_cached_default_headers(monkeypatc
         monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", f"authorization: Bearer {identity}\nX-Owner: {identity}")
         handlers.append(LiteLLMAIHandler())
     monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "Authorization: Bearer foreign\nX-Owner: foreign")
-    captured, clients = [], []
+    captured, clients = [], _observe_openai_sdk_clients(monkeypatch)
     entered = asyncio.Event()
-    native_factory = OpenAIChatCompletion._get_openai_client
-
-    def observe_client(self, *args, **kwargs):
-        client = native_factory(self, *args, **kwargs)
-        clients.append(client)
-        return client
 
     async def send(client, request, **kwargs):
         captured.append(request)
@@ -2871,7 +2929,6 @@ async def test_concurrent_sdk_requests_isolate_cached_default_headers(monkeypatc
         await asyncio.wait_for(entered.wait(), 5)
         return _sdk_chat_response(request)
 
-    monkeypatch.setattr(OpenAIChatCompletion, "_get_openai_client", observe_client)
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     async with _native_chat_logging_worker(monkeypatch):
         await asyncio.gather(*(handler.probe_completion("openai/gpt-4o") for handler in handlers))
@@ -2909,10 +2966,7 @@ async def test_azure_deployment_selects_sdk_header_boundary(monkeypatch, entrypo
 
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     async with _native_chat_logging_worker(monkeypatch):
-        if entrypoint == "chat":
-            await handler.chat_completion("azure/gpt-5-pro", "sys", "usr")
-        else:
-            await handler.probe_completion("azure/gpt-5-pro")
+        await _invoke_chat_or_probe(handler, "azure/gpt-5-pro", entrypoint)
     assert len(captured) == 1
     request = captured[0]
     assert request.url.host == "deployment-handler.example"
@@ -3695,10 +3749,7 @@ async def test_native_anthropic_captured_literal_key(monkeypatch, entrypoint, so
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     async with _native_chat_logging_worker(monkeypatch):
         async def invoke():
-            if entrypoint == "chat":
-                await handler.chat_completion("anthropic/claude-sonnet-4", "sys", "usr")
-            else:
-                await handler.probe_completion("anthropic/claude-sonnet-4")
+            await _invoke_chat_or_probe(handler, "anthropic/claude-sonnet-4", entrypoint)
 
         if api_key is None and bearer is None:
             with pytest.raises(litellm.AuthenticationError):
@@ -3749,10 +3800,7 @@ async def test_native_azure_endpoint_alias_snapshot(monkeypatch, entrypoint, sce
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     async with _native_chat_logging_worker(monkeypatch):
         async def invoke():
-            if entrypoint == "chat":
-                await handler.chat_completion("azure/gpt-4o", "sys", "usr")
-            else:
-                await handler.probe_completion("azure/gpt-4o")
+            await _invoke_chat_or_probe(handler, "azure/gpt-4o", entrypoint)
 
         if scenario == "late_only":
             with pytest.raises(ValueError, match="Refusing live api_base environment fallback for provider azure"):
@@ -4323,30 +4371,22 @@ async def test_changed_chatgpt_endpoint_is_rejected(monkeypatch, api_base_enviro
         await _call(handler, "chatgpt/gpt-5")
 
 
+@pytest.mark.parametrize(("variable", "initial", "late", "api_base"), (
+    ("CLOUDFLARE_ACCOUNT_ID", "tenant-a-account", "tenant-b-account",
+     "https://api.cloudflare.com/client/v4/accounts/tenant-a-account/ai/v1"),
+    ("CLOUDFLARE_API_BASE", "https://tenant-a.example/v1", "https://tenant-b.example/v1", "https://tenant-a.example/v1"),
+))
 @pytest.mark.asyncio
-async def test_cloudflare_account_is_snapshotted_with_its_api_key(monkeypatch):
+async def test_cloudflare_endpoint_is_snapshotted_with_its_api_key(monkeypatch, variable, initial, late, api_base):
     monkeypatch.setenv("CLOUDFLARE_API_KEY", "tenant-a-key")
-    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "tenant-a-account")
+    monkeypatch.setenv(variable, initial)
     handler = LiteLLMAIHandler()
-    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "tenant-b-account")
+    monkeypatch.setenv(variable, late)
 
     kwargs = await _call(handler, "cloudflare/model")
 
     assert kwargs["api_key"] == "tenant-a-key"
-    assert kwargs["api_base"] == "https://api.cloudflare.com/client/v4/accounts/tenant-a-account/ai/v1"
-
-
-@pytest.mark.asyncio
-async def test_cloudflare_api_base_is_snapshotted_with_its_api_key(monkeypatch):
-    monkeypatch.setenv("CLOUDFLARE_API_KEY", "tenant-a-key")
-    monkeypatch.setenv("CLOUDFLARE_API_BASE", "https://tenant-a.example/v1")
-    handler = LiteLLMAIHandler()
-    monkeypatch.setenv("CLOUDFLARE_API_BASE", "https://tenant-b.example/v1")
-
-    kwargs = await _call(handler, "cloudflare/model")
-
-    assert kwargs["api_key"] == "tenant-a-key"
-    assert kwargs["api_base"] == "https://tenant-a.example/v1"
+    assert kwargs["api_base"] == api_base
 
 
 @pytest.mark.asyncio
@@ -7438,10 +7478,7 @@ async def test_native_gdc_rejects_uncaptured_routing(monkeypatch, entrypoint, ro
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     async with _native_chat_logging_worker(monkeypatch):
         async def invoke():
-            if entrypoint == "chat":
-                await handler.chat_completion("gdc/gemini", "sys", "usr")
-            else:
-                await handler.probe_completion("gdc/gemini")
+            await _invoke_chat_or_probe(handler, "gdc/gemini", entrypoint)
 
         if route == "captured":
             await invoke()
@@ -7475,10 +7512,7 @@ async def test_native_raw_guard_preserves_explicit_authorization(
     sent = _intercept_native_send(monkeypatch)
     async with _native_chat_logging_worker(monkeypatch):
         with pytest.raises(_TransportReached):
-            if entrypoint == "chat":
-                await handler.chat_completion(f"{provider}/test-model", "sys", "usr")
-            else:
-                await handler.probe_completion(f"{provider}/test-model")
+            await _invoke_chat_or_probe(handler, f"{provider}/test-model", entrypoint)
     assert len(sent) == 1
     if captured_key:
         # A real key retains native precedence, including a literal dummy key.
@@ -7602,10 +7636,7 @@ async def test_native_gdc_captured_host_routing(monkeypatch, entrypoint, source,
     sent = _intercept_native_send(monkeypatch)
     async with _native_chat_logging_worker(monkeypatch):
         with pytest.raises(_TransportReached):
-            if entrypoint == "chat":
-                await handler.chat_completion("gdc/gemini", "sys", "usr")
-            else:
-                await handler.probe_completion("gdc/gemini")
+            await _invoke_chat_or_probe(handler, "gdc/gemini", entrypoint)
     assert len(boundaries) == len(sent) == 1
     assert str(sent[0].url) == endpoint
     assert sent[0].headers["authorization"] == "Bearer owned-token"
@@ -7789,10 +7820,7 @@ async def test_native_guard_header_only_equivalence(
                 extra_headers={header_name: authorization},
             )
         with pytest.raises(_TransportReached):
-            if entrypoint == "chat":
-                await handler.chat_completion(model, "sys", "usr")
-            else:
-                await handler.probe_completion(model)
+            await _invoke_chat_or_probe(handler, model, entrypoint)
     assert len(sent) == 2
     for request in sent:
         assert str(request.url) == endpoint
@@ -8080,10 +8108,7 @@ async def test_native_initial_endpoint(monkeypatch, model, ignored, effective, d
     if selection == "ignored_late":
         monkeypatch.setenv(ignored, "https://ignored.example/v1")
     with pytest.raises(_TransportReached):
-        if entrypoint == "chat":
-            await handler.chat_completion(model, "sys", "usr")
-        else:
-            await handler.probe_completion(model)
+        await _invoke_chat_or_probe(handler, model, entrypoint)
     assert len(seen) == 2
     assert str(seen[1].url) == str(seen[0].url)
     for header in ("Authorization", "api-key"):
@@ -8137,10 +8162,7 @@ async def test_native_vertex_initial_endpoint(monkeypatch, tmp_path, selection, 
     if selection == "ignored_late":
         monkeypatch.setenv("VERTEX_API_BASE", "https://ignored.example")
     with pytest.raises(_TransportReached):
-        if entrypoint == "chat":
-            await handler.chat_completion(model, "sys", "usr")
-        else:
-            await handler.probe_completion(model)
+        await _invoke_chat_or_probe(handler, model, entrypoint)
     assert len(seen) == 2
     assert seen[1].url == seen[0].url
     assert seen[1].headers.get_list("Authorization") == seen[0].headers.get_list("Authorization")
@@ -8215,10 +8237,7 @@ async def test_mantle_http_auth(monkeypatch, auth, entrypoint):
     seen = _intercept_native_send(monkeypatch)
     model = "bedrock_mantle/openai.gpt-oss-120b"
     with pytest.raises(_TransportReached):
-        if entrypoint == "chat":
-            await handler.chat_completion(model, "sys", "usr")
-        else:
-            await handler.probe_completion(model)
+        await _invoke_chat_or_probe(handler, model, entrypoint)
     assert len(seen) == 1
     request = seen[0]
     assert str(request.url) == "https://bedrock-mantle.us-east-1.api.aws/v1/chat/completions"
@@ -8309,10 +8328,7 @@ async def test_native_mantle_region(
     if late_variable:
         monkeypatch.setenv(late_variable, "eu-west-1")
     with pytest.raises(_TransportReached):
-        if entrypoint == "chat":
-            await handler.chat_completion(model, "sys", "usr")
-        else:
-            await handler.probe_completion(model)
+        await _invoke_chat_or_probe(handler, model, entrypoint)
     assert len(seen) == 2
     assert seen[1].url == seen[0].url
     assert_auth(seen[1])
@@ -8356,10 +8372,7 @@ async def test_native_volcengine_key_precedence(monkeypatch, model, selection, e
     monkeypatch.setenv("VOLCENGINE_API_KEY", "foreign-volcengine-key")
     monkeypatch.setenv("ARK_API_KEY", "foreign-ark-key")
     with pytest.raises(_TransportReached):
-        if entrypoint == "chat":
-            await handler.chat_completion(model, "sys", "usr")
-        else:
-            await handler.probe_completion(model)
+        await _invoke_chat_or_probe(handler, model, entrypoint)
     assert len(seen) == 2
     assert seen[1].url == seen[0].url
     assert seen[1].headers.get_list("Authorization") == seen[0].headers.get_list("Authorization")
@@ -8372,18 +8385,9 @@ async def test_volcengine_responses_rejects_late_ark_key(monkeypatch, entrypoint
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings())
     handler = LiteLLMAIHandler()
     monkeypatch.setenv("ARK_API_KEY", "foreign-ark-key")
-    seen = []
-
-    async def send(client, request, **kwargs):
-        seen.append(request)
-        raise AssertionError("A late ARK key must not reach HTTP transport")
-
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    seen = _intercept_native_send(monkeypatch)
     with pytest.raises(ValueError, match="Refusing Volcengine ARK API key added after handler initialization"):
-        if entrypoint == "chat":
-            await handler.chat_completion("volcengine/responses/doubao-pro-32k", "sys", "usr")
-        else:
-            await handler.probe_completion("volcengine/responses/doubao-pro-32k")
+        await _invoke_chat_or_probe(handler, "volcengine/responses/doubao-pro-32k", entrypoint)
     assert not seen
 
 
@@ -8393,23 +8397,14 @@ async def test_volcengine_responses_rejects_late_ark_key(monkeypatch, entrypoint
 async def test_volcengine_chat_ignores_ark_only_key(monkeypatch, entrypoint):
     monkeypatch.setenv("ARK_API_KEY", "owned-ark-key")
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings())
-    seen = []
-
-    async def send(client, request, **kwargs):
-        seen.append(request)
-        raise AssertionError("Ordinary chat must not authenticate with ARK_API_KEY")
-
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    seen = _intercept_native_send(monkeypatch)
     model = "volcengine/doubao-pro-32k"
     with pytest.raises(litellm.InternalServerError, match="Missing credentials"):
         await litellm.acompletion(model=model, messages=[{"role": "user", "content": "usr"}])
     handler = LiteLLMAIHandler()
     assert "api_key" not in handler._get_provider_request_params(model)
     with pytest.raises(litellm.InternalServerError, match="Missing credentials"):
-        if entrypoint == "chat":
-            await handler.chat_completion(model, "sys", "usr")
-        else:
-            await handler.probe_completion(model)
+        await _invoke_chat_or_probe(handler, model, entrypoint)
     assert not seen
 
 

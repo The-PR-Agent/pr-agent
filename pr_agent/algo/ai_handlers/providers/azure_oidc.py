@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
-from asyncio import get_running_loop
-from collections.abc import Callable, Hashable
+from asyncio import AbstractEventLoop, CancelledError, Task, get_running_loop, shield, wrap_future
+from collections import OrderedDict
+from collections.abc import Callable, Coroutine, Hashable
+from concurrent.futures import Future
 from dataclasses import dataclass
 from hashlib import sha256
 from math import isfinite
@@ -22,6 +24,7 @@ _DEFAULT_SCOPE = "https://cognitiveservices.azure.com/.default"
 _ENV_SELECTOR = "oidc/env/"
 _SDK_AUTH_TTL_SECONDS = 3600
 _MAX_CACHED_TOKENS = 200
+_MAX_EXCHANGE_FLIGHTS = 128
 
 
 class _AzureTokenCache:
@@ -52,6 +55,123 @@ class _AzureTokenCache:
 
 _sdk_auth = _AzureTokenCache()
 _exchange_tokens = _AzureTokenCache()
+
+
+@dataclass(frozen=True, slots=True)
+class _ExchangeFailure:
+    request: httpx.Request
+    status_code: int | None = None
+
+    def error(self) -> APIError:
+        message = "Azure OIDC token exchange failed"
+        if self.status_code is None:
+            return APIError(message, request=self.request, body=None)
+        error_type = {401: AuthenticationError, 422: BadRequestError}.get(self.status_code, APIStatusError)
+        return error_type(message, response=httpx.Response(self.status_code, request=self.request), body=None)
+
+
+_ExchangeResult = SecretStr | _ExchangeFailure
+_FlightResult = _ExchangeResult | None
+
+
+@dataclass(slots=True, repr=False)
+class _ExchangeFlight:
+    loop: AbstractEventLoop
+    number: int
+    can_retry: bool
+    result: Future[_FlightResult]
+    task: Task[_ExchangeResult] | None = None
+
+
+@dataclass(slots=True)
+class _ExchangeState:
+    number: int = 0
+    failed: bool = False
+    active: _ExchangeFlight | None = None
+
+
+class _ExchangeFlights:
+    def __init__(self):
+        self._states: OrderedDict[str, _ExchangeState] = OrderedDict()
+        self._lock = Lock()
+
+    def _state(self, key: str) -> _ExchangeState | None:
+        if key not in self._states and len(self._states) == _MAX_EXCHANGE_FLIGHTS:
+            idle = next((name for name, state in self._states.items() if state.active is None), None)
+            if idle is None:
+                return None
+            del self._states[idle]
+        state = self._states.setdefault(key, _ExchangeState())
+        self._states.move_to_end(key)
+        return state
+
+    def _finish(self, state: _ExchangeState, flight: _ExchangeFlight, task: Task[_ExchangeResult]) -> None:
+        try:
+            result: _FlightResult = task.result()
+        except BaseException:
+            # Only the initiating caller receives an unexpected producer exception.
+            result = None
+        with self._lock:
+            state.active = None
+            state.failed = result is not None and not isinstance(result, SecretStr)
+            flight.task = None
+        flight.result.set_result(result)
+
+    async def run(self, key: str, exchange: Callable[[], Coroutine[None, None, _ExchangeResult]]) -> str:
+        loop = get_running_loop()
+        independent = None
+        retry_for: tuple[int, _ExchangeFailure] | None = None
+        while True:
+            with self._lock:
+                token = _exchange_tokens.get(key)
+                if token is not None:
+                    return token
+                state = self._state(key)
+                lead = state is not None and state.active is None
+                if state is not None and state.active is None:
+                    if retry_for is not None and state.number > retry_for[0] and state.failed:
+                        raise retry_for[1].error()
+                    state.number += 1
+                    state.active = _ExchangeFlight(loop, state.number, not state.failed, Future())
+                flight = state.active if state is not None else None
+            if flight is None:
+                direct = await exchange()
+                if isinstance(direct, _ExchangeFailure):
+                    raise direct.error()
+                return direct.get_secret_value()
+            producer = None
+            if lead and state is not None:
+                producer = loop.create_task(exchange())
+                flight.task = producer
+                producer.add_done_callback(lambda task, active=flight, owner=state: self._finish(owner, active, task))
+            result = wrap_future(flight.result)
+            try:
+                outcome = await shield(result)
+            except CancelledError:
+                # The initiating loop must stay alive until its shared POST finishes.
+                while lead and not result.done():
+                    try:
+                        await shield(result)
+                    except CancelledError:
+                        continue
+                raise
+            if isinstance(outcome, SecretStr):
+                return outcome.get_secret_value()
+            if outcome is None:
+                if producer is not None and not producer.cancelled():
+                    producer.result()
+                # A stopped producer loop cannot cancel callers on another loop.
+                continue
+            if independent is None:
+                # Native callers on the same loop each have a turn after a failed POST.
+                independent = flight.loop is loop
+            if lead or (not independent and (retry_for is not None or not flight.can_retry)):
+                raise outcome.error()
+            if not independent:
+                retry_for = (flight.number, outcome)
+
+
+_exchange_flights = _ExchangeFlights()
 
 
 def _identity_digest(*parts: str | None) -> str:
@@ -93,13 +213,18 @@ class AzureOIDCExchange:
         scope = _DEFAULT_SCOPE if self.scope is None else self.scope
         # Entra tokens are reusable across SDK identities for the same assertion and effective scope.
         exchange_key = _identity_digest(authority, self.tenant_id, self.client_id, scope, assertion)
-        token = _exchange_tokens.get(exchange_key)
-        if token is None:
-            token, ttl = await self._exchange(authority, scope, assertion)
-            _exchange_tokens.set(exchange_key, token, ttl)
-        return token
 
-    async def _exchange(self, authority: str, scope: str, assertion: str) -> tuple[str, float]:
+        async def exchange() -> _ExchangeResult:
+            resolved = await self._exchange(authority, scope, assertion)
+            if isinstance(resolved, _ExchangeFailure):
+                return resolved
+            token, ttl = resolved
+            _exchange_tokens.set(exchange_key, token, ttl)
+            return SecretStr(token)
+
+        return await _exchange_flights.run(exchange_key, exchange)
+
+    async def _exchange(self, authority: str, scope: str, assertion: str) -> tuple[str, float] | _ExchangeFailure:
         request = httpx.Request("POST", f"{authority}/{self.tenant_id}/oauth2/v2.0/token")
         async with self.http_client_factory() as client:
             try:
@@ -115,7 +240,7 @@ class AzureOIDCExchange:
 
         # Do not retain the transport exception, whose request includes the assertion.
         if response is None:
-            raise APIError("Azure OIDC token exchange failed", request=request, body=None)
+            return _ExchangeFailure(request)
 
         status_code = response.status_code
         if status_code == 200:
@@ -133,9 +258,4 @@ class AzureOIDCExchange:
                         return token, 0
             status_code = 422
 
-        error_type = {401: AuthenticationError, 422: BadRequestError}.get(status_code, APIStatusError)
-        raise error_type(
-            "Azure OIDC token exchange failed",
-            response=httpx.Response(status_code, request=request),
-            body=None,
-        )
+        return _ExchangeFailure(request, status_code)
