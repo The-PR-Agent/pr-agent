@@ -279,13 +279,26 @@ async def count_prepared_input_tokens(
     timeout: float,
     http_client_factory: Callable[[], httpx.AsyncClient | AsyncClient2],
     auth_token: str | None = None,
+    vertex_project: str | None = None,
+    vertex_location: str | None = None,
 ) -> int:
-    """Count a prepared direct input with one SDK request and an optional reconnect."""
+    """Count a prepared direct input with one provider request and an optional reconnect."""
     from pydantic import TypeAdapter
 
-    if route.provider != route.transport or route.transport not in ("openai", "anthropic", "gemini"):
-        raise ValueError("Expected a direct OpenAI, Anthropic or Gemini input count route")
+    if route.provider != route.transport or route.transport not in ("openai", "anthropic", "gemini", "vertex_ai"):
+        raise ValueError("Expected a direct OpenAI, Anthropic, Gemini, or Vertex input count route")
     model = route.transport_model.removeprefix(f"{route.transport}/")
+    if route.transport == "vertex_ai":
+        from pr_agent.algo.ai_handlers.providers.gemini_token_count import count_vertex_input_tokens
+
+        if base_url or api_key:
+            raise ValueError("Vertex CountTokens uses a first-party endpoint and bearer authentication")
+        return await count_vertex_input_tokens(
+            model, patch, project=vertex_project, location=vertex_location, auth_token=auth_token,
+            timeout=timeout, http_client_factory=http_client_factory,
+        )
+    if vertex_project is not None or vertex_location is not None:
+        raise ValueError("Vertex routing parameters require a Vertex input count route")
     if route.transport == "gemini":
         from pr_agent.algo.ai_handlers.providers.gemini_token_count import count_gemini_input_tokens
 
