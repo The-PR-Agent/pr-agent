@@ -35,6 +35,7 @@ from pr_agent.algo.ai_handlers.cloud_auth import _CapturedSDKHeader
 from pr_agent.algo.ai_handlers.completion_errors import EmptyTruncatedResponseError, InterruptedStreamError
 from pr_agent.algo.ai_handlers.completion_results import normalize_finish_reason
 from pr_agent.algo.ai_handlers.litellm_ai_handler import DUMMY_LITELLM_API_KEY, LiteLLMAIHandler
+from pr_agent.algo.ai_handlers.providers import azure_oidc
 from pr_agent.algo.ai_handlers.providers.azure_oidc import AzureOIDCExchange
 from pr_agent.algo.ai_handlers.providers.openai_compatible import build_openai_chat_model, build_openai_compatible_model
 from pr_agent.algo.run_details import init_run_details
@@ -587,10 +588,16 @@ def _prepared_sdk_headers(prepared):
     ("401", None), ("missing_token", None), ("missing_expiry", None),
 ))
 @pytest.mark.asyncio
-async def test_paired_native_azure_oidc_cold(monkeypatch, native_azure_oidc, version, case, scope):
+async def test_paired_native_azure_oidc_exchange_and_reuse(monkeypatch, native_azure_oidc, version, case, scope):
     from litellm.llms.azure import common_utils as azure_common
 
     state = native_azure_oidc
+    now = 0.0
+    monkeypatch.setattr(azure_oidc, "monotonic", lambda: now)
+    monkeypatch.setattr(azure_oidc, "_sdk_auth", azure_oidc._AzureTokenCache())
+    monkeypatch.setattr(azure_oidc, "_exchange_tokens", azure_oidc._AzureTokenCache())
+    for cache in (litellm.in_memory_llm_clients_cache, state.cache.in_memory_cache):
+        monkeypatch.setattr(cache, "_clock", lambda: now)
     endpoint, authority = "https://azure-oidc.invalid", "https://entra.invalid"
     path = ("/openai/v1/chat/completions" if version == "v1"
             else f"/openai/deployments/deployed-blue/chat/completions?api-version={version}")
@@ -636,7 +643,7 @@ async def test_paired_native_azure_oidc_cold(monkeypatch, native_azure_oidc, ver
         assert "authorization" not in request.headers and "api-key" not in request.headers
         if error == 401:
             return httpx.Response(401, request=request, json={"error": "invalid_client"})
-        data = {"expires_in": 3600, "access_token": "exchanged-token-1"}
+        data = {"expires_in": 2, "access_token": "exchanged-token-1"}
         data.pop({"missing_token": "access_token", "missing_expiry": "expires_in"}.get(case), None)
         return httpx.Response(200, request=request, json=data)
 
@@ -676,16 +683,18 @@ async def test_paired_native_azure_oidc_cold(monkeypatch, native_azure_oidc, ver
         return await state.send(None, request)
 
     model_transport = httpx.MockTransport(send)
-    attempt = complete_agent_attempt(plans[0].model, plans[0].messages, build_model=build_model,
-                                     http_client_factory=lambda: httpx.AsyncClient(transport=model_transport))
+    def attempt():
+        return complete_agent_attempt(plans[0].model, plans[0].messages, build_model=build_model,
+                                      http_client_factory=lambda: httpx.AsyncClient(transport=model_transport))
+
     if error:
         with pytest.raises(error_type) as raised:
-            await attempt
+            await attempt()
         assert (raised.value.status_code, raised.value.body, raised.value.request.content) == (error, None, b"")
         assert not completion_retry.should_retry_same_model(raised.value, get_settings=lambda: settings)
         assert not state.sent
     else:
-        result, usage = await attempt
+        result, usage = await attempt()
         baseline, candidate = state.sent
         assert (result.text, result.finish_reason, usage["total_tokens"]) == ("ok", "stop", 2)
         assert baseline.extensions["timeout"] == candidate.extensions["timeout"]
@@ -694,6 +703,17 @@ async def test_paired_native_azure_oidc_cold(monkeypatch, native_azure_oidc, ver
                                         else "Bearer exchanged-token-1")
         assert candidate.headers.get_list("authorization") == baseline.headers.get_list("authorization") == [expected]
         assert json.loads(candidate.content) == {"stream": False, **json.loads(baseline.content)}
+        now = 3.0
+        if case == "token":
+            monkeypatch.delenv("PR_AGENT_TEST_OIDC_ASSERTION")
+        else:
+            monkeypatch.setenv("PR_AGENT_TEST_OIDC_ASSERTION", "next-assertion")
+        with monkeypatch.context() as legacy_http:
+            legacy_http.setattr(httpx.AsyncClient, "send", state.send)
+            assert await state.invoke(handler, "chat") == expected
+        assert await attempt() == (result, usage)
+        assert state.sent[-1].headers.get_list("authorization") == [expected]
+        assert len(state.sent) == 4
     assert exchanged[0] == exchanged[1]
 
 
@@ -3541,30 +3561,18 @@ async def test_late_native_provider_key_does_not_bypass_handler_snapshot(monkeyp
     assert kwargs["api_key"] == DUMMY_LITELLM_API_KEY
 
 
+@pytest.mark.parametrize(("provider", "path"), (("ollama", ""), ("moonshot", "/v1")))
 @pytest.mark.asyncio
-async def test_ollama_native_endpoint_is_frozen_with_its_key(monkeypatch):
-    monkeypatch.setenv("OLLAMA_API_KEY", "native-ollama-key")
-    monkeypatch.setenv("OLLAMA_API_BASE", "https://tenant-a.example")
+async def test_native_endpoint_is_frozen_with_its_key(monkeypatch, provider, path):
+    prefix = provider.upper()
+    monkeypatch.setenv(f"{prefix}_API_KEY", f"native-{provider}-key")
+    monkeypatch.setenv(f"{prefix}_API_BASE", f"https://tenant-a.example{path}")
     handler = LiteLLMAIHandler()
-    monkeypatch.setenv("OLLAMA_API_BASE", "https://tenant-b.example")
+    monkeypatch.setenv(f"{prefix}_API_BASE", f"https://tenant-b.example{path}")
 
-    kwargs = await _call(handler, "ollama/model")
-
-    assert kwargs["api_key"] == "native-ollama-key"
-    assert kwargs["api_base"] == "https://tenant-a.example"
-
-
-@pytest.mark.asyncio
-async def test_moonshot_native_endpoint_is_frozen_with_its_key(monkeypatch):
-    monkeypatch.setenv("MOONSHOT_API_KEY", "native-moonshot-key")
-    monkeypatch.setenv("MOONSHOT_API_BASE", "https://tenant-a.example/v1")
-    handler = LiteLLMAIHandler()
-    monkeypatch.setenv("MOONSHOT_API_BASE", "https://tenant-b.example/v1")
-
-    kwargs = await _call(handler, "moonshot/model")
-
-    assert kwargs["api_key"] == "native-moonshot-key"
-    assert kwargs["api_base"] == "https://tenant-a.example/v1"
+    kwargs = await _call(handler, f"{provider}/model")
+    assert kwargs["api_key"] == f"native-{provider}-key"
+    assert kwargs["api_base"] == f"https://tenant-a.example{path}"
 
 
 @pytest.mark.asyncio
@@ -4728,37 +4736,26 @@ async def test_azure_ad_endpoint_and_openai_fallback(monkeypatch, ad_base):
         assert kwargs["api_version"] == "configured-version"
 
 
-@pytest.mark.parametrize("environment_variable", litellm_handler.AZURE_AD_TOKEN_ENV_VARS)
+@pytest.mark.parametrize(("initial", "late", "expected"), (
+    *(({name: "tenant-a-token"}, {name: "tenant-b-token"}, "tenant-a-token")
+      for name in litellm_handler.AZURE_AD_TOKEN_ENV_VARS),
+    *(({}, {name: "another-request-token"}, None) for name in litellm_handler.AZURE_AD_TOKEN_ENV_VARS),
+    ({"AZURE_AD_TOKEN": "litellm-token", "AZURE_OPENAI_AD_TOKEN": "openai-sdk-token"}, {}, "litellm-token"),
+))
 @pytest.mark.asyncio
-async def test_azure_ad_token_environment_is_snapshotted(monkeypatch, environment_variable):
-    monkeypatch.setenv(environment_variable, "tenant-a-token")
+async def test_azure_ad_environment_precedence_and_snapshot(monkeypatch, initial, late, expected):
+    for name, value in initial.items():
+        monkeypatch.setenv(name, value)
     handler = LiteLLMAIHandler()
-    monkeypatch.setenv(environment_variable, "tenant-b-token")
+    for name, value in late.items():
+        monkeypatch.setenv(name, value)
 
+    if expected is None:
+        with pytest.raises(ValueError, match="Azure AD token added after handler initialization"):
+            await _call(handler, "azure/gpt-4o")
+        return
     kwargs = await _call(handler, "azure/gpt-4o")
-
-    assert kwargs["azure_ad_token"] == "tenant-a-token"
-    assert kwargs["api_key"] == DUMMY_LITELLM_API_KEY
-
-
-@pytest.mark.parametrize("environment_variable", litellm_handler.AZURE_AD_TOKEN_ENV_VARS)
-@pytest.mark.asyncio
-async def test_azure_ad_token_added_after_handler_is_rejected(monkeypatch, environment_variable):
-    handler = LiteLLMAIHandler()
-    monkeypatch.setenv(environment_variable, "another-request-token")
-
-    with pytest.raises(ValueError, match="Azure AD token added after handler initialization"):
-        await _call(handler, "azure/gpt-4o")
-
-
-@pytest.mark.asyncio
-async def test_litellm_azure_ad_token_precedes_openai_sdk_environment(monkeypatch):
-    monkeypatch.setenv("AZURE_AD_TOKEN", "litellm-token")
-    monkeypatch.setenv("AZURE_OPENAI_AD_TOKEN", "openai-sdk-token")
-
-    kwargs = await _call(LiteLLMAIHandler(), "azure/gpt-4o")
-
-    assert kwargs["azure_ad_token"] == "litellm-token"
+    assert kwargs["azure_ad_token"] == expected and kwargs["api_key"] == DUMMY_LITELLM_API_KEY
 
 
 @pytest.mark.parametrize("location_variable", ("VERTEXAI_LOCATION", "VERTEX_LOCATION"))

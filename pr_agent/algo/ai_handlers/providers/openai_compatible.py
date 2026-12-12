@@ -38,15 +38,17 @@ async def build_openai_chat_model(
     if route.transport == "azure":
         if route.provider != "azure" or not route.transport_model or not base_url:
             raise ValueError("Expected a resolved native Azure chat route")
+        azure_api_version = api_version or _AZURE_DEFAULT_API_VERSION
         if azure_ad_token and azure_ad_token.startswith("oidc/"):
             if azure_oidc is None:
                 raise ValueError("Azure chat requires a captured API key or literal Entra token")
-            azure_ad_token = await azure_oidc.resolve(azure_ad_token)
+            azure_ad_token = await azure_oidc.resolve_for_sdk(
+                azure_ad_token, base_url=base_url, api_version=azure_api_version, api_key=api_key,
+            )
         if not api_key and not azure_ad_token:
             raise ValueError("Azure chat requires a captured API key or literal Entra token")
 
         model = route.transport_model.removeprefix("azure/")
-        azure_api_version = api_version or _AZURE_DEFAULT_API_VERSION
         if azure_api_version in _AZURE_V1_API_VERSIONS:
             base_url = base_url.rstrip("/")
             if not urlsplit(base_url).path.endswith("/openai/v1"):
