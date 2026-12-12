@@ -161,6 +161,7 @@ class _BedrockConverseChatModel(BaseChatModel):
     streaming: bool
     temperature: float | None
     max_tokens: int | None
+    guardrail_config: dict[str, str] | None = None
     credentials: BedrockSigV4Credentials = Field(exclude=True, repr=False)
     http_client: httpx.AsyncClient = Field(exclude=True, repr=False)
 
@@ -180,6 +181,15 @@ class _BedrockConverseChatModel(BaseChatModel):
         params = {"modelId": self.model_id, "messages": bedrock_messages, "inferenceConfig": inference}
         if system:
             params["system"] = system
+        if self.guardrail_config is not None:
+            params["guardrailConfig"] = self.guardrail_config
+            # Only the final user turn is marked for assessment, as in the captured request.
+            for message in reversed(bedrock_messages):
+                if message["role"] != "user":
+                    break
+                message["content"] = [
+                    {"guardContent": {"text": {"text": block["text"]}}} for block in message["content"]
+                ]
         operation = _CONVERSE_STREAM if self.streaming else _CONVERSE
         serialized = create_serializer(_SERVICE.metadata["protocol"]).serialize_to_request(params, operation)
         url = self.base_url.rstrip("/") + serialized["url_path"]
@@ -228,7 +238,11 @@ class _BedrockConverseChatModel(BaseChatModel):
         else:
             if not response.is_success:
                 raise _converse_response_error(response)
-            message = _parse_response(response.json())
+            payload = response.json()
+            if self.guardrail_config is not None and isinstance(payload, dict):
+                # Trace assessments may include unmasked prompt and response content.
+                payload.pop("trace", None)
+            message = _parse_response(payload)
         message.response_metadata.setdefault("finish_reason", message.response_metadata.get("stopReason"))
         message.response_metadata["model_provider"] = "bedrock_converse"
         return ChatResult(generations=[ChatGeneration(message=message)])
@@ -257,11 +271,20 @@ async def complete_bedrock_converse(
         for message in request.messages
     ):
         raise ValueError("Bedrock Converse requires a prepared text request")
-    if request.bedrock_nontext_options or any(value is not None for value in (
+    guardrail = request.bedrock_guardrail_config
+    if guardrail is not None and (
+        request.streaming or not isinstance(guardrail, dict)
+        or set(guardrail) != {"guardrailIdentifier", "guardrailVersion", "trace"}
+        or not all(isinstance(value, str) and value.strip() for value in guardrail.values())
+        or guardrail["trace"] not in ("enabled", "enabled_full", "disabled")
+    ):
+        raise ValueError("Expected a complete Bedrock guardrail for non-streaming Converse")
+    supported = {"guardrailConfig"} if guardrail is not None else set()
+    if set(request.bedrock_nontext_options) - supported or any(value is not None for value in (
         request.thinking, request.output_config, request.reasoning_effort, request.max_completion_tokens,
         request.seed, request.service_tier, request.extra_body_reasoning_effort, request.user,
         request.repetition_penalty, request.processing_mode, request.chat_template_kwargs,
-        request.thinking_token_budget,
+        request.thinking_token_budget, request.cache_control_injection_points,
     )):
         raise ValueError("Unsupported prepared Bedrock Converse options")
     model_id = request.bedrock_model_id or request.transport_model.removeprefix(prefix)
@@ -278,9 +301,15 @@ async def complete_bedrock_converse(
         return _BedrockConverseChatModel(
             model_id=model_id, base_url=base_url, timeout=request.timeout, temperature=request.temperature,
             streaming=request.streaming, max_tokens=request.max_tokens, credentials=credentials,
-            http_client=client, disable_streaming=True,
+            http_client=client, disable_streaming=True, guardrail_config=guardrail,
         )
 
-    return await complete_agent_attempt(
+    result, usage = await complete_agent_attempt(
         request.model, request.messages, http_client_factory=http_client_factory, build_model=build_model,
     )
+    if guardrail is not None and result.finish_reason == "content_filter":
+        raise ValueError(
+            f"Bedrock guardrail {guardrail['guardrailIdentifier']} (version {guardrail['guardrailVersion']}) "
+            f"blocked the {request.model} request"
+        )
+    return result, usage

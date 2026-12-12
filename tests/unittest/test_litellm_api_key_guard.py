@@ -8812,6 +8812,7 @@ def _converse_stream_frame(name, value, *, exception=False):
 @pytest.mark.parametrize(("target", "failure", "error_type", "sends", "waits"), (
     *((target, None, None, 1, []) for target in ("plain", "model_arn", "configured_arn")),
     ("stream", None, None, 1, []), ("stream_eof", None, InterruptedStreamError, 2, [0]),
+    ("guardrail", None, None, 1, []), ("guardrail_blocked", None, ValueError, 1, []),
     ("stream_cancel", None, asyncio.CancelledError, 1, []),
     *(("stream_bad_status", kind, openai.APIStatusError, 3, [0.123, 0.123])
       for kind in (httpx.ReadTimeout, httpx.RemoteProtocolError)),
@@ -8836,9 +8837,10 @@ async def test_prepared_bedrock_converse_uses_owned_sigv4(
 ):
     pytest.importorskip("langchain.agents")
     pytest.importorskip("langchain_aws")
+    from pr_agent.algo.ai_handlers import agent_ai_handler
     from pr_agent.algo.ai_handlers.providers.bedrock_converse import BedrockSigV4Credentials
 
-    streaming = target.startswith("stream")
+    streaming, guarded = target.startswith("stream"), target.startswith("guardrail")
     sonnet = "anthropic.claude-3-5-sonnet-20240620-v1:0"
     arn = f"arn:aws:bedrock:eu-west-1:123456789012:inference-profile/{sonnet}"
     model = "bedrock/converse/" + (arn if target == "model_arn" else sonnet)
@@ -8847,6 +8849,8 @@ async def test_prepared_bedrock_converse_uses_owned_sigv4(
         "aws.AWS_ACCESS_KEY_ID": "owned-key", "aws.AWS_SECRET_ACCESS_KEY": "owned-secret",
         "aws.AWS_SESSION_TOKEN": "owned-session", "aws.AWS_REGION_NAME": "us-east-1", "config.model": model,
         "aws.AWS_BEDROCK_RUNTIME_ENDPOINT": endpoint, "litellm.model_id": arn if target == "configured_arn" else None,
+        "BEDROCK.GUARDRAIL_IDENTIFIER": "fixtureid" if guarded else "",
+        "BEDROCK.GUARDRAIL_VERSION": "DRAFT" if guarded else "", "BEDROCK.GUARDRAIL_TRACE": "enabled_full",
     })
     settings.config.ai_timeout = 7.25
     settings.config.get = {"max_output_tokens": 8192 if streaming or target == "model_arn" else 0,
@@ -8866,7 +8870,7 @@ async def test_prepared_bedrock_converse_uses_owned_sigv4(
     monkeypatch.setattr(completion_retry, "wait_random_exponential", lambda **kwargs: lambda state: 0.5)
     captured, closed, blocked = [], [], asyncio.Event()
     stop_reason = {"model_arn": "content_filtered", "configured_arn": "malformed_model_output",
-                   "stream": "max_tokens"}.get(target, "end_turn")
+                   "stream": "max_tokens", "guardrail_blocked": "guardrail_intervened"}.get(target, "end_turn")
     tokens = {
         "inputTokens": 5, "outputTokens": 2, "totalTokens": 17, "cacheReadInputTokens": 7, "cacheWriteInputTokens": 3,
     }
@@ -8919,7 +8923,7 @@ async def test_prepared_bedrock_converse_uses_owned_sigv4(
         return httpx.Response(200, request=request, json={
             "output": {"message": {"role": "assistant", "content": [{"text": "  owned-answer  "}]}},
             "stopReason": stop_reason, "metrics": {"latencyMs": 3},
-            "usage": tokens,
+            "usage": tokens, "trace": {"guardrail": {"modelOutput": ["private guardrail trace"]}} if guarded else {},
         })
 
     transport = httpx.MockTransport(send)
@@ -8942,6 +8946,13 @@ async def test_prepared_bedrock_converse_uses_owned_sigv4(
     clients = [httpx.AsyncClient(transport=transport, auth=("foreign-http-key", "foreign-http-secret"))
                for _ in range(len(waits) + 1)]
 
+    async def assert_trace_removed(*args, **kwargs):
+        states = await run_agent_attempt(*args, **kwargs)
+        assert not guarded or "trace" not in states[-1].response_metadata
+        return states
+
+    monkeypatch.setattr(agent_ai_handler, "run_agent_attempt", assert_trace_removed)
+
     @completion_retry.retry_sdk_completion(lambda: settings)
     async def attempt():
         return await complete_prepared_chat(
@@ -8958,17 +8969,25 @@ async def test_prepared_bedrock_converse_uses_owned_sigv4(
     assert all(client.is_closed for client in clients) and len(captured) == 2 * sends
     assert not any(value in caplog.text for value in (
         "synthetic-prompt", "owned-answer", "owned-session", "upstream private detail", "private header",
+        "private guardrail trace",
     ))
-    expected_path = quote(sonnet if streaming or target == "plain" else arn, safe="")
+    expected_path = quote(arn if target in ("model_arn", "configured_arn") else sonnet, safe="")
     operation = "converse-stream" if streaming else "converse"
+    expected_guardrail = {"guardrailIdentifier": "fixtureid", "guardrailVersion": "DRAFT", "trace": "enabled_full"}
+    assert json.loads(captured[0].content).get("guardrailConfig") == (expected_guardrail if guarded else None)
     for request in captured:
         assert str(request.url) == f"{endpoint}/model/{expected_path}/{operation}" and request.method == "POST"
         assert json.loads(request.content) == json.loads(captured[0].content)
         auth = request.headers["Authorization"]
         assert auth.startswith("AWS4-HMAC-SHA256 Credential=owned-key/")
-        assert f"/{'us-east-1' if streaming or target == 'plain' else 'eu-west-1'}/bedrock/aws4_request" in auth
+        region = "eu-west-1" if target in ("model_arn", "configured_arn") else "us-east-1"
+        assert f"/{region}/bedrock/aws4_request" in auth
         assert request.headers["X-Amz-Security-Token"] == "owned-session"
         assert set(request.extensions["timeout"].values()) == {7.25}
+    if target == "guardrail_blocked":
+        expected_error = f"Bedrock guardrail fixtureid (version DRAFT) blocked the {model} request"
+        assert str(caught.value) == str(upstream.value) == expected_error and run.num_ai_calls == 0
+        return
     if caught:
         error = caught.value
         if streaming:

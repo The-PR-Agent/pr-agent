@@ -43,6 +43,7 @@ class CompletionRequest:
     bedrock_nontext_options: tuple[str, ...] = ()
     openrouter_reasoning: dict[str, object] | None = None
     openrouter_provider: dict[str, object] | None = None
+    bedrock_guardrail_config: dict[str, str] | None = None
 
     @classmethod
     def from_prepared_options(cls, model: str, options: dict, *, streaming: bool) -> Self:
@@ -51,6 +52,7 @@ class CompletionRequest:
         return cls(
             model=model, transport_model=options["model"], messages=options.get("messages"),
             bedrock_model_id=options.get("model_id"),
+            bedrock_guardrail_config=options.get("guardrailConfig"),
             bedrock_nontext_options=tuple(
                 name for name in ("guardrailConfig", "cache_control_injection_points") if options.get(name) is not None
             ),

@@ -30,14 +30,13 @@ def isolate_aws_environment(monkeypatch):
 class _Box:
     def __init__(self, values=None, **attrs):
         self._values = values or {}
-        for key, value in attrs.items():
-            setattr(self, key, value)
+        vars(self).update(attrs)
 
     def get(self, key, default=None):
         return self._values.get(key, default)
 
 
-class _Settings:
+class _Settings(_Box):
     def __init__(self, values):
         self.config = _Box(
             reasoning_effort=None,
@@ -48,20 +47,17 @@ class _Settings:
             model=MODEL,
         )
         self.litellm = _Box()
-        self._values = {
+        super().__init__({
             "aws.AWS_ACCESS_KEY_ID": "test-access-key",
             "aws.AWS_SECRET_ACCESS_KEY": "test-secret-key",
             "aws.AWS_REGION_NAME": "eu-central-1",
             **values,
-        }
-
-    def get(self, key, default=None):
-        return self._values.get(key, default)
+        })
 
 
-def _mock_response():
+def _mock_response(content="ok", finish_reason="stop"):
     mock = MagicMock()
-    response = {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
+    response = {"choices": [{"message": {"content": content}, "finish_reason": finish_reason}]}
     mock.usage = None
     mock.__getitem__.side_effect = response.__getitem__
     mock.dict.return_value = response
@@ -84,7 +80,6 @@ async def _call(handler, model=MODEL):
     return mock_call
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(("model", "identifier", "version", "trace", "expected"), (
     (MODEL, "gr-123", 3, None, {"guardrailIdentifier": "gr-123", "guardrailVersion": "3", "trace": "disabled"}),
     (MODEL, "gr-123", "DRAFT", "Enabled",
@@ -96,29 +91,23 @@ async def test_guardrail_config_forwarding(monkeypatch, model, identifier, versi
     if model == "gpt-4o":
         monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     kwargs = (await _call(_handler(monkeypatch, identifier, version, trace), model=model)).call_args.kwargs
-    if expected is None:
-        assert "guardrailConfig" not in kwargs
-    else:
-        assert kwargs["guardrailConfig"] == expected
+    assert ("guardrailConfig" in kwargs) == (expected is not None)
+    assert kwargs.get("guardrailConfig") == expected
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("identifier", "version", "trace"),
     [("gr-123", "", None), ("", "1", None), ("gr-123", "1", "verbose")],
 )
 async def test_invalid_config_raises_value_error_without_calling_model(monkeypatch, identifier, version, trace):
-    handler = _handler(monkeypatch, identifier, version, trace)
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
-        with pytest.raises(ValueError) as exc_info:
-            await handler.chat_completion(model=MODEL, system="sys", user="usr")
-
+    with (patch.object(litellm_handler, "acompletion", new_callable=AsyncMock) as mock_call,
+          pytest.raises(ValueError) as exc_info):
+        await _handler(monkeypatch, identifier, version, trace).chat_completion(MODEL, "sys", "usr")
     assert not isinstance(exc_info.value, openai.APIError)
     assert "BEDROCK.GUARDRAIL" in str(exc_info.value)
     assert mock_call.call_count == 0
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model",
     [
@@ -133,7 +122,6 @@ async def test_routes_without_guardrail_support_fail_closed(monkeypatch, model):
         await _call(_handler(monkeypatch, "gr-123", "1"), model=model)
 
 
-@pytest.mark.asyncio
 async def test_health_probe_applies_guardrail(monkeypatch):
     completion = AsyncMock(return_value=_mock_response())
     await _handler(monkeypatch, "gr-123", "1").probe_completion(MODEL, _completion=completion)
@@ -141,19 +129,11 @@ async def test_health_probe_applies_guardrail(monkeypatch):
     assert completion.call_args.kwargs["guardrailConfig"]["guardrailIdentifier"] == "gr-123"
 
 
-@pytest.mark.asyncio
 async def test_guardrail_intervention_raises_instead_of_returning_block_message(monkeypatch):
-    handler = _handler(monkeypatch, "gr-123", "1")
-    blocked = MagicMock()
-    response = {"choices": [{"message": {"content": "Sorry, blocked."}, "finish_reason": "content_filter"}]}
-    blocked.usage = None
-    blocked.__getitem__.side_effect = response.__getitem__
-    blocked.dict.return_value = response
     with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
-        mock_call.return_value = blocked
+        mock_call.return_value = _mock_response("Sorry, blocked.", "content_filter")
         with pytest.raises(ValueError, match="guardrail gr-123 \\(version 1\\) blocked"):
-            await handler.chat_completion(model=MODEL, system="sys", user="usr")
-
+            await _handler(monkeypatch, "gr-123", "1").chat_completion(MODEL, "sys", "usr")
     assert mock_call.call_count == 1
 
 

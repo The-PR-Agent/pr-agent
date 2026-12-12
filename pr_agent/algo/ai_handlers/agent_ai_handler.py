@@ -141,6 +141,8 @@ async def complete_prepared_chat(
     """Run the prepared route with request-owned endpoint and authentication."""
     if (vertex_adc_snapshot is not None or vertex_adc is not None) and route.transport != "vertex_ai":
         raise ValueError("A captured Vertex ADC source requires a Vertex AI route")
+    if request.bedrock_guardrail_config is not None and route.transport != "bedrock":
+        raise ValueError("A prepared Bedrock guardrail requires a Converse route")
     if mantle_region is not None and route.transport != "bedrock_mantle":
         raise ValueError("A captured Mantle region requires a Bedrock Mantle route")
     if route.transport == "azure":
@@ -241,6 +243,8 @@ async def probe_prepared_chat(
     azure_ad_token: str | None = None,
 ) -> None:
     """Check a prepared non-streaming route with one agent step."""
+    if request.bedrock_guardrail_config is not None:
+        raise ValueError("Prepared probes do not support Bedrock guardrails")
     if request.streaming or route.transport not in ("azure", "openai", "vercel_ai_gateway"):
         raise ValueError("Expected a non-streaming OpenAI, Azure, or Vercel probe route")
     if route.transport != "azure":
