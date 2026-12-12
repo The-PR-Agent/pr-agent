@@ -3098,23 +3098,29 @@ async def test_sdk_header_context_resets_after_cancellation():
     assert litellm_handler._sdk_request_headers.get() is None
 
 
-def test_sdk_header_marker_fails_before_http_without_bridge(monkeypatch):
+@pytest.mark.parametrize(("stale", "error", "message"), (
+    (False, TypeError, "Header value must be str or bytes"),
+    (True, RuntimeError, "no longer available"),
+))
+def test_sdk_header_marker_fails_before_http(monkeypatch, stale, error, message):
     from openai._base_client import BaseClient
 
     litellm_handler._install_sdk_header_bridge()
-    native = BaseClient._build_headers._pr_agent_sdk_headers_original
-    monkeypatch.setattr(BaseClient, "_build_headers", native)
+    if stale:
+        marker = "stale-token"
+    else:
+        monkeypatch.setattr(BaseClient, "_build_headers", BaseClient._build_headers._pr_agent_sdk_headers_original)
+        marker = litellm_handler._SDKHeaderSnapshot({"custom_headers": {"Authorization": "synthetic-secret"}})
+        assert "synthetic-secret" not in repr(marker)
     captured = []
 
     def send(request):
         captured.append(request)
         raise AssertionError("An unconsumed marker must fail before HTTP")
 
-    marker = litellm_handler._SDKHeaderSnapshot({"custom_headers": {"Authorization": "synthetic-secret"}})
-    assert "synthetic-secret" not in repr(marker)
     with httpx.Client(transport=httpx.MockTransport(send)) as http_client:
         with openai.OpenAI(api_key="handler-key", http_client=http_client, max_retries=0) as client:
-            with pytest.raises(TypeError, match="Header value must be str or bytes"):
+            with pytest.raises(error, match=message):
                 client.chat.completions.create(model="gpt-4o", messages=[], extra_headers={
                     litellm_handler._SDK_HEADER_MARKER: marker,
                 })
@@ -3150,23 +3156,6 @@ def test_sdk_wire_string_sentinels_are_restored_by_build_headers(override):
     assert captured[0].headers.get_list("x-dropped") == []
     assert cloud_auth._CAPTURED_HEADER_VALUE not in str(captured[0].headers)
     assert litellm_handler._SDK_HEADER_MARKER not in captured[0].headers
-
-
-def test_sdk_header_token_without_snapshot_fails_before_http():
-    litellm_handler._install_sdk_header_bridge()
-    captured = []
-
-    def send(request):
-        captured.append(request)
-        raise AssertionError("A stale snapshot token must fail before HTTP")
-
-    with httpx.Client(transport=httpx.MockTransport(send)) as http_client:
-        with openai.OpenAI(api_key="handler-key", http_client=http_client, max_retries=0) as client:
-            with pytest.raises(RuntimeError, match="no longer available"):
-                client.chat.completions.create(model="gpt-4o", messages=[], extra_headers={
-                    litellm_handler._SDK_HEADER_MARKER: "stale-token",
-                })
-    assert not captured
 
 
 def test_sdk_snapshot_token_is_rejected_by_http_layer_when_unconsumed():
@@ -3250,18 +3239,28 @@ async def test_manus_responses_transport_uses_request_local_credentials(monkeypa
     assert captured[0].headers["api_key"] == (initial_key or DUMMY_LITELLM_API_KEY)
 
 
-@pytest.mark.parametrize(("initial_key", "cap", "reason", "finish"), (
-    (None, 0, "STOP", "stop"), ("handler-palm-key", 0, "STOP", "stop"), ("handler-palm-key", 8192, "STOP", "stop"),
-    ("handler-palm-key", 0, "MAX_TOKENS", "length"), ("handler-palm-key", 0, "MALFORMED_FUNCTION_CALL", "stop"),
-    ("handler-palm-key", 0, "OTHER", "content_filter"), ("handler-palm-key", 0, "SAFETY", None),
+@pytest.mark.parametrize(("name", "initial_key", "cap", "effort", "stop"), (
+    ("gemini-2.5-pro", None, 0, None, ("STOP", "stop")),
+    ("gemini-2.5-pro", "handler-palm-key", 0, None, ("STOP", "stop")),
+    ("gemini-2.5-pro", "handler-palm-key", 8192, None, ("STOP", "stop")),
+    ("gemini-3-flash-preview", "handler-palm-key", 8192, "none", ("STOP", "stop")),
+    ("gemini-3.7-flash", "handler-palm-key", 0, None, ("STOP", "stop")),
+    ("gemini-3.7-flash", "handler-palm-key", 8192, "none", ("STOP", "stop")),
+    ("gemini-3.8-flash", "handler-palm-key", 8192, "max", ("STOP", "stop")),
+    *(("gemini-2.5-pro", "handler-palm-key", 0, None, stop)
+      for stop in (("MAX_TOKENS", "length"), ("MALFORMED_FUNCTION_CALL", "stop"),
+                   ("OTHER", "content_filter"), ("SAFETY", None))),
 ))
 @pytest.mark.asyncio
-async def test_gemini_palm_transport_uses_request_local_credentials(monkeypatch, initial_key, cap, reason, finish):
-    model, endpoint = "gemini/gemini-2.5-pro", "https://gemini-palm.invalid/v1beta"
+async def test_gemini_palm_transport_uses_request_local_credentials(monkeypatch, name, initial_key, cap, effort, stop):
+    reason, finish = stop
+    version = "v1beta" if name == "gemini-2.5-pro" else "v1alpha"
+    model, endpoint = f"gemini/{name}", f"https://gemini-palm.invalid/{version}"
     monkeypatch.setenv("GEMINI_API_BASE", endpoint)
     if initial_key:
         monkeypatch.setenv("PALM_API_KEY", initial_key)
     settings = _make_settings()
+    settings.config.reasoning_effort = effort
     settings.config.get = {"max_output_tokens": cap}.get
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
     handler = LiteLLMAIHandler()
@@ -3270,11 +3269,12 @@ async def test_gemini_palm_transport_uses_request_local_credentials(monkeypatch,
     captured = []
 
     def respond(request):
-        assert (request.method, request.url) == ("POST", httpx.URL(f"{endpoint}/models/gemini-2.5-pro:generateContent"))
+        assert (request.method, str(request.url)) == ("POST", f"{endpoint}/models/{name}:generateContent")
         assert request.headers.get_list("x-goog-api-key") == [initial_key or DUMMY_LITELLM_API_KEY]
         captured.append(request.content)
-        candidate = {"content": {"role": "model", "parts": [{"text": "  ok  "}]}, "finishReason": reason, "index": 0}
-        return httpx.Response(200, json={"candidates": [candidate], "usageMetadata": {
+        parts = [{"text": "  first\n"}, {"text": "private thought", "thought": True}, {"text": "\nsecond\nline  \n"}]
+        candidate = {"content": {"role": "model", "parts": parts}, "finishReason": reason, "index": 0}
+        return httpx.Response(200, json={"modelVersion": name, "candidates": [candidate], "usageMetadata": {
             "promptTokenCount": 2, "candidatesTokenCount": 1, "totalTokenCount": 3,
         }})
 
@@ -3285,7 +3285,7 @@ async def test_gemini_palm_transport_uses_request_local_credentials(monkeypatch,
         async with _native_chat_logging_worker(legacy_http):
             legacy = await handler.chat_completion(model, "sys", "usr", temperature=0.3)
     legacy_sends = 1 if finish else 2
-    assert len(captured) == legacy_sends and (finish is None or legacy == ("  ok  ", finish))
+    assert len(captured) == legacy_sends and (finish is None or legacy == ("  first\n\nsecond\nline  \n", finish))
     if initial_key is None:
         return
 
@@ -3370,10 +3370,9 @@ async def test_gemini_developer_preserves_retry_contract(monkeypatch, failure, e
 async def test_native_gemini_executor_boundary(
     monkeypatch, model, entrypoint, initial_key, initial_base, source, header_key,
 ):
-    if initial_key:
-        monkeypatch.setenv("GEMINI_API_KEY", initial_key)
-    if initial_base:
-        monkeypatch.setenv("GEMINI_API_BASE", initial_base)
+    for variable, value in (("GEMINI_API_KEY", initial_key), ("GEMINI_API_BASE", initial_base)):
+        if value:
+            monkeypatch.setenv(variable, value)
     if header_key:
         settings = _make_settings({"LITELLM.EXTRA_HEADERS": json.dumps({"x-goog-api-key": header_key})})
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
@@ -4448,9 +4447,10 @@ async def test_late_provider_routing_environment_is_rejected(
         await _call(handler, model)
 
 
-@pytest.mark.parametrize(("model", "version"), (("gemini-2.5-pro", "v1beta"), ("gemini-3-flash-preview", "v1alpha")))
+@pytest.mark.parametrize("model", ("gemini-2.5-pro", "gemini-3-flash-preview", "gemini-3.7-flash", "gemini-3.8-flash"))
 @pytest.mark.asyncio
-async def test_late_gemini_endpoint_keeps_native_default(monkeypatch, model, version):
+async def test_late_gemini_endpoint_keeps_native_default(monkeypatch, model):
+    version = "v1beta" if model == "gemini-2.5-pro" else "v1alpha"
     handler = LiteLLMAIHandler()
     monkeypatch.setenv("GEMINI_API_BASE", "https://another-request.example")
     kwargs = await _call(handler, f"gemini/{model}")
