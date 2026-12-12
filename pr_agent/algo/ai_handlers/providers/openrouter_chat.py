@@ -108,9 +108,10 @@ class _OpenRouterHTTPClient:
             raise _response_error(500)
         if not payload["choices"]:
             raise _response_error(None)
-        if response.status_code == 200 and "system_fingerprint" in payload:
+        if response.status_code == 200 and {"id", "system_fingerprint"} <= payload.keys():
             return response
-        # The SDK expects a 200 and a nullable fingerprint on successful completions.
+        # Keep successful responses accepted by the prior transport when optional details are absent.
+        payload.setdefault("id", "")
         payload.setdefault("system_fingerprint", None)
         headers = httpx.Headers(response.headers)
         headers.pop("content-encoding", None)

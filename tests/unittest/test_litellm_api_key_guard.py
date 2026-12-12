@@ -7043,7 +7043,7 @@ async def test_prepared_native_openrouter_wire_and_reported_cost(
         payload = _sdk_chat_response(request, model=model, content="  owned answer  ", finish_reason=finish).json()
         payload["choices"][0]["message"]["reasoning"] = "hidden thought"
         payload["usage"].update(prompt_tokens=10, completion_tokens=2, total_tokens=12, cost=0.0042)
-        return httpx.Response(200, request=request, json=payload)
+        return httpx.Response(200, json={key: value for key, value in payload.items() if not floor or key != "id"})
 
     transport = httpx.MockTransport(send)
     run = init_run_details()
