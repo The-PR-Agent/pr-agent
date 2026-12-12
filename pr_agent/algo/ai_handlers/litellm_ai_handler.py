@@ -9,9 +9,7 @@ import re
 import shutil  # noqa: F401  (module attribute asserted by tests)
 import stat
 import threading
-import uuid
 from functools import partial
-from urllib.parse import urlparse
 
 import aiohttp
 import httpx
@@ -162,6 +160,15 @@ from pr_agent.algo.ai_handlers.provider_settings import (
     configured_request_output_cap,
     configured_request_seed,
 )
+from pr_agent.algo.ai_handlers.request_attribution import (
+    PROCESS_SESSION_ID as _PROCESS_SESSION_ID,
+)
+from pr_agent.algo.ai_handlers.request_attribution import (
+    attach_session_header,
+    capture_log_context,
+    request_session_id,
+    request_user_field,
+)
 from pr_agent.algo.ai_handlers.request_plan import (
     CompletionRequest,
     CompletionRoute,
@@ -189,8 +196,6 @@ def _message_logging_disabled(settings) -> bool:
     return message_logging_disabled(settings, host_settings=global_settings)
 
 
-# Session id for requests without PR context; random so no repository data is sent.
-_PROCESS_SESSION_ID = f"pr-agent-{uuid.uuid4().hex}"
 _IMAGE_HEAD_TIMEOUT_SECONDS = 5
 _IMAGE_NOT_ALIVE_MESSAGE = (
     "The image link is not [alive](img_path).\n"
@@ -2571,36 +2576,7 @@ class LiteLLMAIHandler(BaseAiHandler):
 
     @staticmethod
     def _capture_log_context(probe_key: str, message: str) -> dict:
-        """Read the command and PR URL of the current request out of the logging context.
-
-        The probe record is matched by identity, so a concurrent request adding
-        its own sink at the same time cannot capture this request's context nor
-        leak its own into it.
-        """
-        probe = object()
-        captured_extra = []
-
-        def capture_logs(logged_message):
-            # Parsing the log message and context
-            extra = logged_message.record.get("extra") or {}
-            if extra.get(probe_key) is not probe:
-                return
-            log_entry = {}
-            for key in ("command", "pr_url"):
-                if extra.get(key) is not None:
-                    log_entry[key] = extra[key]
-
-            # Append the captured request context.
-            captured_extra.append(log_entry)
-
-        # Adding the custom sink to Loguru
-        handler_id = get_logger().add(capture_logs)
-        try:
-            get_logger().debug(message, **{probe_key: probe})
-        finally:
-            get_logger().remove(handler_id)
-
-        return captured_extra[0] if len(captured_extra) > 0 else {}
+        return capture_log_context(probe_key, message, get_log=get_logger)
 
     def add_litellm_callbacks(self, kwargs) -> dict:
         context = self._capture_log_context(
@@ -2640,26 +2616,7 @@ class LiteLLMAIHandler(BaseAiHandler):
         return kwargs
 
     def _get_request_user_field(self) -> str:
-        """
-        Build the value for the OpenAI-compatible "user" request field from the current
-        logging context: a compact JSON string carrying the command and the PR URL,
-        e.g. {"command":"improve","pr_url":"https://..."}. Returns an empty string when
-        no context is available.
-        """
-        context = self._capture_log_context(
-            "user_field_probe", "Capturing the request context for the user field",
-        )
-        if not context:
-            return ""
-        # Cap the individual values before serialization, so the result stays
-        # valid JSON: slicing the serialized string could cut through closing
-        # quotes and braces. 30 chars cover every command; 200 chars of
-        # pr_url keep the total under 256 with the JSON overhead.
-        for key, max_len in (("command", 30), ("pr_url", 200)):
-            value = context.get(key)
-            if isinstance(value, str) and len(value) > max_len:
-                context[key] = value[:max_len]
-        return json.dumps(context, separators=(",", ":"))
+        return request_user_field(self._capture_log_context)
 
     def _add_request_session_id(self, kwargs: dict) -> None:
         """Group every command run against the same PR into one LiteLLM session.
@@ -2673,51 +2630,17 @@ class LiteLLMAIHandler(BaseAiHandler):
             setting_name="LITELLM.ADD_SESSION_ID_TO_REQUESTS",
         ):
             return
-        headers = dict(kwargs.get("headers") or {})
-        session_id = next(
-            (value for name, value in headers.items() if name.lower() == "x-litellm-session-id"), None,
-        )
-        if session_id is None:
-            session_id = self._get_request_session_id()
-            headers["x-litellm-session-id"] = session_id
-            kwargs["headers"] = headers
+        headers = kwargs.get("headers")
+        session_id, with_session = attach_session_header(headers, make_session_id=self._get_request_session_id)
+        if with_session is not headers:
+            kwargs["headers"] = with_session
         # The SDK derives provider session headers, such as OpenCode Go's
         # required x-opencode-session, from this parameter, not the proxy header.
         # Reusing an explicit header keeps the proxy and the provider on one session.
         kwargs["litellm_session_id"] = session_id
 
     def _get_request_session_id(self) -> str:
-        """Build a stable LiteLLM session id.
-
-        LiteLLM stores this value in the session_id column of its spend logs, so
-        every command run against the same PR shares one session. The header only
-        accepts alphanumerics, hyphens and underscores, so the URL is normalized
-        to that character set. Without PR context (doctor pings, health probes)
-        returns a per-process id, since providers such as OpenCode Go reject
-        requests without one.
-        """
-        context = self._capture_log_context(
-            "session_id_probe", "Capturing the request context for the session id",
-        )
-        pr_url = context.get("pr_url")
-        if not isinstance(pr_url, str) or not pr_url:
-            return _PROCESS_SESSION_ID
-        parsed = urlparse(pr_url)
-        raw = f"{parsed.netloc.rpartition('@')[2]}{parsed.path}" if parsed.netloc else pr_url
-        slug = re.sub(r"[^A-Za-z0-9_-]+", "-", raw)
-        slug = re.sub(r"-{2,}", "-", slug).strip("-_").lower()
-        if not slug:
-            return _PROCESS_SESSION_ID
-        # Different URLs can normalize to the same slug, and long repository
-        # paths can push the PR number past the cutoff. Append a digest of the
-        # raw URL and reserve room for it before truncating the readable part,
-        # so unrelated PRs never share a session. The "pr-agent-" prefix also
-        # keeps the id above LiteLLM's 8-character minimum.
-        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
-        prefix = "pr-agent-"
-        slug_budget = 128 - len(prefix) - len(digest) - 1
-        slug = slug[:slug_budget].rstrip("-_")
-        return f"{prefix}{slug}-{digest}"
+        return request_session_id(self._capture_log_context, fallback_id=_PROCESS_SESSION_ID)
 
     @property
     def deployment_id(self):

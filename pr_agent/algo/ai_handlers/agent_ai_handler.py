@@ -34,6 +34,7 @@ from pr_agent.algo.ai_handlers.providers.openai_compatible import (
     read_xai_chat_cost,
     request_openai_input_count,
 )
+from pr_agent.algo.ai_handlers.request_attribution import attach_session_header, request_user_field
 from pr_agent.algo.ai_handlers.request_plan import (
     CompletionRequest,
     CompletionRoute,
@@ -41,6 +42,7 @@ from pr_agent.algo.ai_handlers.request_plan import (
     output_token_limit_param,
 )
 from pr_agent.algo.run_details import read_positive_response_cost, record_ai_call
+from pr_agent.algo.setting_utils import _as_bool_setting
 from pr_agent.config_loader import get_settings
 from pr_agent.log import get_logger
 from pr_agent.telemetry.model_attempt import model_attempt
@@ -63,8 +65,7 @@ _ORGANIZATION = "openai-organization"
 _UNSUPPORTED_SETTINGS = (
     "OPENAI.API_TYPE", "OPENAI.API_VERSION", "OPENAI.DEPLOYMENT_ID", "OPENAI.FALLBACK_DEPLOYMENTS",
     "AZURE_AD.CLIENT_ID",
-    "LITELLM.CUSTOM_LLM_PROVIDER", "LITELLM.ADD_SESSION_ID_TO_REQUESTS",
-    "CONFIG.CUSTOM_REASONING_MODEL", "CONFIG.ADD_USER_TO_REQUESTS", "HUGGINGFACE.REPETITION_PENALTY",
+    "LITELLM.CUSTOM_LLM_PROVIDER", "CONFIG.CUSTOM_REASONING_MODEL", "HUGGINGFACE.REPETITION_PENALTY",
     "MODEL_ROUTING.ENABLE",
 )
 
@@ -436,6 +437,8 @@ class AgentAIHandler(BaseAiHandler):
         self._reasoning_effort = "medium" if reasoning_model else None
         self._max_output_tokens = 0
         self._service_tier = None
+        self._send_request_user = False
+        self._send_request_session = False
         self._account = {}
         self._base_url = base_url
         self._api_key = api_key
@@ -482,6 +485,13 @@ class AgentAIHandler(BaseAiHandler):
         handler._models = models
         handler._reasoning_effort = "medium" if effort is None else effort
         handler._service_tier = service_tier
+        handler._send_request_user = _as_bool_setting(
+            settings.config.get("add_user_to_requests", False), setting_name="CONFIG.ADD_USER_TO_REQUESTS",
+        )
+        handler._send_request_session = _as_bool_setting(
+            settings.litellm.get("add_session_id_to_requests", False),
+            setting_name="LITELLM.ADD_SESSION_ID_TO_REQUESTS",
+        )
         handler._max_output_tokens = configured_request_output_cap(
             settings.config.get("max_output_tokens", 0), warn=lambda message: get_logger().warning(message),
         )
@@ -498,6 +508,13 @@ class AgentAIHandler(BaseAiHandler):
     @property
     def deployment_id(self) -> None:
         return None
+
+    def _request_account(self) -> dict:
+        """Return the account options with the configured per-request session header."""
+        if not self._send_request_session:
+            return self._account
+        _, headers = attach_session_header(self._account["extra_headers"])
+        return {**self._account, "extra_headers": headers}
 
     async def chat_completion(
         self, model: str, system: str, user: str, temperature: float = 0.2, img_path: str | None = None,
@@ -530,7 +547,7 @@ class AgentAIHandler(BaseAiHandler):
         )
         await probe_prepared_chat(
             request, CompletionRoute("openai", "openai", model), base_url=self._base_url, api_key=self._api_key,
-            http_client_factory=self._http_client_factory, **self._account,
+            http_client_factory=self._http_client_factory, **self._request_account(),
         )
 
     @retry_sdk_completion(lambda: get_settings())
@@ -545,17 +562,23 @@ class AgentAIHandler(BaseAiHandler):
                 model.removeprefix("openai/"),
                 normalize_configured_reasoning_effort(effort, warn=lambda message: get_logger().warning(message)),
             )
+        request_user = None
+        if self._send_request_user:
+            from pr_agent.git_providers.git_provider import redact_credentials
+
+            request_user = request_user_field(redact_url=redact_credentials) or None
         request = CompletionRequest(
             model=model, transport_model=model, messages=messages, timeout=self._timeout,
             streaming=False, reasoning_effort=effort, temperature=temperature if effort is None else None,
             service_tier=self._service_tier,
+            user=request_user,
             **({output_token_limit_param(model, "openai"): self._max_output_tokens} if self._max_output_tokens else {}),
         )
         route = CompletionRoute("openai", "openai", model)
 
         result, usage = await complete_prepared_chat(
             request, route, base_url=self._base_url, api_key=self._api_key,
-            http_client_factory=self._http_client_factory, **self._account,
+            http_client_factory=self._http_client_factory, **self._request_account(),
         )
         record_ai_call(
             {

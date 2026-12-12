@@ -86,15 +86,6 @@ class TestRequestUserField:
         assert "extra_body" not in kwargs
 
     @pytest.mark.asyncio
-    async def test_openrouter_uses_extra_body_not_user_kwarg(self, monkeypatch):
-        # LiteLLM does not list "user" among OpenRouter's supported params, so the
-        # value must travel in extra_body only.
-        kwargs = await _run(monkeypatch, "openrouter/z-ai/glm-4.5", True,
-                            log_context={"command": "review", "pr_url": PR_URL})
-        assert "user" not in kwargs
-        assert json.loads(kwargs["extra_body"]["user"])["command"] == "review"
-
-    @pytest.mark.asyncio
     async def test_long_pr_url_keeps_valid_json_under_cap(self, monkeypatch):
         long_url = "https://gitlab.example.com/group/" + "x" * 400 + "/-/merge_requests/9"
         kwargs = await _run(monkeypatch, "gpt-4o", True,
@@ -127,6 +118,7 @@ class TestRequestUserField:
         assert by_command["review"].endswith("/b/-/merge_requests/2")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("enabled", [True, "true"])
     @pytest.mark.parametrize(("model", "command", "settings"), [
         ("gpt-4o", "improve", {}),
         ("gpt-6.1-sol", "review", {}),
@@ -135,22 +127,22 @@ class TestRequestUserField:
         ("gpt-5", "review", {"root_values": {"OPENAI.API_TYPE": "azure"}}),
         ("my-gpt-deployment", "review", {"litellm_values": {"custom_llm_provider": "azure"}}),
     ])
-    async def test_enabled_sets_user_field(self, monkeypatch, model, command, settings):
+    async def test_enabled_sets_user_field(self, monkeypatch, model, command, settings, enabled):
         context = {"command": command, "pr_url": PR_URL}
-        kwargs = await _run(monkeypatch, model, True, log_context=context, **settings)
+        kwargs = await _run(monkeypatch, model, enabled, log_context=context, **settings)
         assert json.loads(kwargs["user"]) == context
         assert "extra_body" not in kwargs
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("model", ["openai/gpt-4o", "gpt-4o", "openrouter/gpt-4o"])
-    async def test_custom_llm_provider_openrouter_uses_extra_body(self, monkeypatch, model):
-        kwargs = await _run(
-            monkeypatch,
-            model,
-            True,
-            log_context={"command": "review", "pr_url": PR_URL},
-            litellm_values={"custom_llm_provider": "openrouter"},
-        )
+    @pytest.mark.parametrize(("model", "litellm_values"), [
+        ("openrouter/z-ai/glm-4.5", {}),
+        *((model, {"custom_llm_provider": "openrouter"}) for model in ("openai/gpt-4o", "gpt-4o", "openrouter/gpt-4o")),
+    ])
+    async def test_openrouter_uses_extra_body_not_user_kwarg(self, monkeypatch, model, litellm_values):
+        # LiteLLM does not list "user" among OpenRouter's supported params, so the
+        # value must travel in extra_body only.
+        kwargs = await _run(monkeypatch, model, True, log_context={"command": "review", "pr_url": PR_URL},
+                            litellm_values=litellm_values)
         assert "user" not in kwargs
         assert json.loads(kwargs["extra_body"]["user"]) == {"command": "review", "pr_url": PR_URL}
 
@@ -183,12 +175,6 @@ class TestStringFalseFlags:
                             config_values={"custom_reasoning_model": value})
         assert kwargs["messages"][0]["role"] == "system"
         assert "temperature" in kwargs
-
-    @pytest.mark.asyncio
-    async def test_add_user_to_requests_string_true_still_works(self, monkeypatch):
-        kwargs = await _run(monkeypatch, "gpt-4o", "true",
-                            log_context={"command": "improve", "pr_url": PR_URL})
-        assert json.loads(kwargs["user"])["command"] == "improve"
 
 
 class TestSeedSetting:

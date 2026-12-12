@@ -11,6 +11,7 @@ from starlette_context import request_cycle_context
 from pr_agent.agent.pr_agent import PRAgent, parse_command
 from pr_agent.algo.ai_handlers.agent_ai_handler import AgentAIHandler
 from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
+from pr_agent.algo.ai_handlers.request_attribution import PROCESS_SESSION_ID
 from pr_agent.algo.review_json_output import review_json_output_path
 from pr_agent.algo.run_details import command_failed, get_run_details
 from pr_agent.algo.token_budget import AttemptTokenBudget
@@ -20,6 +21,7 @@ from pr_agent.commands.pr_questions import NO_ANALYZABLE_FILES_NOTE, PRQuestions
 from pr_agent.config_loader import _find_repository_root, get_settings
 from pr_agent.git_providers import get_git_provider_with_context
 from pr_agent.git_providers.plain_diff_provider import PlainDiffGitProvider
+from pr_agent.log import get_logger
 
 # Diff-mode settings keys these tests mutate on the process-wide singleton.
 _SETTINGS_KEYS = ["plain_diff.content", "plain_diff.output_path", "plain_diff.json_output_path",
@@ -287,16 +289,19 @@ async def test_commands_through_diff_provider_mocked_llm(
     assert expected_output in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("tier", (None, "flex"))
+@pytest.mark.parametrize(("tier", "attribution", "headers"), (
+    (None, False, None), ("flex", True, None), (None, "true", '{"X-LiteLLM-Session-ID": "operator"}'),
+    ("flex", False, '{"x-litellm-session-id": "operator"}'),
+))
 @pytest.mark.parametrize("effort", (None, "medium", "none", "minimal", "bogus"))
-async def test_injected_agent_answers_local_diff(tmp_path, monkeypatch, capsys, effort, tier):
+async def test_injected_agent_answers_local_diff(tmp_path, monkeypatch, capsys, effort, tier, attribution, headers):
     pytest.importorskip("langchain.agents")
     pytest.importorskip("langchain_openai")
     from langsmith import Client, tracing_context
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("LANGSMITH_TRACING_V2", "true")
-    configured, logger = effort is not None, Mock()
+    configured, logger, on = effort is not None, Mock(), bool(attribution)
     monkeypatch.setattr("pr_agent.algo.ai_handlers.agent_ai_handler.get_logger", lambda: logger)
     trace_client, requests, clients = Mock(spec=Client), [], []
     model, served = ("openai/gpt-6.1-sol", "gpt-6-luna") if configured else ("openai/gpt-4o", "gpt-4o")
@@ -322,6 +327,8 @@ async def test_injected_agent_answers_local_diff(tmp_path, monkeypatch, capsys, 
     with _local_diff_request(DIFF, {
         "config.model": model, "config.model_weak": model, "config.reasoning_effort": effort,
         "litellm.extra_body": json.dumps({"service_tier": tier}) if tier else None,
+        "config.add_user_to_requests": attribution, "litellm.add_session_id_to_requests": attribution,
+        "litellm.extra_headers": headers,
         "config.fallback_models": [served] if configured else [], "config.publish_output": True,
         **({"openai.key": "test-key", "openai.api_base": base, "config.ai_timeout": 15} if configured else {}),
         "config.system_instructions": "Protected test instructions.",
@@ -335,11 +342,14 @@ async def test_injected_agent_answers_local_diff(tmp_path, monkeypatch, capsys, 
     assert len(clients) == len(requests) and all(client.is_closed for client in clients)
     models = [model.removeprefix("openai/"), served] if configured else [served]
     expected = {None: [None], "none": ["low", "none"], "minimal": ["low"] * 2}.get(effort, ["medium"] * 2)
+    wire_user = '{"command":"ask","pr_url":"local_diff"}' if configured and on else None
+    sid = "operator" if headers else "pr-agent-local_diff-9bf64587beca635b"
+    session = [sid] if configured and (on or headers) else []
     for request, wire_model, wire_effort in zip(requests, models, expected, strict=True):
         payload = json.loads(request.content)
-        assert (payload["model"], payload.get("reasoning_effort"), payload.get("service_tier")) == (
-            wire_model, wire_effort, tier if configured else None,
-        )
+        wire = (payload["model"], *map(payload.get, ("reasoning_effort", "service_tier", "user")))
+        assert wire == (wire_model, wire_effort, tier if configured else None, wire_user)
+        assert request.headers.get_list("x-litellm-session-id") == session
         assert str(request.url) == f"{base}/chat/completions"
         assert request.headers.get_list("authorization") == ["Bearer test-key"]
         assert request.extensions["timeout"]["read"] == 15
@@ -348,6 +358,33 @@ async def test_injected_agent_answers_local_diff(tmp_path, monkeypatch, capsys, 
         assert user["role"] == "user" and "line2-changed" in user["content"]
     assert "The second line changed." in capsys.readouterr().out
     assert ("Invalid reasoning_effort 'bogus'" in str(logger.warning.call_args_list)) is (effort == "bogus")
+
+
+@pytest.mark.parametrize(("flag", "sent"), (("FALSE", False), ("yes", True), ("maybe", False)))
+@pytest.mark.parametrize("pr_url", (None, "https://synthetic:fixture-token@github.com/owner/repo/pull/123"))
+async def test_configured_agent_reads_string_attribution_flags(flag, sent, pr_url):
+    pytest.importorskip("langchain.agents")
+    pytest.importorskip("langchain_openai")
+    seen = []
+
+    def send(request):
+        seen.append(request)
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "ok"},
+                                                      "finish_reason": "stop"}]})
+
+    with _local_diff_request(DIFF, {
+        "config.model": "gpt-6.1-sol", "config.model_weak": None, "config.fallback_models": [],
+        "openai.key": "test-key", "config.add_user_to_requests": flag, "litellm.add_session_id_to_requests": flag,
+    }), get_logger().contextualize(command="ask" if pr_url else None, pr_url=pr_url):
+        handler = AgentAIHandler.from_settings(lambda: httpx.AsyncClient(transport=httpx.MockTransport(send)))
+        await handler.chat_completion("gpt-6.1-sol", "system", "user")
+        await handler.probe_completion("gpt-6.1-sol")
+    chat, probe = [json.loads(request.content) for request in seen]
+    user = {"command": "ask", "pr_url": "https://github.com/owner/repo/pull/123"} if sent and pr_url else None
+    assert ("user" in chat, "user" in probe) == (user is not None, False)
+    assert json.loads(chat.get("user", "null")) == user
+    session_id = "pr-agent-github-com-owner-repo-pull-123-b065a0b1d1c7b721" if pr_url else PROCESS_SESSION_ID
+    assert [r.headers.get("x-litellm-session-id") for r in seen] == [session_id if sent else None] * 2
 
 
 @pytest.fixture
