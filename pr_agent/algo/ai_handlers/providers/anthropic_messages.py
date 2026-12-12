@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
+from functools import partial
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit, urlunsplit
 
@@ -21,6 +22,7 @@ from openai import (
 )
 
 from pr_agent.algo.ai_handlers.completion_retry import retry_after_seconds
+from pr_agent.algo.ai_handlers.providers.anthropic_messages_cost import estimate_anthropic_messages_cost
 from pr_agent.log import get_logger
 
 if TYPE_CHECKING:
@@ -266,6 +268,7 @@ async def complete_anthropic_messages(
     try:
         return await complete_agent_attempt(
             request.model, messages, http_client_factory=http_client_factory, build_model=build_model,
+            estimate_cost=partial(estimate_anthropic_messages_cost, request, base_url, api_key, extra_headers),
         )
     except (anthropic.AuthenticationError, anthropic.RateLimitError) as error:
         retry_after = error.response.headers.get("retry-after")

@@ -4026,8 +4026,8 @@ async def test_native_anthropic_captured_literal_key(monkeypatch, entrypoint, so
         import httpx2
 
         monkeypatch.setenv("ANTHROPIC_OPEN_TELEMETRY_TRACES_CONTENT_MODE", "content")
-        host = SimpleNamespace(config={"max_model_iterations": " 3 "})
-        monkeypatch.setattr(agent_ai_handler, "get_settings", lambda *, use_context: host)
+        host = SimpleNamespace(config={"max_model_iterations": " 3 "}, get={}.get)
+        monkeypatch.setattr(agent_ai_handler, "get_settings", lambda *, use_context=True: host)
         create_agent = MagicMock(wraps=pytest.importorskip("langchain.agents").create_agent)
         monkeypatch.setattr("langchain.agents.create_agent", create_agent)
         run_attempt = AsyncMock(wraps=agent_ai_handler.run_agent_attempt)

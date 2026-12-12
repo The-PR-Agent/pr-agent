@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -10,6 +11,7 @@ import pytest
 from pr_agent.algo.ai_handlers import agent_ai_handler
 from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
 from pr_agent.algo.ai_handlers.litellm_helpers import MockResponse
+from pr_agent.algo.ai_handlers.providers.anthropic_messages_cost import estimate_anthropic_messages_cost
 from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
 from pr_agent.algo.run_details import get_run_details, init_run_details
 
@@ -34,9 +36,10 @@ class _Response:
         }
 
 
-def _set_cost_collection(monkeypatch, enabled):
+def _set_cost_collection(monkeypatch, enabled, base_models=None):
+    values = {"config.output_run_cost": enabled, "litellm.base_models": base_models}
     settings = SimpleNamespace(
-        get=lambda key, default=None: enabled if key == "config.output_run_cost" else default,
+        get=lambda key, default=None: values.get(key, default),
         litellm=SimpleNamespace(get=lambda key, default=None: default),
     )
     monkeypatch.setattr("pr_agent.algo.ai_handlers.litellm_ai_handler.get_settings", lambda: settings)
@@ -55,10 +58,17 @@ def test_record_completion_metadata_accumulates_usage():
     assert details.total_tokens == 165
 
 
-@pytest.mark.parametrize(("model", "display_model"), (("model-a", None), ("azure/gpt-5", "gpt-5_thinking")))
-def test_record_completion_metadata_prices_routed_model(monkeypatch, model, display_model):
+# An opaque id such as a Bedrock inference profile ARN is priced through litellm.base_models.
+_ARN = "bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc"
+
+
+@pytest.mark.parametrize(("model", "display_model", "base_model"), (
+    ("model-a", None, None), ("azure/gpt-5", "gpt-5_thinking", None),
+    (_ARN, None, "bedrock/anthropic.claude-sonnet-4-5-20250929-v1:0"),
+))
+def test_record_completion_metadata_prices_routed_model(monkeypatch, model, display_model, base_model):
     usage = _Usage(100, 10, 110)
-    _set_cost_collection(monkeypatch, True)
+    _set_cost_collection(monkeypatch, True, {model: base_model} if base_model else None)
     details = init_run_details()
     with patch(
         "pr_agent.algo.ai_handlers.litellm_ai_handler.litellm.completion_cost",
@@ -72,33 +82,8 @@ def test_record_completion_metadata_prices_routed_model(monkeypatch, model, disp
     assert details.model_costs_usd == {display_model or model: Decimal("0.0842")}
     assert completion_cost.call_args.kwargs["model"] == model
     assert completion_cost.call_args.kwargs["completion_response"]["usage"] is usage
-    assert "base_model" not in completion_cost.call_args.kwargs
-
-
-def test_record_completion_metadata_prices_mapped_base_model(monkeypatch):
-    """An opaque id such as a Bedrock inference profile ARN is priced through litellm.base_models."""
-    arn = "bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc"
-    base_model = "bedrock/anthropic.claude-sonnet-4-5-20250929-v1:0"
-    usage = _Usage(100, 10, 110)
-    response = _Response(usage)
-    settings = SimpleNamespace(
-        get=lambda key, default=None: (
-            True if key == "config.output_run_cost"
-            else {arn: base_model} if key == "litellm.base_models"
-            else default
-        )
-    )
-    monkeypatch.setattr("pr_agent.algo.ai_handlers.litellm_ai_handler.get_settings", lambda: settings)
-    init_run_details()
-
-    with patch(
-        "pr_agent.algo.ai_handlers.litellm_ai_handler.litellm.completion_cost",
-        return_value=0.0842,
-    ) as completion_cost:
-        LiteLLMAIHandler._record_completion_metadata(response, model=arn)
-
-    assert completion_cost.call_args.kwargs["model"] == arn
-    assert completion_cost.call_args.kwargs["base_model"] == base_model
+    assert completion_cost.call_args.kwargs.get("base_model") == base_model
+    assert ("base_model" in completion_cost.call_args.kwargs) == bool(base_model)
 
 
 @pytest.mark.parametrize(("response", "enabled", "expected"), (
@@ -209,6 +194,70 @@ async def test_prepared_openai_text_cost(monkeypatch, model, tier, requested, pr
     assert result.cost_usd == (Decimal(expected) if expected is not None else None)
 
 
+_ANTHROPIC_USAGE = {
+    "input_tokens": 100000, "output_tokens": 10000, "cache_read_input_tokens": 30000,
+    "cache_creation_input_tokens": 20000,
+    "cache_creation": {"ephemeral_5m_input_tokens": 8000, "ephemeral_1h_input_tokens": 12000},
+    "output_tokens_details": {"thinking_tokens": 5000},
+}
+
+
+@pytest.mark.parametrize(("model", "usage", "call", "expected"), (
+    ("claude-sonnet-5", {}, {}, "0.374"),
+    ("claude-opus-4-6", {}, {}, "0.935"),
+    ("claude-opus-4-8", {}, {}, "0.935"),
+    ("claude-sonnet-5", {"cache_read_input_tokens": None, "cache_creation_input_tokens": None,
+                         "cache_creation": None, "output_tokens_details": None}, {}, "0.3"),
+    ("claude-sonnet-5", {"cache_creation": None}, {}, None),
+    ("claude-sonnet-5", {"cache_creation_input_tokens": 25000}, {}, None),
+    ("claude-sonnet-5", {"cache_creation_input_tokens": None}, {}, None),
+    ("claude-sonnet-5", {"service_tier": "priority"}, {}, None),
+    ("claude-opus-4-8", {"speed": "fast"}, {}, None),
+    ("claude-opus-4-8", {"inference_geo": "us"}, {}, None),
+    ("claude-sonnet-5", {}, {"served": "claude-sonnet-5-5"}, None),
+    ("claude-sonnet-5", {}, {"endpoint": "https://pricing-gateway.invalid"}, None),
+    ("claude-sonnet-5", {}, {"api_key": "sk-ant-oat-fixture"}, None),
+    ("claude-sonnet-5", {}, {"api_key": "", "auth_token": "fixture-bearer"}, None),
+    *(("claude-sonnet-5", {}, {"extra_headers": {name: "fixture"}}, None)
+      for name in ("Anthropic-Beta", "Authorization", "X-Api-Key")),
+    ("claude-sonnet-5", {"cache_read_input_tokens": -1}, {}, None),
+    ("claude-sonnet-5", {"input_tokens": True}, {}, None),
+    ("claude-sonnet-4", {}, {}, None),
+    ("claude-sonnet-4-5", {}, {}, None),
+))
+async def test_prepared_anthropic_text_cost(monkeypatch, model, usage, call, expected):
+    pytest.importorskip("langchain.agents")
+    pytest.importorskip("langchain_anthropic")
+    httpx2 = pytest.importorskip("httpx2")
+    settings = SimpleNamespace(config={}, get={"config.output_run_cost": True}.get)
+    monkeypatch.setattr(agent_ai_handler, "get_settings", lambda **_: settings)
+    options = {"api_key": "fixture-key", **call}
+    endpoint, served = options.pop("endpoint", "https://api.anthropic.com"), options.pop("served", model)
+    body_usage, sent = {**_ANTHROPIC_USAGE, **usage}, []
+
+    def send(request):
+        sent.append(request)
+        assert str(request.url) == f"{endpoint}/v1/messages"
+        return httpx2.Response(200, request=request, json={
+            "id": "cost-fixture", "type": "message", "role": "assistant", "model": served,
+            "content": [{"type": "text", "text": "  answer  "}], "stop_reason": "end_turn", "stop_sequence": None,
+            "usage": body_usage,
+        })
+
+    name = f"anthropic/{model}"
+    request = CompletionRequest(name, name, [{"role": "user", "content": "usr"}], 5, False, max_tokens=4096)
+    result, reported = await agent_ai_handler.complete_prepared_chat(
+        request, CompletionRoute("anthropic", "anthropic", name), base_url=endpoint,
+        http_client_factory=lambda: httpx2.AsyncClient(transport=httpx2.MockTransport(send)), **options,
+    )
+    assert len(sent) == 1 and (result.text, result.finish_reason) == ("  answer  ", "stop")
+    assert reported["output_tokens"] == 10000
+    assert result.cost_usd == (Decimal(expected) if expected is not None else None)
+    assert estimate_anthropic_messages_cost(
+        replace(request, streaming=True), endpoint, "fixture-key", None, {"model_name": model, "usage": body_usage},
+    ) is None
+
+
 @pytest.mark.parametrize("response", (MockResponse("resp", "stop"), None))
 def test_record_completion_metadata_counts_calls_without_tokens(response):
     details = init_run_details()
@@ -259,20 +308,20 @@ async def _async_chunks(*chunks):
 
 
 @pytest.mark.asyncio
-async def test_streamed_completion_preserves_finalized_usage_and_collects_known_cost(monkeypatch):
-    usage = {
-        "prompt_tokens": 100,
-        "completion_tokens": 20,
-        "total_tokens": 120,
-        "cache_read_input_tokens": 80,
-        "cache_creation_input_tokens": 10,
-        "completion_tokens_details": {"reasoning_tokens": 8},
-    }
+@pytest.mark.parametrize("usage", ({
+    "prompt_tokens": 100,
+    "completion_tokens": 20,
+    "total_tokens": 120,
+    "cache_read_input_tokens": 80,
+    "cache_creation_input_tokens": 10,
+    "completion_tokens_details": {"reasoning_tokens": 8},
+}, None))
+async def test_streamed_completion_preserves_finalized_usage_and_prices_only_known_cost(monkeypatch, usage):
     content_chunk = SimpleNamespace(
         choices=[SimpleNamespace(delta=SimpleNamespace(content="streamed"), finish_reason="stop")],
         usage=None,
     )
-    usage_chunk = SimpleNamespace(choices=[], usage=usage)
+    chunks = (content_chunk, SimpleNamespace(choices=[], usage=usage)) if usage else (content_chunk,)
     handler = _streaming_handler()
     _set_cost_collection(monkeypatch, True)
 
@@ -283,7 +332,7 @@ async def test_streamed_completion_preserves_finalized_usage_and_collects_known_
         "pr_agent.algo.ai_handlers.litellm_ai_handler.litellm.completion_cost",
         return_value=0.071,
     ) as completion_cost:
-        acompletion.return_value = _async_chunks(content_chunk, usage_chunk)
+        acompletion.return_value = _async_chunks(*chunks)
         init_run_details()
         resp, finish_reason, response = await handler._get_completion(
             model="streaming-model",
@@ -294,94 +343,53 @@ async def test_streamed_completion_preserves_finalized_usage_and_collects_known_
     details = get_run_details()
     assert (resp, finish_reason) == ("streamed", "stop")
     assert response.usage is usage
-    assert details.total_tokens == 120
-    assert details.total_cost_usd == Decimal("0.071")
-    assert details.cost_status == "complete"
-    assert acompletion.call_args.kwargs["stream_options"] == {"include_usage": True}
-    assert completion_cost.call_args.kwargs["completion_response"]["usage"] == usage
-
-
-@pytest.mark.asyncio
-async def test_streamed_completion_without_finalized_usage_marks_cost_unavailable(monkeypatch):
-    content_chunk = SimpleNamespace(
-        choices=[SimpleNamespace(delta=SimpleNamespace(content="streamed"), finish_reason="stop")],
-        usage=None,
-    )
-    handler = _streaming_handler()
-    _set_cost_collection(monkeypatch, True)
-
-    with patch(
-        "pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion",
-        new_callable=AsyncMock,
-    ) as acompletion, patch(
-        "pr_agent.algo.ai_handlers.litellm_ai_handler.litellm.completion_cost",
-    ) as completion_cost:
-        acompletion.return_value = _async_chunks(content_chunk)
-        init_run_details()
-        _, _, response = await handler._get_completion(model="streaming-model", messages=[])
-        handler._record_completion_metadata(response, model="streaming-model")
-
-    details = get_run_details()
-    assert response.usage is None
     assert details.num_ai_calls == 1
-    assert details.has_token_usage is False
-    assert details.known_cost_call_count == 0
-    assert details.cost_status == "unavailable"
-    assert details.total_cost_usd == Decimal(0)
-    completion_cost.assert_not_called()
+    assert details.has_token_usage is bool(usage)
+    assert details.total_tokens == (120 if usage else 0)
+    assert details.total_cost_usd == (Decimal("0.071") if usage else Decimal(0))
+    assert details.known_cost_call_count == int(bool(usage))
+    assert details.cost_status == ("complete" if usage else "unavailable")
+    assert acompletion.call_args.kwargs["stream_options"] == {"include_usage": True}
+    assert completion_cost.call_count == int(bool(usage))
+    if usage:
+        assert completion_cost.call_args.kwargs["completion_response"]["usage"] == usage
 
 
 @pytest.mark.asyncio
-async def test_chat_completion_records_the_call_it_just_made(monkeypatch):
+@pytest.mark.parametrize(("calls", "azure"), ((1, False), (3, False), (1, True)))
+async def test_chat_completion_records_every_call_it_makes(monkeypatch, calls, azure):
     """Guard the wiring, not just the recorder.
 
     litellm is the default handler, so if `chat_completion` stops calling
-    `_record_completion_metadata` every counter silently drops to zero.
+    `_record_completion_metadata` every counter silently drops to zero. `/improve`
+    also fans out chunks with asyncio.gather; every chunk must be counted under
+    the configured model for the cost breakdown.
     """
     handler = _bare_handler()
-
-    async def fake_get_completion(**_kwargs):
-        return "resp", "stop", _Response(_Usage(100, 10, 110))
-
-    monkeypatch.setattr(handler, "_get_completion", fake_get_completion)
-
-    init_run_details()
-    resp, finish_reason = await handler.chat_completion(model="some-model", system="sys", user="usr")
-
-    details = get_run_details()
-    assert (resp, finish_reason) == ("resp", "stop")
-    assert details.num_ai_calls == 1
-    assert details.prompt_tokens == 100
-    assert details.completion_tokens == 10
-    assert details.total_tokens == 110
-
-
-@pytest.mark.asyncio
-async def test_chat_completion_preserves_configured_model_for_cost_breakdown(monkeypatch):
-    handler = _bare_handler()
-    handler.azure = True
-    response = _Response(_Usage(100, 10, 110))
-    routed_models = []
+    handler.azure = azure
+    response, routed_models = _Response(_Usage(100, 10, 110)), []
 
     async def fake_get_completion(**kwargs):
+        await asyncio.sleep(0)
         routed_models.append(kwargs["model"])
         return "resp", "stop", response
 
     monkeypatch.setattr(handler, "_get_completion", fake_get_completion)
 
-    with patch.object(
-        handler,
-        "_record_completion_metadata",
-        wraps=handler._record_completion_metadata,
-    ) as record_completion_metadata:
-        init_run_details()
-        await handler.chat_completion(model="gpt-4.1", system="sys", user="usr")
+    init_run_details()
+    with patch.object(handler, "_record_completion_metadata", wraps=handler._record_completion_metadata) as record:
+        results = await asyncio.gather(*(
+            handler.chat_completion(model="gpt-4.1", system="sys", user=f"usr-{i}")
+            for i in range(calls)
+        ))
 
-    assert routed_models == ["azure/gpt-4.1"]
-    record_completion_metadata.assert_called_once_with(
-        response,
-        model="azure/gpt-4.1",
-        display_model="gpt-4.1",
+    details = get_run_details()
+    routed = "azure/gpt-4.1" if azure else "gpt-4.1"
+    assert results == [("resp", "stop")] * calls and routed_models == [routed] * calls
+    assert record.call_count == calls
+    record.assert_called_with(response, model=routed, display_model="gpt-4.1")
+    assert (details.num_ai_calls, details.prompt_tokens, details.completion_tokens, details.total_tokens) == (
+        calls, 100 * calls, 10 * calls, 110 * calls,
     )
 
 
@@ -405,25 +413,3 @@ async def test_chat_completion_does_not_record_when_the_call_fails(monkeypatch):
     details = get_run_details()
     assert details.num_ai_calls == 0
     assert details.has_token_usage is False
-
-
-@pytest.mark.asyncio
-async def test_concurrent_chat_completions_accumulate_into_one_collector(monkeypatch):
-    """`/improve` fans out chunks with asyncio.gather; every chunk must be counted."""
-    handler = _bare_handler()
-
-    async def fake_get_completion(**_kwargs):
-        await asyncio.sleep(0)
-        return "resp", "stop", _Response(_Usage(10, 1, 11))
-
-    monkeypatch.setattr(handler, "_get_completion", fake_get_completion)
-
-    init_run_details()
-    await asyncio.gather(*(
-        handler.chat_completion(model="some-model", system="sys", user=f"usr-{i}")
-        for i in range(3)
-    ))
-
-    details = get_run_details()
-    assert details.num_ai_calls == 3
-    assert details.total_tokens == 33
