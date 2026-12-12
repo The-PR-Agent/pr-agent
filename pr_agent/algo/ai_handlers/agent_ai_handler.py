@@ -285,8 +285,11 @@ async def count_prepared_input_tokens(
     """Count a prepared direct input with one provider request and an optional reconnect."""
     from pydantic import TypeAdapter
 
-    if route.provider != route.transport or route.transport not in ("openai", "anthropic", "gemini", "vertex_ai"):
-        raise ValueError("Expected a direct OpenAI, Anthropic, Gemini, or Vertex input count route")
+    if (
+        route.provider != route.transport or not route.transport_model
+        or route.transport not in ("openai", "anthropic", "gemini", "vertex_ai", "azure_ai")
+    ):
+        raise ValueError("Expected a resolved OpenAI, Anthropic, Gemini, Vertex, or Azure AI input count route")
     model = route.transport_model.removeprefix(f"{route.transport}/")
     if route.transport == "vertex_ai":
         from pr_agent.algo.ai_handlers.providers.gemini_token_count import count_vertex_input_tokens
@@ -307,6 +310,23 @@ async def count_prepared_input_tokens(
         return await count_gemini_input_tokens(
             model, patch, base_url=base_url, api_key=api_key, timeout=timeout, http_client_factory=http_client_factory,
         )
+
+    def read_count(response):
+        if response is None or response.status_code != 200:
+            return 0
+        return TypeAdapter(int).validate_python(response.json().get("input_tokens", 0))
+
+    if route.transport == "azure_ai":
+        from pr_agent.algo.ai_handlers.providers.anthropic_messages import request_foundry_input_count
+
+        response = await request_foundry_input_count(
+            model, patch, base_url=base_url, api_key=api_key, auth_token=auth_token,
+            timeout=timeout, http_client_factory=http_client_factory,
+        )
+        try:
+            return read_count(response)
+        except (AttributeError, ValueError):
+            return 0
     if route.transport == "anthropic":
         from anthropic import APIConnectionError
         from httpx2 import ConnectError
@@ -324,9 +344,7 @@ async def count_prepared_input_tokens(
             response = await send(
                 model, patch, base_url=base_url, api_key=api_key, timeout=timeout, http_client=http_client,
             )
-            if response.status_code != 200:
-                return 0
-            return TypeAdapter(int).validate_python(response.json().get("input_tokens", 0))
+            return read_count(response)
 
     try:
         return await count_once()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterable, Mapping
 from functools import partial
 from typing import TYPE_CHECKING
@@ -140,10 +141,55 @@ async def request_anthropic_input_count(
         base_url=count_base, api_key=api_key, auth_token=auth_token, timeout=timeout,
         http_client=http_client, extra_headers={"anthropic-beta": beta},
     )
-    response = await sdk.messages.with_raw_response.count_tokens(
-        model=model, messages=[{"role": "user", "content": patch}], system="system",
-    )
+    response = await sdk.messages.with_raw_response.count_tokens(**_input_count_body(model, patch))
     return response.http_response
+
+
+def _input_count_body(model: str, patch: str) -> dict:
+    return {"model": model, "messages": [{"role": "user", "content": patch}], "system": "system"}
+
+
+async def request_foundry_input_count(
+    model: str, patch: str, *, base_url: str, api_key: str, auth_token: str | None,
+    timeout: float, http_client_factory: Callable[[], httpx.AsyncClient],
+) -> httpx.Response | None:
+    """Send one prepared Foundry Claude count with the resource's captured credentials."""
+    if "claude" not in model.lower() or not re.fullmatch(r"[a-zA-Z0-9_.-]+", model):
+        raise ValueError("Foundry CountTokens requires a resolved Claude deployment")
+    credential = api_key or auth_token
+    if not credential or credential.startswith("oidc/") or not re.fullmatch(r"[!-~]+", credential):
+        raise ValueError("Foundry CountTokens requires a captured API key or literal bearer")
+    parts = urlsplit(base_url)
+    if parts.scheme != "https" or not parts.hostname or parts.username is not None or parts.query or parts.fragment:
+        raise ValueError("Foundry CountTokens requires a resolved HTTPS resource endpoint")
+
+    path = parts.path.rstrip("/")
+    if not path.endswith("/v1/messages"):
+        if "/anthropic" not in path:
+            path += "/anthropic"
+        path += "/v1/messages"
+    endpoint = urlunsplit((parts.scheme, parts.netloc, f"{path}/count_tokens", "", ""))
+    headers = {"anthropic-version": _MESSAGES_VERSION, "anthropic-beta": _TOKEN_COUNTING_BETA}
+    if api_key:
+        headers.update({"x-api-key": api_key, "api-key": api_key})
+    else:
+        headers["Authorization"] = f"Bearer {credential}"
+    for reconnect in (True, False):
+        async with http_client_factory() as client:
+            if not isinstance(client, httpx.AsyncClient):
+                raise ValueError("Foundry CountTokens requires a request-owned HTTPX client")
+            request = httpx.Request(
+                "POST", endpoint, json=_input_count_body(model, patch), headers=headers,
+                extensions={"timeout": httpx.Timeout(timeout).as_dict()},
+            )
+            try:
+                return await client.send(request, auth=None, follow_redirects=False)
+            except httpx.ConnectError:
+                if not reconnect:
+                    return None
+            except (httpx.RequestError, OSError):
+                return None
+    return None
 
 
 def _translate_sdk_error(error: BaseException) -> tuple[APIError, BaseException | None]:
