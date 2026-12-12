@@ -31,6 +31,16 @@ _TIER_MULTIPLIERS = {
 }
 
 
+def _image_question(message: dict) -> bool:
+    """Recognize the single-image message shape built for /ask."""
+    if message.get("role") != "user":
+        return False
+    match message.get("content"):
+        case list([{"type": "text", "text": str()}, {"type": "image_url", "image_url": {"url": str(url)}}]):
+            return bool(url)
+    return False
+
+
 def read_responses_cost_usage(payload: object) -> dict | None:
     """Capture only raw text token counters needed for direct Responses pricing."""
     usage = payload.get("usage") if isinstance(payload, dict) else None
@@ -69,11 +79,16 @@ def estimate_openai_chat_cost(
     responses = model.startswith("responses/")
     model = model.removeprefix("responses/")
     rates = _STANDARD_RATES.get(model)
+    price_image = not responses and model in ("gpt-6.1-sol", "gpt-6-luna")
     if (
         rates is None or route.provider != "openai" or route.transport != "openai"
         or route.transport_model != request.transport_model or base_url.rstrip("/") != "https://api.openai.com/v1"
         or request.streaming or metadata.get("model_name") != model
-        or not request.messages or any(not isinstance(message.get("content"), str) for message in request.messages)
+        or not request.messages
+        or any(
+            not isinstance(message.get("content"), str) and not (price_image and _image_question(message))
+            for message in request.messages
+        )
     ):
         return None
 

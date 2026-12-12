@@ -11,7 +11,6 @@ import stat
 import threading
 from functools import partial
 
-import aiohttp
 import httpx
 import litellm
 import openai
@@ -185,7 +184,7 @@ from pr_agent.algo.run_output import get_version
 from pr_agent.algo.setting_utils import _as_bool_setting, normalize_setting_list
 from pr_agent.algo.skills_loader import get_skills_context
 from pr_agent.algo.token_budget import _gpt6_budget_model
-from pr_agent.algo.url_safety import with_safe_redirects
+from pr_agent.algo.url_safety import image_url_error
 from pr_agent.algo.utils import ReasoningEffort, clamp_gpt6_reasoning_effort, normalize_configured_reasoning_effort
 from pr_agent.config_loader import get_settings, get_verbosity_level, global_settings
 from pr_agent.log import get_logger
@@ -196,12 +195,6 @@ def _message_logging_disabled(settings) -> bool:
     return message_logging_disabled(settings, host_settings=global_settings)
 
 
-_IMAGE_HEAD_TIMEOUT_SECONDS = 5
-_IMAGE_NOT_ALIVE_MESSAGE = (
-    "The image link is not [alive](img_path).\n"
-    "Please repost the original image as a comment, and send the question again with 'quote reply' "
-    "(see [instructions](https://docs.pr-agent.ai/commands/ask/#ask-on-images))."
-)
 OPENAI_DEFAULT_API_BASE = "https://api.openai.com/v1"
 
 # Token-count allowances used when estimating the cached prompt prefix for the
@@ -2846,34 +2839,7 @@ class LiteLLMAIHandler(BaseAiHandler):
         cached_framing = _CACHE_MESSAGE_FRAMING_ALLOWANCE * (2 if targets_user else 1) + _CACHE_REPLY_FRAMING_ALLOWANCE
         return cached_tokens + cached_framing
 
-    @staticmethod
-    async def _image_url_error(img_path: str) -> str | None:
-        """Return an error message when the image URL is unsafe or unreachable, else None.
-
-        The probe is https-only and follows at most MAX_SAFE_REDIRECTS redirects, validating
-        every hop against the SSRF guard, so a comment cannot aim PR-Agent at an internal
-        address or a long redirect chain.
-        """
-
-        async def _status(response, _url):
-            return response.status
-
-        try:
-            timeout = aiohttp.ClientTimeout(total=_IMAGE_HEAD_TIMEOUT_SECONDS)
-            async with (
-                asyncio.timeout(_IMAGE_HEAD_TIMEOUT_SECONDS),
-                aiohttp.ClientSession(timeout=timeout, trust_env=True) as session,
-            ):
-                status = await with_safe_redirects(session, img_path, _status, method="HEAD")
-        except Exception as e:
-            get_logger().error(f"Error fetching image: {img_path}", e)
-            return f"Error fetching image: {img_path}"
-        if status is None:
-            get_logger().error(f"Blocked unsafe or over-redirecting image URL: {img_path}")
-            return _IMAGE_NOT_ALIVE_MESSAGE
-        if status == 404:
-            return _IMAGE_NOT_ALIVE_MESSAGE
-        return None
+    _image_url_error = staticmethod(image_url_error)
 
     async def chat_completion(self, model: str, system: str, user: str, temperature: float = 0.2, img_path: str = None):
         configured_deployment_id = self.deployment_id

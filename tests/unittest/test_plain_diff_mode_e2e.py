@@ -17,6 +17,7 @@ from pr_agent.algo.review_json_output import review_json_output_path
 from pr_agent.algo.run_details import command_failed, get_run_details
 from pr_agent.algo.token_budget import AttemptTokenBudget
 from pr_agent.algo.token_handler import TokenHandler
+from pr_agent.algo.url_safety import IMAGE_NOT_ALIVE_MESSAGE
 from pr_agent.commands import ticket_pr_compliance_check as tickets_module
 from pr_agent.commands.pr_questions import NO_ANALYZABLE_FILES_NOTE, PRQuestions
 from pr_agent.config_loader import _find_repository_root, get_settings
@@ -290,13 +291,14 @@ async def test_commands_through_diff_provider_mocked_llm(
     assert expected_output in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("image", (False, True))
 @pytest.mark.parametrize(("tier", "attribution", "headers", "seed"), (
     (None, False, None, -1), ("flex", True, None, "42"), (None, "true", '{"X-LiteLLM-Session-ID": "operator"}', 0),
     ("flex", False, '{"x-litellm-session-id": "operator"}', "abc"),
 ))
 @pytest.mark.parametrize("effort", (None, "medium", "none", "minimal", "bogus"))
 async def test_injected_agent_answers_local_diff(
-    tmp_path, monkeypatch, capsys, effort, tier, attribution, headers, seed,
+    tmp_path, monkeypatch, capsys, effort, tier, attribution, headers, seed, image,
 ):
     pytest.importorskip("langchain.agents")
     pytest.importorskip("langchain_openai")
@@ -305,6 +307,8 @@ async def test_injected_agent_answers_local_diff(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("LANGSMITH_TRACING_V2", "true")
     configured, logger, on = effort is not None, Mock(), bool(attribution)
+    image, url, probe = image and configured, "https://example.test/screenshot.png", AsyncMock(return_value=200)
+    monkeypatch.setattr("pr_agent.algo.url_safety.with_safe_redirects", probe)
     monkeypatch.setattr("pr_agent.algo.ai_handlers.agent_ai_handler.get_logger", lambda: logger)
     trace_client, requests, clients = Mock(spec=Client), [], []
     model, served = ("openai/gpt-6.1-sol", "gpt-6-luna") if configured else ("openai/gpt-4o", "gpt-4o")
@@ -331,16 +335,18 @@ async def test_injected_agent_answers_local_diff(
         "config.model": model, "config.model_weak": model, "config.reasoning_effort": effort,
         "litellm.extra_body": json.dumps({"service_tier": tier}) if tier else None,
         "config.add_user_to_requests": attribution, "litellm.add_session_id_to_requests": attribution,
-        "litellm.extra_headers": headers, "config.seed": seed,
+        "litellm.extra_headers": headers, "config.seed": seed, "config.output_run_cost": image,
         "config.temperature": 0 if configured and seed in ("42", 0) else 0.2,
         "config.fallback_models": [served] if configured else [], "config.publish_output": True,
         **({"openai.key": "test-key", "openai.api_base": base, "config.ai_timeout": 15} if configured else {}),
         "config.system_instructions": "Protected test instructions.",
     }), tracing_context(enabled=True, client=trace_client):
-        assert await PRAgent(ai_handler=factory).handle_request("local_diff", "/ask What changed?") is True
+        command = "/ask What changed?" + (f" ![image]({url})" if image else "")
+        assert await PRAgent(ai_handler=factory).handle_request("local_diff", command) is True
         run = get_run_details()
         assert (run.num_ai_calls, run.prompt_tokens, run.completion_tokens, run.total_tokens) == (1, 1, 2, 3)
         assert run.fallback_used is configured
+        assert run.cost_status == ("complete" if image else "unavailable")
 
     assert not trace_client.method_calls
     assert len(clients) == len(requests) and all(client.is_closed for client in clients)
@@ -361,7 +367,10 @@ async def test_injected_agent_answers_local_diff(
         assert request.extensions["timeout"]["read"] == 15
         system, user = payload["messages"]
         assert system["role"] == "system" and "Protected test instructions." in system["content"]
-        assert user["role"] == "user" and "line2-changed" in user["content"]
+        parts = user["content"] if image else [{"text": user["content"]}]
+        assert user["role"] == "user" and "line2-changed" in parts[0]["text"]
+        assert parts[1:] == ([{"type": "image_url", "image_url": {"url": url}}] if image else [])
+    assert [call.args[1] for call in probe.await_args_list] == ([url] * len(requests) if image else [])  # per attempt
     assert "The second line changed." in capsys.readouterr().out
     assert ("Invalid reasoning_effort 'bogus'" in str(logger.warning.call_args_list)) is (effort == "bogus")
     logs = str(logger.method_calls)  # one log per model attempt, none at construction or for the explicit constructor
@@ -396,6 +405,29 @@ async def test_configured_agent_reads_string_attribution_flags(flag, sent, pr_ur
     assert json.loads(chat.get("user", "null")) == user
     session_id = "pr-agent-github-com-owner-repo-pull-123-b065a0b1d1c7b721" if pr_url else PROCESS_SESSION_ID
     assert [r.headers.get("x-litellm-session-id") for r in seen] == [session_id if sent else None] * 2
+
+
+async def test_configured_agent_stops_on_dead_image_and_explicit_agent_stays_text_only(monkeypatch):
+    pytest.importorskip("langchain.agents")
+    pytest.importorskip("langchain_openai")
+    url, seen = "https://example.test/a.png", []
+    monkeypatch.setattr("pr_agent.algo.url_safety.with_safe_redirects", AsyncMock(return_value=404))
+
+    def factory():
+        return httpx.AsyncClient(transport=httpx.MockTransport(lambda request: seen.append(request)))
+
+    with _local_diff_request(DIFF, {
+        "config.model": "gpt-6.1-sol", "config.model_weak": None, "config.fallback_models": [],
+        "openai.key": "test-key",
+    }):
+        configured = AgentAIHandler.from_settings(factory)
+    explicit = AgentAIHandler(
+        model="gpt-4o", base_url="https://agent.invalid/v1", api_key="test-key", timeout=5, http_client_factory=factory,
+    )
+    assert await configured.chat_completion("gpt-6.1-sol", "s", "u", img_path=url) == (IMAGE_NOT_ALIVE_MESSAGE, "error")
+    with pytest.raises(ValueError, match="text prompts"):
+        await explicit.chat_completion("gpt-4o", "s", "u", img_path=url)
+    assert not seen and explicit.build_request_messages("gpt-4o", "s", "u", image_path=url)[1]["content"] == "u"
 
 
 @pytest.mark.parametrize(("setting", "temperature", "seed"), (

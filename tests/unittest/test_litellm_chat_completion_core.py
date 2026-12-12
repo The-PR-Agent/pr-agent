@@ -109,7 +109,7 @@ def _install_fake_image_probe(monkeypatch, status):
         observed["timeout"] = kwargs.get("timeout")
         return _FakeImageSession()
 
-    monkeypatch.setattr(litellm_handler.aiohttp, "ClientSession", _factory)
+    monkeypatch.setattr(url_safety.aiohttp, "ClientSession", _factory)
     monkeypatch.setattr(
         url_safety.socket,
         "getaddrinfo",
@@ -614,8 +614,11 @@ def test_request_messages_append_protected_system_instructions(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_chat_completion_keeps_image_for_user_message_only_models(monkeypatch):
-    monkeypatch.setattr(litellm_handler, "get_settings", FakeSettings)
+@pytest.mark.parametrize("custom_reasoning", (False, True), ids=("user-only-model", "custom-reasoning-model"))
+async def test_chat_completion_keeps_image_for_combined_prompt_models(monkeypatch, custom_reasoning):
+    settings = FakeSettings()
+    settings.config.custom_reasoning_model = custom_reasoning
+    monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
     _install_fake_image_probe(monkeypatch, 200)
 
     with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
@@ -624,14 +627,13 @@ async def test_chat_completion_keeps_image_for_user_message_only_models(monkeypa
         handler.user_message_only_models = ["user-only-model"]
 
         await handler.chat_completion(
-            model="user-only-model",
+            model="gpt-4o" if custom_reasoning else "user-only-model",
             system="sys",
             user="usr",
             img_path="https://example.test/image.png",
         )
 
-    messages = mock_call.call_args.kwargs["messages"]
-    assert messages == [
+    assert mock_call.call_args.kwargs["messages"] == [
         {
             "role": "user",
             "content": [
@@ -640,32 +642,6 @@ async def test_chat_completion_keeps_image_for_user_message_only_models(monkeypa
             ],
         }
     ]
-    assert any(block.get("type") == "image_url" for block in messages[0]["content"])
-
-
-@pytest.mark.asyncio
-async def test_chat_completion_keeps_image_for_custom_reasoning_models(monkeypatch):
-    settings = FakeSettings()
-    settings.config.custom_reasoning_model = True
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
-    _install_fake_image_probe(monkeypatch, 200)
-
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
-        mock_call.return_value = _mock_response()
-        handler = litellm_handler.LiteLLMAIHandler()
-
-        await handler.chat_completion(
-            model="gpt-4o",
-            system="sys",
-            user="usr",
-            img_path="https://example.test/image.png",
-        )
-
-    messages = mock_call.call_args.kwargs["messages"]
-    assert messages[0]["content"][1] == {
-        "type": "image_url",
-        "image_url": {"url": "https://example.test/image.png"},
-    }
 
 
 # Wiring tests for the retry knobs: the helpers (_should_retry_same_model,

@@ -39,11 +39,14 @@ from pr_agent.algo.ai_handlers.request_attribution import attach_session_header,
 from pr_agent.algo.ai_handlers.request_plan import (
     CompletionRequest,
     CompletionRoute,
+    build_message_payload,
     merge_extra_body_options,
     output_token_limit_param,
 )
+from pr_agent.algo.instruction_context import append_protected_system_instructions
 from pr_agent.algo.run_details import read_positive_response_cost, record_ai_call
 from pr_agent.algo.setting_utils import _as_bool_setting
+from pr_agent.algo.url_safety import image_url_error
 from pr_agent.config_loader import get_settings
 from pr_agent.log import get_logger
 from pr_agent.telemetry.model_attempt import model_attempt
@@ -456,6 +459,7 @@ class AgentAIHandler(BaseAiHandler):
         self._send_request_user = False
         self._send_request_session = False
         self._seed_setting = -1
+        self._image_input = False
         self._account = {}
         self._base_url = base_url
         self._api_key = api_key
@@ -508,6 +512,7 @@ class AgentAIHandler(BaseAiHandler):
             setting_name="LITELLM.ADD_SESSION_ID_TO_REQUESTS",
         )
         handler._seed_setting = settings.config.get("seed", -1)
+        handler._image_input = True
         handler._max_output_tokens = configured_request_output_cap(
             settings.config.get("max_output_tokens", 0), warn=lambda message: get_logger().warning(message),
         )
@@ -538,10 +543,22 @@ class AgentAIHandler(BaseAiHandler):
         if model not in self._models:
             raise ValueError("AgentAIHandler requires the model selected at construction")
         if img_path:
-            raise ValueError("AgentAIHandler supports text prompts")
-
+            if not self._image_input:
+                raise ValueError("AgentAIHandler supports text prompts")
+            messages = self.build_request_messages(model, system, user, image_path=img_path)
+            return await self._chat_completion_with_retry(model, messages, temperature, img_path)
         messages = self.build_request_messages(model, system, user)
         return await self._chat_completion_with_retry(model, messages, temperature)
+
+    def build_request_messages(
+        self, model: str, system_prompt: str, user_prompt: str, *, image_path: str | None = None,
+    ) -> list[dict]:
+        if not image_path or not self._image_input:
+            return super().build_request_messages(model, system_prompt, user_prompt)
+        return build_message_payload(
+            append_protected_system_instructions(system_prompt), user_prompt,
+            combine_prompts=False, image_path=image_path,
+        )
 
     async def count_input_tokens(self, model: str, patch: str) -> int | None:
         """Count input for a model selected at construction."""
@@ -568,10 +585,13 @@ class AgentAIHandler(BaseAiHandler):
 
     @retry_sdk_completion(lambda: get_settings())
     async def _chat_completion_with_retry(
-        self, model: str, messages: list[dict], temperature: float,
+        self, model: str, messages: list[dict], temperature: float, img_path: str | None = None,
     ) -> tuple[str, str | None]:
         from pr_agent.algo.utils import clamp_gpt6_reasoning_effort, normalize_configured_reasoning_effort
 
+        if img_path and (image_error := await image_url_error(img_path)) is not None:
+            get_logger().error(image_error)
+            return image_error, "error"
         effort = self._reasoning_effort
         if effort is not None:
             effort = clamp_gpt6_reasoning_effort(

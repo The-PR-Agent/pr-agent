@@ -7811,7 +7811,7 @@ async def test_image_wait_preserves_native_endpoint_isolation(monkeypatch, initi
         return 200
 
     # Run real LiteLLM dispatch/authentication; intercept only image I/O and HTTP transport.
-    monkeypatch.setattr(litellm_handler, "with_safe_redirects", image_wait)
+    monkeypatch.setattr("pr_agent.algo.url_safety.with_safe_redirects", image_wait)
     captured = _intercept_native_send(monkeypatch)
     handler = LiteLLMAIHandler()
     async with _native_chat_logging_worker(monkeypatch):

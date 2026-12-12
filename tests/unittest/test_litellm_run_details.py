@@ -12,6 +12,7 @@ from pr_agent.algo.ai_handlers import agent_ai_handler
 from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
 from pr_agent.algo.ai_handlers.litellm_helpers import MockResponse
 from pr_agent.algo.ai_handlers.providers.anthropic_messages_cost import estimate_anthropic_messages_cost
+from pr_agent.algo.ai_handlers.providers.openai_chat_cost import estimate_openai_chat_cost
 from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
 from pr_agent.algo.run_details import get_run_details, init_run_details
 
@@ -215,6 +216,22 @@ async def test_prepared_openai_text_cost(
     assert len(sent) == 1 and (result.text, result.finish_reason) == ("  answer  ", "stop")
     assert actual_usage["total_tokens"] == prompt + 10000
     assert result.cost_usd == (Decimal(expected) if expected is not None else None)
+
+
+_IMAGE_QUESTION = [{"type": "text", "text": "q"}, {"type": "image_url", "image_url": {"url": "https://image.test/q"}}]
+
+@pytest.mark.parametrize(("model", "content", "cost"), (
+    ("gpt-6.1-sol", "q", "0.003"), ("gpt-6.1-sol", _IMAGE_QUESTION, "0.003"),
+    ("gpt-6-sol", _IMAGE_QUESTION, None), ("gpt-6.1-sol", [{"type": "text", "text": "q"}], None),
+    ("gpt-6.1-sol", [_IMAGE_QUESTION[0], {"type": "image_url", "image_url": {}}], None),
+))
+def test_openai_chat_cost_prices_text_and_image_questions_alike(model, content, cost):
+    usage = {"prompt_tokens": 1000, "completion_tokens": 100, "total_tokens": 1100}
+    request = CompletionRequest(model, model, [{"role": "user", "content": content}], 5, False)
+    route, metadata = CompletionRoute("openai", "openai", model), {"model_name": model, "token_usage": usage}
+    assert estimate_openai_chat_cost(request, route, "https://api.openai.com/v1", metadata) == (
+        Decimal(cost) if cost else None
+    )
 
 
 _ANTHROPIC_USAGE = {
