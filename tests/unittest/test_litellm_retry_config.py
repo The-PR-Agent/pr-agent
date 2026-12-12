@@ -97,41 +97,24 @@ class TestShouldRetrySameModel:
         get_settings().set(key, value)
         assert _should_retry_same_model(error()) is expected
 
-    @pytest.mark.parametrize("error", [
-        openai.RateLimitError(
+    @pytest.mark.parametrize(("error", "expected"), [
+        (openai.RateLimitError(
             "slow down", response=httpx.Response(429, request=httpx.Request("POST", "http://model.invalid")), body=None
-        ), _api_error(),
+        ), True), (_api_error(), True), (ValueError("not an API error"), False),
+        *((error_type(
+            "invalid request", response=httpx.Response(status, request=httpx.Request("POST", "http://model.invalid")),
+            body=None,
+        ), False) for error_type, status in ((openai.BadRequestError, 400), (openai.UnprocessableEntityError, 422))),
+        *((error_type("rejected request", model="gpt-4o", llm_provider="openai"), False) for error_type in (
+            litellm.BadRequestError, litellm.ContextWindowExceededError, litellm.ContentPolicyViolationError,
+        )),
     ])
-    def test_rate_limit_and_other_api_errors_retry(self, error):
-        assert _should_retry_same_model(error) is True
+    def test_retry_policy_by_error_type(self, error, expected):
+        assert _should_retry_same_model(error) is expected
 
     def test_empty_truncated_error_is_an_api_error(self):
         # retry_with_fallback_models advances to the next model only for openai.APIError subclasses.
         assert isinstance(_empty_truncated_error(), openai.APIError)
-
-    @pytest.mark.parametrize("error_type,status", [
-        (openai.BadRequestError, 400),
-        (openai.UnprocessableEntityError, 422),
-    ])
-    def test_request_validation_errors_do_not_retry(self, error_type, status):
-        error = error_type(
-            "invalid request",
-            response=httpx.Response(status, request=httpx.Request("POST", "http://model.invalid")),
-            body=None,
-        )
-        assert _should_retry_same_model(error) is False
-
-    @pytest.mark.parametrize("error_type", [
-        litellm.BadRequestError,
-        litellm.ContextWindowExceededError,
-        litellm.ContentPolicyViolationError,
-    ])
-    def test_litellm_bad_request_subtypes_do_not_retry(self, error_type):
-        error = error_type("rejected request", model="gpt-4o", llm_provider="openai")
-        assert _should_retry_same_model(error) is False
-
-    def test_non_api_errors_never_retry(self):
-        assert _should_retry_same_model(ValueError("not an API error")) is False
 
 
 class TestAsBool:

@@ -26,8 +26,10 @@ if TYPE_CHECKING:
     from pr_agent.algo.ai_handlers.providers.bedrock_converse import BedrockSigV4Credentials
 
 
-async def run_agent_attempt(model: BaseChatModel, messages: list[dict]) -> list[AnyMessage]:
-    """Run one tool-free model step and return the resulting messages."""
+async def run_agent_attempt(
+    model: BaseChatModel, messages: list[dict], *, max_model_iterations: int = 1,
+) -> list[AnyMessage]:
+    """Run a tool-free agent with an explicit per-attempt model-call limit."""
     from langchain.agents import create_agent
     from langchain.agents.middleware import ModelCallLimitMiddleware
     from langsmith import tracing_context
@@ -36,7 +38,7 @@ async def run_agent_attempt(model: BaseChatModel, messages: list[dict]) -> list[
         agent = create_agent(
             model,
             tools=[],
-            middleware=[ModelCallLimitMiddleware(run_limit=1, exit_behavior="error")],
+            middleware=[ModelCallLimitMiddleware(run_limit=max_model_iterations, exit_behavior="error")],
         )
         state = await agent.ainvoke({"messages": messages})
     return state["messages"]
@@ -50,9 +52,15 @@ async def complete_agent_attempt[ClientT: "httpx.AsyncClient | AsyncClient2"](
     build_model: Callable[[ClientT], Awaitable[BaseChatModel]],
 ) -> tuple[CompletionResult, UsageMetadata | None]:
     """Run one attempt and return its validated result and reported usage."""
+    max_model_iterations = get_settings(use_context=False).config.get("max_model_iterations", 1)
+    if isinstance(max_model_iterations, str) and max_model_iterations.strip().isdecimal():
+        max_model_iterations = int(max_model_iterations)
+    if isinstance(max_model_iterations, bool) or not isinstance(max_model_iterations, int) or max_model_iterations <= 0:
+        raise ValueError("config.max_model_iterations must be a positive integer")
+
     async with http_client_factory() as http_client:
         chat_model = await build_model(http_client)
-        response = (await run_agent_attempt(chat_model, messages))[-1]
+        response = (await run_agent_attempt(chat_model, messages, max_model_iterations=max_model_iterations))[-1]
 
     result = CompletionResult.from_message(response)
     if not result.text or result.text.isspace():

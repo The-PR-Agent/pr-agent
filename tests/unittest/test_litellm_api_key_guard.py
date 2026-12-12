@@ -2625,8 +2625,8 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
                 azure_ad_token=prepared.get("azure_ad_token"), **credentials,
             )
 
-        async def observe_agent(chat_model, messages):
-            state = await run_agent_attempt(chat_model, messages)
+        async def observe_agent(chat_model, messages, **kwargs):
+            state = await run_agent_attempt(chat_model, messages, **kwargs)
             assert len(state) == len(messages) + 1 and state[-1].content == content
             return state
 
@@ -2686,6 +2686,16 @@ def test_agent_result_uses_visible_text_and_native_finish_reason(wire_reason, fi
     assert normalize_finish_reason(result.finish_reason) == finish_reason
 
 
+@pytest.mark.parametrize("value", (False, True, None, 2.0, 0, -1, "0", "-2", "1.5", "1e2", "1_0", " ", []))
+async def test_unusable_agent_model_call_limit_fails_before_client_creation(monkeypatch, value):
+    host = SimpleNamespace(config={"max_model_iterations": value})
+    monkeypatch.setattr(agent_ai_handler, "get_settings", lambda *, use_context: host)
+    client = MagicMock()
+    with pytest.raises(ValueError, match=r"config\.max_model_iterations must be a positive integer"):
+        await complete_agent_attempt("gpt-4o", [], http_client_factory=client, build_model=AsyncMock())
+    client.assert_not_called()
+
+
 @pytest.mark.usefixtures("native_endpoint_runtime")
 @pytest.mark.parametrize(("content", "reason", "error", "stream"), (
     *(("  answer  ", reason, None, None) for reason in (None, "", "ProviderSpecific", *_FINISH_REASON_MAP)),
@@ -2729,7 +2739,7 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeyp
     settings.config.get = {"num_retries": 2, "retry_same_model_on_timeout": reason is True,
                            "retry_same_model_on_length": stream == "retry_length"}.get
     for module in (litellm_handler, agent_ai_handler):
-        monkeypatch.setattr(module, "get_settings", lambda: settings)
+        monkeypatch.setattr(module, "get_settings", lambda **_: settings)
     sleep = AsyncMock()
     for handler in (LiteLLMAIHandler, AgentAIHandler):
         monkeypatch.setattr(handler._chat_completion_with_retry.retry, "sleep", sleep)
@@ -2870,7 +2880,7 @@ async def test_agent_chat_raw_body_preserves_model_fallback(monkeypatch, content
     models = {"gpt-4o": "primary.invalid", "openai/gpt-4o": "fallback.invalid"}
     settings = Dynaconf(settings_files=[], config=dict(model="gpt-4o", fallback_models=list(models)[1:], num_retries=0))
     for module in (agent_ai_handler, pr_processing):
-        monkeypatch.setattr(module, "get_settings", lambda: settings)
+        monkeypatch.setattr(module, "get_settings", lambda **_: settings)
     monkeypatch.setattr(pr_processing, "route_primary_model", lambda *_: None)
     sleep = AsyncMock()
     monkeypatch.setattr(AgentAIHandler._chat_completion_with_retry.retry, "sleep", sleep)
@@ -3935,6 +3945,10 @@ async def test_native_anthropic_captured_literal_key(monkeypatch, entrypoint, so
         import httpx2
 
         monkeypatch.setenv("ANTHROPIC_OPEN_TELEMETRY_TRACES_CONTENT_MODE", "content")
+        host = SimpleNamespace(config={"max_model_iterations": " 3 "})
+        monkeypatch.setattr(agent_ai_handler, "get_settings", lambda *, use_context: host)
+        create_agent = MagicMock(wraps=pytest.importorskip("langchain.agents").create_agent)
+        monkeypatch.setattr("langchain.agents.create_agent", create_agent)
         run_attempt = AsyncMock(wraps=agent_ai_handler.run_agent_attempt)
         monkeypatch.setattr(agent_ai_handler, "run_agent_attempt", run_attempt)
         transport = httpx2.MockTransport(lambda request: response(request, httpx2))
@@ -3948,6 +3962,8 @@ async def test_native_anthropic_captured_literal_key(monkeypatch, entrypoint, so
         with pytest.raises(ValueError, match="Unsupported prepared Anthropic options"):
             await complete_prepared_chat(replace(plans[0], user="synthetic"), routes[0], base_url=endpoint,
                                          api_key="test-key", http_client_factory=MagicMock(side_effect=AssertionError))
+        assert run_attempt.await_count == 1 and run_attempt.await_args.kwargs == {"max_model_iterations": 3}
+        assert create_agent.call_args.kwargs["middleware"][0].run_limit == 3
         telemetry = run_attempt.await_args.args[0]._async_client.open_telemetry
         assert telemetry["propagation"] is False and telemetry["traces"]["enabled"] is False
         assert len(captured) == legacy_sends + 1 and client.is_closed
