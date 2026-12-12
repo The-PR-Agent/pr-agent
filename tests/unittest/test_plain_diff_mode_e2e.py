@@ -378,33 +378,33 @@ async def test_injected_agent_answers_local_diff(
     assert logs.count("Using fixed seed") == 2 * (configured and seed in ("42", 0))
 
 
+@pytest.mark.parametrize(("version", "model"), ((None, "gpt-6.1-sol"), ("2024-06-01", "gpt-4o"), ("v1", "gpt-4o")))
 @pytest.mark.parametrize(("flag", "sent"), (("FALSE", False), ("yes", True), ("maybe", False)))
 @pytest.mark.parametrize("pr_url", (None, "https://synthetic:fixture-token@github.com/owner/repo/pull/123"))
-async def test_configured_agent_reads_string_attribution_flags(flag, sent, pr_url):
+async def test_configured_agent_reads_string_attribution_flags(flag, sent, pr_url, version, model):
     pytest.importorskip("langchain.agents")
     pytest.importorskip("langchain_openai")
-    seen = []
-
-    def send(request):
-        seen.append(request)
-        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "ok"},
-                                                      "finish_reason": "stop"}]})
+    reply = {"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+    send = Mock(return_value=httpx.Response(200, json={"choices": [reply]}))
 
     with _local_diff_request(DIFF, {
-        "config.model": "gpt-6.1-sol", "config.model_weak": None, "config.fallback_models": [],
+        "config.model": model, "config.model_weak": None, "config.fallback_models": [],
         "openai.key": "test-key", "config.add_user_to_requests": flag, "litellm.add_session_id_to_requests": flag,
-        "config.seed": 42,
+        "config.seed": 42, **({"openai.api_type": "azure", "openai.api_version": version,
+                               "openai.api_base": "https://azure.invalid", "openai.deployment_id": "blue"}
+                              if version else {}),
     }), get_logger().contextualize(command="ask" if pr_url else None, pr_url=pr_url):
         handler = AgentAIHandler.from_settings(lambda: httpx.AsyncClient(transport=httpx.MockTransport(send)))
-        await handler.chat_completion("gpt-6.1-sol", "system", "user", 0)
-        await handler.probe_completion("gpt-6.1-sol")
-    chat, probe = [json.loads(request.content) for request in seen]
+        await handler.chat_completion(model, "system", "user", 0)
+        await handler.probe_completion(model)
+    chat, probe = [json.loads(record.args[0].content) for record in send.call_args_list]
     assert (chat["seed"], "seed" in probe) == (42, False)
+    assert chat["model"] == probe["model"] == ("blue" if version else model)
     user = {"command": "ask", "pr_url": "https://github.com/owner/repo/pull/123"} if sent and pr_url else None
-    assert ("user" in chat, "user" in probe) == (user is not None, False)
-    assert json.loads(chat.get("user", "null")) == user
+    assert ("user" in chat, "user" in probe, json.loads(chat.get("user", "null"))) == (user is not None, False, user)
     session_id = "pr-agent-github-com-owner-repo-pull-123-b065a0b1d1c7b721" if pr_url else PROCESS_SESSION_ID
-    assert [r.headers.get("x-litellm-session-id") for r in seen] == [session_id if sent else None] * 2
+    session_headers = [record.args[0].headers.get("x-litellm-session-id") for record in send.call_args_list]
+    assert session_headers == [session_id if sent else None] * 2
 
 
 async def test_configured_agent_stops_on_dead_image_and_explicit_agent_stays_text_only(monkeypatch):

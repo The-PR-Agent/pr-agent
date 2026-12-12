@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import ExitStack
 from functools import partial
@@ -19,6 +20,9 @@ from pr_agent.algo.ai_handlers.completion_errors import EmptyTruncatedResponseEr
 from pr_agent.algo.ai_handlers.completion_results import CompletionResult
 from pr_agent.algo.ai_handlers.completion_retry import retry_sdk_completion
 from pr_agent.algo.ai_handlers.provider_settings import (
+    PROVIDER_API_KEY_ENV_VARS,
+    PROVIDER_SETTING_ALIASES,
+    capture_azure_request_options,
     capture_openai_header_defaults,
     capture_openai_request_options,
     capture_request_headers,
@@ -43,10 +47,11 @@ from pr_agent.algo.ai_handlers.request_plan import (
     build_message_payload,
     merge_extra_body_options,
     output_token_limit_param,
+    route_azure_model,
 )
 from pr_agent.algo.instruction_context import append_protected_system_instructions
 from pr_agent.algo.run_details import read_positive_response_cost, record_ai_call
-from pr_agent.algo.setting_utils import _as_bool_setting
+from pr_agent.algo.setting_utils import _as_bool_setting, normalize_setting_list
 from pr_agent.algo.url_safety import image_url_error
 from pr_agent.config_loader import get_settings
 from pr_agent.log import get_logger
@@ -67,9 +72,14 @@ if TYPE_CHECKING:
 _PROGRAMMATIC_OPENAI_REASONING_MODELS = ("gpt-6.1-sol", "gpt-6-luna")
 _DIRECT_OPENAI_CHAT_BASE_URL = "https://api.openai.com/v1"
 _ORGANIZATION = "openai-organization"
+_AZURE_ROUTE_MODEL = "azure/gpt-4o"
+_AZURE_API_VERSION = re.compile(r"v1|\d{4}-\d{2}-\d{2}(?:-preview)?")
+_AZURE_DEPLOYMENT = re.compile(r"[A-Za-z0-9._-]+")
+# Settings that Azure mode reproduces for the verified GPT-4o Chat Completions route.
+_AZURE_SETTINGS = ("OPENAI.API_TYPE", "OPENAI.API_VERSION", "OPENAI.DEPLOYMENT_ID", "OPENAI.FALLBACK_DEPLOYMENTS")
 # Settings whose LiteLLM request or routing effects this route does not reproduce.
 _UNSUPPORTED_SETTINGS = (
-    "OPENAI.API_TYPE", "OPENAI.API_VERSION", "OPENAI.DEPLOYMENT_ID", "OPENAI.FALLBACK_DEPLOYMENTS",
+    *_AZURE_SETTINGS,
     "AZURE_AD.CLIENT_ID",
     "LITELLM.CUSTOM_LLM_PROVIDER", "CONFIG.CUSTOM_REASONING_MODEL", "HUGGINGFACE.REPETITION_PENALTY",
     "MODEL_ROUTING.ENABLE",
@@ -103,6 +113,49 @@ def _request_seed(setting: object, temperature: float, model: str) -> int | None
         raise openai.APIError(str(error), request=httpx.Request("POST", model), body=None) from error
     get_logger().info(f"Using fixed seed of {seed}")
     return seed
+
+
+def _capture_azure_route(settings, models: tuple[str, ...]) -> dict:
+    """Capture the Azure Chat Completions route verified for GPT-4o with a captured key or literal Entra token."""
+    if any(
+        not isinstance(model, str)
+        or route_azure_model(model, None, provider_aliases=PROVIDER_SETTING_ALIASES) != _AZURE_ROUTE_MODEL
+        for model in models
+    ):
+        raise ValueError("Configured Azure AgentAIHandler requires gpt-4o models")
+    primary = settings.get("OPENAI.DEPLOYMENT_ID", None)
+    fallbacks = settings.get("OPENAI.FALLBACK_DEPLOYMENTS", None)
+    if fallbacks is not None and not isinstance(fallbacks, (list, str)):
+        raise ValueError("Azure AgentAIHandler requires a list or comma-separated fallback deployments")
+    deployments = [primary, *normalize_setting_list(fallbacks, split_commas=True)]
+    if any(name not in (None, "") and not _plain_azure_deployment(name) for name in deployments):
+        raise ValueError("Azure AgentAIHandler requires plain deployment names")
+    options, _ = capture_azure_request_options(settings, os.environ, azure_ad=False, openai_api_base_is_azure=True)
+    api_base, api_version, token = (options.get(name) for name in ("api_base", "api_version", "azure_ad_token"))
+    endpoint = urlsplit(api_base if isinstance(api_base, str) else "")
+    path = endpoint.path.rstrip("/")
+    deployment_path = path.removeprefix("/openai/deployments/")
+    if (
+        endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None
+        or endpoint.query or endpoint.fragment
+        or f".{endpoint.hostname.rstrip('.')}".endswith(".gateway.ai.cloudflare.com")
+        or (path not in ("", "/openai/v1") and not (
+            path.startswith("/openai/deployments/") and _plain_azure_deployment(deployment_path)
+        ))
+    ):
+        raise ValueError("Configured Azure AgentAIHandler requires a direct https Azure Chat endpoint")
+    if api_version is not None and not (isinstance(api_version, str) and _AZURE_API_VERSION.fullmatch(api_version)):
+        raise ValueError("Configured Azure AgentAIHandler requires a v1 or dated Azure API version")
+    key = options.get("api_key") or next(
+        (value for name in PROVIDER_API_KEY_ENV_VARS["azure"] if (value := os.environ.get(name))), None,
+    )
+    if not (key or token) or (token or "").startswith("oidc/"):
+        raise ValueError("Configured Azure AgentAIHandler requires a captured API key or literal Entra token")
+    return {"api_base": api_base, "api_key": key or "", "api_version": api_version, "azure_ad_token": token}
+
+
+def _plain_azure_deployment(value: object) -> bool:
+    return isinstance(value, str) and value not in (".", "..") and _AZURE_DEPLOYMENT.fullmatch(value) is not None
 
 
 async def run_agent_attempt(
@@ -480,7 +533,7 @@ async def count_prepared_input_tokens(
 
 
 class AgentAIHandler(BaseAiHandler):
-    """Programmatic API-key Chat Completions for GPT-4o and the direct GPT-6 defaults."""
+    """Programmatic API-key Chat Completions for GPT-4o and the direct GPT-6 defaults, or configured Azure GPT-4o."""
 
     def __init__(
         self,
@@ -512,6 +565,7 @@ class AgentAIHandler(BaseAiHandler):
         self._seed_setting = -1
         self._image_input = False
         self._account = {}
+        self._azure = None
         self._tracing = None
         self._base_url = base_url
         self._api_key = api_key
@@ -531,21 +585,43 @@ class AgentAIHandler(BaseAiHandler):
         from pr_agent.algo.utils import ModelType
 
         settings = get_settings()
-        unsupported = [name for name in _UNSUPPORTED_SETTINGS if settings.get(name, None)]
+        is_azure = settings.get("OPENAI.API_TYPE", None) == "azure"
+        unsupported = [
+            name for name in _UNSUPPORTED_SETTINGS
+            if settings.get(name, None) and not (is_azure and name in _AZURE_SETTINGS)
+        ]
+        if is_azure and settings.get("CONFIG.ADDITIONAL_REASONING_EFFORT_MODELS", None):
+            unsupported.append("CONFIG.ADDITIONAL_REASONING_EFFORT_MODELS")
         if experimental_openai_raw_http_enabled(os.environ):
             unsupported.append("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER")
         if unsupported:
             raise ValueError(f"AgentAIHandler does not support the configured {', '.join(unsupported)}")
         service_tier = _capture_service_tier(settings.get("LITELLM.EXTRA_BODY", None))
+        if is_azure and service_tier is not None:
+            raise ValueError("Azure AgentAIHandler does not support service_tier")
         options = capture_openai_request_options(settings, os.environ)
         request_headers = capture_request_headers(settings)
         defaults = capture_openai_header_defaults(os.environ, request_headers)
-        if organization := options.get("organization"):
+        if (organization := options.get("organization")) and not is_azure:
             request_headers = {name: value for name, value in request_headers.items() if name.lower() != _ORGANIZATION}
             request_headers["OpenAI-Organization"] = organization
         models = tuple(dict.fromkeys(name for kind in ModelType for name in _get_all_models(kind)))
-        if any(not isinstance(model, str) or model.removeprefix("openai/") not in _PROGRAMMATIC_OPENAI_REASONING_MODELS
-               for model in models):
+        azure = _capture_azure_route(settings, models) if is_azure else None
+        if azure is not None:
+            no_temperature = settings.get("CONFIG.NO_TEMPERATURE_MODELS", None) or []
+            if not isinstance(no_temperature, list | tuple) or any(
+                not isinstance(entry, str) or candidate == entry.strip() or candidate.endswith("/" + entry.strip())
+                for entry in no_temperature for candidate in (*models, "gpt-4o", _AZURE_ROUTE_MODEL)
+            ):
+                raise ValueError("Azure AgentAIHandler does not support no_temperature_models naming its model")
+            if tracing is not None:
+                raise ValueError(
+                    "Langfuse model attempts require a non-streaming first-party OpenAI Chat Completions route"
+                )
+        elif any(
+            not isinstance(model, str) or model.removeprefix("openai/") not in _PROGRAMMATIC_OPENAI_REASONING_MODELS
+            for model in models
+        ):
             raise ValueError("Configured AgentAIHandler requires direct GPT-6.1 Sol or GPT-6 Luna models")
         if (service_tier or "").lower() == "ultrafast" and any(
             model.removeprefix("openai/") != "gpt-6.1-sol" for model in models
@@ -553,15 +629,19 @@ class AgentAIHandler(BaseAiHandler):
             raise ValueError("AgentAIHandler supports the ultrafast service_tier only for GPT-6.1 Sol models")
         effort = getattr(settings.config, "reasoning_effort", None)
         handler = cls(
-            model=models[0],
-            base_url=options.get("api_base") or _DIRECT_OPENAI_CHAT_BASE_URL,
-            api_key=options.get("api_key") or os.environ.get("OPENAI_API_KEY") or "",
+            model="gpt-4o" if azure else models[0],
+            base_url=azure["api_base"] if azure else options.get("api_base") or _DIRECT_OPENAI_CHAT_BASE_URL,
+            api_key=(azure["api_key"] or azure["azure_ad_token"]) if azure else (
+                options.get("api_key") or os.environ.get("OPENAI_API_KEY") or ""
+            ),
             timeout=settings.config.ai_timeout,
             http_client_factory=http_client_factory,
         )
         handler._models = models
         handler._tracing = tracing
-        handler._reasoning_effort = "medium" if effort is None else effort
+        if azure:
+            handler._api_key, handler._azure = azure["api_key"], azure
+        handler._reasoning_effort = None if azure else "medium" if effort is None else effort
         handler._service_tier = service_tier
         handler._send_request_user = _as_bool_setting(
             settings.config.get("add_user_to_requests", False), setting_name="CONFIG.ADD_USER_TO_REQUESTS",
@@ -571,7 +651,7 @@ class AgentAIHandler(BaseAiHandler):
             setting_name="LITELLM.ADD_SESSION_ID_TO_REQUESTS",
         )
         handler._seed_setting = settings.config.get("seed", -1)
-        handler._image_input = True
+        handler._image_input = not azure
         handler._max_output_tokens = configured_request_output_cap(
             settings.config.get("max_output_tokens", 0), warn=lambda message: get_logger().warning(message),
         )
@@ -586,8 +666,19 @@ class AgentAIHandler(BaseAiHandler):
         return self._max_output_tokens or coerce_request_tokens(default_output_tokens)
 
     @property
-    def deployment_id(self) -> None:
-        return None
+    def deployment_id(self) -> str | None:
+        return get_settings().get("OPENAI.DEPLOYMENT_ID", None) if self._azure else None
+
+    def _route(self, model: str) -> tuple[str, CompletionRoute, dict]:
+        """Return the transport model, route, and request-owned endpoint inputs for one attempt."""
+        if not self._azure:
+            return model, CompletionRoute("openai", "openai", model), {}
+        deployment_id = self.deployment_id or None
+        routed = route_azure_model(model, deployment_id, provider_aliases=PROVIDER_SETTING_ALIASES)
+        if routed != _AZURE_ROUTE_MODEL or (deployment_id is not None and not _plain_azure_deployment(deployment_id)):
+            raise ValueError("Azure AgentAIHandler requires gpt-4o and a plain deployment name")
+        credentials = {key: self._azure[key] for key in ("api_version", "azure_ad_token")}
+        return routed, CompletionRoute("azure", "azure", deployment_id or routed), credentials
 
     def _request_account(self) -> dict:
         """Return the account options with the configured per-request session header."""
@@ -621,7 +712,7 @@ class AgentAIHandler(BaseAiHandler):
 
     async def count_input_tokens(self, model: str, patch: str) -> int | None:
         """Count input for a model selected at construction."""
-        if model not in self._models:
+        if model not in self._models or self._azure:
             return None
         return await count_prepared_input_tokens(
             CompletionRoute("openai", "openai", model), patch, base_url=self._base_url, api_key=self._api_key,
@@ -632,14 +723,15 @@ class AgentAIHandler(BaseAiHandler):
         """Check a configured model using the handler's request-owned client."""
         if model not in self._models:
             raise ValueError("AgentAIHandler requires the model selected at construction")
+        routed, route, credentials = self._route(model)
         request = CompletionRequest(
-            model=model, transport_model=model, messages=[{"role": "system", "content": "Say ping"}],
+            model=routed, transport_model=routed, messages=[{"role": "system", "content": "Say ping"}],
             timeout=timeout, streaming=False,
-            **{output_token_limit_param(model, "openai"): max_tokens},
+            **{output_token_limit_param(routed, route.provider): max_tokens},
         )
         await probe_prepared_chat(
-            request, CompletionRoute("openai", "openai", model), base_url=self._base_url, api_key=self._api_key,
-            http_client_factory=self._http_client_factory, **self._request_account(),
+            request, route, base_url=self._base_url, api_key=self._api_key,
+            http_client_factory=self._http_client_factory, **self._request_account(), **credentials,
         )
 
     @retry_sdk_completion(lambda: get_settings())
@@ -657,24 +749,28 @@ class AgentAIHandler(BaseAiHandler):
                 model.removeprefix("openai/"),
                 normalize_configured_reasoning_effort(effort, warn=lambda message: get_logger().warning(message)),
             )
-        seed = _request_seed(self._seed_setting, temperature, model)
+        routed, route, credentials = self._route(model)
+        seed = _request_seed(self._seed_setting, temperature, routed)
         request_user = None
         if self._send_request_user:
             from pr_agent.git_providers.git_provider import redact_credentials
 
             request_user = request_user_field(redact_url=redact_credentials) or None
         request = CompletionRequest(
-            model=model, transport_model=model, messages=messages, timeout=self._timeout,
+            model=routed, transport_model=routed, messages=messages, timeout=self._timeout,
             streaming=False, reasoning_effort=effort, temperature=temperature if effort is None else None,
             service_tier=self._service_tier, seed=seed,
             user=request_user,
-            **({output_token_limit_param(model, "openai"): self._max_output_tokens} if self._max_output_tokens else {}),
+            **(
+                {output_token_limit_param(routed, route.provider): self._max_output_tokens}
+                if self._max_output_tokens else {}
+            ),
         )
-        route = CompletionRoute("openai", "openai", model)
 
         result, usage = await complete_prepared_chat(
             request, route, base_url=self._base_url, api_key=self._api_key,
             http_client_factory=self._http_client_factory, tracing=self._tracing, **self._request_account(),
+            **credentials,
         )
         record_ai_call(
             {
