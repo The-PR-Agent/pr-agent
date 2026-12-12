@@ -213,19 +213,24 @@ async def test_cancellation_waits_for_initialization_before_restoring_settings(m
 
 
 @pytest.mark.parametrize("command", ["review", "ask"])
-async def test_injected_ai_factory_keeps_its_running_loop(monkeypatch, providers, command):
-    loop = asyncio.get_running_loop()
-    calls = []
+@pytest.mark.parametrize("handler", ["custom", "default", "explicit_shipping"])
+async def test_only_the_shipping_handler_initializes_off_the_running_loop(monkeypatch, providers, command, handler):
+    loop, calls = asyncio.get_running_loop(), []
 
-    def factory():
-        calls.append(asyncio.get_running_loop())
-        return SimpleNamespace()
+    def initialize(*_):
+        try:
+            calls.append(asyncio.get_running_loop())
+        except RuntimeError:  # a worker thread has no running loop
+            calls.append(None)
 
+    monkeypatch.setattr(agent.LiteLLMAIHandler, "__init__", initialize)
     if command == "ask":
         monkeypatch.setattr(agent.command2class["ask"], "run", AsyncMock(return_value=""))
+    kwargs = {"custom": {"ai_handler": lambda: initialize() or SimpleNamespace()}, "default": {},
+              "explicit_shipping": {"ai_handler": agent.LiteLLMAIHandler}}[handler]
     with request_cycle_context({"settings": _settings()}):
-        assert await agent.PRAgent(ai_handler=factory).handle_request(URL, f"/{command}") is True
-    assert calls == [loop]
+        assert await agent.PRAgent(**kwargs).handle_request(URL, f"/{command}") is True
+    assert calls == [loop if handler == "custom" else None]
 
 
 @pytest.mark.parametrize("context_kind", ["absent", "shared", "other_command"])

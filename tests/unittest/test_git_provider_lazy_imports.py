@@ -1,6 +1,8 @@
 import subprocess
 import sys
 
+import pytest
+
 _PROVIDER_MODULES = {
     "azure": "pr_agent.git_providers.azuredevops_provider",
     "bitbucket": "pr_agent.git_providers.bitbucket_provider",
@@ -15,62 +17,45 @@ _PROVIDER_MODULES = {
 }
 
 
-def _run_python(source: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [sys.executable, "-c", source],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
+def _assert_loaded(statement: str, expected: list[str], modules: tuple[str, ...] | None = None) -> None:
+    """Run the import in a fresh interpreter and require that exactly the expected modules loaded."""
+    source = f"""
+import sys
+
+{statement}
+loaded = [module for module in {list(modules or _PROVIDER_MODULES.values())!r} if module in sys.modules]
+assert loaded == {expected!r}, loaded
+"""
+    result = subprocess.run([sys.executable, "-c", source], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
 
 
 def test_importing_git_providers_does_not_import_builtin_provider_modules():
-    source = f"""
-import sys
-
-import pr_agent.git_providers  # noqa: F401
-
-provider_modules = {list(_PROVIDER_MODULES.values())!r}
-loaded = [module for module in provider_modules if module in sys.modules]
-assert loaded == [], loaded
-"""
-
-    result = _run_python(source)
-
-    assert result.returncode == 0, result.stderr
+    _assert_loaded("import pr_agent.git_providers", [])
 
 
 def test_registry_loads_only_selected_builtin_provider():
-    source = f"""
-import sys
-
-from pr_agent import git_providers
-
-provider_modules = {list(_PROVIDER_MODULES.values())!r}
-provider_class = git_providers._GIT_PROVIDERS["github"]
-
-assert provider_class.__name__ == "GithubProvider"
-loaded = [module for module in provider_modules if module in sys.modules]
-assert loaded == ["pr_agent.git_providers.github_provider"], loaded
-"""
-
-    result = _run_python(source)
-
-    assert result.returncode == 0, result.stderr
+    _assert_loaded(
+        "from pr_agent.git_providers import _GIT_PROVIDERS as p\nassert p['github'].__name__ == 'GithubProvider'",
+        ["pr_agent.git_providers.github_provider"],
+    )
 
 
 def test_package_level_provider_import_stays_compatible_and_lazy():
-    source = f"""
-import sys
+    _assert_loaded(
+        "from pr_agent.git_providers import GitLabProvider\nassert GitLabProvider.__name__ == 'GitLabProvider'",
+        ["pr_agent.git_providers.gitlab_provider"],
+    )
 
-from pr_agent.git_providers import GitLabProvider
 
-provider_modules = {list(_PROVIDER_MODULES.values())!r}
-assert GitLabProvider.__name__ == "GitLabProvider"
-loaded = [module for module in provider_modules if module in sys.modules]
-assert loaded == ["pr_agent.git_providers.gitlab_provider"], loaded
-"""
+def test_injected_ai_factory_does_not_import_the_shipping_handler():
+    _assert_loaded(
+        "from pr_agent.agent.pr_agent import PRAgent\nPRAgent(ai_handler=object)", [],
+        modules=("litellm", "pr_agent.algo.ai_handlers.litellm_ai_handler"),
+    )
 
-    result = _run_python(source)
 
-    assert result.returncode == 0, result.stderr
+@pytest.mark.parametrize("server", ("github_app", "gitlab_webhook", "bitbucket_server_webhook", "gitea_app",
+                                    "bitbucket_app", "azuredevops_server_webhook", "gerrit_server"))
+def test_shipping_webhook_servers_preload_the_default_handler(server):
+    _assert_loaded(f"import pr_agent.servers.{server}", ["litellm"], modules=("litellm",))

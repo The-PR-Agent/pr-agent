@@ -2,6 +2,7 @@ import asyncio
 import copy
 import json
 import shlex
+import sys
 import tomllib
 from contextlib import asynccontextmanager, contextmanager
 from functools import lru_cache, partial
@@ -14,7 +15,6 @@ from starlette_context import context
 from pr_agent.agent.command_registry import COMMAND_SPECS
 from pr_agent.agent.request_policy import RequestOutcome, enforce_request_policy
 from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
-from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
 from pr_agent.algo.cli_args import CliArgs
 from pr_agent.algo.command_words import _split_command
 from pr_agent.algo.comment_identity import (
@@ -324,6 +324,21 @@ def response_language_instructions():
 
 
 _command_initialization_locks = {}
+_LITELLM_HANDLER_MODULE = "pr_agent.algo.ai_handlers.litellm_ai_handler"
+_SHIPPING_HANDLER = object()
+
+
+def load_default_ai_handler():
+    """Import the shipping LiteLLM handler on first use, so injected handlers never load LiteLLM."""
+    from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
+
+    return LiteLLMAIHandler
+
+
+def __getattr__(name):
+    if name == "LiteLLMAIHandler":
+        return load_default_ai_handler()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @asynccontextmanager
@@ -344,7 +359,9 @@ async def _serialize_command_initialization(pr_url):
 
 
 class PRAgent:
-    def __init__(self, ai_handler: partial[BaseAiHandler,] = LiteLLMAIHandler):
+    def __init__(self, ai_handler: partial[BaseAiHandler,] = _SHIPPING_HANDLER):
+        if ai_handler is _SHIPPING_HANDLER:
+            ai_handler = load_default_ai_handler()
         self.ai_handler = ai_handler  # handler factory passed to each command when it is instantiated
 
     async def _create_command(self, command_class, pr_url, **kwargs):
@@ -357,7 +374,12 @@ class PRAgent:
             return command_class(pr_url, ai_handler=self.ai_handler, **kwargs)
 
         async with _serialize_command_initialization(pr_url):
-            if self.ai_handler is not LiteLLMAIHandler:
+            # The shipping class can be the handler only once its module is imported.
+            shipping_module = sys.modules.get(_LITELLM_HANDLER_MODULE)
+            shipping = globals().get(
+                "LiteLLMAIHandler", getattr(shipping_module, "LiteLLMAIHandler", _SHIPPING_HANDLER),
+            )
+            if self.ai_handler is not shipping:
                 # Injected factories may require the calling event loop.
                 return command_class(pr_url, ai_handler=self.ai_handler, **kwargs)
 
