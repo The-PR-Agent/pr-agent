@@ -7,8 +7,20 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
-from openai import APIError, AuthenticationError, RateLimitError
+from openai import (
+    APIConnectionError,
+    APIError,
+    APIStatusError,
+    APITimeoutError,
+    AuthenticationError,
+    BadRequestError,
+    InternalServerError,
+    NotFoundError,
+    PermissionDeniedError,
+    RateLimitError,
+)
 
+from pr_agent.algo.ai_handlers.completion_retry import retry_after_seconds
 from pr_agent.log import get_logger
 
 if TYPE_CHECKING:
@@ -23,6 +35,15 @@ _SONNET_DEFAULT_MAX_TOKENS = 128_000
 _MESSAGES_VERSION = "2023-06-01"
 _TOKEN_COUNTING_BETA = "token-counting-2024-11-01"
 _MAX_CACHE_BLOCKS = 4
+_STATUS_ERRORS = {
+    400: BadRequestError,
+    401: AuthenticationError,
+    403: PermissionDeniedError,
+    404: NotFoundError,
+    429: RateLimitError,
+    500: InternalServerError,
+    529: InternalServerError,
+}
 
 
 def _cache_targets(point: dict, messages: list[dict]) -> Iterable[int]:
@@ -123,6 +144,42 @@ async def request_anthropic_input_count(
     return response.http_response
 
 
+def _translate_sdk_error(error: BaseException) -> tuple[APIError, BaseException | None]:
+    """Replace an SDK failure with a payload-free OpenAI error and transport cause."""
+    import anthropic
+
+    request = httpx.Request("POST", "/v1/messages")
+    if isinstance(error, anthropic.APIStatusError):
+        status = 500 if error.status_code < 400 else error.status_code
+        if status in (408, 504):
+            failure = APITimeoutError(request=request)
+            failure.status_code = status
+            return failure, None
+        headers = error.response.headers
+        response = httpx.Response(
+            status, headers={"Retry-After": headers["retry-after"]} if retry_after_seconds(headers) else {},
+            request=request,
+        )
+        error_type = _STATUS_ERRORS.get(status, BadRequestError if status < 500 else APIStatusError)
+        message = "Anthropic Messages request failed"
+        if status == 400 and "credit balance is too low" in error.message.lower():
+            # Keep the review's existing actionable category without retaining the response.
+            message += ": credit balance is too low"
+        return error_type(message, response=response, body=None), None
+    # The SDK client's transport errors reuse the httpx class names, so match them by name.
+    cause = error.__cause__
+    while cause is not None and "TransportError" not in {base.__name__ for base in type(cause).__mro__}:
+        cause = cause.__cause__
+    if cause is not None:
+        kind = getattr(httpx, type(cause).__name__, None)
+        kind = kind if isinstance(kind, type) and issubclass(kind, httpx.TransportError) else httpx.TransportError
+        cause = kind("Anthropic Messages transport failed", request=request)
+    timed_out = isinstance(error, anthropic.APITimeoutError)
+    failure = (APITimeoutError if timed_out else APIConnectionError)(request=request)
+    failure.status_code = 408 if timed_out else 500
+    return failure, cause
+
+
 async def complete_anthropic_messages(
     request: CompletionRequest,
     route: CompletionRoute,
@@ -177,7 +234,18 @@ async def complete_anthropic_messages(
         except TypeError as error:
             raise APIError(str(error), request=httpx.Request("POST", request.model), body=None) from None
 
-    chat_model = ChatAnthropic
+    class ReconnectingAnthropicChatModel(ChatAnthropic):
+        async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+            for reconnect in (True, False):
+                try:
+                    return await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
+                except (anthropic.APIStatusError, anthropic.APIConnectionError) as error:
+                    failure, cause = _translate_sdk_error(error)
+                if not (reconnect and isinstance(cause, httpx.ConnectError)):
+                    break
+            raise failure from cause
+
+    chat_model = ReconnectingAnthropicChatModel
     if request.streaming:
         from pr_agent.algo.ai_handlers.providers._anthropic_streaming import AnthropicStreamingChatModel
 

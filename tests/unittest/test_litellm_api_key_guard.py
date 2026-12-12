@@ -3773,7 +3773,6 @@ async def test_late_native_key_does_not_bypass_handler_snapshot(monkeypatch, var
     ("watsonx_text/model", "WATSONX_APIKEY", "WATSONX_API_KEY"),
     ("watsonx_text/model", "WATSONX_API_KEY", "WX_API_KEY"),
 ))
-@pytest.mark.asyncio
 async def test_native_provider_environment_precedence(monkeypatch, model, preferred_variable, fallback_variable):
     monkeypatch.setenv(preferred_variable, "preferred-provider-key")
     monkeypatch.setenv(fallback_variable, "fallback-provider-key")
@@ -3797,7 +3796,6 @@ async def test_watsonx_zen_auth_blocks_generic_api_key(monkeypatch, model, iam_k
     assert kwargs["zen_api_key"] == "zen-api-key"
 
 
-@pytest.mark.asyncio
 async def test_request_setting_overrides_native_provider_key(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "native-anthropic-key")
     monkeypatch.setattr(
@@ -3851,7 +3849,6 @@ _NATIVE_CACHE_CASES = {
     *((f"stream_{mode}", "settings", "ordinary-key", None)
       for mode in ("cache", "adaptive", "no_usage", "repeated", "eof", "cancel")),
 ))
-@pytest.mark.asyncio
 async def test_native_anthropic_captured_literal_key(monkeypatch, entrypoint, source, api_key, bearer):
     mode = entrypoint.removeprefix("stream_")
     streaming = mode != entrypoint
@@ -4050,11 +4047,74 @@ async def test_native_anthropic_captured_literal_key(monkeypatch, entrypoint, so
             ) == (run.prompt_tokens, run.completion_tokens, run.total_tokens)
 
 
+@pytest.mark.parametrize(("failure", "error", "sends", "wait"), (
+    *((code, openai.BadRequestError, 1, None) for code in (400, 402, 409, 412, 413, 422, 431, 499)),
+    (401, openai.AuthenticationError, 1, None), (403, openai.PermissionDeniedError, 1, None),
+    (404, openai.NotFoundError, 2, 0), (429, openai.RateLimitError, 2, 0.123),
+    ((429, "31"), openai.RateLimitError, 2, 0.5), ((503, None), openai.APIStatusError, 2, 0.5),
+    *((code, openai.InternalServerError, 2, 0.123) for code in (302, 500, 529)),
+    *((code, openai.APIStatusError, 2, 0.123) for code in (501, 502, 503)),
+    *((kind, openai.APITimeoutError, 2, 0) for kind in (408, 504, "ReadTimeout", "ConnectTimeout", "WriteTimeout",
+                                                      "PoolTimeout")),
+    ("ReadTimeout", openai.APITimeoutError, 1, None), ("ConnectError", openai.APIConnectionError, 4, 0.5),
+    *((kind, openai.APIConnectionError, 2, 0.5) for kind in ("ReadError", "RemoteProtocolError", "WriteError",
+                                                          "ProxyError")),
+))
+async def test_anthropic_messages_preserves_retry_contract(monkeypatch, failure, error, sends, wait):
+    httpx2 = pytest.importorskip("httpx2")
+    pytest.importorskip("langchain_anthropic")
+    model, secret = "anthropic/claude-sonnet-4", "synthetic-error-marker"
+    plan = CompletionRequest(model, model, [{"role": "user", "content": "usr"}], 7.25, False, max_tokens=4096)
+    settings, sleep, captured = _make_settings(), AsyncMock(), []
+    settings.config.get = {"num_retries": 1, "retry_same_model_on_timeout": wait is not None}.get
+    monkeypatch.setattr(completion_retry, "wait_random_exponential", lambda **kwargs: lambda state: 0.5)
+    code, retry_after = failure if isinstance(failure, tuple) else (failure, "0.123")
+
+    def respond(request):
+        captured.append(request)
+        if isinstance(code, int):
+            headers = {"X-Private": secret, **({"Retry-After": retry_after} if retry_after else {})}
+            text = f"Your credit balance is too low ({secret})" if code == 400 else secret
+            return httpx2.Response(code, headers=headers, json={"error": {"message": text}}, request=request)
+        raise getattr(httpx2, code)(secret, request=request)
+
+    client_factory = MagicMock(side_effect=lambda: httpx2.AsyncClient(transport=httpx2.MockTransport(respond)))
+
+    @completion_retry.retry_sdk_completion(lambda: settings)
+    async def attempt():
+        await complete_prepared_chat(
+            plan, CompletionRoute("anthropic", "anthropic", model), base_url="https://anthropic-errors.invalid",
+            api_key=secret, http_client_factory=client_factory,
+        )
+
+    attempt.retry.sleep = sleep
+    with pytest.raises(error) as caught:
+        await attempt()
+    failure_error, cause = caught.value, caught.value.__cause__
+    assert type(failure_error) is error and failure_error.body is None and failure_error.__context__ is None
+    assert set(failure_error.request.headers) <= {"content-length"}
+    assert not failure_error.request.content and secret not in str(failure_error)
+    assert ("credit balance is too low" in str(failure_error)) == (code == 400)
+    assert len(captured) == sends and all(set(r.extensions["timeout"].values()) == {7.25} for r in captured)
+    assert [entry.args for entry in sleep.await_args_list] == ([] if wait is None else [(wait,)])
+    assert client_factory.call_count == sleep.await_count + 1
+    status = ({302: 500}.get(code, code) if isinstance(code, int)
+              else 408 if error is openai.APITimeoutError else 500)
+    assert failure_error.status_code == status
+    if isinstance(code, str):
+        assert type(cause) is getattr(httpx, code) and secret not in repr(cause)
+        assert "x-api-key" not in cause.request.headers
+    else:
+        assert cause is None
+        if error is not openai.APITimeoutError:
+            headers = {"retry-after": "0.123"} if retry_after == "0.123" else {}
+            assert not failure_error.response.content and dict(failure_error.response.headers) == headers
+
+
 @pytest.mark.parametrize("entrypoint", ("chat", "probe"))
 @pytest.mark.parametrize("scenario", (
     "initial", "changed", "removed", "late_only", "missing", "configured", "configured_fallback", "azure_base",
 ))
-@pytest.mark.asyncio
 async def test_native_azure_endpoint_alias_snapshot(monkeypatch, entrypoint, scenario):
     endpoint = f"https://owned-{entrypoint}-{scenario.replace('_', '-')}.openai.azure.com"
     overrides = {"OPENAI.API_VERSION": "2024-06-01"}
@@ -4104,59 +4164,40 @@ async def test_native_azure_endpoint_alias_snapshot(monkeypatch, entrypoint, sce
             assert "authorization" not in captured[0].headers
 
 
-@pytest.mark.parametrize("captured", ("request-auth-token", None))
-@pytest.mark.asyncio
-async def test_anthropic_auth_token_is_request_local(monkeypatch, captured):
-    if captured:
-        monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", captured)
-    handler = LiteLLMAIHandler()
-    if not captured:
+@pytest.mark.parametrize("tokens", (("request-auth-token",), (None,), ("tenant-a-token", "tenant-b-token")))
+async def test_anthropic_auth_tokens_stay_request_local(monkeypatch, tokens):
+    handlers = []
+    for token in tokens:
+        if token is not None:
+            monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", token)
+        handlers.append(LiteLLMAIHandler())
+    if tokens == (None,):
         monkeypatch.setenv("ANTHROPIC_API_KEY", "another-request-key")
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "another-request-token")
 
-    async def completion(**kwargs):
-        assert kwargs["api_key"] == DUMMY_LITELLM_API_KEY
-        assert litellm_handler.AnthropicModelInfo.get_api_key(kwargs["api_key"]) is None
-        assert litellm_handler.AnthropicModelInfo.get_auth_token("another-request-token") == captured
-        return _mock_response()
-
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", side_effect=completion):
-        await handler.chat_completion(model="anthropic/claude-x", system="sys", user="usr")
-
-    assert litellm_handler.AnthropicModelInfo.get_auth_token() == "another-request-token"
-
-
-@pytest.mark.asyncio
-async def test_concurrent_anthropic_auth_tokens_stay_request_local(monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "tenant-a-token")
-    tenant_a = LiteLLMAIHandler()
-    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "tenant-b-token")
-    tenant_b = LiteLLMAIHandler()
-    captured_tokens = {}
+    observed = {}
 
     async def completion(**kwargs):
         await asyncio.sleep(0)
-        request_id = kwargs["messages"][-1]["content"]
-        captured_tokens[request_id] = litellm_handler.AnthropicModelInfo.get_auth_token()
+        request_id = int(kwargs["messages"][-1]["content"])
+        observed[request_id] = litellm_handler.AnthropicModelInfo.get_auth_token()
+        assert kwargs["api_key"] == DUMMY_LITELLM_API_KEY
+        assert litellm_handler.AnthropicModelInfo.get_api_key(kwargs["api_key"]) is None
+        assert litellm_handler.AnthropicModelInfo.get_auth_token("another-request-token") == tokens[request_id]
         return _mock_response()
 
     with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", side_effect=completion):
-        await asyncio.gather(
-            tenant_a.chat_completion(model="anthropic/claude-x", system="sys", user="tenant-a"),
-            tenant_b.chat_completion(model="anthropic/claude-x", system="sys", user="tenant-b"),
-        )
+        await asyncio.gather(*(handler.chat_completion(model="anthropic/claude-x", system="sys", user=str(index))
+                               for index, handler in enumerate(handlers)))
 
-    assert captured_tokens == {
-        "tenant-a": "tenant-a-token",
-        "tenant-b": "tenant-b-token",
-    }
+    assert observed == dict(enumerate(tokens))
+    assert litellm_handler.AnthropicModelInfo.get_auth_token() == "another-request-token"
 
 
 @pytest.mark.parametrize(("model", "variable", "key"), (
     ("gpt-4o", "ANTHROPIC_API_KEY", "native-anthropic-key"),
     ("xiaomi_mimo/mimo-v2-flash", "OPENAI_API_KEY", "unrelated-openai-key"),
 ))
-@pytest.mark.asyncio
 async def test_unrelated_native_provider_key_is_not_forwarded(monkeypatch, model, variable, key):
     monkeypatch.setenv(variable, key)
     kwargs = await _call(LiteLLMAIHandler(), model)
@@ -4170,7 +4211,6 @@ async def test_unrelated_native_provider_key_is_not_forwarded(monkeypatch, model
     "veniceai/model",
     "together_ai/model",
 ))
-@pytest.mark.asyncio
 async def test_provider_without_key_blocks_residual_generic_global(monkeypatch, model):
     monkeypatch.setattr(litellm, "api_key", "another-request-key")
     if model.startswith("bedrock_mantle/"):
@@ -4189,7 +4229,6 @@ async def test_provider_without_key_blocks_residual_generic_global(monkeypatch, 
     for provider, global_names in litellm_handler.PROVIDER_API_KEY_GLOBALS.items()
     for global_name in global_names
 ])
-@pytest.mark.asyncio
 async def test_provider_without_key_blocks_residual_provider_global(monkeypatch, provider, global_name):
     if provider == "gdc":
         monkeypatch.setenv("GDC_API_BASE", "https://owned.example/v1/projects/owned/locations/local/chat/completions")
@@ -4293,31 +4332,49 @@ async def test_gateway_uses_request_local_openai_key_or_placeholder(monkeypatch,
     assert kwargs["api_key"] == (api_key or DUMMY_LITELLM_API_KEY)
 
 
-@pytest.mark.parametrize(("model", "api_base_variable", "api_key_variable"), (
-    ("hosted_vllm/model", "HOSTED_VLLM_API_BASE", "HOSTED_VLLM_API_KEY"),
-    ("lm_studio/model", "LM_STUDIO_API_BASE", "LM_STUDIO_API_KEY"),
+@pytest.mark.parametrize(("model", "before", "after", "overrides", "expected"), (
+    *(row for model, name in (("hosted_vllm/model", "HOSTED_VLLM"), ("lm_studio/model", "LM_STUDIO")) for row in (
+        (model, {f"{name}_API_BASE": "https://tenant-a.example/v1"}, {f"{name}_API_BASE": "https://tenant-b.example/v1"},
+         {}, {"api_base": "https://tenant-a.example/v1", "api_key": DUMMY_LITELLM_API_KEY}),
+        (model, {f"{name}_API_BASE": "https://native.example/v1", f"{name}_API_KEY": "native-key"},
+         {f"{name}_API_BASE": "https://another-request.example/v1"}, {},
+         {"api_base": "https://native.example/v1", "api_key": "native-key"}),
+        (model, {f"{name}_API_BASE": "https://native.example/v1"},
+         {f"{name}_API_BASE": "https://another-request.example/v1"}, {"OPENAI.API_BASE": "https://gateway.example/v1"},
+         {"api_base": "https://native.example/v1", "api_key": DUMMY_LITELLM_API_KEY}),
+        (model, {}, {f"{name}_API_BASE": "https://another-request.example/v1"}, {},
+         "Refusing live api_base environment fallback"),
+    )),
+    ("bedrock_mantle/model", {"BEDROCK_MANTLE_API_KEY": "request-key", "BEDROCK_MANTLE_API_BASE": "https://tenant-a.example/v1",
+                              "BEDROCK_MANTLE_REGION": "us-east-1"},
+     {"BEDROCK_MANTLE_API_BASE": "https://tenant-b.example/v1", "BEDROCK_MANTLE_REGION": "us-west-2"}, {},
+     {"api_base": "https://tenant-a.example/v1", "aws_region_name": "us-east-1"}),
+    ("bedrock_mantle/model", {"BEDROCK_MANTLE_API_KEY": "request-key"}, {}, {"aws.AWS_REGION_NAME": "ap-northeast-1"},
+     {"aws_region_name": "ap-northeast-1"}),
+    ("bedrock_mantle/model", {"AWS_ACCESS_KEY_ID": "request-key", "AWS_SECRET_ACCESS_KEY": "request-secret",
+                              "AWS_DEFAULT_REGION": "us-east-1", "BEDROCK_MANTLE_REGION": "us-west-2"}, {}, {},
+     {"aws_region_name": "us-west-2", "aws_access_key_id": "request-key"}),
+    ("bedrock_mantle/model", {"AWS_ACCESS_KEY_ID": "request-key", "AWS_SECRET_ACCESS_KEY": "request-secret",
+                              "BEDROCK_MANTLE_REGION": "us-west-2",
+                              "BEDROCK_MANTLE_API_BASE": "https://bedrock-mantle.eu-west-1.api.aws/v1"}, {}, {},
+     {"api_base": "https://bedrock-mantle.eu-west-1.api.aws/v1", "aws_region_name": "eu-west-1"}),
+    ("bedrock_mantle/model", {"BEDROCK_MANTLE_API_KEY": "request-key"},
+     {"BEDROCK_MANTLE_API_BASE": "https://another-request.example/v1"}, {}, "Refusing live .* environment fallback"),
 ))
-@pytest.mark.parametrize("scenario", ("keyless", "native_key", "gateway", "late"))
-async def test_compatible_native_endpoint_is_captured(
-    monkeypatch, model, api_base_variable, api_key_variable, scenario,
-):
-    gateway = {"OPENAI.API_BASE": "https://gateway.example/v1"} if scenario == "gateway" else {}
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(gateway))
-    if scenario != "late":
-        monkeypatch.setenv(api_base_variable, "https://native.example/v1")
-    if scenario == "native_key":
-        monkeypatch.setenv(api_key_variable, "native-key")
+async def test_native_routing_environment_is_request_local(monkeypatch, model, before, after, overrides, expected):
+    for name, value in before.items():
+        monkeypatch.setenv(name, value)
+    if overrides or model.startswith(("hosted_vllm/", "lm_studio/")):
+        monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
     handler = LiteLLMAIHandler()
-    monkeypatch.setenv(api_base_variable, "https://another-request.example/v1")
-
-    if scenario == "late":
-        with pytest.raises(ValueError, match="Refusing live api_base environment fallback"):
+    for name, value in after.items():
+        monkeypatch.setenv(name, value)
+    if isinstance(expected, str):
+        with pytest.raises(ValueError, match=expected):
             await _call(handler, model)
-        return
-    kwargs = await _call(handler, model)
-
-    assert kwargs["api_base"] == "https://native.example/v1"
-    assert kwargs["api_key"] == ("native-key" if scenario == "native_key" else DUMMY_LITELLM_API_KEY)
+    else:
+        kwargs = await _call(handler, model)
+        assert {name: kwargs[name] for name in expected} == expected
 
 
 @pytest.mark.asyncio
@@ -4608,7 +4665,6 @@ async def test_cloudflare_endpoint_is_snapshotted_with_its_api_key(monkeypatch, 
     assert kwargs["api_base"] == api_base
 
 
-@pytest.mark.asyncio
 async def test_late_cloudflare_account_is_rejected(monkeypatch):
     monkeypatch.setenv("CLOUDFLARE_API_KEY", "request-key")
     handler = LiteLLMAIHandler()
@@ -4803,61 +4859,6 @@ async def test_aws_provider_rejects_ambient_litellm_credential_selector(monkeypa
 
     with pytest.raises(ValueError, match=f"Refusing ambient LiteLLM AWS credential selector for provider {provider}"):
         await _call(LiteLLMAIHandler(), f"{provider}/model")
-
-
-@pytest.mark.asyncio
-async def test_bedrock_mantle_environment_routing_is_snapshotted(monkeypatch):
-    monkeypatch.setenv("BEDROCK_MANTLE_API_KEY", "request-key")
-    monkeypatch.setenv("BEDROCK_MANTLE_API_BASE", "https://tenant-a.example/v1")
-    monkeypatch.setenv("BEDROCK_MANTLE_REGION", "us-east-1")
-    handler = LiteLLMAIHandler()
-    monkeypatch.setenv("BEDROCK_MANTLE_API_BASE", "https://tenant-b.example/v1")
-    monkeypatch.setenv("BEDROCK_MANTLE_REGION", "us-west-2")
-
-    kwargs = await _call(handler, "bedrock_mantle/model")
-
-    assert kwargs["api_base"] == "https://tenant-a.example/v1"
-    assert kwargs["aws_region_name"] == "us-east-1"
-
-
-@pytest.mark.asyncio
-async def test_bedrock_mantle_bearer_uses_configured_aws_region(monkeypatch):
-    monkeypatch.setenv("BEDROCK_MANTLE_API_KEY", "request-key")
-    monkeypatch.setattr(
-        litellm_handler,
-        "get_settings",
-        lambda: _make_settings({"aws.AWS_REGION_NAME": "ap-northeast-1"}),
-    )
-
-    kwargs = await _call(LiteLLMAIHandler(), "bedrock_mantle/model")
-
-    assert kwargs["aws_region_name"] == "ap-northeast-1"
-
-
-@pytest.mark.parametrize("endpoint", (None, "https://bedrock-mantle.eu-west-1.api.aws/v1"))
-async def test_bedrock_mantle_sigv4_uses_captured_region(monkeypatch, endpoint):
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "request-key")
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "request-secret")
-    monkeypatch.setenv("BEDROCK_MANTLE_REGION", "us-west-2")
-    if endpoint:
-        monkeypatch.setenv("BEDROCK_MANTLE_API_BASE", endpoint)
-    else:
-        monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
-    kwargs = await _call(LiteLLMAIHandler(), "bedrock_mantle/model")
-    if endpoint:
-        assert kwargs["api_base"] == endpoint and kwargs["aws_region_name"] == "eu-west-1"
-    else:
-        assert kwargs["aws_access_key_id"] == "request-key" and kwargs["aws_region_name"] == "us-west-2"
-
-
-@pytest.mark.asyncio
-async def test_late_bedrock_mantle_environment_endpoint_is_rejected(monkeypatch):
-    monkeypatch.setenv("BEDROCK_MANTLE_API_KEY", "request-key")
-    handler = LiteLLMAIHandler()
-    monkeypatch.setenv("BEDROCK_MANTLE_API_BASE", "https://another-request.example/v1")
-
-    with pytest.raises(ValueError, match="Refusing live .* environment fallback"):
-        await _call(handler, "bedrock_mantle/model")
 
 
 @pytest.mark.asyncio
@@ -8349,7 +8350,6 @@ def _mock_vertex_default_adc(monkeypatch, tmp_path, token, quota_project=None):
 @pytest.mark.usefixtures("native_endpoint_runtime")
 @pytest.mark.parametrize("selection", ("absent", "ignored", "effective", "both", "ignored_late"))
 @pytest.mark.parametrize("entrypoint", ("chat", "probe"))
-@pytest.mark.asyncio
 async def test_native_vertex_initial_endpoint(monkeypatch, tmp_path, selection, entrypoint):
     _mock_vertex_default_adc(monkeypatch, tmp_path, "owned-token")
     if selection in ("ignored", "both"):
