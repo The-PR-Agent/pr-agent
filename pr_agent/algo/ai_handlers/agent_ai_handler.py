@@ -54,8 +54,6 @@ if TYPE_CHECKING:
 _PROGRAMMATIC_OPENAI_REASONING_MODELS = ("gpt-6.1-sol", "gpt-6-luna")
 _DIRECT_OPENAI_CHAT_BASE_URL = "https://api.openai.com/v1"
 _ORGANIZATION = "openai-organization"
-# Efforts LiteLLM sends unchanged to these models; none and minimal are clamped per model.
-_DIRECT_OPENAI_REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 # Settings whose LiteLLM request or routing effects this route does not reproduce.
 _UNSUPPORTED_SETTINGS = (
     "OPENAI.API_TYPE", "OPENAI.API_VERSION", "OPENAI.DEPLOYMENT_ID", "OPENAI.FALLBACK_DEPLOYMENTS",
@@ -449,10 +447,6 @@ class AgentAIHandler(BaseAiHandler):
                for model in models):
             raise ValueError("Configured AgentAIHandler requires direct GPT-6.1 Sol or GPT-6 Luna models")
         effort = getattr(settings.config, "reasoning_effort", None)
-        if effort is None:
-            effort = "medium"
-        if effort not in _DIRECT_OPENAI_REASONING_EFFORTS:
-            raise ValueError(f"AgentAIHandler reasoning effort must be one of {_DIRECT_OPENAI_REASONING_EFFORTS}")
         handler = cls(
             model=models[0],
             base_url=options.get("api_base") or _DIRECT_OPENAI_CHAT_BASE_URL,
@@ -461,7 +455,7 @@ class AgentAIHandler(BaseAiHandler):
             http_client_factory=http_client_factory,
         )
         handler._models = models
-        handler._reasoning_effort = effort
+        handler._reasoning_effort = "medium" if effort is None else effort
         handler._max_output_tokens = configured_request_output_cap(
             settings.config.get("max_output_tokens", 0), warn=lambda message: get_logger().warning(message),
         )
@@ -517,10 +511,17 @@ class AgentAIHandler(BaseAiHandler):
     async def _chat_completion_with_retry(
         self, model: str, messages: list[dict], temperature: float,
     ) -> tuple[str, str | None]:
+        from pr_agent.algo.utils import clamp_gpt6_reasoning_effort, normalize_configured_reasoning_effort
+
+        effort = self._reasoning_effort
+        if effort is not None:
+            effort = clamp_gpt6_reasoning_effort(
+                model.removeprefix("openai/"),
+                normalize_configured_reasoning_effort(effort, warn=lambda message: get_logger().warning(message)),
+            )
         request = CompletionRequest(
             model=model, transport_model=model, messages=messages, timeout=self._timeout,
-            streaming=False, reasoning_effort=self._reasoning_effort,
-            temperature=temperature if self._reasoning_effort is None else None,
+            streaming=False, reasoning_effort=effort, temperature=temperature if effort is None else None,
             **({output_token_limit_param(model, "openai"): self._max_output_tokens} if self._max_output_tokens else {}),
         )
         route = CompletionRoute("openai", "openai", model)

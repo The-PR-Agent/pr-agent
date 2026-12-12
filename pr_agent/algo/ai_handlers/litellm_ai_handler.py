@@ -179,7 +179,7 @@ from pr_agent.algo.setting_utils import _as_bool_setting, normalize_setting_list
 from pr_agent.algo.skills_loader import get_skills_context
 from pr_agent.algo.token_budget import _gpt6_budget_model
 from pr_agent.algo.url_safety import with_safe_redirects
-from pr_agent.algo.utils import ReasoningEffort
+from pr_agent.algo.utils import ReasoningEffort, clamp_gpt6_reasoning_effort, normalize_configured_reasoning_effort
 from pr_agent.config_loader import get_settings, get_verbosity_level, global_settings
 from pr_agent.log import get_logger
 from pr_agent.telemetry.message_logging import message_logging_disabled
@@ -2107,17 +2107,9 @@ class LiteLLMAIHandler(BaseAiHandler):
     @staticmethod
     def _validate_reasoning_effort(configured_effort) -> str:
         """Normalize a configured reasoning effort, falling back to MEDIUM for an unknown level."""
-        try:
-            ReasoningEffort(configured_effort)
-            return configured_effort
-        except (ValueError, TypeError):
-            reasoning_effort = ReasoningEffort.MEDIUM.value
-            if configured_effort is not None:
-                get_logger().warning(
-                    f"Invalid reasoning_effort '{configured_effort}' in config. "
-                    f"Using default '{reasoning_effort}'. Valid values: {[e.value for e in ReasoningEffort]}"
-                )
-            return reasoning_effort
+        return normalize_configured_reasoning_effort(
+            configured_effort, warn=lambda message: get_logger().warning(message),
+        )
 
     def _resolve_reasoning_effort(self, model: str, configured_effort) -> str:
         """Validate a configured reasoning effort and clamp it to this model's supported levels."""
@@ -3082,14 +3074,12 @@ class LiteLLMAIHandler(BaseAiHandler):
                         family_model.removeprefix("openrouter/")
                     ).removesuffix("_thinking")
 
-                    if is_gpt6_model and (
-                        effort == ReasoningEffort.MINIMAL.value
-                        or (gpt6_model in GPT6_MODELS_WITHOUT_NONE_EFFORT and effort == ReasoningEffort.NONE.value)
-                    ):
+                    clamped_effort = clamp_gpt6_reasoning_effort(gpt6_model, effort)
+                    if clamped_effort != effort:
                         get_logger().info(
-                            f"{gpt6_model} does not support reasoning_effort='{effort}'; using 'low'"
+                            f"{gpt6_model} does not support reasoning_effort='{effort}'; using '{clamped_effort}'"
                         )
-                        effort = ReasoningEffort.LOW.value
+                        effort = clamped_effort
                     elif gpt6_model in GPT6_PROVIDER_BRIDGE_MODELS and request_provider in ("azure", "azure_ai") and (
                         effort == ReasoningEffort.MAX.value
                     ):

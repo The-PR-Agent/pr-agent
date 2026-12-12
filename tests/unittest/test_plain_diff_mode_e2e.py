@@ -287,16 +287,18 @@ async def test_commands_through_diff_provider_mocked_llm(
     assert expected_output in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("configured", (False, True))
-async def test_injected_agent_answers_local_diff(tmp_path, monkeypatch, capsys, configured):
+@pytest.mark.parametrize("effort", (None, "medium", "none", "minimal", "bogus"))
+async def test_injected_agent_answers_local_diff(tmp_path, monkeypatch, capsys, effort):
     pytest.importorskip("langchain.agents")
     pytest.importorskip("langchain_openai")
     from langsmith import Client, tracing_context
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("LANGSMITH_TRACING_V2", "true")
+    configured, logger = effort is not None, Mock()
+    monkeypatch.setattr("pr_agent.algo.ai_handlers.agent_ai_handler.get_logger", lambda: logger)
     trace_client, requests, clients = Mock(spec=Client), [], []
-    model, served = ("gpt-6.1-sol", "gpt-6-luna") if configured else ("openai/gpt-4o", "gpt-4o")
+    model, served = ("openai/gpt-6.1-sol", "gpt-6-luna") if configured else ("openai/gpt-4o", "gpt-4o")
     base = "https://api.openai.com/v1" if configured else "https://agent.invalid/v1"
 
     def send(request):
@@ -317,9 +319,10 @@ async def test_injected_agent_answers_local_diff(tmp_path, monkeypatch, capsys, 
         AgentAIHandler, model=model, base_url=base, api_key="test-key", timeout=15, http_client_factory=client,
     )
     with _local_diff_request(DIFF, {
-        "config.model": model, "config.model_weak": model, "config.fallback_models": [served] if configured else [],
+        "config.model": model, "config.model_weak": model, "config.reasoning_effort": effort,
+        "config.fallback_models": [served] if configured else [], "config.publish_output": True,
         **({"openai.key": "test-key", "openai.api_base": base, "config.ai_timeout": 15} if configured else {}),
-        "config.publish_output": True, "config.system_instructions": "Protected test instructions.",
+        "config.system_instructions": "Protected test instructions.",
     }), tracing_context(enabled=True, client=trace_client):
         assert await PRAgent(ai_handler=factory).handle_request("local_diff", "/ask What changed?") is True
         run = get_run_details()
@@ -327,16 +330,20 @@ async def test_injected_agent_answers_local_diff(tmp_path, monkeypatch, capsys, 
         assert run.fallback_used is configured
 
     assert not trace_client.method_calls
-    assert all(client.is_closed for client in clients)
-    assert [json.loads(r.content)["model"] for r in requests] == ([model, served] if configured else [served])
-    for request in requests:
+    assert len(clients) == len(requests) and all(client.is_closed for client in clients)
+    models = [model.removeprefix("openai/"), served] if configured else [served]
+    expected = {None: [None], "none": ["low", "none"], "minimal": ["low"] * 2}.get(effort, ["medium"] * 2)
+    for request, wire_model, wire_effort in zip(requests, models, expected, strict=True):
+        payload = json.loads(request.content)
+        assert (payload["model"], payload.get("reasoning_effort")) == (wire_model, wire_effort)
         assert str(request.url) == f"{base}/chat/completions"
         assert request.headers.get_list("authorization") == ["Bearer test-key"]
         assert request.extensions["timeout"]["read"] == 15
-        system, user = json.loads(request.content)["messages"]
+        system, user = payload["messages"]
         assert system["role"] == "system" and "Protected test instructions." in system["content"]
         assert user["role"] == "user" and "line2-changed" in user["content"]
     assert "The second line changed." in capsys.readouterr().out
+    assert ("Invalid reasoning_effort 'bogus'" in str(logger.warning.call_args_list)) is (effort == "bogus")
 
 
 @pytest.fixture
@@ -693,14 +700,7 @@ async def test_improve_alias_rejects_truncated_responses_through_diff_provider(
     monkeypatch.chdir(tmp_path)
     calls = []
 
-    class FakeAiHandler(BaseAiHandler):
-        def __init__(self):
-            pass
-
-        @property
-        def deployment_id(self):
-            return "fake"
-
+    class FakeAiHandler(_StubAiHandler):
         async def chat_completion(self, model: str, system: str, user: str,
                                   temperature: float = 0.2, img_path: str = None):
             calls.append(user)
