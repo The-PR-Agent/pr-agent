@@ -251,6 +251,7 @@ def build_openai_compatible_model(
 
     from pr_agent.algo.ai_handlers.providers._openai_chat_completions import (
         AzureChatCompletionsClient,
+        AzureProbeCompletionsClient,
         OpenAIChatCompletionsClient,
         OpenAIProbeCompletionsClient,
         OpenAIStreamingChatModel,
@@ -271,7 +272,7 @@ def build_openai_compatible_model(
         # Match Azure's direct deployment URLs as well as resource endpoints.
         endpoint = {"base_url" if "/openai/deployments" in base_url else "azure_endpoint": base_url}
         client_options["api_key"] = api_key if azure_ad_token is None else None
-        client = AzureChatCompletionsClient(
+        client = (AzureProbeCompletionsClient if probe else AzureChatCompletionsClient)(
             **endpoint, **client_options, api_version=azure_api_version, azure_ad_token=azure_ad_token,
         )
         # Older SDKs can fill the unused credential from the environment.

@@ -127,6 +127,10 @@ class AzureChatCompletionsClient(OpenAIChatCompletionsClient, AsyncAzureOpenAI):
     """Use Azure's classic deployment and authentication with the shared chat parser."""
 
 
+class AzureProbeCompletionsClient(OpenAIProbeCompletionsClient, AzureChatCompletionsClient):
+    """Use Azure's classic deployment and authentication with the probe's empty-choices contract."""
+
+
 class OpenAIStreamingChatModel(ChatOpenAI):
     """Require a finished stream and keep the last provider usage report."""
 

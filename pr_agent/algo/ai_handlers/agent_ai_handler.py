@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from functools import partial
 from math import isfinite
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 import httpx
 import openai
@@ -219,15 +220,26 @@ async def probe_prepared_chat(
     project: str | None = None,
     default_headers: Mapping[str, str] | None = None,
     extra_headers: Mapping[str, str | openai.Omit] | None = None,
+    api_version: str | None = None,
+    azure_ad_token: str | None = None,
 ) -> None:
     """Check a prepared non-streaming route with one agent step."""
-    if request.streaming or route.transport not in ("openai", "vercel_ai_gateway"):
-        raise ValueError("Expected a non-streaming OpenAI or Vercel probe route")
+    if request.streaming or route.transport not in ("azure", "openai", "vercel_ai_gateway"):
+        raise ValueError("Expected a non-streaming OpenAI, Azure, or Vercel probe route")
+    if route.transport != "azure":
+        if api_version is not None or azure_ad_token is not None:
+            raise ValueError("Azure credentials require an Azure route")
+    elif (
+        route.provider != "azure" or request.transport_model.startswith("azure/responses/")
+        or f".{urlsplit(base_url).hostname}".endswith(".gateway.ai.cloudflare.com")
+        or (azure_ad_token or "").startswith("oidc/")
+    ):
+        raise ValueError("Azure probes require a chat route on a direct Azure endpoint and literal credentials")
     async with http_client_factory() as http_client:
         chat_model = await build_openai_chat_model(
             request, route, base_url=base_url, api_key=api_key, http_async_client=http_client,
             organization=organization, project=project, default_headers=default_headers,
-            extra_headers=extra_headers, probe=True,
+            extra_headers=extra_headers, api_version=api_version, azure_ad_token=azure_ad_token, probe=True,
         )
         await run_agent_attempt(chat_model, request.messages or [])
 

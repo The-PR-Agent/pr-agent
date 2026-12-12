@@ -403,17 +403,19 @@ async def _assert_native_azure_ad_auth(
 
 
 @pytest.mark.parametrize("transport", ("classic", "v1", "cloudflare"))
-@pytest.mark.parametrize("entrypoint", ("chat", "probe"))
-@pytest.mark.parametrize(("source", "token_variable"), (
-    ("token", "AZURE_AD_TOKEN"),
-    ("token", "AZURE_OPENAI_AD_TOKEN"),
-    ("oidc", "AZURE_AD_TOKEN"),
-    ("oidc", "AZURE_OPENAI_AD_TOKEN"),
-    ("client_credential", None),
+@pytest.mark.parametrize(("entrypoint", "source", "token_variable", "options"), (
+    *((entrypoint, *auth, {}) for entrypoint, auth in product(("chat", "probe"), (
+        ("token", "AZURE_AD_TOKEN"), ("token", "AZURE_OPENAI_AD_TOKEN"), ("oidc", "AZURE_AD_TOKEN"),
+        ("oidc", "AZURE_OPENAI_AD_TOKEN"), ("client_credential", None),
+    ))),
+    ("probe", "client_credential", None, {"request_count": 2, "refresh_tokens": True}),
+    ("probe", "oidc", "AZURE_AD_TOKEN", {"request_count": 2}),
+    *((entrypoint, "token", "AZURE_AD_TOKEN", {"request_count": 2, "concurrent_handlers": True})
+      for entrypoint in ("chat", "probe")),
 ))
 @pytest.mark.asyncio
-async def test_native_azure_ad_auth_survives_guard_key(monkeypatch, transport, entrypoint, source, token_variable):
-    await _assert_native_azure_ad_auth(monkeypatch, transport, entrypoint, source, token_variable)
+async def test_native_azure_ad_auth(monkeypatch, transport, entrypoint, source, token_variable, options):
+    await _assert_native_azure_ad_auth(monkeypatch, transport, entrypoint, source, token_variable, **options)
 
 
 @pytest.mark.parametrize("transport", ("classic", "v1", "cloudflare"))
@@ -475,25 +477,6 @@ async def test_native_cloudflare_initial_auth_choice(
         monkeypatch, "cloudflare", "probe", "token", "AZURE_AD_TOKEN", captured_key=captured_key,
         auth_headers=auth_headers, expected_authorization=authorization, expected_api_key=api_key,
         sdk_alias=sdk_alias, alias_mutation=alias_mutation,
-    )
-
-
-@pytest.mark.parametrize("transport", ("classic", "v1", "cloudflare"))
-@pytest.mark.parametrize("source", ("client_credential", "oidc"))
-@pytest.mark.asyncio
-async def test_native_azure_ad_refresh_and_oidc_cache(monkeypatch, transport, source):
-    await _assert_native_azure_ad_auth(
-        monkeypatch, transport, "probe", source, "AZURE_AD_TOKEN" if source == "oidc" else None,
-        request_count=2, refresh_tokens=source == "client_credential",
-    )
-
-
-@pytest.mark.parametrize("transport", ("classic", "v1", "cloudflare"))
-@pytest.mark.parametrize("entrypoint", ("chat", "probe"))
-@pytest.mark.asyncio
-async def test_native_concurrent_azure_ad_tokens(monkeypatch, transport, entrypoint):
-    await _assert_native_azure_ad_auth(
-        monkeypatch, transport, entrypoint, "token", "AZURE_AD_TOKEN", request_count=2, concurrent_handlers=True,
     )
 
 
@@ -2420,13 +2403,17 @@ async def test_copilot_transport_preserves_native_headers(monkeypatch, tmp_path,
     ("vercel_ai_gateway", "chat", "langchain_stream_body", "openai/gpt-4o"),
     *(("openai", "chat", scenario, "gpt-4o") for scenario in ("invalid_seed", "invalid_extra_body")),
     ("vercel_ai_gateway", "chat", "invalid_attribution", "gpt-4o"),
-    *(("azure", "chat", f"langchain_{version}_{auth}", "deployed-blue")
-      for version, auth in product(("classic", "v1"), ("key", "token", "both", "explicit", "omit"))),
+    *(("azure", entrypoint, f"langchain_{version}_{auth}", "deployed-blue")
+      for entrypoint, version, auth in product(("chat", "probe"), ("classic", "v1"),
+                                               ("key", "token", "both", "explicit", "omit"))),
+    *(("azure", "probe", f"langchain_{version}_key_{case}", "deployed-blue")
+      for version, case in product(("classic", "v1"), ("empty", "omitted", "null", "400", "429", "500", "timeout"))),
 ))
 @pytest.mark.asyncio
 async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, scenario, model_id):
     is_azure = provider == "azure"
     version, _, azure_auth = scenario.removeprefix("langchain_").partition("_")
+    azure_auth, _, probe_case = azure_auth.partition("_")
     classic = is_azure and version == "classic"
     origin = f"https://{provider.replace('_', '-')}-{entrypoint}-{scenario.replace('_', '-')}.invalid"
     endpoint = origin if is_azure else f"{origin}/v1"
@@ -2538,15 +2525,13 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
     details = init_run_details()
     content = "  ok  " if entrypoint == "chat" else ""
     finish_reason = "length" if entrypoint == "chat" else "stop"
+    failure = {"error": {"message": "fixture"}}
     status, probe_body, probe_error = {
-        "langchain_probe_empty": (200, {"choices": []}, None),
-        "langchain_probe_omitted": (200, {}, openai.InternalServerError),
-        "langchain_probe_null": (200, {"choices": None}, openai.InternalServerError),
-        "langchain_probe_400": (400, {"error": {"message": "fixture"}}, openai.BadRequestError),
-        "langchain_probe_429": (429, {"error": {"message": "fixture"}}, openai.RateLimitError),
-        "langchain_probe_500": (500, {"error": {"message": "fixture"}}, openai.InternalServerError),
-        "langchain_probe_timeout": (200, None, openai.APITimeoutError),
-    }.get(scenario, (200, None, None))
+        "empty": (200, {"choices": []}, None), "omitted": (200, {}, openai.InternalServerError),
+        "null": (200, {"choices": None}, openai.InternalServerError), "timeout": (200, None, openai.APITimeoutError),
+        "400": (400, failure, openai.BadRequestError), "429": (429, failure, openai.RateLimitError),
+        "500": (500, failure, openai.InternalServerError),
+    }.get(probe_case or scenario.removeprefix("langchain_probe_"), (200, None, None))
 
     if probe_error is openai.APITimeoutError:
         monkeypatch.setattr(openai.AsyncOpenAI, "_calculate_retry_timeout", lambda *args, **kwargs: 0)
@@ -2595,7 +2580,9 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
                     result = await handler.chat_completion(model, "sys", "usr", temperature=0 if options else 0.2)
                     assert result == ("  ok  ", "length")
                 else:
-                    with pytest.raises(probe_error) if probe_error else nullcontext():
+                    # LiteLLM reports Azure server errors through its generic APIError.
+                    legacy = litellm.APIError if is_azure and probe_error is openai.InternalServerError else probe_error
+                    with pytest.raises(legacy) if probe_error else nullcontext():
                         assert await handler.probe_completion(model, max_tokens=13, timeout=7) is None
                 if scenario == "warm":
                     monkeypatch.delenv("OPENAI_CUSTOM_HEADERS", raising=False)
@@ -2696,6 +2683,7 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
             base_url=prepared["api_base"], organization=defaults["organization"], project=defaults["project"],
             default_headers=defaults["custom_headers"], extra_headers=_prepared_sdk_headers(prepared),
             api_key="" if is_azure and prepared.get("_azure_ad_guard") else prepared["api_key"],
+            api_version=prepared.get("api_version"), azure_ad_token=prepared.get("azure_ad_token"),
         )
 
         async def observe_agent(chat_model, messages, **kwargs):
@@ -2710,10 +2698,7 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         monkeypatch.setattr(agent_ai_handler, "run_agent_attempt", agent_steps)
         assert len(routes) == 1 and len(plans) == int(entrypoint == "chat")
         if entrypoint == "chat":
-            result, usage = await complete_prepared_chat(
-                plans[0], routes[0], http_client_factory=client, api_version=prepared.get("api_version"),
-                azure_ad_token=prepared.get("azure_ad_token"), **credentials,
-            )
+            result, usage = await complete_prepared_chat(plans[0], routes[0], http_client_factory=client, **credentials)
             assert (result.text, result.finish_reason) == (content, finish_reason)
             assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (1, 2, 3)
         elif programmatic:
@@ -2728,14 +2713,14 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
                 assert await probe_prepared_chat(request, routes[0], http_client_factory=client, **credentials) is None
         agent_steps.assert_awaited_once()
         assert len(captured) == 2 * before_candidate
-        baseline, candidate = captured[0], captured[-1]
-        assert (candidate.method, candidate.url) == (baseline.method, baseline.url)
-        assert candidate.extensions["timeout"] == baseline.extensions["timeout"]
-        for header in ("authorization", "api-key", "openai-organization", "openai-project", "x-owned", "x-foreign",
-                       "x-litellm-session-id"):
-            assert candidate.headers.get_list(header) == baseline.headers.get_list(header)
-        # The baseline omits the stream flag, and ChatOpenAI sends the default explicitly.
-        assert json.loads(candidate.content) == {"stream": False, **json.loads(baseline.content)}
+        for baseline, candidate in zip(captured[:before_candidate], captured[before_candidate:], strict=True):
+            assert (candidate.method, candidate.url) == (baseline.method, baseline.url)
+            assert candidate.extensions["timeout"] == baseline.extensions["timeout"]
+            for header in ("authorization", "api-key", "openai-organization", "openai-project", "x-owned", "x-foreign",
+                           "x-litellm-session-id"):
+                assert candidate.headers.get_list(header) == baseline.headers.get_list(header)
+            # The baseline omits the stream flag, and ChatOpenAI sends the default explicitly.
+            assert json.loads(candidate.content) == {"stream": False, **json.loads(baseline.content)}
     assert (details.num_ai_calls, details.prompt_tokens, details.completion_tokens, details.total_tokens) == (
         completed, completed, 2 * completed, 3 * completed,
     )
@@ -2782,6 +2767,19 @@ async def test_mixed_provider_identity_fails_before_client_creation(provider, tr
     expected = "requires a captured bearer token" if transport == "bedrock_mantle" else "Azure|OpenAI account|Mantle"
     with pytest.raises(ValueError, match=expected):
         await complete_prepared_chat(plan, route, base_url="", http_client_factory=None, **({"api_key": ""} | inputs))
+
+
+@pytest.mark.parametrize(("provider", "transport", "model", "inputs"), (
+    ("azure", "azure", "azure/responses/m", {}), ("azure", "azure", "m", {"azure_ad_token": "oidc/env/X"}),
+    *(("azure", "azure", "m", {"base_url": f"https://{sub}gateway.ai.cloudflare.com"}) for sub in ("", "a.")),
+    ("openai", "azure", "m", {}),
+    ("azure_ai", "azure_ai", "m", {}), ("azure", "azure_text", "m", {}),
+    ("openai", "openai", "m", {"api_version": "v1"}),
+))
+async def test_azure_probe_fails_before_client_creation(provider, transport, model, inputs):
+    plan, route = CompletionRequest(model, model, [], 1, False), CompletionRoute(provider, transport, model)
+    with pytest.raises(ValueError, match="Azure"):
+        await probe_prepared_chat(plan, route, **{"base_url": "", "api_key": "", "http_client_factory": None, **inputs})
 
 
 @pytest.mark.usefixtures("native_endpoint_runtime")
