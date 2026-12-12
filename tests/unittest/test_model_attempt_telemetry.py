@@ -1,12 +1,15 @@
 """A model attempt exports one span; content leaves only while message logging is enabled."""
 
 import json
+from asyncio import CancelledError
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
-from opentelemetry.trace import StatusCode
+from opentelemetry.trace import NonRecordingSpan, SpanContext, StatusCode, TraceFlags, set_span_in_context, use_span
 
 from pr_agent.telemetry import model_attempt as telemetry
+from pr_agent.telemetry.langfuse_attempt import langfuse_model_attempt
 from tests.unittest._telemetry_helpers import build_in_memory_tracer
 
 KEY = "LITELLM.TURN_OFF_MESSAGE_LOGGING"
@@ -80,8 +83,44 @@ def test_attempt_span_mirrors_the_litellm_otel_callback(monkeypatch, outcome, ho
 
 
 def test_export_failure_and_unprepared_providers_leave_the_attempt_unexported(monkeypatch):
-    def broken():
-        raise RuntimeError
-
-    for options in ({"tracer": broken}, {"provider": None}, {"callback": ()}):
+    for options in ({"tracer": _unreadable}, {"provider": None}, {"callback": ()}):
         assert list(_attempt(monkeypatch, None, **options)) == ["pr_agent.command"]
+
+
+@pytest.mark.parametrize(("record_success", "record_failure", "explicit_parent"), [
+    (True, False, False), (False, True, False), (True, True, False), (False, False, False), (True, True, True),
+])
+def test_langfuse_attempts_respect_independent_outcomes_and_privacy(record_success, record_failure, explicit_parent):
+    tracer, exporter = build_in_memory_tracer()
+    observe = partial(langfuse_model_attempt, tracer, "openai", "gpt-4o", MESSAGES, include_content=False,
+                      record_success=record_success, record_failure=record_failure)
+    outcome = RateLimited("SECRET-ERROR")
+    with pytest.raises(RateLimited) as error, observe():
+        raise outcome
+    assert error.value is outcome
+    with pytest.raises(CancelledError), observe():
+        raise CancelledError
+    flags = TraceFlags(TraceFlags.SAMPLED if explicit_parent else TraceFlags.DEFAULT)
+    parent = NonRecordingSpan(SpanContext(1, 2, False, flags))
+    with use_span(parent), observe(parent_context=set_span_in_context(parent) if explicit_parent else None) as attempt:
+        attempt.response = SimpleNamespace(
+            text="SECRET-ANSWER", usage_metadata={"input_tokens": 31, "input_token_details": {"cache_read": 5}},
+            response_metadata=None,
+        )
+        attempt.cost_usd = float("nan")
+
+    spans = exporter.get_finished_spans()
+    assert [span.status.status_code for span in spans] == [StatusCode.ERROR] * record_failure + (
+        [StatusCode.OK] * record_success
+    )
+    for span in spans:
+        assert span.attributes["langfuse.observation.type"] == "generation"
+        expected_parent = parent.get_span_context() if explicit_parent and span is spans[-1] else None
+        assert span.parent == expected_parent
+        assert ("langfuse.trace.name" in span.attributes) == (expected_parent is None)
+        assert span.end_time >= span.start_time
+        assert "redacted-by-litellm" in span.attributes["langfuse.observation.input"]
+        assert "SECRET-" not in span.to_json() and not span.events and span.status.description is None
+    if record_success:
+        assert spans[-1].attributes["llm.token_count.prompt_details.cache_read"] == 5
+        assert "llm.cost.total" not in spans[-1].attributes

@@ -6,6 +6,7 @@ that the configured values reach litellm's module globals and environment.
 What litellm then emits is litellm's own behavior, covered by its test suite.
 """
 import os
+from types import SimpleNamespace
 
 import litellm
 import pytest
@@ -29,54 +30,36 @@ def _restore_litellm_globals(monkeypatch):
 
 def _settings(**values):
     """Settings double whose .get answers the dotted keys __init__ reads."""
-    return type("Settings", (), {
-        "get": lambda self, key, default=None: values.get(key, default),
-        "config": type("Config", (), {
-            "get": lambda self, key, default=None: default,
-        })(),
-        "litellm": type("LiteLLM", (), {
-            "get": lambda self, key, default=None: default,
-            "success_callback": values.get("LITELLM.SUCCESS_CALLBACK", []),
-            "failure_callback": values.get("LITELLM.FAILURE_CALLBACK", []),
-            "service_callback": values.get("LITELLM.SERVICE_CALLBACK", []),
-        })(),
-    })()
+    return SimpleNamespace(
+        get=values.get,
+        config=SimpleNamespace(get=lambda key, default=None: default),
+        litellm=SimpleNamespace(
+            get=lambda key, default=None: default,
+            success_callback=values.get("LITELLM.SUCCESS_CALLBACK", []),
+            failure_callback=values.get("LITELLM.FAILURE_CALLBACK", []),
+            service_callback=values.get("LITELLM.SERVICE_CALLBACK", []),
+        ),
+    )
 
 
 def _build(monkeypatch, **values):
-    monkeypatch.setattr("pr_agent.algo.ai_handlers.litellm_ai_handler.global_settings", _settings(**values))
-    monkeypatch.setattr(
-        "pr_agent.algo.ai_handlers.litellm_ai_handler.get_settings", lambda: _settings(**values)
-    )
+    monkeypatch.setattr(litellm_ai_handler, "global_settings", _settings(**values))
+    monkeypatch.setattr(litellm_ai_handler, "get_settings", lambda: _settings(**values))
     return litellm_ai_handler.LiteLLMAIHandler()
 
 
-def test_turn_off_message_logging_reaches_litellm(monkeypatch):
-    """Without this, litellm's callbacks attach the whole PR diff to what they emit."""
-    _build(monkeypatch, **{"LITELLM.TURN_OFF_MESSAGE_LOGGING": True})
-
-    assert litellm.turn_off_message_logging is True
-
-
-def test_message_logging_untouched_when_not_configured(monkeypatch):
-    """Absent config must not silently strip content from existing callback users."""
-    _build(monkeypatch)
-
-    assert litellm.turn_off_message_logging is False
+@pytest.mark.parametrize(("settings", "disabled"), [({}, False), ({"LITELLM.TURN_OFF_MESSAGE_LOGGING": True}, True)])
+def test_message_logging_follows_policy(monkeypatch, settings, disabled):
+    _build(monkeypatch, **settings)
+    assert litellm.turn_off_message_logging is disabled
 
 
-def test_litellm_feedback_banner_is_suppressed_by_default(monkeypatch):
-    """Otherwise every provider error prints LiteLLM's "Give Feedback / Get Help" banner to stdout."""
-    _build(monkeypatch)
-
-    assert litellm.suppress_debug_info is True
-
-
-@pytest.mark.parametrize("value", [False, "false", 0])
-def test_litellm_feedback_banner_can_be_kept(monkeypatch, value):
-    _build(monkeypatch, **{"LITELLM.SUPPRESS_DEBUG_INFO": value})
-
-    assert litellm.suppress_debug_info is False
+@pytest.mark.parametrize(("settings", "suppressed"), [
+    ({}, True), *[({"LITELLM.SUPPRESS_DEBUG_INFO": value}, False) for value in (False, "false", 0)],
+])
+def test_litellm_feedback_banner_respects_host_setting(monkeypatch, settings, suppressed):
+    _build(monkeypatch, **settings)
+    assert litellm.suppress_debug_info is suppressed
 
 
 def test_litellm_feedback_banner_opt_out_leaves_an_existing_choice(monkeypatch):
@@ -90,49 +73,26 @@ def test_litellm_feedback_banner_opt_out_leaves_an_existing_choice(monkeypatch):
 
 def test_litellm_feedback_banner_setting_is_host_controlled(monkeypatch):
     """A repository's settings must not turn the process-wide banner back on."""
-    monkeypatch.setattr("pr_agent.algo.ai_handlers.litellm_ai_handler.global_settings", _settings())
-    monkeypatch.setattr(
-        "pr_agent.algo.ai_handlers.litellm_ai_handler.get_settings",
-        lambda: _settings(**{"LITELLM.SUPPRESS_DEBUG_INFO": False}),
-    )
+    monkeypatch.setattr(litellm_ai_handler, "global_settings", _settings())
+    monkeypatch.setattr(litellm_ai_handler, "get_settings", lambda: _settings(**{"LITELLM.SUPPRESS_DEBUG_INFO": False}))
 
     litellm_ai_handler.LiteLLMAIHandler()
 
     assert litellm.suppress_debug_info is True
 
 
-def test_otel_callback_with_pr_agent_telemetry_requests_its_own_span(monkeypatch):
-    """Otherwise litellm writes gen_ai attributes onto pr-agent's command span
-    instead of emitting its own, and the two layers stop being separable."""
-    _build(monkeypatch, **{
-        "LITELLM.SUCCESS_CALLBACK": ["otel"],
-        "OTEL.IS_ENABLED": True,
-    })
-
-    assert os.environ[REQUEST_SPAN_ENV] == "true"
-
-
-@pytest.mark.parametrize("values", [
-    {"LITELLM.SUCCESS_CALLBACK": ["otel"]},  # pr-agent telemetry off
-    {"OTEL.IS_ENABLED": True},               # litellm otel callback off
-    {"LITELLM.SUCCESS_CALLBACK": ["otel"], "OTEL.IS_ENABLED": "FALSE"},  # string false is off
+@pytest.mark.parametrize(("settings", "initial", "expected"), [
+    ({"LITELLM.SUCCESS_CALLBACK": ["otel"], "OTEL.IS_ENABLED": True}, None, "true"),
+    ({"LITELLM.SUCCESS_CALLBACK": ["otel"], "OTEL.IS_ENABLED": True}, "false", "false"),
+    ({"LITELLM.SUCCESS_CALLBACK": ["otel"], "OTEL.IS_ENABLED": "FALSE"}, None, None),
+    ({"LITELLM.SUCCESS_CALLBACK": ["otel"]}, None, None),
+    ({"OTEL.IS_ENABLED": True}, None, None),
 ])
-def test_request_span_env_untouched_unless_both_layers_on(monkeypatch, values):
-    _build(monkeypatch, **values)
-
-    assert REQUEST_SPAN_ENV not in os.environ
-
-
-def test_explicit_request_span_override_is_preserved(monkeypatch):
-    """setdefault, not set: an operator who turned this off keeps it off."""
-    monkeypatch.setenv(REQUEST_SPAN_ENV, "false")
-
-    _build(monkeypatch, **{
-        "LITELLM.SUCCESS_CALLBACK": ["otel"],
-        "OTEL.IS_ENABLED": True,
-    })
-
-    assert os.environ[REQUEST_SPAN_ENV] == "false"
+def test_litellm_requests_own_span_when_both_layers_enabled(monkeypatch, settings, initial, expected):
+    if initial is not None:
+        monkeypatch.setenv(REQUEST_SPAN_ENV, initial)
+    _build(monkeypatch, **settings)
+    assert os.getenv(REQUEST_SPAN_ENV) == expected
 
 
 @pytest.mark.parametrize(
@@ -145,11 +105,8 @@ def test_explicit_request_span_override_is_preserved(monkeypatch):
 )
 def test_repo_settings_cannot_install_litellm_callbacks(monkeypatch, config_key, callback_name):
     """Repository settings cannot install callbacks shared with later requests."""
-    monkeypatch.setattr("pr_agent.algo.ai_handlers.litellm_ai_handler.global_settings", _settings())
-    monkeypatch.setattr(
-        "pr_agent.algo.ai_handlers.litellm_ai_handler.get_settings",
-        lambda: _settings(**{config_key: ["otel"]}),
-    )
+    monkeypatch.setattr(litellm_ai_handler, "global_settings", _settings())
+    monkeypatch.setattr(litellm_ai_handler, "get_settings", lambda: _settings(**{config_key: ["otel"]}))
 
     litellm_ai_handler.LiteLLMAIHandler()
 
