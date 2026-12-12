@@ -37,8 +37,8 @@ async def complete_anthropic_messages(
 
     if route.provider != "anthropic" or route.transport_model != request.transport_model or not base_url:
         raise ValueError("Expected a resolved native Anthropic Messages route")
-    if request.streaming or not request.messages:
-        raise ValueError("Native Anthropic Messages requires a prepared non-streaming text request")
+    if not request.messages:
+        raise ValueError("Native Anthropic Messages requires a prepared text request")
     messages = []
     for message in request.messages:
         content = message.get("content")
@@ -67,6 +67,12 @@ async def complete_anthropic_messages(
             raise ValueError("Native Anthropic Messages requires a prepared output cap for this model")
         max_tokens = _SONNET_DEFAULT_MAX_TOKENS
 
+    chat_model = ChatAnthropic
+    if request.streaming:
+        from pr_agent.algo.ai_handlers.providers._anthropic_streaming import AnthropicStreamingChatModel
+
+        chat_model = AnthropicStreamingChatModel
+
     async def build_model(client):
         sdk = anthropic.AsyncAnthropic(
             base_url=base_url, api_key=api_key or None, auth_token=None if api_key else auth_token,
@@ -82,10 +88,11 @@ async def complete_anthropic_messages(
             headers.setdefault("authorization", anthropic.Omit())
         # Explicit SDK defaults still inherit ANTHROPIC_CUSTOM_HEADERS at construction.
         sdk._custom_headers = headers
-        return ChatAnthropic(
+        return chat_model(
             model=model, max_tokens=max_tokens, temperature=request.temperature,
             thinking=request.thinking, output_config=request.output_config,
             async_client=sdk, api_key="", auth_token=None, max_retries=0, anthropic_proxy=None,
+            **({"streaming": True} if request.streaming else {}),
         )
 
     try:

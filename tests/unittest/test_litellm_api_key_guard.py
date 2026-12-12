@@ -90,6 +90,43 @@ def _sdk_chat_event(delta=None, finish=None, counts=None, *, model="gpt-4o"):
     return f"data: {json.dumps(data)}\n\n".encode()
 
 
+def _sdk_anthropic_stream(http, request, mode, body, reading, closed, disconnected):
+    def event(kind, **payload):
+        return f"event: {kind}\ndata: {json.dumps(dict(payload, type=kind))}\n\n".encode()
+
+    class Stream(http.AsyncByteStream):
+        async def __aiter__(self):
+            initial = {"input_tokens": 5, "output_tokens": 1, "cache_creation_input_tokens": 3,
+                       "cache_read_input_tokens": 7}
+            yield event("message_start", message=dict(body, content=[], stop_reason=None, usage=initial))
+            for index, block in enumerate(body["content"]):
+                key = block["type"]
+                yield event("content_block_start", index=index, content_block={**block, key: ""})
+                yield event("content_block_delta", index=index, delta={"type": f"{key}_delta", key: block[key]})
+                if mode == "cancel":
+                    reading.set()
+                    await asyncio.Future()
+                yield event("content_block_stop", index=index)
+            if mode == "repeated":
+                yield event("message_delta", delta={"stop_reason": None, "stop_sequence": None},
+                            usage={"input_tokens": 9, "output_tokens": 2})
+                yield event("content_block_start", index=1, content_block={"type": "text", "text": ""})
+                yield event("content_block_delta", index=1, delta={"type": "text_delta", "text": "late text"})
+                yield event("content_block_stop", index=1)
+            if mode != "eof":
+                usage = {} if mode == "no_usage" else {"usage": {"output_tokens": 4}}
+                reason = "max_tokens" if mode == "repeated" else body["stop_reason"]
+                yield event("message_delta", delta={"stop_reason": reason, "stop_sequence": None}, **usage)
+            if mode != "adaptive":
+                yield event("message_stop")
+
+        async def aclose(self):
+            closed.append(self)
+            disconnected.set()
+
+    return http.Response(200, request=request, headers={"content-type": "text/event-stream"}, stream=Stream())
+
+
 @pytest.fixture(autouse=True)
 def isolate_provider_state(monkeypatch):
     from google.auth import pluggable
@@ -3706,9 +3743,13 @@ async def test_request_setting_overrides_native_provider_key(monkeypatch):
     ("cache", "settings", "ordinary-key", None),
     ("extended", "settings", "ordinary-key", None),
     ("adaptive", "settings", "ordinary-key", None),
+    *((f"stream_{mode}", "settings", "ordinary-key", None)
+      for mode in ("cache", "adaptive", "no_usage", "repeated", "eof", "cancel")),
 ))
 @pytest.mark.asyncio
 async def test_native_anthropic_captured_literal_key(monkeypatch, entrypoint, source, api_key, bearer):
+    mode = entrypoint.removeprefix("stream_")
+    streaming = mode != entrypoint
     paired = entrypoint not in ("chat", "probe")
     if entrypoint == "probe":
         # The minimal probe is system-only; let native LiteLLM add its user message
@@ -3716,7 +3757,7 @@ async def test_native_anthropic_captured_literal_key(monkeypatch, entrypoint, so
         monkeypatch.setattr(litellm, "modify_params", True)
     overrides = {"ANTHROPIC.KEY": api_key} if source == "settings" else {}
     system = "sys"
-    if entrypoint == "cache":
+    if mode == "cache":
         control = {"type": "ephemeral", "ttl": "1h"}
         overrides["LITELLM.CACHE_CONTROL_INJECTION_POINTS"] = [
             {"location": "message", "role": "system", "control": control}
@@ -3731,13 +3772,14 @@ async def test_native_anthropic_captured_literal_key(monkeypatch, entrypoint, so
     settings = _make_settings(overrides)
     if paired:
         settings.config.get = {
-            "max_output_tokens": 2048 if not api_key else 4096 if entrypoint == "adaptive" else 0,
-            "enable_claude_extended_thinking": entrypoint == "extended",
+            "max_output_tokens": 2048 if not api_key else 4096 if mode == "adaptive" else 0,
+            "enable_claude_extended_thinking": mode == "extended",
             "claude_extended_thinking_budget_tokens": 2048,
             "claude_extended_thinking_max_output_tokens": 4096,
-            "enable_claude_adaptive_thinking": entrypoint == "adaptive",
+            "enable_claude_adaptive_thinking": mode == "adaptive",
+            "num_retries": 2,
         }.get
-        settings.config.reasoning_effort = "high" if entrypoint == "adaptive" else None
+        settings.config.reasoning_effort = "high" if mode == "adaptive" else None
         monkeypatch.setattr(litellm_helpers, "get_settings", lambda: settings)
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings if paired else _make_settings(overrides))
     if source == "environment":
@@ -3761,28 +3803,59 @@ async def test_native_anthropic_captured_literal_key(monkeypatch, entrypoint, so
         monkeypatch.setenv(
             "ANTHROPIC_CUSTOM_HEADERS", "Authorization: Bearer foreign\nX-API-Key: foreign\nX-Foreign: x",
         )
-    captured = []
+    captured, closed = [], []
+    reading, disconnected = asyncio.Event(), asyncio.Event()
     model = "anthropic/" + {
         "cache": "claude-sonnet-5", "extended": "claude-opus-4-6", "adaptive": "claude-opus-4-8",
-    }.get(entrypoint, "claude-sonnet-4")
+    }.get(mode, "claude-sonnet-4")
+    if streaming:
+        handler.streaming_required_models = [model]
     content = "  ok  " if paired else "ok"
-    reason = "max_tokens" if paired and not api_key else "end_turn"
+    length = (paired and not api_key) or (streaming and mode == "adaptive")
+    reason = "max_tokens" if length else "end_turn"
     blocks = [{"type": "text", "text": content}]
-    if entrypoint in ("extended", "adaptive"):
+    if mode in ("extended", "adaptive"):
         blocks.insert(0, {"type": "thinking", "thinking": "synthetic hidden thought", "signature": "fixture"})
 
     def response(request, http=httpx):
         captured.append(request)
-        return http.Response(200, request=request, json={
+        body = {
             "id": "test", "type": "message", "role": "assistant", "model": model.removeprefix("anthropic/"),
             "content": blocks, "stop_reason": reason, "stop_sequence": None,
             "usage": {"input_tokens": 1, "output_tokens": 1},
-        })
+        }
+        if streaming:
+            return _sdk_anthropic_stream(http, request, mode, body, reading, closed, disconnected)
+        return http.Response(200, request=request, json=body)
+
+    async def complete(call, interrupted_error):
+        if mode == "eof":
+            with pytest.raises(interrupted_error):
+                await call
+        elif mode == "cancel":
+            reading.clear()
+            disconnected.clear()
+            task = asyncio.create_task(call)
+            try:
+                await asyncio.wait_for(reading.wait(), 5)
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            await asyncio.wait_for(disconnected.wait(), 5)
+        else:
+            return await call
 
     async def send(client, request, **kwargs):
         return response(request)
 
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    if streaming:
+        legacy_transport = httpx.MockTransport(response)
+        monkeypatch.setattr(httpx.AsyncClient, "_transport_for_url", lambda client, url: legacy_transport)
+    else:
+        monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    run = init_run_details()
+    legacy_sends = 2 if mode == "eof" else 1
     async with _native_chat_logging_worker(monkeypatch):
         if api_key is None and bearer is None:
             with pytest.raises(litellm.AuthenticationError):
@@ -3790,10 +3863,10 @@ async def test_native_anthropic_captured_literal_key(monkeypatch, entrypoint, so
             assert not captured
         else:
             if paired:
-                legacy_result = await handler.chat_completion(model, system, "usr")
+                legacy_result = await complete(handler.chat_completion(model, system, "usr"), MidStreamFallbackError)
             else:
                 await _invoke_chat_or_probe(handler, model, entrypoint)
-            assert len(captured) == 1
+            assert len(captured) == legacy_sends
             assert str(captured[0].url) == f"{endpoint}/v1/messages"
             assert captured[0].headers.get_list("x-api-key") == ([api_key] if api_key else [])
             assert captured[0].headers.get_list("authorization") == ([] if api_key else [f"Bearer {bearer}"])
@@ -3809,38 +3882,50 @@ async def test_native_anthropic_captured_literal_key(monkeypatch, entrypoint, so
         run_attempt = AsyncMock(wraps=agent_ai_handler.run_agent_attempt)
         monkeypatch.setattr(agent_ai_handler, "run_agent_attempt", run_attempt)
         transport = httpx2.MockTransport(lambda request: response(request, httpx2))
-        assert len(plans) == len(routes) == 1
-        result, usage = await complete_prepared_chat(
+        assert len(plans) == len(routes) == legacy_sends
+        client = httpx2.AsyncClient(transport=transport)
+        completion = await complete(complete_prepared_chat(
             plans[0], routes[0], base_url=prepared["api_base"], api_key=handler._captured_api_key("anthropic") or "",
             auth_token=handler._anthropic_auth_token, extra_headers=prepared["headers"],
-            http_client_factory=lambda: httpx2.AsyncClient(transport=transport),
-        )
+            http_client_factory=lambda: client,
+        ), InterruptedStreamError)
         with pytest.raises(ValueError, match="Unsupported prepared Anthropic options"):
             await complete_prepared_chat(replace(plans[0], user="synthetic"), routes[0], base_url=endpoint,
                                          api_key="test-key", http_client_factory=MagicMock(side_effect=AssertionError))
         telemetry = run_attempt.await_args.args[0]._async_client.open_telemetry
         assert telemetry["propagation"] is False and telemetry["traces"]["enabled"] is False
-        baseline, candidate = captured
+        assert len(captured) == legacy_sends + 1 and client.is_closed
+        baseline, candidate = captured[0], captured[-1]
         assert candidate.method == baseline.method and str(candidate.url) == str(baseline.url)
         body = json.loads(candidate.content)
         assert body == json.loads(baseline.content)
-        assert body["max_tokens"] == (4096 if not api_key or entrypoint in ("extended", "adaptive") else 128_000)
-        if entrypoint == "cache":
+        assert body["max_tokens"] == (4096 if not api_key or mode in ("extended", "adaptive") else 128_000)
+        if streaming:
+            assert body["stream"] is True and "stream_options" not in body
+            assert len(closed) == len(captured)
+        if mode == "cache":
             assert body["system"] == [
                 {"type": "text", "text": text, "cache_control": control} for text in (prefix, "sys")
             ]
             assert "temperature" not in body
-        if entrypoint == "extended":
+        if mode == "extended":
             assert body["thinking"] == {"type": "enabled", "budget_tokens": 2048} and body["temperature"] == 1
             assert "output_config" not in body
-        if entrypoint == "adaptive":
+        if mode == "adaptive":
             assert body["thinking"] == {"type": "adaptive"} and body["output_config"] == {"effort": "high"}
             assert "temperature" not in body
         for header in ("x-api-key", "authorization", "x-owned", "anthropic-version", "x-foreign"):
             assert candidate.headers.get_list(header) == baseline.headers.get_list(header)
         assert candidate.headers.get_list("x-stainless-retry-count") == ["0"]
-        assert (result.text, result.finish_reason) == legacy_result == (content, "stop" if api_key else "length")
-        assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (1, 1, 2)
+        if completion is None:
+            assert legacy_result is None and run.num_ai_calls == 0
+        else:
+            result, usage = completion
+            assert (result.text, result.finish_reason) == legacy_result == (content, "length" if length else "stop")
+            expected = {"no_usage": (15, 1, 16), "repeated": (19, 2, 21)}.get(mode, (15, 4, 19))
+            assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (
+                expected if streaming else (1, 1, 2)
+            ) == (run.prompt_tokens, run.completion_tokens, run.total_tokens)
 
 
 @pytest.mark.parametrize("entrypoint", ("chat", "probe"))

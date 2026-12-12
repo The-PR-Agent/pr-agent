@@ -53,94 +53,44 @@ def _settings(value):
     return lambda: FakeSettings(settings_values={"LITELLM.CACHE_CONTROL_INJECTION_POINTS": value})
 
 
-@pytest.mark.asyncio
-async def test_native_toml_list_is_passed_through(monkeypatch):
-    # TOML arrays are parsed by Dynaconf into native Python lists; accept them as-is.
-    points = [{"location": "message", "role": "system"}]
-    monkeypatch.setattr(litellm_handler, "get_settings", _settings(points))
+@pytest.fixture
+def model_call(monkeypatch):
+    completion = AsyncMock(return_value=_mock_response())
+    monkeypatch.setattr(litellm_handler, "acompletion", completion)
+    return completion
 
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
-        mock_call.return_value = _mock_response()
-        handler = litellm_handler.LiteLLMAIHandler()
-        await handler.chat_completion(model="claude-sonnet-5", system="sys", user="usr")
 
-    assert mock_call.call_args.kwargs["cache_control_injection_points"] == points
+_POINTS = [{"location": "message", "role": "system"}]
 
 
 @pytest.mark.asyncio
-async def test_json_string_is_parsed(monkeypatch):
-    # A JSON string (e.g. from an environment-variable override) is decoded to a list.
-    monkeypatch.setattr(litellm_handler, "get_settings", _settings('[{"location": "message", "role": "system"}]'))
-
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
-        mock_call.return_value = _mock_response()
-        handler = litellm_handler.LiteLLMAIHandler()
-        await handler.chat_completion(model="claude-sonnet-5", system="sys", user="usr")
-
-    assert mock_call.call_args.kwargs["cache_control_injection_points"] == [{"location": "message", "role": "system"}]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("value", [None, [], ""])
-async def test_absent_or_empty_setting_is_backwards_compatible(monkeypatch, value):
+@pytest.mark.parametrize(("value", "model", "expected"), (
+    (_POINTS, "claude-sonnet-5", _POINTS),
+    ('[{"location": "message", "role": "system"}]', "claude-sonnet-5", _POINTS),
+    *((value, "claude-sonnet-5", None) for value in (None, [], "")),
+    (_POINTS, "gpt-4o", None),
+))
+async def test_cache_injection_points_forwarding(monkeypatch, model_call, value, model, expected):
     monkeypatch.setattr(litellm_handler, "get_settings", _settings(value))
-
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
-        mock_call.return_value = _mock_response()
-        handler = litellm_handler.LiteLLMAIHandler()
-        await handler.chat_completion(model="claude-sonnet-5", system="sys", user="usr")
-
-    assert "cache_control_injection_points" not in mock_call.call_args.kwargs
+    await litellm_handler.LiteLLMAIHandler().chat_completion(model=model, system="sys", user="usr")
+    kwargs = model_call.call_args.kwargs
+    if expected is None:
+        assert "cache_control_injection_points" not in kwargs
+    else:
+        assert kwargs["cache_control_injection_points"] == expected
 
 
 @pytest.mark.asyncio
-async def test_invalid_json_string_raises_value_error_and_is_not_retried(monkeypatch):
-    # A malformed config is deterministic: it must surface as ValueError, never be wrapped as
-    # openai.APIError (which the @retry decorator would retry) and never reach the model call.
-    monkeypatch.setattr(litellm_handler, "get_settings", _settings("{not valid json"))
-
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
-        mock_call.return_value = _mock_response()
-        handler = litellm_handler.LiteLLMAIHandler()
-
-        with pytest.raises(ValueError) as exc_info:
-            await handler.chat_completion(model="claude-sonnet-5", system="sys", user="usr")
-
+@pytest.mark.parametrize(("value", "message"), (
+    ("{not valid json", "CACHE_CONTROL_INJECTION_POINTS"),
+    *((value, "must be a JSON/TOML array") for value in ({"location": "message"}, 42, {}, 0, False)),
+))
+async def test_invalid_cache_injection_points_are_not_retried(monkeypatch, model_call, value, message):
+    monkeypatch.setattr(litellm_handler, "get_settings", _settings(value))
+    with pytest.raises(ValueError, match=message) as exc_info:
+        await litellm_handler.LiteLLMAIHandler().chat_completion(model="claude-sonnet-5", system="sys", user="usr")
     assert not isinstance(exc_info.value, (openai.APIError, tenacity.RetryError))
-    assert "CACHE_CONTROL_INJECTION_POINTS" in str(exc_info.value)
-    assert mock_call.call_count == 0
-
-
-@pytest.mark.asyncio
-# Includes falsy-but-malformed values (0, False, {}) that must NOT be silently treated as "unset".
-@pytest.mark.parametrize("value", [{"location": "message"}, 42, {}, 0, False])
-async def test_non_list_value_raises_value_error(monkeypatch, value):
-    monkeypatch.setattr(litellm_handler, "get_settings", _settings(value))
-
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
-        mock_call.return_value = _mock_response()
-        handler = litellm_handler.LiteLLMAIHandler()
-
-        with pytest.raises(ValueError) as exc_info:
-            await handler.chat_completion(model="claude-sonnet-5", system="sys", user="usr")
-
-    assert "must be a JSON/TOML array" in str(exc_info.value)
-    assert mock_call.call_count == 0
-
-
-@pytest.mark.asyncio
-async def test_not_injected_for_non_anthropic_model(monkeypatch):
-    # The kwarg is Anthropic-specific; a valid config must not be passed through for other providers,
-    # so litellm.drop_params=off deployments don't get their request rejected.
-    points = [{"location": "message", "role": "system"}]
-    monkeypatch.setattr(litellm_handler, "get_settings", _settings(points))
-
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
-        mock_call.return_value = _mock_response()
-        handler = litellm_handler.LiteLLMAIHandler()
-        await handler.chat_completion(model="gpt-4o", system="sys", user="usr")
-
-    assert "cache_control_injection_points" not in mock_call.call_args.kwargs
+    model_call.assert_not_called()
 
 
 # A Bedrock application inference profile ARN carries no model name, so the thinking overrides
@@ -161,42 +111,20 @@ def _arn_settings(points, config_values=None):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "config_values",
-    [
-        {"claude_adaptive_thinking_models_override": [_PROFILE_ARN]},
-        {"claude_extended_thinking_models_override": [_PROFILE_ARN]},
-    ],
-)
-async def test_arn_in_thinking_override_receives_cache_control_injection_points(monkeypatch, config_values):
-    points = [{"location": "message", "role": "system"}]
-    monkeypatch.setattr(litellm_handler, "get_settings", _arn_settings(points, config_values))
+@pytest.mark.parametrize(("config_values", "forwards"), (
+    ({"claude_adaptive_thinking_models_override": [_PROFILE_ARN]}, True),
+    ({"claude_extended_thinking_models_override": [_PROFILE_ARN]}, True),
+    ({"claude_adaptive_thinking_models_override": []}, False),
+))
+async def test_arn_in_thinking_override_controls_cache_injection(monkeypatch, model_call, config_values, forwards):
+    monkeypatch.setattr(litellm_handler, "get_settings", _arn_settings(_POINTS, config_values))
     monkeypatch.setattr(litellm_handler.litellm.utils, "supports_prompt_caching", lambda model: False)
-
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
-        mock_call.return_value = _mock_response()
-        handler = litellm_handler.LiteLLMAIHandler()
-        await handler.chat_completion(model=_PROFILE_ARN, system="sys", user="usr")
-
-    assert mock_call.call_args.kwargs["cache_control_injection_points"] == points
-
-
-@pytest.mark.asyncio
-async def test_arn_not_in_thinking_override_does_not_receive_cache_control_injection_points(monkeypatch):
-    points = [{"location": "message", "role": "system"}]
-    monkeypatch.setattr(
-        litellm_handler,
-        "get_settings",
-        _arn_settings(points, {"claude_adaptive_thinking_models_override": []}),
-    )
-    monkeypatch.setattr(litellm_handler.litellm.utils, "supports_prompt_caching", lambda model: False)
-
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
-        mock_call.return_value = _mock_response()
-        handler = litellm_handler.LiteLLMAIHandler()
-        await handler.chat_completion(model=_PROFILE_ARN, system="sys", user="usr")
-
-    assert "cache_control_injection_points" not in mock_call.call_args.kwargs
+    await litellm_handler.LiteLLMAIHandler().chat_completion(model=_PROFILE_ARN, system="sys", user="usr")
+    kwargs = model_call.call_args.kwargs
+    if forwards:
+        assert kwargs["cache_control_injection_points"] == _POINTS
+    else:
+        assert "cache_control_injection_points" not in kwargs
 
 
 def _warn_settings(points=None):
@@ -208,46 +136,27 @@ def _warn_settings(points=None):
 
 
 @pytest.mark.asyncio
-async def test_warns_once_when_model_does_not_support_prompt_caching(monkeypatch):
-    # The call must still go through (caching is best effort), but the operator needs one
-    # audible warning per (model, reason) that their config cannot take effect.
+@pytest.mark.parametrize(("model", "reason"), (
+    ("claude-sonnet-5", "does not support prompt caching"),
+    ("gpt-4o", "does not route to an Anthropic Claude model"),
+))
+async def test_warns_once_when_prompt_caching_cannot_apply(monkeypatch, model_call, model, reason):
     mock_logger = MagicMock()
     monkeypatch.setattr(litellm_handler, "get_logger", lambda: mock_logger)
     monkeypatch.setattr(litellm_handler, "_ANTHROPIC_CACHE_WARNING_LOG", set())
     monkeypatch.setattr(litellm_handler, "get_settings", _warn_settings())
-    monkeypatch.setattr(litellm_handler.litellm.utils, "supports_prompt_caching", lambda model: False)
-
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
-        mock_call.return_value = _mock_response()
-        handler = litellm_handler.LiteLLMAIHandler()
-        await handler.chat_completion(model="claude-sonnet-5", system="sys", user="usr")
-        await handler.chat_completion(model="claude-sonnet-5", system="sys", user="usr")
-
-    assert mock_call.call_count == 2
+    if model == "claude-sonnet-5":
+        monkeypatch.setattr(litellm_handler.litellm.utils, "supports_prompt_caching", lambda model: False)
+    handler = litellm_handler.LiteLLMAIHandler()
+    for _ in range(2):
+        await handler.chat_completion(model=model, system="sys", user="usr")
+    assert model_call.call_count == 2
     warning_texts = [call.args[0] for call in mock_logger.warning.call_args_list]
-    assert len([text for text in warning_texts if "does not support prompt caching" in text]) == 1
-    assert "claude-sonnet-5" in warning_texts[0]
-
-
-@pytest.mark.asyncio
-async def test_warns_once_for_non_anthropic_model_even_though_forwarding_is_gated(monkeypatch):
-    # A non-Claude model never gets the kwarg forwarded, but it must no longer be silently
-    # dropped in a debug line: the operator gets one warning naming the model and the reason.
-    mock_logger = MagicMock()
-    monkeypatch.setattr(litellm_handler, "get_logger", lambda: mock_logger)
-    monkeypatch.setattr(litellm_handler, "_ANTHROPIC_CACHE_WARNING_LOG", set())
-    monkeypatch.setattr(litellm_handler, "get_settings", _warn_settings())
-
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
-        mock_call.return_value = _mock_response()
-        handler = litellm_handler.LiteLLMAIHandler()
-        await handler.chat_completion(model="gpt-4o", system="sys", user="usr")
-        await handler.chat_completion(model="gpt-4o", system="sys", user="usr")
-
-    assert mock_call.call_count == 2
-    assert "cache_control_injection_points" not in mock_call.call_args.kwargs
-    warning_texts = [call.args[0] for call in mock_logger.warning.call_args_list]
-    assert len([text for text in warning_texts if "does not route to an Anthropic Claude model" in text]) == 1
+    assert len([text for text in warning_texts if reason in text]) == 1
+    if model == "claude-sonnet-5":
+        assert model in warning_texts[0]
+    else:
+        assert "cache_control_injection_points" not in model_call.call_args.kwargs
 
 
 def test_anthropic_routed_alias_without_metadata_is_silent(monkeypatch):
