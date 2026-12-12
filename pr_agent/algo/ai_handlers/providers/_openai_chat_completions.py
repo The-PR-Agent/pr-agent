@@ -44,6 +44,16 @@ def _chat_finish_reason(reason: object) -> str:
     return "stop"
 
 
+def _chat_response_error(
+    message: str, response: httpx.Response, status_error: type[BadRequestError | InternalServerError] | None = None,
+) -> APIError:
+    request = httpx.Request("POST", "/chat/completions")
+    if status_error is None:
+        return APIError(message, request=request, body=None)
+    clean_response = httpx.Response(response.status_code, request=request)
+    return status_error(message, response=clean_response, body=None)
+
+
 class OpenAIChatCompletionsClient(AsyncOpenAI):
     """Inspect complete Chat Completions before LangChain converts the choices."""
 
@@ -73,7 +83,7 @@ class OpenAIChatCompletionsClient(AsyncOpenAI):
         except (JSONDecodeError, UnicodeDecodeError):
             if not validate:
                 raise
-        raise APIError("Invalid Chat Completions response", request=response.request, body=None) from None
+        raise _chat_response_error("Invalid Chat Completions response", response)
 
     def _process_response_data(
         self, *, data: object, cast_to: type[_ResponseT], response: httpx.Response,
@@ -86,23 +96,23 @@ class OpenAIChatCompletionsClient(AsyncOpenAI):
     @staticmethod
     def _normalize_chat_completion(data: object, response: httpx.Response) -> object:
         if not isinstance(data, dict):
-            raise InternalServerError("Invalid Chat Completions response", response=response, body=None)
+            raise _chat_response_error("Invalid Chat Completions response", response, InternalServerError)
         error = data.get("error")
         if isinstance(error, dict):
             code = error.get("code")
             if error.get("message") or code is not None:
                 error_type = InternalServerError if type(code) is int and code >= 500 else BadRequestError
-                raise error_type("Error in Chat Completions response", response=response, body=None)
+                raise _chat_response_error("Error in Chat Completions response", response, error_type)
             data = {key: value for key, value in data.items() if key != "error"}
         elif error is not None and error != "":
-            raise BadRequestError("Error in Chat Completions response", response=response, body=None)
+            raise _chat_response_error("Error in Chat Completions response", response, BadRequestError)
         choices = data.get("choices")
         if not isinstance(choices, list):
-            raise InternalServerError("Invalid choices in Chat Completions response", response=response, body=None)
+            raise _chat_response_error("Invalid choices in Chat Completions response", response, InternalServerError)
         if not choices:
-            raise APIError("No choices in model response", request=response.request, body=None)
+            raise _chat_response_error("No choices in model response", response)
         if any(not isinstance(choice, dict) or not isinstance(choice.get("message"), dict) for choice in choices):
-            raise InternalServerError("Invalid message in Chat Completions response", response=response, body=None)
+            raise _chat_response_error("Invalid message in Chat Completions response", response, InternalServerError)
         return {
             **data,
             "choices": [{**choice, "finish_reason": _chat_finish_reason(choice.get("finish_reason"))}
@@ -143,6 +153,7 @@ class OpenAIStreamingChatModel(ChatOpenAI):
     ) -> AsyncIterator[ChatGenerationChunk]:
         reason = None
         usage = None
+        interrupted_by = None
         try:
             async with aclosing(super()._astream(messages, stop, run_manager, **kwargs)) as stream:
                 async for chunk in stream:
@@ -155,11 +166,13 @@ class OpenAIStreamingChatModel(ChatOpenAI):
                     yield chunk
         except (httpx.ReadError, httpx.ReadTimeout, httpx.RemoteProtocolError) as exc:
             if not reason or isinstance(exc, httpx.ReadTimeout):
-                raise InterruptedStreamError(
-                    "Connection interrupted while reading the stream",
-                    request=httpx.Request("POST", self.model_name),
-                    body=None,
-                ) from exc
+                interrupted_by = type(exc)
+        if interrupted_by is not None:
+            request = httpx.Request("POST", "/chat/completions")
+            message = "Connection interrupted while reading the stream"
+            raise InterruptedStreamError(message, request=request, body=None) from interrupted_by(
+                message, request=request,
+            )
         if not reason:
             raise InterruptedStreamError(
                 "Stream ended before a finish reason was received",

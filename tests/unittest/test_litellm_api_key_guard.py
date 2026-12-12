@@ -2409,7 +2409,6 @@ async def test_copilot_transport_preserves_native_headers(monkeypatch, tmp_path,
     *(("azure", "probe", f"langchain_{version}_key_{case}", "deployed-blue")
       for version, case in product(("classic", "v1"), ("empty", "omitted", "null", "400", "429", "500", "timeout"))),
 ))
-@pytest.mark.asyncio
 async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, scenario, model_id):
     is_azure = provider == "azure"
     version, _, azure_auth = scenario.removeprefix("langchain_").partition("_")
@@ -2854,7 +2853,7 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeyp
             if stream in ("usage", "combined", "cumulative") or (isinstance(stream, type) and reason):
                 yield _sdk_chat_event(counts=(2, 4, 6) if cumulative else (1, 2, 3))
             if isinstance(stream, type):
-                raise stream("stream interruption")
+                raise stream("secret stream marker", request=requests[-1])
             if stream != "eof":
                 yield b"data: [DONE]\n\n"
 
@@ -2910,6 +2909,14 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeyp
         assert run.num_ai_calls == 0
         if not rejected and expected_error is not MidStreamFallbackError:
             assert raised.value.body is None
+        if candidate and (isinstance(content, dict) or expected_error is InterruptedStreamError):
+            failure = raised.value
+            while failure is not None:
+                assert "authorization" not in failure.request.headers and not failure.request.content
+                assert "secret stream marker" not in str(failure)
+                if isinstance(failure, openai.APIStatusError):
+                    assert not failure.response.content and not failure.response.headers
+                failure = failure.__cause__ or failure.__context__
         classify = completion_retry.is_rejected_request if candidate else litellm_handler._is_rejected_request
         assert classify(raised.value) is rejected
         if not rejected and expected_error not in (openai.InternalServerError, openai.BadRequestError,
@@ -3005,8 +3012,8 @@ async def test_agent_chat_raw_body_preserves_model_fallback(monkeypatch, content
         try:
             return await handler.chat_completion(model, "sys", "usr")
         except openai.APIError as error:
-            assert type(error) is openai.APIError and error.body is None
-            assert (error.request.method, str(error.request.url)) == (requests[-1].method, str(requests[-1].url))
+            assert type(error) is openai.APIError and error.body is None and not error.request.content
+            assert (error.request.method, str(error.request.url)) == ("POST", "/chat/completions")
             assert str(error) == "Invalid Chat Completions response" and error.__cause__ is None
             assert not completion_retry.is_rejected_request(error)
             raise
@@ -3026,7 +3033,6 @@ async def test_agent_chat_raw_body_preserves_model_fallback(monkeypatch, content
 @pytest.mark.parametrize("azure", (False, True))
 @pytest.mark.parametrize("stream", (False, True))
 @pytest.mark.parametrize("experimental", (False, True))
-@pytest.mark.asyncio
 async def test_native_text_sdk_headers_survive_delayed_stream(monkeypatch, azure, stream, experimental):
     settings = _make_settings({
         "OPENAI.KEY": "handler-key", "OPENAI.API_BASE": "https://text-handler.example/v1",
@@ -3085,7 +3091,6 @@ async def test_native_text_sdk_headers_survive_delayed_stream(monkeypatch, azure
     assert litellm_handler._SDK_HEADER_MARKER not in request.headers
 
 
-@pytest.mark.asyncio
 async def test_concurrent_sdk_requests_isolate_cached_default_headers(monkeypatch):
     settings = _make_settings({
         "OPENAI.KEY": "shared-handler-key", "OPENAI.API_BASE": "https://concurrent-sdk.example/v1",
@@ -3123,7 +3128,6 @@ async def test_concurrent_sdk_requests_isolate_cached_default_headers(monkeypatc
 @pytest.mark.parametrize("entrypoint", ("chat", "probe"))
 @pytest.mark.parametrize("api_version", ("2024-02-15-preview", "v1"))
 @pytest.mark.parametrize("ad_auth", (False, True))
-@pytest.mark.asyncio
 async def test_azure_deployment_selects_sdk_header_boundary(monkeypatch, entrypoint, api_version, ad_auth):
     settings = _make_settings({
         "OPENAI.KEY": None if ad_auth else "handler-key", "OPENAI.API_TYPE": "azure",
@@ -3241,7 +3245,6 @@ def test_sdk_header_logging_proxy_does_not_publish_or_mutate_marker():
     assert "synthetic-secret" not in str(marker)
 
 
-@pytest.mark.asyncio
 async def test_sdk_header_context_resets_after_cancellation():
     async def cancelled(**kwargs):
         assert litellm_handler._sdk_request_headers.get() is not None
@@ -3296,7 +3299,6 @@ def test_sdk_snapshot_token_is_rejected_by_http_layer_when_unconsumed():
         cloud_auth._sdk_header_snapshots.pop(token, None)
 
 
-@pytest.mark.asyncio
 async def test_sdk_snapshot_is_released_after_call_stream_close_and_discard():
     import gc
 
@@ -4442,7 +4444,6 @@ async def test_custom_openai_key_is_forwarded_without_gateway_base(monkeypatch):
 
 @pytest.mark.parametrize("model", ("gpt-4o", "custom_openai/my-model"))
 @pytest.mark.parametrize("environment_variable", ("OPENAI_BASE_URL", "OPENAI_API_BASE"))
-@pytest.mark.asyncio
 async def test_openai_endpoint_added_after_handler_does_not_redirect_request(
     monkeypatch,
     model,
@@ -4458,7 +4459,6 @@ async def test_openai_endpoint_added_after_handler_does_not_redirect_request(
     assert kwargs["api_base"] == litellm_handler.OPENAI_DEFAULT_API_BASE
 
 
-@pytest.mark.asyncio
 async def test_native_custom_openai_key_shadows_residual_global(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "native-openai-key")
     monkeypatch.setattr(litellm, "api_key", "another-request-key")
