@@ -100,9 +100,21 @@ class OpenAIResponsesChatModel(ChatOpenAI):
         return payload
 
     async def _agenerate(self, *args, **kwargs) -> ChatResult:
-        result = await super()._agenerate(*args, **kwargs)
-        metadata = result.generations[0].message.response_metadata
-        incomplete_reason = (metadata.get("incomplete_details") or {}).get("reason")
+        result = None
+        try:
+            result = await super()._agenerate(*args, **kwargs)
+            metadata = result.generations[0].message.response_metadata
+            incomplete_reason = (metadata.get("incomplete_details") or {}).get("reason")
+        except Exception as error:
+            # LangChain attaches the live HTTPX exchange when it cannot read a received response.
+            if isinstance(error, openai.APIError) or not (
+                result is not None or isinstance(getattr(error, "response", None), httpx.Response)
+            ):
+                raise
+            result = None
+        if result is None:
+            response = httpx.Response(200, request=httpx.Request("POST", "/responses"))
+            raise openai.APIStatusError("OpenAI Responses request failed", response=response, body=None)
         if incomplete_reason == "content_filter":
             metadata["finish_reason"] = "content_filter"
         elif incomplete_reason is not None or metadata.get("status") == "incomplete":

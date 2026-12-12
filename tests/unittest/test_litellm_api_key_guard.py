@@ -3039,8 +3039,11 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeyp
         (400, "maximum context length", "maximum context length exceeded", 1),
         *((status, "exceeds the context window", "exceeds the context window", 2) for status in (422, 429, 500)),
     ))),
-    *((version, 200, field, "Azure Responses request failed", 2)
-      for version, field in product(("2025-04-01-preview", "v1"), ("error", "output", "content", "usage"))),
+    *((version, 200, field, f"{'Azure' if version else 'OpenAI'} Responses request failed", 2)
+      for version, field in product(
+          (None, "2025-04-01-preview", "v1"),
+          ("error", "output", "content", "usage", "incomplete_details", "list", "text", "json"))),
+    (None, 200, "request", "Expected a text-only Responses request", 0),
 ))
 async def test_prepared_chat_status_preserves_safe_classification(monkeypatch, version, status, detail, marker, sends):
     pytest.importorskip("langchain.agents")
@@ -3049,24 +3052,28 @@ async def test_prepared_chat_status_preserves_safe_classification(monkeypatch, v
     body = {"error": {"message": f"{detail} fixture-secret"}}
     if responses:
         body = _sdk_responses_response(None).json()
-        if detail == "content":
-            body["output"][0]["content"] = "fixture-secret"
-        else:
-            body[detail] = {"code": "unknown", "message": "fixture-secret"} if detail == "error" else "fixture-secret"
-    respond = MagicMock(side_effect=lambda _: httpx.Response(
-        status, headers={"Retry-After": "7", "X-Private": "fixture-secret"}, json=body,
-    ))
+        target = body["output"][0] if detail == "content" else body
+        target[detail] = {"code": "unknown", "message": "fixture-secret"} if detail == "error" else "fixture-secret"
+    headers = {"Retry-After": "7", "X-Private": "fixture-secret"}
+    if detail == "json":
+        headers["Content-Type"] = "application/json"
+    raw = ({"content": b"fixture-secret"} if detail in ("text", "json")
+           else {"json": [body] if detail == "list" else body})
+    respond = MagicMock(side_effect=lambda _: httpx.Response(status, headers=headers, **raw))
     wait = AsyncMock()
     provider = "azure" if version else "openai"
-    model = "azure/responses/gpt-4o" if responses else "gpt-4o"
+    model = f"{provider}/responses/gpt-4o" if responses else "gpt-4o"
     route = CompletionRoute(provider, provider, model)
-    request = CompletionRequest(model, model, [{"role": "user", "content": "fixture-prompt"}], 1, False)
+    messages = [{"role": "user", "content": "fixture-prompt"}] * (1 if sends else 2)
+    request = CompletionRequest(model, model, messages, 1, False)
     complete = completion_retry.retry_sdk_completion(agent_ai_handler.get_settings)(complete_prepared_chat)
     monkeypatch.setattr(complete.retry, "sleep", wait)
-    with pytest.raises(openai.APIError, match=marker) as caught:
+    with pytest.raises(openai.APIError if sends else ValueError, match=marker) as caught:
         await complete(request, route, base_url="https://model.invalid", api_key="fixture-key", api_version=version,
                        http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
     assert respond.call_count == sends and [call.args for call in wait.await_args_list] == [(0.0,)] * (sends - 1)
+    if not sends:
+        return
     error = caught.value.__cause__ or caught.value
     assert error.status_code == status and error.__cause__ is error.__context__ is error.body is None
     assert str(error.request.url) == ("/responses" if responses else "/chat/completions") and not error.request.content
@@ -6917,24 +6924,15 @@ async def test_stacked_azure_openai_gpt5_prefix_selects_responses_header_guard()
 
 
 async def test_openai_request_merges_explicit_extra_headers(monkeypatch):
-    monkeypatch.setattr(
-        litellm_handler,
-        "get_settings",
-        lambda: _make_settings({
-            "LITELLM.EXTRA_HEADERS": (
-                '{"openai-organization": "request-organization", '
-                '"OPENAI-PROJECT": "request-project", "X-Request": "request-value"}'
-            ),
-        }),
-    )
-
+    headers = {"openai-organization": "request-organization", "OPENAI-PROJECT": "request-project",
+               "X-Request": "request-value"}
+    settings = _make_settings({"LITELLM.EXTRA_HEADERS": json.dumps(headers)})
+    monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
     kwargs = await _call(LiteLLMAIHandler(), "gpt-4o")
-
-    assert kwargs["headers"]["OpenAI-Organization"] == "request-organization"
-    assert kwargs["headers"]["OpenAI-Project"] == "request-project"
-    assert "openai-organization" not in kwargs["headers"]
-    assert "OPENAI-PROJECT" not in kwargs["headers"]
-    assert kwargs["headers"]["X-Request"] == "request-value"
+    expected = {"OpenAI-Organization": "request-organization", "OpenAI-Project": "request-project",
+                "X-Request": "request-value"}
+    assert {header: kwargs["headers"][header] for header in expected} == expected
+    assert not {"openai-organization", "OPENAI-PROJECT"} & kwargs["headers"].keys()
     assert "extra_headers" not in kwargs
 
 
