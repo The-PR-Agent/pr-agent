@@ -198,69 +198,37 @@ def test_openrouter_claude_route_skips_route_warning(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_warns_when_cached_prefix_below_model_minimum(monkeypatch):
+@pytest.mark.parametrize(("minimum", "prefix_tokens", "warning"), (
+    (4096, 120, "below the model's 4096 token minimum"),
+    (1024, 2000, None),
+    (None, None, None),
+))
+async def test_cache_prefix_warning_uses_available_metadata(monkeypatch, model_call, minimum, prefix_tokens, warning):
     mock_logger = MagicMock()
     monkeypatch.setattr(litellm_handler, "get_logger", lambda: mock_logger)
     monkeypatch.setattr(litellm_handler, "_ANTHROPIC_CACHE_WARNING_LOG", set())
     monkeypatch.setattr(litellm_handler, "get_settings", _warn_settings())
-    monkeypatch.setattr(litellm_handler.litellm.utils, "supports_prompt_caching", lambda model: True)
-    monkeypatch.setattr(litellm_handler.litellm, "get_model_info", lambda model: {"prompt_cache_min_tokens": 4096})
-    monkeypatch.setattr(
-        litellm_handler.LiteLLMAIHandler,
-        "_estimate_cached_prefix_tokens",
-        staticmethod(lambda system, user, points: 120),
-    )
+    if minimum is None:
+        monkeypatch.setattr(
+            litellm_handler.litellm.utils, "supports_prompt_caching", MagicMock(side_effect=RuntimeError("no model"))
+        )
+    else:
+        monkeypatch.setattr(litellm_handler.litellm.utils, "supports_prompt_caching", lambda model: True)
+        monkeypatch.setattr(
+            litellm_handler.litellm, "get_model_info", lambda model: {"prompt_cache_min_tokens": minimum}
+        )
+        monkeypatch.setattr(
+            litellm_handler.LiteLLMAIHandler, "_estimate_cached_prefix_tokens",
+            staticmethod(lambda system, user, points: prefix_tokens),
+        )
 
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
-        mock_call.return_value = _mock_response()
-        handler = litellm_handler.LiteLLMAIHandler()
-        await handler.chat_completion(model="claude-sonnet-5", system="sys", user="usr")
-
-    assert mock_call.call_count == 1
-    warning_texts = [call.args[0] for call in mock_logger.warning.call_args_list]
-    assert len([text for text in warning_texts if "below the model's 4096 token minimum" in text]) == 1
-
-
-@pytest.mark.asyncio
-async def test_no_warning_when_support_and_prefix_match(monkeypatch):
-    mock_logger = MagicMock()
-    monkeypatch.setattr(litellm_handler, "get_logger", lambda: mock_logger)
-    monkeypatch.setattr(litellm_handler, "_ANTHROPIC_CACHE_WARNING_LOG", set())
-    monkeypatch.setattr(litellm_handler, "get_settings", _warn_settings())
-    monkeypatch.setattr(litellm_handler.litellm.utils, "supports_prompt_caching", lambda model: True)
-    monkeypatch.setattr(litellm_handler.litellm, "get_model_info", lambda model: {"prompt_cache_min_tokens": 1024})
-    monkeypatch.setattr(
-        litellm_handler.LiteLLMAIHandler,
-        "_estimate_cached_prefix_tokens",
-        staticmethod(lambda system, user, points: 2000),
-    )
-
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
-        mock_call.return_value = _mock_response()
-        handler = litellm_handler.LiteLLMAIHandler()
-        await handler.chat_completion(model="claude-sonnet-5", system="sys", user="usr")
-
-    assert mock_logger.warning.call_count == 0
-
-
-@pytest.mark.asyncio
-async def test_no_warning_without_cache_metadata_but_call_proceeds(monkeypatch):
-    # A metadata lookup failure must be silent, not an error: the warning is best effort.
-    mock_logger = MagicMock()
-    monkeypatch.setattr(litellm_handler, "get_logger", lambda: mock_logger)
-    monkeypatch.setattr(litellm_handler, "_ANTHROPIC_CACHE_WARNING_LOG", set())
-    monkeypatch.setattr(litellm_handler, "get_settings", _warn_settings())
-    monkeypatch.setattr(
-        litellm_handler.litellm.utils, "supports_prompt_caching", MagicMock(side_effect=RuntimeError("no model"))
-    )
-
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
-        mock_call.return_value = _mock_response()
-        handler = litellm_handler.LiteLLMAIHandler()
-        await handler.chat_completion(model="claude-sonnet-5", system="sys", user="usr")
-
-    assert mock_call.call_count == 1
-    assert mock_logger.warning.call_count == 0
+    await litellm_handler.LiteLLMAIHandler().chat_completion(model="claude-sonnet-5", system="sys", user="usr")
+    model_call.assert_called_once()
+    if warning is None:
+        mock_logger.warning.assert_not_called()
+    else:
+        warning_texts = [call.args[0] for call in mock_logger.warning.call_args_list]
+        assert len([text for text in warning_texts if warning in text]) == 1
 
 
 def test_estimate_counts_prompt_prefix_up_to_targeted_message(monkeypatch):

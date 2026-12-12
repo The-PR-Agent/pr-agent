@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING
 
 import httpx
-from openai import AuthenticationError, RateLimitError
+from openai import APIError, AuthenticationError, RateLimitError
+
+from pr_agent.log import get_logger
 
 if TYPE_CHECKING:
     from httpx2 import AsyncClient
@@ -17,6 +19,52 @@ if TYPE_CHECKING:
 
 _SONNET_DEFAULT_MAX_TOKENS = 128_000
 _MESSAGES_VERSION = "2023-06-01"
+_MAX_CACHE_BLOCKS = 4
+
+
+def _cache_targets(point: dict, messages: list[dict]) -> Iterable[int]:
+    index = point.get("index")
+    if isinstance(index, str):
+        try:
+            index = int(index)
+        except ValueError:
+            index = None
+    if index is None:
+        role = point.get("role")
+        if role is None:
+            return ()
+        return (idx for idx, message in enumerate(messages) if message.get("role") == role)
+
+    original_index = index
+    if index < 0:
+        index += len(messages)
+    if 0 <= index < len(messages):
+        return (index,)
+    get_logger().warning(f"Anthropic cache point index {original_index} is outside {len(messages)} messages")
+    return ()
+
+
+def _insert_cache_points(messages: list[dict], points: list[object]) -> None:
+    """Mark text blocks in configuration order, retaining any prepared marks."""
+    marked = [
+        sum(block.get("cache_control") is not None for block in message["content"]) for message in messages
+    ]
+    used = sum(marked)
+    for point in points:
+        if used >= _MAX_CACHE_BLOCKS:
+            return
+        if not isinstance(point, dict) or point.get("location") != "message":
+            continue
+        control = point.get("control") or {"type": "ephemeral"}
+        for index in _cache_targets(point, messages):
+            if used >= _MAX_CACHE_BLOCKS:
+                return
+            if marked[index]:
+                continue
+            blocks = messages[index]["content"]
+            messages[index]["content"] = [*blocks[:-1], {**blocks[-1], "cache_control": control}]
+            marked[index] = 1
+            used += 1
 
 
 async def complete_anthropic_messages(
@@ -66,6 +114,12 @@ async def complete_anthropic_messages(
         if model not in ("claude-sonnet-4", "claude-sonnet-5"):
             raise ValueError("Native Anthropic Messages requires a prepared output cap for this model")
         max_tokens = _SONNET_DEFAULT_MAX_TOKENS
+
+    if request.cache_control_injection_points:
+        try:
+            _insert_cache_points(messages, request.cache_control_injection_points)
+        except TypeError as error:
+            raise APIError(str(error), request=httpx.Request("POST", request.model), body=None) from None
 
     chat_model = ChatAnthropic
     if request.streaming:

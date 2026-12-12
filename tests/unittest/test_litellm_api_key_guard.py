@@ -3727,6 +3727,25 @@ async def test_request_setting_overrides_native_provider_key(monkeypatch):
     assert kwargs["api_key"] == "request-anthropic-key"
 
 
+_CACHE_EPHEMERAL = {"type": "ephemeral"}
+_CACHE_HOUR = {"type": "ephemeral", "ttl": "1h"}
+_NATIVE_CACHE_CASES = {
+    "cache_system": ([{"location": "message", "role": "system"}], _CACHE_EPHEMERAL, None),
+    "cache_user": ([{"location": "message", "role": "user", "control": _CACHE_HOUR}], None, _CACHE_HOUR),
+    "cache_indices": ([
+        {"location": "message", "index": 0, "role": "user", "control": _CACHE_HOUR},
+        {"location": "message", "role": "system"},
+        {"location": "message", "index": "-1", "role": "system"},
+    ], _CACHE_HOUR, _CACHE_EPHEMERAL),
+    "cache_malformed_string": ([
+        {"location": "message", "index": "invalid", "role": "system", "control": {}},
+    ], _CACHE_EPHEMERAL, None),
+    "cache_ignored": ([
+        None, {"location": "tool_config"}, {"location": "message", "index": -3, "role": "system"},
+    ], None, None),
+}
+
+
 @pytest.mark.parametrize(("entrypoint", "source", "api_key", "bearer"), (
     *((entrypoint, *auth) for entrypoint, auth in product(("chat", "probe"), (
         ("settings", DUMMY_LITELLM_API_KEY, None),
@@ -3741,6 +3760,8 @@ async def test_request_setting_overrides_native_provider_key(monkeypatch):
     ("paired", "settings", "ordinary-key", "owned-bearer"),
     ("paired", "keyless", None, "owned-bearer"),
     ("cache", "settings", "ordinary-key", None),
+    ("cache_split_user", "settings", "ordinary-key", None),
+    *((mode, "settings", "ordinary-key", None) for mode in _NATIVE_CACHE_CASES),
     ("extended", "settings", "ordinary-key", None),
     ("adaptive", "settings", "ordinary-key", None),
     *((f"stream_{mode}", "settings", "ordinary-key", None)
@@ -3757,11 +3778,16 @@ async def test_native_anthropic_captured_literal_key(monkeypatch, entrypoint, so
         monkeypatch.setattr(litellm, "modify_params", True)
     overrides = {"ANTHROPIC.KEY": api_key} if source == "settings" else {}
     system = "sys"
-    if mode == "cache":
-        control = {"type": "ephemeral", "ttl": "1h"}
-        overrides["LITELLM.CACHE_CONTROL_INJECTION_POINTS"] = [
-            {"location": "message", "role": "system", "control": control}
-        ]
+    if mode in _NATIVE_CACHE_CASES:
+        points, expected_system_cache, expected_user_cache = _NATIVE_CACHE_CASES[mode]
+        overrides["LITELLM.CACHE_CONTROL_INJECTION_POINTS"] = points
+    if mode in ("cache", "cache_split_user"):
+        points = [{"location": "message", "role": "system", "control": _CACHE_HOUR}]
+        if mode == "cache_split_user":
+            points += [
+                {"location": "message", "index": 0}, {"location": "message", "index": -1},
+            ]
+        overrides["LITELLM.CACHE_CONTROL_INJECTION_POINTS"] = points
         monkeypatch.setattr(litellm_handler, "get_skills_context", lambda: "SKILL")
         prefix = litellm_handler.render_skills_prefix(skills_context="SKILL")
         system = prefix + system
@@ -3807,6 +3833,7 @@ async def test_native_anthropic_captured_literal_key(monkeypatch, entrypoint, so
     reading, disconnected = asyncio.Event(), asyncio.Event()
     model = "anthropic/" + {
         "cache": "claude-sonnet-5", "extended": "claude-opus-4-6", "adaptive": "claude-opus-4-8",
+        "cache_split_user": "claude-sonnet-5",
     }.get(mode, "claude-sonnet-4")
     if streaming:
         handler.streaming_required_models = [model]
@@ -3903,11 +3930,16 @@ async def test_native_anthropic_captured_literal_key(monkeypatch, entrypoint, so
         if streaming:
             assert body["stream"] is True and "stream_options" not in body
             assert len(closed) == len(captured)
-        if mode == "cache":
+        if mode in ("cache", "cache_split_user"):
             assert body["system"] == [
-                {"type": "text", "text": text, "cache_control": control} for text in (prefix, "sys")
+                {"type": "text", "text": text, "cache_control": _CACHE_HOUR} for text in (prefix, "sys")
             ]
             assert "temperature" not in body
+        if mode in _NATIVE_CACHE_CASES:
+            assert body["system"][0].get("cache_control") == expected_system_cache
+            assert body["messages"][0]["content"][0].get("cache_control") == expected_user_cache
+        if mode == "cache_split_user":
+            assert body["messages"][0]["content"][0]["cache_control"] == _CACHE_EPHEMERAL
         if mode == "extended":
             assert body["thinking"] == {"type": "enabled", "budget_tokens": 2048} and body["temperature"] == 1
             assert "output_config" not in body

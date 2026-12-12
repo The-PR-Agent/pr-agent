@@ -3859,6 +3859,7 @@ class LiteLLMAIHandler(BaseAiHandler):
             processing_mode=kwargs.get("processing_mode"), chat_template_kwargs=kwargs.get("chat_template_kwargs"),
             thinking_token_budget=kwargs.get("thinking_token_budget"), thinking=kwargs.get("thinking"),
             output_config=kwargs.get("output_config"),
+            cache_control_injection_points=kwargs.get("cache_control_injection_points"),
         )
 
     async def _get_completion(self, *, _stream_cleanup=None, **kwargs):

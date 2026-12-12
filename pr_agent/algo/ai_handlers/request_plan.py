@@ -36,6 +36,7 @@ class CompletionRequest:
     thinking_token_budget: int | None = None
     thinking: dict[str, str | int] | None = None
     output_config: dict[str, str] | None = None
+    cache_control_injection_points: list[object] | None = None
 
 
 def route_azure_model(
