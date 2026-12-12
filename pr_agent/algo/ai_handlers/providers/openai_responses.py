@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 import httpx
 import openai
+from anyio import BrokenResourceError, EndOfStream
 from langchain_openai import ChatOpenAI
 from openai.types.responses import Response
 
@@ -65,6 +66,8 @@ class _ResponsesTransport:
             except (httpx.ConnectError, httpx2.ConnectError):
                 # The legacy transport reconnects once before the model retry policy.
                 response = await super()._send_request(request, stream=stream, **kwargs)
+        except (BrokenResourceError, EndOfStream):
+            failure = openai.APIConnectionError(request=httpx.Request("POST", "/responses"))
         except (httpx.TimeoutException, httpx2.TimeoutException):
             failure = self._failure(408)
         except (httpx.RequestError, httpx2.RequestError, OSError):

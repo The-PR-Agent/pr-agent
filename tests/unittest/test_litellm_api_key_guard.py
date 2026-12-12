@@ -22,6 +22,7 @@ import httpx
 import litellm
 import openai
 import pytest
+from anyio import BrokenResourceError, EndOfStream
 from dynaconf import Dynaconf
 from google.auth.transport.requests import Request
 from google.oauth2 import credentials as user_credentials
@@ -2819,30 +2820,26 @@ async def test_unusable_agent_model_call_limit_fails_before_client_creation(monk
     client.assert_not_called()
 
 
-@pytest.mark.parametrize(("provider", "transport", "inputs"), (
-    ("openai", "azure", {}), ("azure", "azure", {"auth_token": "t"}), ("openai", "openai", {"azure_ad_token": "t"}),
-    ("gemini", "gemini", {"organization": "o"}),
-    ("bedrock_mantle", "bedrock_mantle", {}), ("openai", "openai", {"mantle_region": "us-east-1"}),
-    ("bedrock_mantle", "bedrock_mantle", {"api_key": "foreign-key", "auth_token": "owned-bearer"}),
+@pytest.mark.parametrize(("probe", "provider", "transport", "model", "inputs"), (
+    *((False, provider, transport, "m", inputs) for provider, transport, inputs in (
+        ("openai", "azure", {}), ("azure", "azure", {"auth_token": "t"}),
+        ("openai", "openai", {"azure_ad_token": "t"}), ("gemini", "gemini", {"organization": "o"}),
+        ("bedrock_mantle", "bedrock_mantle", {}), ("openai", "openai", {"mantle_region": "us-east-1"}),
+        ("bedrock_mantle", "bedrock_mantle", {"api_key": "foreign-key", "auth_token": "owned-bearer"}),
+    )),
+    *((True, *case) for case in (
+        ("azure", "azure", "azure/responses/m", {}), ("azure", "azure", "m", {"azure_ad_token": "oidc/env/X"}),
+        *(("azure", "azure", "m", {"base_url": f"https://{sub}gateway.ai.cloudflare.com"}) for sub in ("", "a.")),
+        ("openai", "azure", "m", {}), ("azure_ai", "azure_ai", "m", {}), ("azure", "azure_text", "m", {}),
+        ("openai", "openai", "m", {"api_version": "v1"}),
+    )),
 ))
-async def test_mixed_provider_identity_fails_before_client_creation(provider, transport, inputs):
-    plan, route = CompletionRequest("m", "m", [], 1, False), CompletionRoute(provider, transport, "m")
-    expected = "requires a captured bearer token" if transport == "bedrock_mantle" else "Azure|OpenAI account|Mantle"
-    with pytest.raises(ValueError, match=expected):
-        await complete_prepared_chat(plan, route, base_url="", http_client_factory=None, **({"api_key": ""} | inputs))
-
-
-@pytest.mark.parametrize(("provider", "transport", "model", "inputs"), (
-    ("azure", "azure", "azure/responses/m", {}), ("azure", "azure", "m", {"azure_ad_token": "oidc/env/X"}),
-    *(("azure", "azure", "m", {"base_url": f"https://{sub}gateway.ai.cloudflare.com"}) for sub in ("", "a.")),
-    ("openai", "azure", "m", {}),
-    ("azure_ai", "azure_ai", "m", {}), ("azure", "azure_text", "m", {}),
-    ("openai", "openai", "m", {"api_version": "v1"}),
-))
-async def test_azure_probe_fails_before_client_creation(provider, transport, model, inputs):
+async def test_prepared_route_rejects_inputs_before_client_creation(probe, provider, transport, model, inputs):
     plan, route = CompletionRequest(model, model, [], 1, False), CompletionRoute(provider, transport, model)
-    with pytest.raises(ValueError, match="Azure"):
-        await probe_prepared_chat(plan, route, **{"base_url": "", "api_key": "", "http_client_factory": None, **inputs})
+    complete = probe_prepared_chat if probe else complete_prepared_chat
+    expected = "requires a captured bearer token" if transport == "bedrock_mantle" else "Azure|OpenAI account|Mantle"
+    with pytest.raises(ValueError, match="Azure" if probe else expected):
+        await complete(plan, route, **({"base_url": "", "api_key": "", "http_client_factory": None} | inputs))
 
 
 @pytest.mark.usefixtures("native_endpoint_runtime")
@@ -3051,25 +3048,27 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeyp
     (None, 413, "Request too large. Maximum context length is 10", "maximum context length exceeded", 1),
     (None, 200, "deep-json", "OpenAI Responses request failed", 2),
     (None, 200, "request", "Expected a text-only Responses request", 0),
+    *((None, route, failure, "Connection error", 2) for route, failure in
+      product(("chat", "responses"), (BrokenResourceError, EndOfStream))),
     (None, 307, "redirect", "OpenAI Responses request failed", 2),
     *((None, status, "timeout", "timed out", 2) for status in (408, 504)),
 ))
 async def test_prepared_chat_status_preserves_safe_classification(monkeypatch, version, status, detail, marker, sends):
     pytest.importorskip("langchain.agents")
     pytest.importorskip("langchain_openai")
-    responses = status in (200, 307, 408, 504)
-    body = {"error": {"message": f"{detail} fixture-secret"}}
+    responses = status in (200, 307, 408, 504, "responses")
+    is_transport = isinstance(detail, type)
+    body = _sdk_responses_response(None).json() if status == 200 else {"error": {"message": f"{detail} fixture-secret"}}
     if status == 200:
-        body = _sdk_responses_response(None).json()
         target = body["output"][0] if detail == "content" else body
         target[detail] = {"code": "unknown", "message": "fixture-secret"} if detail == "error" else "fixture-secret"
     headers = {"Retry-After": "7", "X-Private": "fixture-secret"}
     headers |= {"Location": "https://other.invalid"} if detail == "redirect" else {}
-    if detail in ("json", "deep-json"):
-        headers["Content-Type"] = "application/json"
+    headers |= {"Content-Type": "application/json"} if detail in ("json", "deep-json") else {}
     raw_bodies = {"text": b"fixture-secret", "json": b"fixture-secret", "deep-json": b"[" * 100_000 + b"]" * 100_000}
     raw = {"content": raw_bodies[detail]} if detail in raw_bodies else {"json": [body] if detail == "list" else body}
-    respond = MagicMock(side_effect=lambda _: httpx.Response(status, headers=headers, **raw))
+    side_effect = detail("fixture-secret") if is_transport else lambda _: httpx.Response(status, headers=headers, **raw)
+    respond = MagicMock(side_effect=side_effect)
     wait = AsyncMock()
     provider = "azure" if version else "openai"
     name = "gpt-6-luna" if detail == "deep-json" else "gpt-4o"
@@ -3090,8 +3089,8 @@ async def test_prepared_chat_status_preserves_safe_classification(monkeypatch, v
     if not sends:
         return
     error = caught.value.__cause__ or caught.value
-    if detail == "timeout":
-        assert isinstance(error, openai.APITimeoutError)
+    if is_transport or detail == "timeout":
+        assert isinstance(error, openai.APIConnectionError if is_transport else openai.APITimeoutError)
     else:
         assert error.status_code == (429 if sends == 5 else status) and not error.response.content
         assert dict(error.response.headers) == ({} if status == 200 else {"retry-after": "7.0"})

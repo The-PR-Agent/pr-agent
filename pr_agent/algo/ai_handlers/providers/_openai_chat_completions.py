@@ -9,6 +9,7 @@ from json import JSONDecodeError
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 import httpx
+from anyio import BrokenResourceError, EndOfStream
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
 from langchain_core.messages import AIMessageChunk, BaseMessage
 from langchain_core.outputs import ChatGenerationChunk
@@ -200,6 +201,14 @@ class OpenAIChatCompletionsClient(AsyncOpenAI):
     """Inspect complete Chat Completions before LangChain converts the choices."""
 
     _chat_status_provider: Literal["openai", "azure"] | None = None
+
+    async def _send_request(self, request: httpx.Request, *, stream: bool, **kwargs) -> httpx.Response:
+        try:
+            return await super()._send_request(request, stream=stream, **kwargs)
+        except (BrokenResourceError, EndOfStream):
+            if stream or self._chat_status_provider is None:
+                raise
+        raise APIConnectionError(request=httpx.Request("POST", "/chat/completions"))
 
     async def request(self, cast_to, options, *, stream=False, stream_cls=None):
         try:
