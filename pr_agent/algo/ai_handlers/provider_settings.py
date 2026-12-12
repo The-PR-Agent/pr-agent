@@ -1,5 +1,9 @@
 """Provider configuration paths and ordered environment aliases for model requests."""
 
+from collections.abc import Mapping
+
+from pr_agent.algo.ai_handlers.base_ai_handler import api_version_text
+
 PROVIDER_SETTING_ALIASES = {
     "aiohttp_openai": "openai",
     "anthropic_text": "anthropic",
@@ -263,3 +267,71 @@ PROVIDER_SETTING_PATHS = {
     "xiaomi_mimo": {"api_key": "XIAOMI_MIMO.KEY"},
     "zai": {"api_key": "ZAI.KEY"},
 }
+
+
+def capture_openai_request_options(settings, environment: Mapping[str, str]) -> dict:
+    """Capture request-owned OpenAI key, endpoint, version and organization."""
+    return {
+        parameter: value
+        for parameter, value in {
+            "api_key": settings.get("OPENAI.KEY", None),
+            "api_base": (
+                settings.get("OPENAI.API_BASE", None)
+                or environment.get("OPENAI_BASE_URL")
+                or environment.get("OPENAI_API_BASE")
+            ),
+            "api_version": api_version_text(settings.get("OPENAI.API_VERSION", None)),
+            "organization": settings.get("OPENAI.ORG", None) or environment.get("OPENAI_ORGANIZATION"),
+        }.items()
+        if value
+    }
+
+
+def capture_azure_request_options(
+    settings, environment: Mapping[str, str], *, azure_ad: bool, openai_api_base_is_azure: bool,
+) -> tuple[dict, str | None]:
+    """Capture Azure settings and the separate SDK Entra token alias."""
+    configured_api_base = settings.get("OPENAI.API_BASE", None)
+    configured_api_version = api_version_text(settings.get("OPENAI.API_VERSION", None))
+    azure_api_base = environment.get("AZURE_API_BASE")
+    azure_api_version = environment.get("AZURE_API_VERSION")
+    azure_ad_api_base = settings.get("AZURE_AD.API_BASE", None) if azure_ad else None
+    if azure_ad_api_base:
+        request_api_base = azure_ad_api_base
+        request_api_version = configured_api_version or azure_api_version
+    elif openai_api_base_is_azure:
+        if configured_api_base:
+            request_api_base = configured_api_base
+            request_api_version = configured_api_version or azure_api_version
+        else:
+            request_api_base = azure_api_base
+            request_api_version = azure_api_version or configured_api_version
+    elif azure_api_base:
+        request_api_base = azure_api_base
+        request_api_version = azure_api_version or configured_api_version
+    else:
+        request_api_base = configured_api_base
+        request_api_version = configured_api_version or azure_api_version
+
+    # The SDK endpoint alias is a fallback, not an override of configured routing.
+    request_api_base = request_api_base or environment.get("AZURE_OPENAI_ENDPOINT")
+
+    # Cloudflare's key branch lets the SDK read this alias independently.
+    sdk_ad_token = environment.get("AZURE_OPENAI_AD_TOKEN")
+    azure_params = {
+        parameter: value
+        for parameter, value in {
+            "api_key": (
+                settings.get("OPENAI.KEY", None)
+                if settings.get("OPENAI.API_TYPE", None) == "azure"
+                else None
+            ),
+            "api_base": request_api_base,
+            "api_version": request_api_version,
+            "azure_ad_token": (
+                environment.get("AZURE_AD_TOKEN") or sdk_ad_token
+            ),
+        }.items()
+        if value
+    }
+    return azure_params, sdk_ad_token

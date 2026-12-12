@@ -56,7 +56,7 @@ from pr_agent.algo import (
     normalize_litellm_model,
 )
 from pr_agent.algo.ai_handlers import completion_retry
-from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler, api_version_text
+from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
 from pr_agent.algo.ai_handlers.cloud_auth import (
     _BEDROCK_MANTLE_ORIGINAL_SIGNER,  # noqa: F401  (module attribute asserted by tests)
     _BEDROCK_MANTLE_ORIGINAL_TOKEN_RESOLVER,  # noqa: F401  (module attribute asserted by tests)
@@ -152,6 +152,8 @@ from pr_agent.algo.ai_handlers.provider_settings import (
     PROVIDER_ROUTING_ENV_VARS,
     PROVIDER_SETTING_ALIASES,
     PROVIDER_SETTING_PATHS,
+    capture_azure_request_options,
+    capture_openai_request_options,
 )
 from pr_agent.algo.ai_handlers.request_plan import (
     CompletionRequest,
@@ -722,20 +724,7 @@ class LiteLLMAIHandler(BaseAiHandler):
             if api_base:
                 provider_params.setdefault(provider, {})["api_base"] = api_base
 
-        openai_params = {
-            parameter: value
-            for parameter, value in {
-                "api_key": settings.get("OPENAI.KEY", None),
-                "api_base": (
-                    settings.get("OPENAI.API_BASE", None)
-                    or os.environ.get("OPENAI_BASE_URL")
-                    or os.environ.get("OPENAI_API_BASE")
-                ),
-                "api_version": api_version_text(settings.get("OPENAI.API_VERSION", None)),
-                "organization": settings.get("OPENAI.ORG", None) or os.environ.get("OPENAI_ORGANIZATION"),
-            }.items()
-            if value
-        }
+        openai_params = capture_openai_request_options(settings, os.environ)
         if openai_params:
             provider_params["openai"] = openai_params
 
@@ -749,49 +738,9 @@ class LiteLLMAIHandler(BaseAiHandler):
                     "aws_bedrock_runtime_endpoint"
                 ] = bedrock_runtime_endpoint
 
-        configured_api_base = settings.get("OPENAI.API_BASE", None)
-        configured_api_version = api_version_text(settings.get("OPENAI.API_VERSION", None))
-        azure_api_base = os.environ.get("AZURE_API_BASE")
-        azure_api_version = os.environ.get("AZURE_API_VERSION")
-        azure_ad_api_base = settings.get("AZURE_AD.API_BASE", None) if self._azure_ad else None
-        if azure_ad_api_base:
-            request_api_base = azure_ad_api_base
-            request_api_version = configured_api_version or azure_api_version
-        elif self._openai_api_base_is_azure:
-            if configured_api_base:
-                request_api_base = configured_api_base
-                request_api_version = configured_api_version or azure_api_version
-            else:
-                request_api_base = azure_api_base
-                request_api_version = azure_api_version or configured_api_version
-        elif azure_api_base:
-            request_api_base = azure_api_base
-            request_api_version = azure_api_version or configured_api_version
-        else:
-            request_api_base = configured_api_base
-            request_api_version = configured_api_version or azure_api_version
-
-        # The SDK endpoint alias is a fallback, not an override of configured routing.
-        request_api_base = request_api_base or os.environ.get("AZURE_OPENAI_ENDPOINT")
-
-        # Cloudflare's key branch lets the SDK read this alias independently.
-        self._azure_sdk_ad_token = os.environ.get("AZURE_OPENAI_AD_TOKEN")
-        azure_params = {
-            parameter: value
-            for parameter, value in {
-                "api_key": (
-                    settings.get("OPENAI.KEY", None)
-                    if settings.get("OPENAI.API_TYPE", None) == "azure"
-                    else None
-                ),
-                "api_base": request_api_base,
-                "api_version": request_api_version,
-                "azure_ad_token": (
-                    os.environ.get("AZURE_AD_TOKEN") or self._azure_sdk_ad_token
-                ),
-            }.items()
-            if value
-        }
+        azure_params, self._azure_sdk_ad_token = capture_azure_request_options(
+            settings, os.environ, azure_ad=self._azure_ad, openai_api_base_is_azure=self._openai_api_base_is_azure,
+        )
         if azure_params:
             provider_params["azure"] = {key: value for key, value in azure_params.items() if value}
 
