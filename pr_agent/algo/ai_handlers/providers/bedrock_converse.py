@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import httpx
+import openai
 from botocore.auth import SIGV4_TIMESTAMP, SigV4Auth, get_current_datetime
 from botocore.awsrequest import AWSRequest
 from botocore.credentials import Credentials
@@ -18,6 +19,8 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.outputs import ChatGeneration, ChatResult
 from pydantic import Field
 
+from pr_agent.algo.ai_handlers.completion_retry import retry_after_seconds
+
 if TYPE_CHECKING:
     from langchain_core.messages import UsageMetadata
 
@@ -27,6 +30,38 @@ if TYPE_CHECKING:
 _LOADER = Loader(extra_search_paths=[Loader.BUILTIN_DATA_PATH], include_default_search_paths=False)
 _SERVICE = ServiceModel(_LOADER.load_service_model("bedrock-runtime", "service-2"))
 _CONVERSE = _SERVICE.operation_model("Converse")
+_STATUS_ERRORS = {
+    401: openai.AuthenticationError,
+    403: openai.PermissionDeniedError,
+    404: openai.NotFoundError,
+    429: openai.RateLimitError,
+}
+
+
+def _converse_response_error(response: httpx.Response) -> openai.APIError:
+    request = httpx.Request("POST", "/converse")
+    status = response.status_code
+    retry_after = retry_after_seconds(response.headers)
+    headers = {"Retry-After": str(retry_after)} if retry_after is not None else {}
+    # Legacy Bedrock maps a redirect to a connection failure and a 500 to service unavailable.
+    mapped_status = 500 if status < 400 else (503 if status == 500 else status)
+    clean_response = httpx.Response(mapped_status, request=request, headers=headers)
+    message = "Bedrock Converse request failed"
+    if status in (408, 504):
+        error = openai.APITimeoutError(request=request)
+    elif status < 400:
+        error = openai.APIConnectionError(request=request)
+    elif status >= 500 and status not in (500, 502, 503):
+        error = openai.APIError(message, request=request, body=None)
+    else:
+        default = openai.BadRequestError if status < 500 else openai.APIStatusError
+        error_type = _STATUS_ERRORS.get(status, default)
+        if status in (400, 403) and "The security token included in the request is invalid" in response.text:
+            error_type = openai.AuthenticationError
+        return error_type(message, response=clean_response, body=None)
+    error.status_code = mapped_status
+    error.response = clean_response
+    return error
 
 
 @dataclass(frozen=True)
@@ -79,11 +114,29 @@ class _BedrockConverseChatModel(BaseChatModel):
             method=serialized["method"], url=url, data=serialized["body"], headers=serialized["headers"],
         )
         _sign_converse_request(signed, self.credentials)
-        response = await self.http_client.post(
-            url, content=serialized["body"], headers=dict(signed.headers),
-            timeout=self.timeout, auth=None, follow_redirects=False,
+        http_request = self.http_client.build_request(
+            serialized["method"], url, content=serialized["body"], headers=dict(signed.headers), timeout=self.timeout,
         )
-        response.raise_for_status()
+        failure = cause = None
+        try:
+            try:
+                response = await self.http_client.send(http_request, auth=None, follow_redirects=False)
+            except httpx.ConnectError:
+                # Match the legacy immediate reconnect before any response has arrived.
+                response = await self.http_client.send(http_request, auth=None, follow_redirects=False)
+        except httpx.TransportError as error:
+            request = httpx.Request("POST", "/converse")
+            cause = type(error)("Bedrock Converse transport failed", request=request)
+            if isinstance(error, httpx.TimeoutException):
+                failure = openai.APITimeoutError(request=request)
+                failure.status_code = 408
+            else:
+                failure = openai.APIConnectionError(request=request)
+                failure.status_code = 500
+        if failure is not None:
+            raise failure from cause
+        if not response.is_success:
+            raise _converse_response_error(response)
         message = _parse_response(response.json())
         message.response_metadata.setdefault("finish_reason", message.response_metadata.get("stopReason"))
         message.response_metadata["model_provider"] = "bedrock_converse"

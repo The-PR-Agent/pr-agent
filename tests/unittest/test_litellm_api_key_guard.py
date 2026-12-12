@@ -4640,22 +4640,18 @@ async def test_late_cloudflare_account_is_rejected(monkeypatch):
         await _call(handler, "cloudflare/model")
 
 
-@pytest.mark.parametrize("provider", ("bedrock", "bedrock_mantle"))
-@pytest.mark.asyncio
-async def test_late_bedrock_runtime_endpoint_is_rejected(monkeypatch, provider):
-    monkeypatch.setattr(
-        litellm_handler,
-        "get_settings",
-        lambda: _make_settings({
-            "aws.AWS_ACCESS_KEY_ID": "request-key",
-            "aws.AWS_SECRET_ACCESS_KEY": "request-secret",
-            "aws.AWS_REGION_NAME": "us-east-1",
-        }),
-    )
+@pytest.mark.parametrize(("provider", "variable", "value", "message"), (
+    *((provider, "AWS_BEDROCK_RUNTIME_ENDPOINT", "https://another-request.example",
+       "live aws_bedrock_runtime_endpoint environment") for provider in ("bedrock", "bedrock_mantle")),
+    ("bedrock", "AWS_BEARER_TOKEN_BEDROCK", "another-request-token", "process-wide Bedrock bearer token"),
+))
+async def test_late_bedrock_static_request_input_is_rejected(monkeypatch, provider, variable, value, message):
+    settings = _make_settings({"aws.AWS_ACCESS_KEY_ID": "request-key", "aws.AWS_SECRET_ACCESS_KEY": "request-secret",
+                               "aws.AWS_REGION_NAME": "us-east-1"})
+    monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
     handler = LiteLLMAIHandler()
-    monkeypatch.setenv("AWS_BEDROCK_RUNTIME_ENDPOINT", "https://another-request.example")
-
-    with pytest.raises(ValueError, match="Refusing live aws_bedrock_runtime_endpoint environment fallback"):
+    monkeypatch.setenv(variable, value)
+    with pytest.raises(ValueError, match=f"Refusing {message} fallback"):
         await _call(handler, f"{provider}/model")
 
 
@@ -4776,58 +4772,30 @@ async def test_late_watsonx_routing_environment_is_rejected(
         await _call(handler, model)
 
 
-@pytest.mark.asyncio
-async def test_bedrock_bearer_token_is_snapshotted(monkeypatch):
-    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "tenant-a-token")
-    monkeypatch.setattr(
-        litellm_handler,
-        "get_settings",
-        lambda: _make_settings({
-            "aws.AWS_ACCESS_KEY_ID": "request-key",
-            "aws.AWS_SECRET_ACCESS_KEY": "request-secret",
-            "aws.AWS_REGION_NAME": "us-east-1",
-        }),
-    )
-    handler = LiteLLMAIHandler()
-    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "tenant-b-token")
-
-    kwargs = await _call(handler, "bedrock/model")
-
-    assert kwargs["api_key"] == "tenant-a-token"
-    assert kwargs["aws_region_name"] == "us-east-1"
-    assert "aws_access_key_id" not in kwargs
-    assert "aws_secret_access_key" not in kwargs
-
-
-@pytest.mark.asyncio
-async def test_bedrock_bearer_token_does_not_require_sigv4_credentials(monkeypatch):
+@pytest.mark.parametrize(("provider", "scenario"), (
+    ("bedrock", "snapshot"), ("bedrock", "region"), ("bedrock", "selector"), ("bedrock_mantle", "selector"),
+))
+async def test_bedrock_bearer_uses_captured_authentication(monkeypatch, provider, scenario):
     monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "request-bearer-token")
-    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
-
-    kwargs = await _call(LiteLLMAIHandler(), "bedrock/model")
-
+    if scenario == "snapshot":
+        settings = _make_settings({
+            "aws.AWS_ACCESS_KEY_ID": "request-key", "aws.AWS_SECRET_ACCESS_KEY": "request-secret",
+            "aws.AWS_REGION_NAME": "us-east-1",
+        })
+        monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
+    else:
+        monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    if scenario == "selector":
+        monkeypatch.setenv("AWS_PROFILE_NAME", "unrelated-profile")
+    handler = LiteLLMAIHandler()
+    if scenario == "snapshot":
+        monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "tenant-b-token")
+    kwargs = await _call(handler, f"{provider}/model")
     assert kwargs["api_key"] == "request-bearer-token"
-    assert kwargs["aws_region_name"] == "us-east-1"
+    if scenario != "selector":
+        assert kwargs["aws_region_name"] == "us-east-1"
     assert "aws_access_key_id" not in kwargs
     assert "aws_secret_access_key" not in kwargs
-
-
-@pytest.mark.asyncio
-async def test_late_bedrock_bearer_token_is_rejected(monkeypatch):
-    monkeypatch.setattr(
-        litellm_handler,
-        "get_settings",
-        lambda: _make_settings({
-            "aws.AWS_ACCESS_KEY_ID": "request-key",
-            "aws.AWS_SECRET_ACCESS_KEY": "request-secret",
-            "aws.AWS_REGION_NAME": "us-east-1",
-        }),
-    )
-    handler = LiteLLMAIHandler()
-    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "another-request-token")
-
-    with pytest.raises(ValueError, match="Refusing process-wide Bedrock bearer token fallback"):
-        await _call(handler, "bedrock/model")
 
 
 @pytest.mark.asyncio
@@ -4859,20 +4827,6 @@ async def test_aws_provider_rejects_ambient_litellm_credential_selector(monkeypa
         await _call(LiteLLMAIHandler(), f"{provider}/model")
 
 
-@pytest.mark.parametrize("provider", ("bedrock", "bedrock_mantle"))
-@pytest.mark.asyncio
-async def test_bedrock_bearer_does_not_use_ambient_litellm_credential_selector(monkeypatch, provider):
-    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "request-bearer-token")
-    monkeypatch.setenv("AWS_PROFILE_NAME", "unrelated-profile")
-    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
-
-    kwargs = await _call(LiteLLMAIHandler(), f"{provider}/model")
-
-    assert kwargs["api_key"] == "request-bearer-token"
-    assert "aws_access_key_id" not in kwargs
-    assert "aws_secret_access_key" not in kwargs
-
-
 @pytest.mark.asyncio
 async def test_bedrock_mantle_environment_routing_is_snapshotted(monkeypatch):
     monkeypatch.setenv("BEDROCK_MANTLE_API_KEY", "request-key")
@@ -4902,30 +4856,20 @@ async def test_bedrock_mantle_bearer_uses_configured_aws_region(monkeypatch):
     assert kwargs["aws_region_name"] == "ap-northeast-1"
 
 
-@pytest.mark.asyncio
-async def test_bedrock_mantle_sigv4_preserves_mantle_region(monkeypatch):
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "request-key")
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "request-secret")
-    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
-    monkeypatch.setenv("BEDROCK_MANTLE_REGION", "us-west-2")
-
-    kwargs = await _call(LiteLLMAIHandler(), "bedrock_mantle/model")
-
-    assert kwargs["aws_region_name"] == "us-west-2"
-    assert kwargs["aws_access_key_id"] == "request-key"
-
-
-@pytest.mark.asyncio
-async def test_bedrock_mantle_sigv4_derives_region_from_api_base(monkeypatch):
+@pytest.mark.parametrize("endpoint", (None, "https://bedrock-mantle.eu-west-1.api.aws/v1"))
+async def test_bedrock_mantle_sigv4_uses_captured_region(monkeypatch, endpoint):
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "request-key")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "request-secret")
     monkeypatch.setenv("BEDROCK_MANTLE_REGION", "us-west-2")
-    monkeypatch.setenv("BEDROCK_MANTLE_API_BASE", "https://bedrock-mantle.eu-west-1.api.aws/v1")
-
+    if endpoint:
+        monkeypatch.setenv("BEDROCK_MANTLE_API_BASE", endpoint)
+    else:
+        monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
     kwargs = await _call(LiteLLMAIHandler(), "bedrock_mantle/model")
-
-    assert kwargs["api_base"] == "https://bedrock-mantle.eu-west-1.api.aws/v1"
-    assert kwargs["aws_region_name"] == "eu-west-1"
+    if endpoint:
+        assert kwargs["api_base"] == endpoint and kwargs["aws_region_name"] == "eu-west-1"
+    else:
+        assert kwargs["aws_access_key_id"] == "request-key" and kwargs["aws_region_name"] == "us-west-2"
 
 
 @pytest.mark.asyncio
@@ -8786,9 +8730,25 @@ async def test_native_bedrock_model_region_precedence(monkeypatch, model_source,
 
 
 @pytest.mark.usefixtures("native_endpoint_runtime")
-@pytest.mark.parametrize("target", ("plain", "model_arn", "configured_arn"))
-@pytest.mark.asyncio
-async def test_prepared_bedrock_converse_uses_owned_sigv4(monkeypatch, caplog, target):
+@pytest.mark.parametrize(("target", "failure", "error_type", "sends", "waits"), (
+    *((target, None, None, 1, []) for target in ("plain", "model_arn", "configured_arn")),
+    ("plain", 400, openai.BadRequestError, 1, []), ("plain", 401, openai.AuthenticationError, 1, []),
+    ("plain", (400, "The security token included in the request is invalid"), openai.AuthenticationError, 1, []),
+    ("plain", (403, "The security token included in the request is invalid"), openai.AuthenticationError, 1, []),
+    ("plain", (403, "AccessDeniedException"), openai.PermissionDeniedError, 1, []),
+    ("plain", 403, openai.PermissionDeniedError, 1, []), ("plain", 404, openai.NotFoundError, 2, [0]),
+    *(("plain", code, openai.APITimeoutError, 2, [0]) for code in (408, 504, httpx.ReadTimeout)),
+    ("plain", httpx.ConnectTimeout, openai.APITimeoutError, 1, []),
+    ("plain", 429, openai.RateLimitError, 3, [0.123, 0.123]),
+    *(("plain", code, openai.APIStatusError, 3, [0.123, 0.123]) for code in (500, 502, 503)),
+    ("plain", 529, openai.APIError, 3, [0.123, 0.123]),
+    ("plain", 302, openai.APIConnectionError, 3, [0.123, 0.123]),
+    ("plain", httpx.ConnectError, openai.APIConnectionError, 6, [0.5, 0.5]),
+    ("plain", httpx.ReadError, openai.APIConnectionError, 3, [0.5, 0.5]),
+))
+async def test_prepared_bedrock_converse_uses_owned_sigv4(
+    monkeypatch, caplog, target, failure, error_type, sends, waits,
+):
     pytest.importorskip("langchain.agents")
     pytest.importorskip("langchain_aws")
     from pr_agent.algo.ai_handlers.providers.bedrock_converse import BedrockSigV4Credentials
@@ -8802,7 +8762,9 @@ async def test_prepared_bedrock_converse_uses_owned_sigv4(monkeypatch, caplog, t
         "aws.AWS_SESSION_TOKEN": "owned-session", "aws.AWS_REGION_NAME": "us-east-1", "config.model": model,
         "aws.AWS_BEDROCK_RUNTIME_ENDPOINT": endpoint, "litellm.model_id": arn if target == "configured_arn" else None,
     })
-    settings.config.get = {"max_output_tokens": 8192 if target == "model_arn" else 0}.get
+    settings.config.ai_timeout = 7.25
+    settings.config.get = {"max_output_tokens": 8192 if target == "model_arn" else 0,
+                           "num_retries": 2, "retry_same_model_on_timeout": bool(waits)}.get
     monkeypatch.setenv("AWS_CONFIG_FILE", os.devnull)
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", os.devnull)
     for module in (litellm_handler, litellm_helpers):
@@ -8811,11 +8773,20 @@ async def test_prepared_bedrock_converse_uses_owned_sigv4(monkeypatch, caplog, t
     plans, routes = _record_prepared_chat(monkeypatch, handler)
     dispatch = AsyncMock(wraps=handler._acompletion)
     monkeypatch.setattr(handler, "_acompletion", dispatch)
+    legacy_sleep, candidate_sleep = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(handler._chat_completion_with_retry.retry, "sleep", legacy_sleep)
+    monkeypatch.setattr(completion_retry, "wait_random_exponential", lambda **kwargs: lambda state: 0.5)
     captured = []
     stop_reason = {"model_arn": "content_filtered", "configured_arn": "malformed_model_output"}.get(target, "end_turn")
 
     def send(request):
         captured.append(request)
+        if failure:
+            if isinstance(failure, type):
+                raise failure("upstream private detail", request=request)
+            status, message = failure if isinstance(failure, tuple) else (failure, "rejected")
+            return httpx.Response(status, headers={"Retry-After": "0.123", "X-Private": "private header"},
+                                  json={"message": f"{message} upstream private detail"})
         return httpx.Response(200, request=request, json={
             "output": {"message": {"role": "assistant", "content": [{"text": "  owned-answer  "}]}},
             "stopReason": stop_reason, "metrics": {"latencyMs": 3},
@@ -8825,10 +8796,10 @@ async def test_prepared_bedrock_converse_uses_owned_sigv4(monkeypatch, caplog, t
 
     transport = httpx.MockTransport(send)
     run = init_run_details()
-    with monkeypatch.context() as legacy:
+    with monkeypatch.context() as legacy, (pytest.raises(error_type) if error_type else nullcontext()) as upstream:
         legacy.setattr(httpx.AsyncClient, "_transport_for_url", lambda client, url: transport)
         result = await handler.chat_completion(model, "synthetic-system", "synthetic-prompt")
-    assert len(captured) == len(plans) == len(routes) == 1
+    assert len(captured) == sends and len(plans) == len(routes) == len(waits) + 1
     args = dispatch.await_args.kwargs
     credentials = BedrockSigV4Credentials(
         args["aws_region_name"], args["aws_access_key_id"], args["aws_secret_access_key"], args["aws_session_token"],
@@ -8838,25 +8809,47 @@ async def test_prepared_bedrock_converse_uses_owned_sigv4(monkeypatch, caplog, t
     monkeypatch.setenv("AWS_REGION", "foreign-region")
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "foreign-key")
     monkeypatch.setattr("botocore.session.Session.create_client", MagicMock(side_effect=AssertionError))
-    client = httpx.AsyncClient(transport=transport, auth=("foreign-http-key", "foreign-http-secret"))
-    caplog.clear()
-    with caplog.at_level("DEBUG"):
-        completed, usage = await complete_prepared_chat(
+    clients = [httpx.AsyncClient(transport=transport, auth=("foreign-http-key", "foreign-http-secret"))
+               for _ in range(len(waits) + 1)]
+
+    @completion_retry.retry_sdk_completion(lambda: settings)
+    async def attempt():
+        return await complete_prepared_chat(
             plans[0], routes[0], base_url=args["aws_bedrock_runtime_endpoint"], api_key="",
-            bedrock_credentials=credentials, http_client_factory=lambda: client,
+            bedrock_credentials=credentials, http_client_factory=client_factory,
         )
-    assert client.is_closed
-    assert not any(value in caplog.text for value in ("synthetic-prompt", "owned-answer", "owned-session"))
-    before, after = captured
+    client_factory = iter(clients).__next__
+    attempt.retry.sleep = candidate_sleep
+    caplog.clear()
+    with caplog.at_level("DEBUG"), (pytest.raises(error_type) if error_type else nullcontext()) as caught:
+        completed, usage = await attempt()
+    for sleep in (legacy_sleep, candidate_sleep):
+        assert [entry.args[0] for entry in sleep.await_args_list] == waits
+    assert all(client.is_closed for client in clients) and len(captured) == 2 * sends
+    assert not any(value in caplog.text for value in (
+        "synthetic-prompt", "owned-answer", "owned-session", "upstream private detail", "private header",
+    ))
     expected_path = quote(sonnet if target == "plain" else arn, safe="")
-    assert str(before.url) == str(after.url) == f"{endpoint}/model/{expected_path}/converse"
-    assert before.method == after.method == "POST"
-    assert json.loads(before.content) == json.loads(after.content)
     for request in captured:
+        assert str(request.url) == f"{endpoint}/model/{expected_path}/converse" and request.method == "POST"
+        assert json.loads(request.content) == json.loads(captured[0].content)
         auth = request.headers["Authorization"]
         assert auth.startswith("AWS4-HMAC-SHA256 Credential=owned-key/")
         assert f"/{'us-east-1' if target == 'plain' else 'eu-west-1'}/bedrock/aws4_request" in auth
         assert request.headers["X-Amz-Security-Token"] == "owned-session"
+        assert set(request.extensions["timeout"].values()) == {7.25}
+    if caught:
+        error = caught.value
+        assert type(error) is error_type and error.status_code == upstream.value.status_code
+        assert error.__context__ is None and error.body is None
+        assert not error.request.content and set(error.request.headers) <= {"content-length"}
+        assert "upstream private detail" not in str(error)
+        if isinstance(failure, type):
+            assert type(error.__cause__) is failure and "upstream private detail" not in str(error.__cause__)
+            assert set(error.__cause__.request.headers) <= {"content-length"} and not error.__cause__.request.content
+        else:
+            assert not error.response.content and dict(error.response.headers) == {"retry-after": "0.123"}
+        return
     expected = ("  owned-answer  ", "content_filter" if target == "model_arn" else "stop")
     assert (completed.text, completed.finish_reason) == result == expected
     counts = usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]
