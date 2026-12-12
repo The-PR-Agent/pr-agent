@@ -112,8 +112,17 @@ async def complete_prepared_chat(
         return await complete_bedrock_converse(
             request, route, base_url=base_url, credentials=bedrock_credentials, http_client_factory=http_client_factory,
         )
+    if route.transport == "openrouter":
+        from pr_agent.algo.ai_handlers.providers.openrouter_chat import complete_openrouter_chat
+
+        if auth_token is not None:
+            raise ValueError("OpenRouter Chat Completions uses API-key authentication")
+        return await complete_openrouter_chat(
+            request, route, base_url=base_url, api_key=api_key, extra_headers=extra_headers,
+            http_client_factory=http_client_factory,
+        )
     if route.transport not in ("openai", "vercel_ai_gateway"):
-        raise ValueError("Expected a prepared OpenAI, Vercel, Anthropic, Gemini, or Bedrock Converse route")
+        raise ValueError("Expected a prepared OpenAI, Vercel, Anthropic, Gemini, Bedrock Converse, or OpenRouter route")
 
     async def build_model(http_client):
         return await build_openai_chat_model(

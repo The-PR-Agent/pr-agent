@@ -231,30 +231,18 @@ class TestOpenRouterControls:
             assert token_budget.get_max_input_tokens(alias) == 922000
 
     @pytest.mark.asyncio
-    async def test_provider_only_and_reasoning_effort_and_max_tokens(self, monkeypatch):
-        kwargs = await _run(monkeypatch, "openrouter/z-ai/glm-5.2", {
-            "provider_only": ["z-ai"],
-            "reasoning_effort": "low",
-            "max_tokens": 16000,
-        })
-        assert kwargs["extra_body"] == {"provider": {"only": ["z-ai"]}, "reasoning": {"effort": "low"}}
-        assert kwargs["max_tokens"] == 16000
-
-    @pytest.mark.asyncio
-    async def test_provider_order_with_allow_fallbacks(self, monkeypatch):
-        kwargs = await _run(monkeypatch, "openrouter/z-ai/glm-5.2", {
-            "provider_order": ["z-ai", "novita"],
-            "allow_fallbacks": False,
-        })
-        assert kwargs["extra_body"]["provider"] == {"order": ["z-ai", "novita"], "allow_fallbacks": False}
-
-    @pytest.mark.asyncio
-    async def test_provider_only_wins_over_order(self, monkeypatch):
-        kwargs = await _run(monkeypatch, "openrouter/z-ai/glm-5.2", {
-            "provider_only": ["z-ai"],
-            "provider_order": ["novita"],
-        })
-        assert kwargs["extra_body"]["provider"] == {"only": ["z-ai"]}
+    @pytest.mark.parametrize(("options", "expected_provider"), (
+        ({"provider_only": ["z-ai"], "reasoning_effort": "low", "max_tokens": 16000}, {"only": ["z-ai"]}),
+        ({"provider_order": ["z-ai", "novita"], "allow_fallbacks": False},
+         {"order": ["z-ai", "novita"], "allow_fallbacks": False}),
+        ({"provider_only": ["z-ai"], "provider_order": ["novita"]}, {"only": ["z-ai"]}),
+    ))
+    async def test_provider_controls(self, monkeypatch, options, expected_provider):
+        kwargs = await _run(monkeypatch, "openrouter/z-ai/glm-5.2", options)
+        assert kwargs["extra_body"]["provider"] == expected_provider
+        if "max_tokens" in options:
+            assert kwargs["extra_body"] == {"provider": expected_provider, "reasoning": {"effort": "low"}}
+            assert kwargs["max_tokens"] == 16000
 
     @pytest.mark.asyncio
     async def test_controls_are_isolated_between_handlers(self, monkeypatch):
@@ -331,43 +319,22 @@ class TestOpenRouterControls:
         assert first_kwargs["extra_body"]["reasoning"] == {"effort": "low"}
         assert second_kwargs["extra_body"]["reasoning"] == {"effort": "high"}
 
+    @pytest.mark.parametrize("model", ("openrouter/openai/gpt-5.1", "openai/gpt-5.1", "gemini/gemini-2.5-pro"))
     @pytest.mark.asyncio
-    async def test_gpt5_inherited_reasoning_effort_is_isolated_from_later_settings(self, monkeypatch):
+    async def test_reasoning_effort_is_isolated_from_later_settings(self, monkeypatch, model):
         active_settings = _make_settings(reasoning_effort="low")
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: active_settings)
         handler = litellm_handler.LiteLLMAIHandler()
-
         active_settings = _make_settings(reasoning_effort="high")
-
-        with patch(
-            "pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion",
-            new_callable=AsyncMock,
-        ) as mock_call:
-            mock_call.return_value = _mock_response()
-            await handler.chat_completion(
-                model="openrouter/openai/gpt-5.1", system="sys", user="usr"
-            )
-
-        kwargs = mock_call.call_args.kwargs
-        assert kwargs["extra_body"]["reasoning"] == {"effort": "low"}
-
-    @pytest.mark.parametrize("model", ("openai/gpt-5.1", "gemini/gemini-2.5-pro"))
-    @pytest.mark.asyncio
-    async def test_direct_reasoning_effort_is_isolated_from_later_settings(self, monkeypatch, model):
-        active_settings = _make_settings(reasoning_effort="low")
-        monkeypatch.setattr(litellm_handler, "get_settings", lambda: active_settings)
-        handler = litellm_handler.LiteLLMAIHandler()
-
-        active_settings = _make_settings(reasoning_effort="high")
-
-        with patch(
-            "pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion",
-            new_callable=AsyncMock,
-        ) as mock_call:
-            mock_call.return_value = _mock_response()
+        with patch.object(litellm_handler, "acompletion", new_callable=AsyncMock) as completion:
+            completion.return_value = _mock_response()
             await handler.chat_completion(model=model, system="sys", user="usr")
 
-        assert mock_call.call_args.kwargs["reasoning_effort"] == "low"
+        kwargs = completion.call_args.kwargs
+        if model.startswith("openrouter/"):
+            assert kwargs["extra_body"]["reasoning"] == {"effort": "low"}
+        else:
+            assert kwargs["reasoning_effort"] == "low"
 
     @pytest.mark.asyncio
     async def test_reasoning_none_disables(self, monkeypatch):
@@ -932,44 +899,14 @@ class TestOpenRouterControls:
         assert probe["model"] == regular["model"]
 
     @pytest.mark.asyncio
-    async def test_custom_provider_raw_gpt5_model_uses_only_openrouter_reasoning(self, monkeypatch):
-        kwargs = await _run(
-            monkeypatch,
-            "openai/gpt-5.1",
-            {"reasoning_max_tokens": 2048},
-            custom_llm_provider="openrouter",
-        )
-
-        assert kwargs["extra_body"]["reasoning"] == {"max_tokens": 2048}
-        assert "reasoning_effort" not in kwargs
-        assert "allowed_openai_params" not in kwargs
-        assert "temperature" not in kwargs
-
-    @pytest.mark.asyncio
-    async def test_custom_provider_raw_gpt5_model_inherits_reasoning_effort(self, monkeypatch):
-        kwargs = await _run(
-            monkeypatch,
-            "openai/gpt-5.1",
-            {},
-            reasoning_effort="low",
-            custom_llm_provider="openrouter",
-        )
-
-        assert kwargs["extra_body"]["reasoning"] == {"effort": "low"}
-        assert "reasoning_effort" not in kwargs
-        assert "allowed_openai_params" not in kwargs
-        assert "temperature" not in kwargs
-
-    @pytest.mark.asyncio
-    async def test_prefixed_openrouter_gpt5_model_uses_only_openrouter_reasoning(self, monkeypatch):
-        kwargs = await _run(
-            monkeypatch,
-            "openrouter/openai/gpt-5.1",
-            {},
-            reasoning_effort="low",
-        )
-
-        assert kwargs["extra_body"]["reasoning"] == {"effort": "low"}
+    @pytest.mark.parametrize(("model", "provider", "options", "effort", "expected"), (
+        ("openai/gpt-5.1", "openrouter", {"reasoning_max_tokens": 2048}, "medium", {"max_tokens": 2048}),
+        ("openai/gpt-5.1", "openrouter", {}, "low", {"effort": "low"}),
+        ("openrouter/openai/gpt-5.1", "", {}, "low", {"effort": "low"}),
+    ))
+    async def test_gpt5_openrouter_reasoning_body(self, monkeypatch, model, provider, options, effort, expected):
+        kwargs = await _run(monkeypatch, model, options, reasoning_effort=effort, custom_llm_provider=provider)
+        assert kwargs["extra_body"]["reasoning"] == expected
         assert "reasoning_effort" not in kwargs
         assert "allowed_openai_params" not in kwargs
         assert "temperature" not in kwargs
@@ -1260,51 +1197,22 @@ class TestOpenRouterControls:
         assert disabled_params["extra_body"]["reasoning"] == {"enabled": False}
 
     @pytest.mark.asyncio
-    async def test_anthropic_reasoning_budget_warns_without_output_headroom(self, monkeypatch):
+    @pytest.mark.parametrize(("controls", "expected", "warning"), (
+        ({"reasoning_max_tokens": 2048}, {"max_tokens": 2048}, "must be greater than the reasoning budget"),
+        ({"reasoning_effort": "high"}, {"effort": "high"}, "must be greater than the reasoning budget (1024)"),
+        ({"reasoning_effort": "none", "reasoning_max_tokens": 2048}, {"enabled": False}, None),
+    ))
+    async def test_anthropic_output_headroom_warning(self, monkeypatch, controls, expected, warning):
         logger = MagicMock()
         monkeypatch.setattr(litellm_handler, "get_logger", lambda: logger)
-        kwargs = await _run(
-            monkeypatch,
-            "openrouter/anthropic/claude-3.7-sonnet",
-            {"reasoning_max_tokens": 2048, "max_tokens": 1024},
-        )
-        assert kwargs["extra_body"]["reasoning"] == {"max_tokens": 2048}
+        kwargs = await _run(monkeypatch, "openrouter/anthropic/claude-3.7-sonnet", {"max_tokens": 1024, **controls})
+        assert kwargs["extra_body"]["reasoning"] == expected
         assert kwargs["max_tokens"] == 1024
-        assert any(
-            "must be greater than the reasoning budget" in call.args[0]
-            for call in logger.warning.call_args_list
-        )
-
-    @pytest.mark.asyncio
-    async def test_anthropic_reasoning_effort_warns_without_minimum_output_headroom(self, monkeypatch):
-        logger = MagicMock()
-        monkeypatch.setattr(litellm_handler, "get_logger", lambda: logger)
-        kwargs = await _run(
-            monkeypatch,
-            "openrouter/anthropic/claude-3.7-sonnet",
-            {"reasoning_effort": "high", "max_tokens": 1024},
-        )
-        assert kwargs["extra_body"]["reasoning"] == {"effort": "high"}
-        assert kwargs["max_tokens"] == 1024
-        assert any(
-            "must be greater than the reasoning budget (1024)" in call.args[0]
-            for call in logger.warning.call_args_list
-        )
-
-    @pytest.mark.asyncio
-    async def test_anthropic_disabled_reasoning_skips_headroom_warning(self, monkeypatch):
-        logger = MagicMock()
-        monkeypatch.setattr(litellm_handler, "get_logger", lambda: logger)
-        kwargs = await _run(
-            monkeypatch,
-            "openrouter/anthropic/claude-3.7-sonnet",
-            {"reasoning_effort": "none", "reasoning_max_tokens": 2048, "max_tokens": 1024},
-        )
-        assert kwargs["extra_body"]["reasoning"] == {"enabled": False}
-        assert not any(
-            "must be greater than reasoning_max_tokens" in call.args[0]
-            for call in logger.warning.call_args_list
-        )
+        warnings = [call.args[0] for call in logger.warning.call_args_list]
+        if warning:
+            assert any(warning in message for message in warnings)
+        else:
+            assert not any("must be greater than" in message for message in warnings)
 
     @pytest.mark.asyncio
     async def test_string_overrides_are_coerced(self, monkeypatch):

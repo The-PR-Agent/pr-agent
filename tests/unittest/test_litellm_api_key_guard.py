@@ -6989,6 +6989,95 @@ async def test_openrouter_without_key_ignores_openai_gateway(monkeypatch):
     assert "api_base" not in kwargs
 
 
+@pytest.mark.usefixtures("native_endpoint_runtime")
+@pytest.mark.parametrize(("floor", "finish", "status"), ((False, None, 200), (True, "length", 200),
+                                                        (False, "stop", 500)))
+@pytest.mark.asyncio
+async def test_prepared_native_openrouter_wire_and_reported_cost(monkeypatch, caplog, floor, finish, status):
+    pytest.importorskip("langchain.agents")
+    pytest.importorskip("langchain_openrouter")
+    from openrouter.errors import OpenRouterError
+
+    model = "google/gemini-2.5-pro:floor" if floor else "openrouter/auto"
+    endpoint = "https://openrouter-fixture.invalid/api/v1"
+    settings = _make_settings({
+        "OPENROUTER.KEY": "owned-key", "OPENROUTER.API_BASE": endpoint, "config.output_run_cost": True,
+        "LITELLM.EXTRA_HEADERS": '{"http-referer":"https://owned.invalid","X-Title":"Legacy",'
+                               '"x-openrouter-title":"Owned","X-Owned":"captured"}',
+        "openrouter": {"provider_only": ["google"], "reasoning_max_tokens": 2048, "max_tokens": 8192} if floor else {},
+    })
+    settings.litellm.custom_llm_provider = "openrouter" if floor else ""
+    settings.config.get = {"num_retries": 1, "add_user_to_requests": floor}.get
+    for module in (litellm_handler, litellm_helpers):
+        monkeypatch.setattr(module, "get_settings", lambda: settings)
+    monkeypatch.setattr(litellm_handler, "fetch_model_context", AsyncMock(return_value=None))
+    handler = LiteLLMAIHandler()
+    monkeypatch.setattr(handler, "_get_request_user_field", lambda: "synthetic-router-user")
+    plans, routes = _record_prepared_chat(monkeypatch, handler)
+    dispatch = AsyncMock(wraps=handler._acompletion)
+    monkeypatch.setattr(handler, "_acompletion", dispatch)
+    captured, messages = [], []
+
+    def send(request):
+        captured.append(request)
+        if len(captured) > 1 and status == 500:
+            return httpx.Response(status, request=request, json={"error": {"code": status, "message": "synthetic"}})
+        return httpx.Response(200, request=request, json={
+            "id": "fixture", "object": "chat.completion", "model": model, "created": 1, "system_fingerprint": None,
+            "choices": [{"index": 0, "finish_reason": finish, "message": {
+                "role": "assistant", "content": "  owned answer  ", "reasoning": "hidden thought",
+            }}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12, "cost": 0.0042},
+        })
+
+    transport = httpx.MockTransport(send)
+    run = init_run_details()
+    with monkeypatch.context() as legacy:
+        legacy.setattr(httpx.AsyncClient, "_transport_for_url", lambda client, url: transport)
+        result = await handler.chat_completion(model, "synthetic-system", "synthetic-prompt")
+    assert len(captured) == len(plans) == len(routes) == 1
+    for field in ("API_KEY", "API_BASE", "APP_URL", "APP_TITLE", "HTTP_REFERER", "X_OPEN_ROUTER_TITLE",
+                  "X_OPEN_ROUTER_CATEGORIES", "SESSION_ID", "DEBUG"):
+        monkeypatch.setenv(f"OPENROUTER_{field}", "foreign")
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+
+    async def capture_attempt(*args, **kwargs):
+        response = await run_agent_attempt(*args, **kwargs)
+        messages.append(response[-1])
+        return response
+
+    monkeypatch.setattr(agent_ai_handler, "run_agent_attempt", capture_attempt)
+    args = dispatch.await_args.kwargs
+    client = httpx.AsyncClient(transport=transport, auth=("foreign", "foreign"))
+    context = pytest.raises(OpenRouterError) if status == 500 else nullcontext()
+    caplog.clear()
+    with caplog.at_level("DEBUG"), context as error:
+        output, usage = await complete_prepared_chat(
+            plans[0], routes[0], base_url=args["api_base"], api_key=args["api_key"], extra_headers=args["headers"],
+            http_client_factory=lambda: client,
+        )
+    if error:
+        assert error.value.status_code == status
+    else:
+        assert (output.text, output.finish_reason) == result == ("  owned answer  ", finish or "stop")
+        assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (
+            run.prompt_tokens, run.completion_tokens, run.total_tokens,
+        ) == (10, 2, 12)
+        assert Decimal(str(messages[0].response_metadata["cost"])) == run.total_cost_usd == Decimal("0.0042")
+    assert client.is_closed
+    assert not any(value in caplog.text for value in ("owned-key", "owned answer", "synthetic-prompt"))
+    before, after = captured
+    assert before.method == after.method == "POST"
+    assert str(before.url) == str(after.url) == f"{endpoint}/chat/completions"
+    assert json.loads(before.content) == json.loads(after.content)
+    assert json.loads(after.content).get("user") == ("synthetic-router-user" if floor else None)
+    assert before.extensions["timeout"] == after.extensions["timeout"]
+    assert after.headers["authorization"] == "Bearer owned-key"
+    for name in ("authorization", "http-referer", "x-openrouter-title", "x-title", "x-owned",
+                 "x-openrouter-categories", "x-session-id", "traceparent"):
+        assert after.headers.get_list(name) == before.headers.get_list(name)
+
+
 @pytest.mark.parametrize("model", ("anthropic/claude-x", "openai_like/model", "openrouter/model"))
 @pytest.mark.asyncio
 async def test_azure_endpoint_is_not_used_for_non_azure_fallback(monkeypatch, model):
