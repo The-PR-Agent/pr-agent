@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from langchain_core.messages import AnyMessage, UsageMetadata
 
     from pr_agent.algo.ai_handlers.providers.bedrock_converse import BedrockSigV4Credentials
+    from pr_agent.algo.ai_handlers.providers.vertex_adc import VertexAuthorizedUserADC
 
 
 async def run_agent_attempt(
@@ -99,11 +100,12 @@ async def complete_prepared_chat(
     vertex_project: str | None = None,
     vertex_location: str | None = None,
     vertex_adc_snapshot: Mapping[str, object] | None = None,
+    vertex_adc: VertexAuthorizedUserADC | None = None,
     extra_headers: Mapping[str, str] | None = None,
     bedrock_credentials: BedrockSigV4Credentials | None = None,
 ) -> tuple[CompletionResult, UsageMetadata | None]:
     """Run the prepared route with request-owned endpoint and authentication."""
-    if vertex_adc_snapshot is not None and route.transport != "vertex_ai":
+    if (vertex_adc_snapshot is not None or vertex_adc is not None) and route.transport != "vertex_ai":
         raise ValueError("A captured Vertex ADC source requires a Vertex AI route")
     if route.transport == "anthropic":
         from pr_agent.algo.ai_handlers.providers.anthropic_messages import complete_anthropic_messages
@@ -119,7 +121,8 @@ async def complete_prepared_chat(
             raise ValueError("Gemini Developer API uses API-key authentication")
         return await complete_gemini(
             request, route, base_url=base_url, api_key=api_key, auth_token=auth_token,
-            vertex_project=vertex_project, vertex_location=vertex_location, vertex_adc_snapshot=vertex_adc_snapshot,
+            vertex_project=vertex_project, vertex_location=vertex_location,
+            vertex_adc_snapshot=vertex_adc_snapshot, vertex_adc=vertex_adc,
             extra_headers=extra_headers, http_client_factory=http_client_factory,
         )
     if route.transport == "bedrock":
