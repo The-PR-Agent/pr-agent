@@ -4,12 +4,17 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     from httpx import AsyncClient
     from langchain_openai import ChatOpenAI
+    from openai import Omit
 
     from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
+
+_AZURE_DEFAULT_API_VERSION = "2025-02-01-preview"
+_AZURE_V1_API_VERSIONS = {"preview", "latest", "v1"}
 
 
 def build_openai_chat_model(
@@ -22,11 +27,30 @@ def build_openai_chat_model(
     organization: str | None = None,
     project: str | None = None,
     default_headers: Mapping[str, str] | None = None,
-    extra_headers: Mapping[str, str] | None = None,
+    extra_headers: Mapping[str, str | Omit] | None = None,
+    api_version: str | None = None,
+    azure_ad_token: str | None = None,
 ) -> ChatOpenAI:
     """Build a native Chat Completions model from a prepared request and owned credentials."""
-    if route.transport not in ("openai", "vercel_ai_gateway") or route.transport_model != request.transport_model:
+    azure_api_version = None
+    if route.transport == "azure":
+        if route.provider != "azure" or not route.transport_model or not base_url:
+            raise ValueError("Expected a resolved native Azure chat route")
+        if (not api_key and not azure_ad_token) or (azure_ad_token and azure_ad_token.startswith("oidc/")):
+            raise ValueError("Azure chat requires a captured API key or literal Entra token")
+
+        model = route.transport_model.removeprefix("azure/")
+        azure_api_version = api_version or _AZURE_DEFAULT_API_VERSION
+        if azure_api_version in _AZURE_V1_API_VERSIONS:
+            base_url = base_url.rstrip("/")
+            if not urlsplit(base_url).path.endswith("/openai/v1"):
+                base_url += "/openai/v1"
+            api_key = api_key or azure_ad_token or ""
+    elif route.transport in ("openai", "vercel_ai_gateway") and route.transport_model == request.transport_model:
+        model = request.transport_model.removeprefix(f"{route.transport}/")
+    else:
         raise ValueError("Expected a resolved OpenAI or Vercel chat route for the prepared model")
+
     # The SDK merges extra_body into the JSON request after building its standard parameters.
     extra_body = {
         name: value for name, value in (
@@ -37,13 +61,13 @@ def build_openai_chat_model(
         ) if value is not None
     }
     return build_openai_compatible_model(
-        model=request.transport_model.removeprefix(f"{route.transport}/"),
+        model=model,
         base_url=base_url, api_key=api_key, http_async_client=http_async_client,
         timeout=request.timeout, temperature=request.temperature, reasoning_effort=request.reasoning_effort,
         streaming=request.streaming, organization=organization, project=project,
         default_headers=default_headers, extra_headers=extra_headers, extra_body=extra_body or None,
         max_completion_tokens=request.max_completion_tokens, seed=request.seed, service_tier=request.service_tier,
-        user=request.user,
+        user=request.user, azure_api_version=azure_api_version, azure_ad_token=azure_ad_token,
     )
 
 
@@ -65,30 +89,41 @@ def build_openai_compatible_model(
     organization: str | None = None,
     project: str | None = None,
     default_headers: Mapping[str, str] | None = None,
-    extra_headers: Mapping[str, str] | None = None,
+    extra_headers: Mapping[str, str | Omit] | None = None,
     streaming: bool = False,
+    azure_api_version: str | None = None,
+    azure_ad_token: str | None = None,
 ) -> ChatOpenAI:
     """Use Chat Completions with the caller's request-scoped HTTP client."""
     from langchain_openai import ChatOpenAI
     from openai import AsyncOpenAI, Omit
 
     from pr_agent.algo.ai_handlers.providers._openai_chat_completions import (
+        AzureChatCompletionsClient,
         OpenAIChatCompletionsClient,
         OpenAIStreamingChatModel,
     )
 
-    client_class = OpenAIChatCompletionsClient if probe_max_tokens is None else AsyncOpenAI
-    client = client_class(
-        base_url=base_url,
-        api_key=api_key,
-        admin_api_key="",
-        organization="",
-        project="",
-        webhook_secret="",
-        http_client=http_async_client,
-        timeout=timeout,
-        max_retries=0,
-    )
+    client_options = {
+        "api_key": api_key, "admin_api_key": "", "organization": "", "project": "",
+        "webhook_secret": "", "http_client": http_async_client, "timeout": timeout, "max_retries": 0,
+    }
+    if azure_api_version is None or azure_api_version in _AZURE_V1_API_VERSIONS:
+        client_class = OpenAIChatCompletionsClient if probe_max_tokens is None else AsyncOpenAI
+        client = client_class(base_url=base_url, **client_options)
+    else:
+        from openai.lib.azure import API_KEY_SENTINEL
+
+        # Match Azure's direct deployment URLs as well as resource endpoints.
+        endpoint = {"base_url" if "/openai/deployments" in base_url else "azure_endpoint": base_url}
+        client_options["api_key"] = api_key if azure_ad_token is None else None
+        client = AzureChatCompletionsClient(
+            **endpoint, **client_options, api_version=azure_api_version, azure_ad_token=azure_ad_token,
+        )
+        # Older SDKs can fill the unused credential from the environment.
+        # Restore only the selected credential on this request-owned client.
+        client._azure_ad_token = azure_ad_token
+        client.api_key = api_key if azure_ad_token is None else API_KEY_SENTINEL
     # Even explicit default_headers are merged with OPENAI_CUSTOM_HEADERS by
     # the SDK constructor. Replace that layer on this request-owned instance.
     if not hasattr(client, "_custom_headers"):
@@ -96,13 +131,22 @@ def build_openai_compatible_model(
     client._custom_headers = {}
     sdk_names = {name.lower(): name for name in client.default_headers}
     sdk_names["authorization"] = "Authorization"
+    sdk_names["api-key"] = "api-key"
     headers: dict[str, str | Omit] = {
         "openai-organization": organization if organization is not None else Omit(),
         "openai-project": project if project is not None else Omit(),
     }
-    for layer in (default_headers or {}, extra_headers or {}):
+    # Classic Azure adds auth per call. Azure v1 also needs explicit auth
+    # omissions in this layer for the SDK to recognize them.
+    layers = (default_headers or {},) if azure_api_version is not None else (default_headers or {}, extra_headers or {})
+    for layer in layers:
         headers.update((name.lower(), value) for name, value in layer.items())
     client._custom_headers = {sdk_names.get(name, name): value for name, value in headers.items()}
+    model_kwargs = {"user": user} if user is not None else {}
+    if azure_api_version is not None and extra_headers:
+        model_kwargs["extra_headers"] = {
+            sdk_names.get(name.lower(), name.lower()): value for name, value in extra_headers.items()
+        }
 
     # An async credential keeps ChatOpenAI from creating a separate sync client.
     async def request_api_key() -> str:
@@ -126,7 +170,7 @@ def build_openai_compatible_model(
         max_completion_tokens=max_completion_tokens,
         seed=seed,
         service_tier=service_tier,
-        model_kwargs={"user": user} if user is not None else {},
+        model_kwargs=model_kwargs,
         # The model's max_tokens option would be sent as max_completion_tokens.
         extra_body={"max_tokens": probe_max_tokens} if probe_max_tokens is not None else extra_body,
         **({"streaming": True, "stream_usage": True} if streaming else {}),

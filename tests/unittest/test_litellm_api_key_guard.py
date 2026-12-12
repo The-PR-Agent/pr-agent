@@ -2068,12 +2068,20 @@ async def test_copilot_transport_preserves_native_headers(monkeypatch, tmp_path,
     ("vercel_ai_gateway", "chat", "langchain_stream_body", "openai/gpt-4o"),
     *(("openai", "chat", scenario, "gpt-4o") for scenario in ("invalid_seed", "invalid_extra_body")),
     ("vercel_ai_gateway", "chat", "invalid_attribution", "gpt-4o"),
+    *(("azure", "chat", f"langchain_{version}_{auth}", "deployed-blue")
+      for version, auth in product(("classic", "v1"), ("key", "token", "both", "explicit", "omit"))),
 ))
 @pytest.mark.asyncio
 async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, scenario, model_id):
     from litellm.llms.openai.openai import OpenAIChatCompletion
 
-    endpoint = f"https://{provider.replace('_', '-')}-{entrypoint}-{scenario.replace('_', '-')}.invalid/v1"
+    is_azure = provider == "azure"
+    version, _, azure_auth = scenario.removeprefix("langchain_").partition("_")
+    classic = is_azure and version == "classic"
+    origin = f"https://{provider.replace('_', '-')}-{entrypoint}-{scenario.replace('_', '-')}.invalid"
+    endpoint = origin if is_azure else f"{origin}/v1"
+    if is_azure and azure_auth == "explicit":
+        endpoint += "/openai/deployments/existing-slot/" if classic else "/openai/v1/"
     streaming = scenario.startswith("langchain_stream")
     options = scenario in ("langchain_options", "langchain_stream_options")
     shadow = scenario.startswith("langchain_")
@@ -2084,7 +2092,8 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
     invalid_body = {"invalid_extra_body": "temperature", "invalid_attribution": "user"}.get(scenario)
     validation_error = (f"unsupported keys: {invalid_body}" if invalid_body
                         else "not supported with temperature" if scenario == "invalid_seed" else None)
-    explicit_headers = scenario == "explicit_headers" or (scenario == "langchain_shadow" and entrypoint == "chat")
+    explicit_headers = (scenario == "explicit_headers" or (scenario == "langchain_shadow" and entrypoint == "chat")
+                        or (is_azure and azure_auth == "explicit"))
     initial_accounts = scenario == "initial_accounts" or (shadow and (provider == "openai" or streaming))
     overrides = {"config.output_run_cost": model_id == "gpt-4o" and not streaming}
     if body_controls:
@@ -2094,10 +2103,21 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
     if provider == "vercel_ai_gateway":
         monkeypatch.setenv("VERCEL_AI_GATEWAY_API_KEY", "handler-key")
         monkeypatch.setenv("VERCEL_AI_GATEWAY_API_BASE", endpoint)
+    if is_azure:
+        overrides.update({
+            "OPENAI.API_TYPE": "azure", "OPENAI.API_BASE": endpoint, "OPENAI.DEPLOYMENT_ID": model_id,
+            "OPENAI.API_VERSION": date(2024, 6, 1) if classic else "v1",
+            "OPENAI.KEY": None if azure_auth == "token" else "handler-key",
+        })
+        monkeypatch.setenv("AZURE_API_BASE", "https://environment.invalid")
+        monkeypatch.setenv("AZURE_API_VERSION", "2023-01-01")
+        if azure_auth != "key":
+            monkeypatch.setenv("AZURE_AD_TOKEN", "handler-token")
     if explicit_headers:
         overrides["LITELLM.EXTRA_HEADERS"] = json.dumps({
             "authorization": "Bearer explicit-key", "openai-organization": "explicit-org",
             "openai-project": "explicit-project", "X-Owned": "explicit-value",
+            **({"API-Key": "explicit-azure-key"} if is_azure else {}),
         })
         monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "Authorization: Bearer native-key\nx-owned: native-value")
         monkeypatch.setenv("OPENAI_ORG_ID", "native-org")
@@ -2136,6 +2156,8 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         native_dispatch = handler._acompletion
 
         async def capture_dispatch(**kwargs):
+            if is_azure and azure_auth == "omit":
+                kwargs["headers"] = dict(kwargs.get("headers") or {}, authorization=openai.Omit())
             prepared.update(deepcopy(kwargs))
             return await native_dispatch(**kwargs)
 
@@ -2195,6 +2217,8 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
                                   completion_tokens=2)
 
     model = model_id if model_id.startswith("gpt-6") else f"{provider}/{model_id}"
+    if is_azure:
+        model = "azure/gpt-4o"
     calls = 2 if scenario in ("warm", "warm_accounts") else 1
     with monkeypatch.context() as baseline_http, litellm_handler.get_logger().contextualize(**attribution):
         baseline_http.setattr(httpx.AsyncClient, "send", send)
@@ -2257,11 +2281,23 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         else:
             assert payload["messages"] == [{"role": "system", "content": "Say ping"}]
             assert payload["max_tokens"] == 10
-        assert str(request.url) == f"{endpoint}/chat/completions"
-        assert request.headers.get_list("authorization") == [
-            "Bearer explicit-key" if explicit_headers
-            else "Bearer handler-header" if scenario == "initial_headers" else "Bearer handler-key"
-        ]
+        if is_azure:
+            path = (f"/openai/deployments/{'existing-slot' if explicit_headers else model_id}"
+                    if classic else "/openai/v1")
+            api_key = ("explicit-azure-key" if explicit_headers
+                       else "handler-key" if classic and azure_auth == "key" else None)
+            auth = ("Bearer explicit-key" if explicit_headers else None if api_key or azure_auth == "omit"
+                    else "Bearer handler-token" if classic or azure_auth == "token" else "Bearer handler-key")
+            query = "?api-version=2024-06-01" if classic else ""
+            assert str(request.url) == f"{origin}{path}/chat/completions{query}"
+            assert request.headers.get_list("api-key") == ([api_key] if api_key else [])
+            assert request.headers.get_list("authorization") == ([auth] if auth else [])
+        else:
+            assert str(request.url) == f"{endpoint}/chat/completions"
+            assert request.headers.get_list("authorization") == [
+                "Bearer explicit-key" if explicit_headers
+                else "Bearer handler-header" if scenario == "initial_headers" else "Bearer handler-key"
+            ]
         custom_accounts = scenario in ("custom_accounts", "custom_accounts_over_env")
         assert request.headers.get("openai-organization") == (
             "explicit-org" if explicit_headers
@@ -2293,15 +2329,24 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         defaults = handler._sdk_header_defaults
         headers = litellm_handler._merge_sdk_headers(prepared.get("headers", {}), prepared.get("extra_headers", {}))
         headers = {name: value for name, value in headers.items() if not isinstance(value, _CapturedSDKHeader)}
+        if is_azure:
+            for name, value in (("AZURE_OPENAI_API_KEY", "foreign-key"), ("AZURE_OPENAI_AD_TOKEN", "foreign-token"),
+                                ("AZURE_OPENAI_ENDPOINT", "https://foreign.invalid"),
+                                ("OPENAI_API_VERSION", "foreign")):
+                monkeypatch.setenv(name, value)
         credentials = dict(
-            base_url=prepared["api_base"], api_key=prepared["api_key"], organization=defaults["organization"],
+            base_url=prepared["api_base"], organization=defaults["organization"],
             project=defaults["project"], default_headers=defaults["custom_headers"], extra_headers=headers,
+            api_key="" if is_azure and prepared.get("_azure_ad_guard") else prepared["api_key"],
         )
 
         def build_model(client):
             if entrypoint == "chat":
                 assert len(plans) == len(routes) == 1
-                return build_openai_chat_model(plans[0], routes[0], http_async_client=client, **credentials)
+                return build_openai_chat_model(
+                    plans[0], routes[0], http_async_client=client, api_version=prepared.get("api_version"),
+                    azure_ad_token=prepared.get("azure_ad_token"), **credentials,
+                )
             return build_openai_compatible_model(
                 model=prepared["model"].removeprefix(f"{provider}/"), timeout=prepared["timeout"],
                 http_async_client=client, temperature=prepared.get("temperature"),
@@ -2330,7 +2375,7 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         baseline, candidate = captured
         assert (candidate.method, candidate.url) == (baseline.method, baseline.url)
         assert candidate.extensions["timeout"] == baseline.extensions["timeout"]
-        for header in ("authorization", "openai-organization", "openai-project", "x-owned", "x-foreign",
+        for header in ("authorization", "api-key", "openai-organization", "openai-project", "x-owned", "x-foreign",
                        "x-litellm-session-id"):
             assert candidate.headers.get_list(header) == baseline.headers.get_list(header)
         # The baseline omits the stream flag, and ChatOpenAI sends the default explicitly.
@@ -4490,67 +4535,32 @@ async def test_openai_default_endpoint_ignores_residual_litellm_global(monkeypat
     assert litellm.api_base == "https://another-request.example/v1"
 
 
+@pytest.mark.parametrize(("mode", "configured_base", "environment_base", "late", "use_environment"), (
+    (None, None, "https://azure-a.example", True, True),
+    (None, "https://configured.example", "https://azure.example", False, True),
+    (None, "https://configured.example", None, False, False),
+    ("azure", "https://configured.example", "https://azure.example", False, False),
+    ("azure", None, "https://azure-environment.example", False, True),
+))
 @pytest.mark.asyncio
-async def test_azure_environment_routing_is_snapshotted(monkeypatch):
-    monkeypatch.setenv("AZURE_API_BASE", "https://azure-a.example")
-    monkeypatch.setenv("AZURE_API_VERSION", "tenant-a-version")
+async def test_azure_routing_precedence_and_snapshot(monkeypatch, mode, configured_base, environment_base, late,
+                                                     use_environment):
+    configured_version = None if late else "configured-version"
+    environment_version = "tenant-a-version" if late else "azure-environment-version"
+    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings({
+        "OPENAI.API_TYPE": mode, "OPENAI.API_BASE": configured_base, "OPENAI.API_VERSION": configured_version,
+    }))
+    if environment_base:
+        monkeypatch.setenv("AZURE_API_BASE", environment_base)
+    monkeypatch.setenv("AZURE_API_VERSION", environment_version)
     handler = LiteLLMAIHandler()
-    monkeypatch.setenv("AZURE_API_BASE", "https://azure-b.example")
-    monkeypatch.setenv("AZURE_API_VERSION", "tenant-b-version")
+    if late:
+        monkeypatch.setenv("AZURE_API_BASE", "https://azure-b.example")
+        monkeypatch.setenv("AZURE_API_VERSION", "tenant-b-version")
 
     kwargs = await _call(handler, "azure/gpt-4o")
-
-    assert kwargs["api_base"] == "https://azure-a.example"
-    assert kwargs["api_version"] == "tenant-a-version"
-
-
-@pytest.mark.parametrize(
-    ("api_type", "azure_api_base", "expected_api_base", "expected_api_version"),
-    (
-        (None, "https://azure.example", "https://azure.example", "azure-version"),
-        (None, None, "https://configured.example", "configured-version"),
-        ("azure", "https://azure.example", "https://configured.example", "configured-version"),
-    ),
-)
-@pytest.mark.asyncio
-async def test_azure_routing_precedence_depends_on_azure_mode(
-    monkeypatch,
-    api_type,
-    azure_api_base,
-    expected_api_base,
-    expected_api_version,
-):
-    overrides = {
-        "OPENAI.API_BASE": "https://configured.example",
-        "OPENAI.API_VERSION": "configured-version",
-    }
-    if api_type:
-        overrides["OPENAI.API_TYPE"] = api_type
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
-    if azure_api_base:
-        monkeypatch.setenv("AZURE_API_BASE", azure_api_base)
-    monkeypatch.setenv("AZURE_API_VERSION", "azure-version")
-
-    kwargs = await _call(LiteLLMAIHandler(), "azure/gpt-4o")
-
-    assert kwargs["api_base"] == expected_api_base
-    assert kwargs["api_version"] == expected_api_version
-
-
-@pytest.mark.asyncio
-async def test_azure_environment_base_keeps_environment_version_in_azure_mode(monkeypatch):
-    overrides = {
-        "OPENAI.API_TYPE": "azure",
-        "OPENAI.API_VERSION": "configured-version",
-    }
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
-    monkeypatch.setenv("AZURE_API_BASE", "https://azure-environment.example")
-    monkeypatch.setenv("AZURE_API_VERSION", "azure-environment-version")
-
-    kwargs = await _call(LiteLLMAIHandler(), "azure/gpt-4o")
-
-    assert kwargs["api_base"] == "https://azure-environment.example"
-    assert kwargs["api_version"] == "azure-environment-version"
+    assert kwargs["api_base"] == (environment_base if use_environment else configured_base)
+    assert kwargs["api_version"] == (environment_version if use_environment else configured_version)
 
 
 @pytest.mark.parametrize(
@@ -4575,23 +4585,22 @@ async def test_date_shaped_api_version_from_environment_is_sent_as_text(monkeypa
     assert kwargs["api_version"] == "2024-06-01"
 
 
+@pytest.mark.parametrize("ad_base", ("https://azure-ad.example", None))
 @pytest.mark.asyncio
-async def test_azure_ad_endpoint_keeps_configured_api_version(monkeypatch):
-    overrides = {
-        "AZURE_AD.CLIENT_ID": "client-id",
-        "AZURE_AD.API_BASE": "https://azure-ad.example",
-        "OPENAI.API_VERSION": "configured-version",
-    }
+async def test_azure_ad_endpoint_and_openai_fallback(monkeypatch, ad_base):
+    overrides = {"AZURE_AD.CLIENT_ID": "client-id", "AZURE_AD.API_BASE": ad_base,
+                 "OPENAI.API_VERSION": "configured-version" if ad_base else None,
+                 "OPENAI.API_BASE": None if ad_base else "https://azure.example"}
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
     monkeypatch.setattr(litellm_handler, "_get_azure_ad_credential", lambda settings: object())
     monkeypatch.setattr(litellm_handler, "_get_azure_ad_token", lambda credential: "azure-ad-token")
-    monkeypatch.setenv("AZURE_API_BASE", "https://azure-environment.example")
-    monkeypatch.setenv("AZURE_API_VERSION", "azure-environment-version")
-
+    if ad_base:
+        monkeypatch.setenv("AZURE_API_BASE", "https://azure-environment.example")
+        monkeypatch.setenv("AZURE_API_VERSION", "azure-environment-version")
     kwargs = await _call(LiteLLMAIHandler(), "gpt-4o")
-
-    assert kwargs["api_base"] == "https://azure-ad.example"
-    assert kwargs["api_version"] == "configured-version"
+    assert kwargs["api_base"] == (ad_base or "https://azure.example")
+    if ad_base:
+        assert kwargs["api_version"] == "configured-version"
 
 
 @pytest.mark.parametrize("environment_variable", litellm_handler.AZURE_AD_TOKEN_ENV_VARS)
@@ -7173,22 +7182,6 @@ async def test_azure_ad_refresh_failure_is_not_retried(monkeypatch):
 
     assert get_token.call_count == 1
     completion.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_azure_ad_uses_openai_endpoint_when_its_endpoint_is_unset(monkeypatch):
-    overrides = {
-        "AZURE_AD.CLIENT_ID": "client-id",
-        "OPENAI.API_BASE": "https://azure.example",
-    }
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
-    credential = object()
-    monkeypatch.setattr(litellm_handler, "_get_azure_ad_credential", lambda settings: credential)
-    monkeypatch.setattr(litellm_handler, "_get_azure_ad_token", lambda received: "azure-ad-token")
-
-    kwargs = await _call(LiteLLMAIHandler(), "gpt-4o")
-
-    assert kwargs["api_base"] == "https://azure.example"
 
 
 @pytest.mark.asyncio

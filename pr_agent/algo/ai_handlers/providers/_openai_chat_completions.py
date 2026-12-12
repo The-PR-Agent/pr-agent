@@ -12,7 +12,7 @@ from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
 from langchain_core.messages import AIMessageChunk, BaseMessage
 from langchain_core.outputs import ChatGenerationChunk
 from langchain_openai import ChatOpenAI
-from openai import APIError, AsyncOpenAI, BadRequestError, InternalServerError
+from openai import APIError, AsyncAzureOpenAI, AsyncOpenAI, BadRequestError, InternalServerError
 from openai._legacy_response import LegacyAPIResponse
 from openai.types.chat import ChatCompletion
 
@@ -108,6 +108,10 @@ class OpenAIChatCompletionsClient(AsyncOpenAI):
             "choices": [{**choice, "finish_reason": _chat_finish_reason(choice.get("finish_reason"))}
                         for choice in choices],
         }
+
+
+class AzureChatCompletionsClient(OpenAIChatCompletionsClient, AsyncAzureOpenAI):
+    """Use Azure's classic deployment and authentication with the shared chat parser."""
 
 
 class OpenAIStreamingChatModel(ChatOpenAI):
