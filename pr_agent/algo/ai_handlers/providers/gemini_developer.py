@@ -6,6 +6,7 @@ import json
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
+from functools import partial
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
@@ -15,6 +16,7 @@ from langchain_core.language_models import BaseChatModel
 from pydantic import Field, SecretStr
 
 from pr_agent.algo.ai_handlers.completion_retry import retry_after_seconds
+from pr_agent.algo.ai_handlers.providers.gemini_developer_cost import estimate_gemini_developer_cost, gemini_cost_basis
 
 if TYPE_CHECKING:
     from langchain_core.messages import BaseMessage, UsageMetadata
@@ -240,6 +242,8 @@ class _GeminiChat(BaseChatModel):
                 normalized = "stop"
             metadata["finish_reason"] = normalized
             generation.generation_info = {**info, "finish_reason": normalized}
+            if not vertex and payload.usage_metadata is not None:
+                metadata["gemini_cost_basis"] = gemini_cost_basis(payload, data["usageMetadata"])
         return result
 
 
@@ -261,6 +265,7 @@ async def complete_gemini(
     from pr_agent.algo.ai_handlers.agent_ai_handler import complete_agent_attempt
 
     vertex = route.transport == "vertex_ai"
+    priced_base_url = None
     provider = "vertex_ai" if vertex else "gemini"
     model = request.transport_model.removeprefix(f"{provider}/")
     if route.provider != provider or route.transport_model != request.transport_model:
@@ -324,6 +329,7 @@ async def complete_gemini(
             or vertex_adc is not None or vertex_adc_snapshot is not None
         ):
             raise ValueError("Gemini Developer API requires API-key authentication")
+        priced_base_url = base_url
         # Keep the separator so the SDK preserves the complete path prefix.
         base_url = base_url.removesuffix(api_version)
 
@@ -376,4 +382,5 @@ async def complete_gemini(
 
     return await complete_agent_attempt(
         request.model, messages, http_client_factory=http_client_factory, build_model=build_model,
+        estimate_cost=None if vertex else partial(estimate_gemini_developer_cost, request, route, priced_base_url),
     )

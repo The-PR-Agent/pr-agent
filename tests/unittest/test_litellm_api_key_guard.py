@@ -41,7 +41,7 @@ from pr_agent.algo.ai_handlers.cloud_auth import _CapturedSDKHeader
 from pr_agent.algo.ai_handlers.completion_errors import EmptyTruncatedResponseError, InterruptedStreamError
 from pr_agent.algo.ai_handlers.completion_results import normalize_finish_reason
 from pr_agent.algo.ai_handlers.litellm_ai_handler import DUMMY_LITELLM_API_KEY, LiteLLMAIHandler
-from pr_agent.algo.ai_handlers.providers import azure_oidc
+from pr_agent.algo.ai_handlers.providers import azure_oidc, gemini_developer_cost
 from pr_agent.algo.ai_handlers.providers.azure_oidc import AzureOIDCExchange
 from pr_agent.algo.ai_handlers.providers.openai_compatible import build_openai_chat_model
 from pr_agent.algo.ai_handlers.providers.vertex_adc import VertexAuthorizedUserADC
@@ -413,7 +413,6 @@ async def _assert_native_azure_ad_auth(
     *((entrypoint, "token", "AZURE_AD_TOKEN", {"request_count": 2, "concurrent_handlers": True})
       for entrypoint in ("chat", "probe")),
 ))
-@pytest.mark.asyncio
 async def test_native_azure_ad_auth(monkeypatch, transport, entrypoint, source, token_variable, options):
     await _assert_native_azure_ad_auth(monkeypatch, transport, entrypoint, source, token_variable, **options)
 
@@ -421,7 +420,6 @@ async def test_native_azure_ad_auth(monkeypatch, transport, entrypoint, source, 
 @pytest.mark.parametrize("transport", ("classic", "v1", "cloudflare"))
 @pytest.mark.parametrize("captured_key", ("request-api-key", DUMMY_LITELLM_API_KEY))
 @pytest.mark.parametrize("token_variable", ("AZURE_AD_TOKEN", "AZURE_OPENAI_AD_TOKEN"))
-@pytest.mark.asyncio
 async def test_native_azure_real_api_key_is_not_a_guard(monkeypatch, transport, captured_key, token_variable):
     authorization, api_key = "Bearer request-ad-token", None
     if transport == "v1":
@@ -441,7 +439,6 @@ async def test_native_azure_real_api_key_is_not_a_guard(monkeypatch, transport, 
     {"API-Key": "explicit-key"},
     {"authorization": "Bearer explicit-token", "API-Key": "explicit-key"},
 ))
-@pytest.mark.asyncio
 async def test_native_azure_explicit_auth_headers(monkeypatch, token_variable, transport, auth_headers):
     authorization = auth_headers.get("authorization")
     api_key = auth_headers.get("API-Key")
@@ -462,7 +459,6 @@ async def test_native_azure_explicit_auth_headers(monkeypatch, token_variable, t
     {"API-Key": "explicit-key"},
     {"authorization": "Bearer explicit-token", "API-Key": "explicit-key"},
 ))
-@pytest.mark.asyncio
 async def test_native_cloudflare_initial_auth_choice(
     monkeypatch, captured_key, sdk_alias, alias_mutation, auth_headers,
 ):
@@ -811,7 +807,6 @@ async def test_paired_native_azure_oidc_exchange_and_reuse(monkeypatch, native_a
 @pytest.mark.parametrize("field", ("AZURE_CLIENT_ID", "AZURE_TENANT_ID", "AZURE_AUTHORITY_HOST", "AZURE_SCOPE"))
 @pytest.mark.parametrize("mutation", ("changed", "removed", "absent", "empty"))
 @pytest.mark.parametrize("guard_key", (False, True))
-@pytest.mark.asyncio
 async def test_native_azure_oidc_outer_snapshot(monkeypatch, native_azure_oidc, field, mutation, guard_key):
     state = native_azure_oidc
     captured = dict(state.inputs)
@@ -848,7 +843,6 @@ async def test_native_azure_oidc_outer_snapshot(monkeypatch, native_azure_oidc, 
     })]
 
 
-@pytest.mark.asyncio
 async def test_native_azure_oidc_thread_boundary_snapshot(monkeypatch, native_azure_oidc):
     state = native_azure_oidc
     handler = LiteLLMAIHandler()
@@ -3364,30 +3358,46 @@ async def test_manus_responses_transport_uses_request_local_credentials(monkeypa
     assert captured[0].headers["api_key"] == (initial_key or DUMMY_LITELLM_API_KEY)
 
 
-@pytest.mark.parametrize(("name", "initial_key", "cap", "effort", "stop", "version"), (
-    *(("gemini-2.5-pro", key, cap, None, ("STOP", "stop"), None)
-      for key, cap in ((None, 0), ("handler-palm-key", 0), ("handler-palm-key", 8192))),
-    ("gemini-3-flash-preview", "handler-palm-key", 8192, "none", ("STOP", "stop"), None),
-    ("gemini-3.7-flash", "handler-palm-key", 0, None, ("STOP", "stop"), None),
-    ("gemini-3.7-flash", "handler-palm-key", 8192, "none", ("STOP", "stop"), None),
-    ("gemini-3.8-flash", "handler-palm-key", 8192, "max", ("STOP", "stop"), None),
-    ("vertex_ai/gemini-2.5-pro", "captured-adc-token", 8192, None, ("STOP", "stop"), None),
-    ("vertex_ai/gemini-2.5-pro", "owned-service-token", 8192, None, ("STOP", "stop"), None),
-    *(("gemini-2.5-pro", "handler-palm-key", 0, None, stop, None)
-      for stop in (("MAX_TOKENS", "length"), ("MALFORMED_FUNCTION_CALL", "stop"),
-                   ("OTHER", "content_filter"), ("SAFETY", None))),
-    *(("gemini-2.5-pro" if suffix == "v1" else "gemini-3.7-flash", "owned-palm-key", 0, None, ("STOP", "stop"), suffix)
+@pytest.mark.parametrize(("name", "initial_key", "cap", "effort", "stop", "version", "price"), (
+    *(("gemini-2.5-pro", key, cap, None, ("STOP", "stop"), None, price) for key, cap, price in (
+        (None, 0, None), ("handler-palm-key", 0, ("3.8-flash", "2026-12-01", "0.001725", "0.001725")),
+        ("handler-palm-key", 8192, ("2.5-pro", "2026-12-11", None, "0.0034375")))),
+    ("gemini-3-flash-preview", "handler-palm-key", 8192, "none", ("STOP", "stop"), None,
+     ("3-flash-preview", "2026-12-11", "0.001225", "0.001225")),
+    *((f"gemini-{model}", "handler-palm-key", cap, effort, ("STOP", "stop"), None,
+       ("3.8-flash", on_date, expected, "0.001725")) for model, cap, effort, on_date, expected in (
+        ("3.7-flash", 0, None, "2026-10-07", None),
+        ("3.7-flash", 8192, "none", "2026-10-08", "0.001725"),
+        ("3.8-flash", 8192, "max", "2026-12-31", "0.001725"),
+    )),
+    *(("gemini-3.8-flash", "handler-palm-key", 0, None, ("STOP", "stop"), None,
+       ("3.8-flash", "2026-12-11", None, None, override)) for override in (
+        {"promptTokenCount": "2000"}, {"thoughtsTokenCount": 50.0}, {"toolUsePromptTokenCount": False},
+        {"cachedContentTokenCount": 2100},
+    )),
+    *(("vertex_ai/gemini-2.5-pro", token, 8192, None, ("STOP", "stop"), None, None)
+      for token in ("captured-adc-token", "owned-service-token")),
+    *(("gemini-2.5-pro", "handler-palm-key", 0, None, stop, None, price) for stop, price in (
+        (("MAX_TOKENS", "length"), ("3.8-flash", "2027-01-01", "0.00345", "0.001725")),
+        (("MALFORMED_FUNCTION_CALL", "stop"), None), (("OTHER", "content_filter"), None), (("SAFETY", None), None))),
+    *(("gemini-2.5-pro" if suffix == "v1" else "gemini-3.7-flash", "owned-palm-key", 0, None, ("STOP", "stop"),
+       suffix, ("3.8-flash", "2026-12-11", None, None) if suffix.startswith("relay/") else None)
       for suffix in ("v1", "v1/", "v1alpha", "v1alpha/", "v1beta", "v1beta/", "relay//v1///")),
 ))
 async def test_gemini_text_transport_uses_request_local_credentials(
-    monkeypatch, tmp_path, vertex_test_service_account_key, name, initial_key, cap, effort, stop, version,
+    monkeypatch, tmp_path, vertex_test_service_account_key, name, initial_key, cap, effort, stop, version, price,
 ):
     reason, finish = stop
     vertex = name.startswith("vertex_ai/")
     model = name if vertex else f"gemini/{name}"
     name = model.split("/", 1)[1]
+    returned, today, expected, legacy_cost, *usage_overrides = price or (
+        name.removeprefix("gemini-"), "2026-12-11", None, None,
+    )
     default_version = "v1" if vertex else ("v1beta" if name == "gemini-2.5-pro" else "v1alpha")
-    endpoint, resource = f"https://gemini-palm.invalid/{version or default_version}", ""
+    use_default = not vertex and name == "gemini-2.5-pro" and version is None
+    host = "generativelanguage.googleapis.com" if price or use_default else "gemini-palm.invalid"
+    endpoint, resource = f"https://{host}/{version or default_version}", ""
     monkeypatch.setenv("CLOUDSDK_CONFIG", str(tmp_path))
     service_account = initial_key == "owned-service-token"
     if vertex:
@@ -3399,14 +3409,17 @@ async def test_gemini_text_transport_uses_request_local_credentials(
         project = "credential-project" if service_account else "owned-project"
         resource = f"projects/{project}/locations/us-central1/publishers/google/"
     else:
-        monkeypatch.setenv("GEMINI_API_BASE", endpoint)
+        if not use_default:
+            monkeypatch.setenv("GEMINI_API_BASE", endpoint)
         if initial_key:
             monkeypatch.setenv("PALM_API_KEY", initial_key)
-    settings = _make_settings()
+    settings = _make_settings({"config.output_run_cost": True})
     settings.config.ai_timeout = 7.25 if service_account else 30
     settings.config.reasoning_effort = effort
     settings.config.get = {"max_output_tokens": cap}.get
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
+    for module in (litellm_handler, agent_ai_handler):
+        monkeypatch.setattr(module, "get_settings", lambda **_: settings)
+    monkeypatch.setattr(gemini_developer_cost, "_utc_today", lambda: date.fromisoformat(today))
     handler = LiteLLMAIHandler()
     if service_account:
         adc_path.unlink()
@@ -3424,12 +3437,16 @@ async def test_gemini_text_transport_uses_request_local_credentials(
         captured.append(request.content)
         parts = [{"text": "  first\n"}, {"text": "private thought", "thought": True}, {"text": "\nsecond\nline  \n"}]
         candidate = {"content": {"role": "model", "parts": parts}, "finishReason": reason, "index": 0}
-        return httpx.Response(200, json={"modelVersion": name, "candidates": [candidate], "usageMetadata": {
-            "promptTokenCount": 2, "candidatesTokenCount": 1, "totalTokenCount": 3,
-        }})
+        usage = {"promptTokenCount": 2000, "cachedContentTokenCount": 500, "candidatesTokenCount": 100,
+                 "thoughtsTokenCount": 50, "totalTokenCount": 2150}
+        if usage_overrides and len(captured) > 1:
+            usage.update(usage_overrides[0])
+        return httpx.Response(200, json={"modelVersion": f"gemini-{returned}", "candidates": [candidate],
+                                         "usageMetadata": usage})
 
     transport = httpx.MockTransport(respond)
     outcome = nullcontext() if finish else pytest.raises(openai.APIError, match="finish_reason: content_filter")
+    legacy_run = init_run_details()
     with monkeypatch.context() as legacy_http, outcome:
         legacy_http.setattr(httpx.AsyncClient, "_transport_for_url", lambda client, url: transport)
         async with _native_chat_logging_worker(legacy_http):
@@ -3437,9 +3454,9 @@ async def test_gemini_text_transport_uses_request_local_credentials(
     legacy_sends = 1 if finish else 2
     assert len(captured) == legacy_sends and (finish is None or legacy == ("  first\n\nsecond\nline  \n", finish))
     assert not service_account or len(exchanges) == 1
+    assert not legacy_cost or legacy_run.total_cost_usd == pytest.approx(Decimal(legacy_cost))
     if initial_key is None:
         return
-
     pytest.importorskip("langchain_google_genai")
     monkeypatch.setenv("GOOGLE_API_KEY", "late-google-key")
     prepared = handler._get_provider_request_params(model)
@@ -3458,7 +3475,8 @@ async def test_gemini_text_transport_uses_request_local_credentials(
             http_client_factory=lambda: httpx.AsyncClient(transport=transport),
         )
         assert (result.text, result.finish_reason) == legacy
-        assert [usage[key] for key in ("input_tokens", "output_tokens", "total_tokens")] == [2, 1, 3]
+        assert [usage[key] for key in ("input_tokens", "output_tokens", "total_tokens")] == [2000, 150, 2150]
+        assert result.cost_usd == (Decimal(expected) if expected else None)
     attempt.assert_awaited_once()
     assert [json.loads(body) for body in captured] == [json.loads(captured[0])] * (legacy_sends + 1)
     assert not service_account or (len(exchanges) == 2 and exchanges[0] == exchanges[1])
@@ -4559,7 +4577,6 @@ def test_request_api_base_does_not_bypass_global_first_litellm_routing_guard(mon
         ("publicai/model", "PUBLICAI_API_BASE", "https://another-request.example/v1"),
     ),
 )
-@pytest.mark.asyncio
 async def test_late_provider_routing_environment_is_rejected(
     monkeypatch,
     model,
@@ -5029,7 +5046,6 @@ def _impersonated_vertex_adc(tenant, quota_project=None):
 @pytest.mark.parametrize("quota_project", (None, "snapshot-quota"))
 @pytest.mark.parametrize("project_environment", ("VERTEXAI_PROJECT", "GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT"))
 @pytest.mark.parametrize("credential_source", ("GOOGLE_APPLICATION_CREDENTIALS", "VERTEXAI_CREDENTIALS", "inline"))
-@pytest.mark.asyncio
 async def test_vertex_impersonated_adc_retains_snapshot_through_load_and_refresh(
     monkeypatch, tmp_path, use_async, quota_project, project_environment, credential_source,
 ):
@@ -5129,7 +5145,6 @@ async def test_vertex_project_snapshot_preserves_explicit_project_precedence(
 
 
 @pytest.mark.parametrize("failure", ("source", "project", "refresh"))
-@pytest.mark.asyncio
 async def test_vertex_impersonated_adc_failures_do_not_fall_back(monkeypatch, failure):
     import google.auth
     from google.auth.exceptions import InvalidType, RefreshError
@@ -5247,7 +5262,6 @@ def _external_vertex_adc(project_number, kind, quota_project):
 @pytest.mark.parametrize("source", ("inline", "vertex_file", "adc_file"))
 @pytest.mark.parametrize("explicit_project", (None, "configured-project"))
 @pytest.mark.parametrize("entrypoint", ("probe", "completion"))
-@pytest.mark.asyncio
 async def test_vertex_executable_credentials_fail_before_dispatch(
     monkeypatch, tmp_path, source, explicit_project, entrypoint,
 ):
@@ -5278,7 +5292,6 @@ async def test_vertex_executable_credentials_fail_before_dispatch(
 
 
 @pytest.mark.parametrize("explicit_project", (None, "configured-project"))
-@pytest.mark.asyncio
 async def test_vertex_executable_dict_fails_before_loading_credentials(monkeypatch, explicit_project):
     from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 
@@ -5298,7 +5311,6 @@ async def test_vertex_executable_dict_fails_before_loading_credentials(monkeypat
 @pytest.mark.parametrize("source", ("cloud_sdk", "direct_path"))
 @pytest.mark.parametrize("use_async", (False, True))
 @pytest.mark.parametrize("project", (None, "configured-project"))
-@pytest.mark.asyncio
 async def test_vertex_executable_default_adc_and_path_are_rejected(monkeypatch, tmp_path, source, use_async, project):
     from google.auth import _cloud_sdk, pluggable
     from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
@@ -5332,7 +5344,6 @@ async def test_vertex_executable_default_adc_and_path_are_rejected(monkeypatch, 
 @pytest.mark.parametrize("use_async", (False, True))
 @pytest.mark.parametrize("cache_shape", ("tuple", "legacy"))
 @pytest.mark.parametrize("expiry_minutes", (60, 1, -1))
-@pytest.mark.asyncio
 async def test_vertex_cached_executable_credentials_are_rejected(monkeypatch, use_async, cache_shape, expiry_minutes):
     from google.auth import pluggable
     from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
@@ -5359,7 +5370,6 @@ async def test_vertex_cached_executable_credentials_are_rejected(monkeypatch, us
     assert litellm_handler._vertex_request_credentials.get() is None
 
 
-@pytest.mark.asyncio
 async def test_vertex_executable_guard_delegates_and_restores_context(monkeypatch):
     from google.auth import pluggable
     from google.auth.credentials import TokenState
@@ -5404,7 +5414,6 @@ async def test_vertex_executable_guard_delegates_and_restores_context(monkeypatc
     assert credentials.token_state is TokenState.FRESH
 
 
-@pytest.mark.asyncio
 async def test_vertex_executable_cache_replacement_after_lock_wait_is_rejected(monkeypatch):
     from google.auth import pluggable
     from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
@@ -5476,7 +5485,6 @@ def vertex_native_adc_http(monkeypatch):
 
 
 @pytest.mark.parametrize("entrypoint", ("chat_completion", "probe_completion"))
-@pytest.mark.asyncio
 async def test_vertex_gac_workforce_public_native_refresh(monkeypatch, tmp_path, vertex_native_adc_http, entrypoint):
     from google.auth import external_account_authorized_user
     from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
@@ -5523,7 +5531,6 @@ async def test_vertex_gac_workforce_public_native_refresh(monkeypatch, tmp_path,
 
 @pytest.mark.parametrize("entrypoint", ("chat_completion", "probe_completion"))
 @pytest.mark.parametrize("source", ("gac", "sdk_gac", "vertex"))
-@pytest.mark.asyncio
 async def test_vertex_adc_public_native_iam_quota_snapshot(
     monkeypatch, tmp_path, vertex_native_adc_http, entrypoint, source,
 ):
@@ -5792,7 +5799,6 @@ async def test_vertex_explicit_sdk_adc_selector_precedence(monkeypatch, tmp_path
     assert handler._vertex_default_adc is None
 
 
-@pytest.mark.asyncio
 async def test_vertex_default_adc_does_not_adopt_another_cloud_sdk_identity(monkeypatch, tmp_path):
     from google.auth import _cloud_sdk
     from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
@@ -6053,7 +6059,6 @@ async def test_vertex_default_adc_keeps_project_snapshot_error(
 @pytest.mark.parametrize("explicit_project", (None, "shared-project"))
 @pytest.mark.parametrize("impersonate", (False, True))
 @pytest.mark.parametrize("credential_source", ("explicit", "cloud_sdk", "cloud_sdk_no_project"))
-@pytest.mark.asyncio
 async def test_vertex_aws_wif_binds_signing_identity_across_cache_and_refresh(
     monkeypatch, tmp_path, explicit_project, impersonate, credential_source,
 ):
@@ -6199,7 +6204,6 @@ def test_vertex_aws_wif_snapshot_preserves_native_source_validation():
 @pytest.mark.parametrize("kind", ("identity_pool", "aws", "explicit_aws"))
 @pytest.mark.parametrize("use_async", (False, True))
 @pytest.mark.parametrize("explicit_project", (None, "configured-project"))
-@pytest.mark.asyncio
 async def test_vertex_wif_snapshot_resolves_project_and_preserves_cache(
     monkeypatch, tmp_path, kind, use_async, explicit_project,
 ):
@@ -6316,7 +6320,6 @@ def test_vertex_wif_bridge_delegates_unowned_or_explicit_requests(monkeypatch, c
 
 
 @pytest.mark.parametrize("failure", ("missing", "wrong_type", "discovery", "refresh"))
-@pytest.mark.asyncio
 async def test_vertex_wif_failure_does_not_cache_or_fallback(monkeypatch, failure):
     import google.auth
     from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
@@ -6350,7 +6353,6 @@ async def test_vertex_wif_failure_does_not_cache_or_fallback(monkeypatch, failur
     assert litellm_handler._vertex_request_credentials.get() is None
 
 
-@pytest.mark.asyncio
 async def test_vertex_wif_cancelled_load_keeps_worker_context_isolated(monkeypatch):
     import threading
 
@@ -6403,7 +6405,6 @@ async def test_vertex_wif_cancelled_load_keeps_worker_context_isolated(monkeypat
 
 @pytest.mark.parametrize("environment_variable", ("VERTEXAI_CREDENTIALS", "GOOGLE_APPLICATION_CREDENTIALS"))
 @pytest.mark.parametrize("stale", (False, True))
-@pytest.mark.asyncio
 async def test_late_and_stale_vertex_credentials_are_rejected(monkeypatch, tmp_path, environment_variable, stale):
     if stale:
         monkeypatch.setenv(environment_variable, str(tmp_path / "missing-vertex-credentials.json"))
@@ -7864,7 +7865,6 @@ async def test_gdc_invalid_host_routing_fails_before_auth(monkeypatch, base, pro
 
 
 @pytest.mark.parametrize("configured", (None, "settings-location"))
-@pytest.mark.asyncio
 async def test_vertex_location_alias_precedence(monkeypatch, configured):
     from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 
