@@ -24,6 +24,7 @@ from pr_agent.algo.ai_handlers.providers.openai_compatible import (
 from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
 from pr_agent.algo.run_details import read_positive_response_cost, record_ai_call
 from pr_agent.config_loader import get_settings
+from pr_agent.telemetry.model_attempt import model_attempt
 
 if TYPE_CHECKING:
     from decimal import Decimal
@@ -62,8 +63,12 @@ async def complete_agent_attempt[ClientT: "httpx.AsyncClient | AsyncClient2"](
     http_client_factory: Callable[[], ClientT],
     build_model: Callable[[ClientT], Awaitable[BaseChatModel]],
     estimate_cost: Callable[[dict], Decimal | None] | None = None,
+    provider: str | None = None,
 ) -> tuple[CompletionResult, UsageMetadata | None]:
-    """Run one attempt and return its validated result and reported usage."""
+    """Run one attempt and return its validated result and reported usage.
+
+    A provider name allows an explicitly configured model-attempt span for the verified route.
+    """
     max_model_iterations = get_settings(use_context=False).config.get("max_model_iterations", 1)
     if isinstance(max_model_iterations, str) and max_model_iterations.strip().isdecimal():
         max_model_iterations = int(max_model_iterations)
@@ -72,7 +77,9 @@ async def complete_agent_attempt[ClientT: "httpx.AsyncClient | AsyncClient2"](
 
     async with http_client_factory() as http_client:
         chat_model = await build_model(http_client)
-        response = (await run_agent_attempt(chat_model, messages, max_model_iterations=max_model_iterations))[-1]
+        with model_attempt(provider, chat_model, messages) as attempt:
+            states = await run_agent_attempt(chat_model, messages, max_model_iterations=max_model_iterations)
+            response = attempt.response = states[-1]
 
     result = CompletionResult.from_message(response)
     # Preserve the explicit cache counters recorded by the legacy Chat Completions path.
@@ -197,6 +204,7 @@ async def complete_prepared_chat(
     return await complete_agent_attempt(
         request.model, request.messages or [], http_client_factory=http_client_factory, build_model=build_model,
         estimate_cost=partial(estimate_openai_chat_cost, request, route, base_url),
+        provider=route.provider if route.transport in ("openai", "vercel_ai_gateway") else None,
     )
 
 

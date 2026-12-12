@@ -371,24 +371,6 @@ async def test_chat_completion_rejects_seed_for_claude_opus_4_8_default_temperat
         "bedrock/eu.anthropic.claude-opus-4-8",
         "bedrock/au.anthropic.claude-opus-4-8",
         "bedrock/jp.anthropic.claude-opus-4-8",
-    ],
-)
-async def test_chat_completion_strips_temperature_for_claude_opus_4_8(monkeypatch, model):
-    monkeypatch.setattr(litellm_handler, "get_settings", FakeSettings)
-
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
-        mock_call.return_value = _mock_response()
-        handler = litellm_handler.LiteLLMAIHandler()
-
-        await handler.chat_completion(model=model, system="sys", user="usr", temperature=0.2)
-
-    assert "temperature" not in mock_call.call_args.kwargs
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "model",
-    [
         "anthropic/claude-opus-5",
         "claude-opus-5",
         "vertex_ai/claude-opus-5",
@@ -407,24 +389,6 @@ async def test_chat_completion_strips_temperature_for_claude_opus_4_8(monkeypatc
         "bedrock/eu.anthropic.claude-opus-5-5",
         "bedrock/au.anthropic.claude-opus-5-5",
         "bedrock/jp.anthropic.claude-opus-5-5",
-    ],
-)
-async def test_chat_completion_strips_temperature_for_claude_opus_5_family(monkeypatch, model):
-    monkeypatch.setattr(litellm_handler, "get_settings", FakeSettings)
-
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
-        mock_call.return_value = _mock_response()
-        handler = litellm_handler.LiteLLMAIHandler()
-
-        await handler.chat_completion(model=model, system="sys", user="usr", temperature=0.2)
-
-    assert "temperature" not in mock_call.call_args.kwargs
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "model",
-    [
         "anthropic/claude-sonnet-5",
         "claude-sonnet-5",
         "vertex_ai/claude-sonnet-5",
@@ -442,24 +406,6 @@ async def test_chat_completion_strips_temperature_for_claude_opus_5_family(monke
         "bedrock/us.anthropic.claude-sonnet-5-5",
         "bedrock/au.anthropic.claude-sonnet-5-5",
         "bedrock/eu.anthropic.claude-sonnet-5-5",
-    ],
-)
-async def test_chat_completion_strips_temperature_for_claude_sonnet_5_family(monkeypatch, model):
-    monkeypatch.setattr(litellm_handler, "get_settings", FakeSettings)
-
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
-        mock_call.return_value = _mock_response()
-        handler = litellm_handler.LiteLLMAIHandler()
-
-        await handler.chat_completion(model=model, system="sys", user="usr", temperature=0.2)
-
-    assert "temperature" not in mock_call.call_args.kwargs
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "model",
-    [
         "anthropic/claude-haiku-5-5",
         "claude-haiku-5-5",
         "vertex_ai/claude-haiku-5-5",
@@ -469,24 +415,6 @@ async def test_chat_completion_strips_temperature_for_claude_sonnet_5_family(mon
         "bedrock/au.anthropic.claude-haiku-5-5",
         "bedrock/eu.anthropic.claude-haiku-5-5",
         "bedrock/jp.anthropic.claude-haiku-5-5",
-    ],
-)
-async def test_chat_completion_strips_temperature_for_claude_haiku_5_5(monkeypatch, model):
-    monkeypatch.setattr(litellm_handler, "get_settings", FakeSettings)
-
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
-        mock_call.return_value = _mock_response()
-        handler = litellm_handler.LiteLLMAIHandler()
-
-        await handler.chat_completion(model=model, system="sys", user="usr", temperature=0.2)
-
-    assert "temperature" not in mock_call.call_args.kwargs
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "model",
-    [
         "anthropic/claude-fable-5-1",
         "claude-fable-5-1",
         "vertex_ai/claude-fable-5-1",
@@ -495,7 +423,7 @@ async def test_chat_completion_strips_temperature_for_claude_haiku_5_5(monkeypat
         "bedrock/us.anthropic.claude-fable-5-1",
     ],
 )
-async def test_chat_completion_strips_temperature_for_claude_fable_5_1(monkeypatch, model):
+async def test_chat_completion_strips_temperature_for_claude_models_without_it(monkeypatch, model):
     monkeypatch.setattr(litellm_handler, "get_settings", FakeSettings)
 
     with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
@@ -508,28 +436,10 @@ async def test_chat_completion_strips_temperature_for_claude_fable_5_1(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_chat_completion_does_not_use_extended_thinking_for_claude_opus_4_8(monkeypatch):
-    monkeypatch.setattr(
-        litellm_handler,
-        "get_settings",
-        lambda: FakeSettings(config_values={"enable_claude_extended_thinking": True}),
-    )
-
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
-        mock_call.return_value = _mock_response()
-        handler = litellm_handler.LiteLLMAIHandler()
-
-        await handler.chat_completion(model="claude-opus-4-8", system="sys", user="usr", temperature=0.2)
-
-    assert "thinking" not in mock_call.call_args.kwargs
-    assert "max_tokens" not in mock_call.call_args.kwargs
-    assert "temperature" not in mock_call.call_args.kwargs
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model",
     [
+        "claude-opus-4-8",
         "anthropic/claude-opus-5",
         "claude-opus-5",
         "vertex_ai/claude-opus-5",
@@ -548,30 +458,6 @@ async def test_chat_completion_does_not_use_extended_thinking_for_claude_opus_4_
         "bedrock/eu.anthropic.claude-opus-5-5",
         "bedrock/au.anthropic.claude-opus-5-5",
         "bedrock/jp.anthropic.claude-opus-5-5",
-    ],
-)
-async def test_chat_completion_does_not_use_extended_thinking_for_claude_opus_5_family(monkeypatch, model):
-    monkeypatch.setattr(
-        litellm_handler,
-        "get_settings",
-        lambda: FakeSettings(config_values={"enable_claude_extended_thinking": True}),
-    )
-
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
-        mock_call.return_value = _mock_response()
-        handler = litellm_handler.LiteLLMAIHandler()
-
-        await handler.chat_completion(model=model, system="sys", user="usr", temperature=0.2)
-
-    assert "thinking" not in mock_call.call_args.kwargs
-    assert "max_tokens" not in mock_call.call_args.kwargs
-    assert "temperature" not in mock_call.call_args.kwargs
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "model",
-    [
         "claude-sonnet-5",
         "anthropic/claude-sonnet-5-5",
         "claude-sonnet-5-5",
@@ -583,30 +469,6 @@ async def test_chat_completion_does_not_use_extended_thinking_for_claude_opus_5_
         "vertex_ai/claude-haiku-5-5",
         "bedrock/global.anthropic.claude-haiku-5-5",
         "bedrock/eu.anthropic.claude-haiku-5-5",
-    ],
-)
-async def test_chat_completion_does_not_use_extended_thinking_for_claude_sonnet_5_and_haiku_5_5(monkeypatch, model):
-    monkeypatch.setattr(
-        litellm_handler,
-        "get_settings",
-        lambda: FakeSettings(config_values={"enable_claude_extended_thinking": True}),
-    )
-
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
-        mock_call.return_value = _mock_response()
-        handler = litellm_handler.LiteLLMAIHandler()
-
-        await handler.chat_completion(model=model, system="sys", user="usr", temperature=0.2)
-
-    assert "thinking" not in mock_call.call_args.kwargs
-    assert "max_tokens" not in mock_call.call_args.kwargs
-    assert "temperature" not in mock_call.call_args.kwargs
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "model",
-    [
         "anthropic/claude-fable-5-1",
         "claude-fable-5-1",
         "vertex_ai/claude-fable-5-1",
@@ -615,7 +477,7 @@ async def test_chat_completion_does_not_use_extended_thinking_for_claude_sonnet_
         "bedrock/us.anthropic.claude-fable-5-1",
     ],
 )
-async def test_chat_completion_does_not_use_extended_thinking_for_claude_fable_5_1(monkeypatch, model):
+async def test_chat_completion_does_not_use_extended_thinking_for_claude_models_without_it(monkeypatch, model):
     monkeypatch.setattr(
         litellm_handler,
         "get_settings",

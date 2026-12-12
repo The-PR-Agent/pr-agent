@@ -47,6 +47,8 @@ from pr_agent.algo.ai_handlers.providers.openai_compatible import build_openai_c
 from pr_agent.algo.ai_handlers.providers.vertex_adc import VertexAuthorizedUserADC
 from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
 from pr_agent.algo.run_details import init_run_details
+from pr_agent.telemetry import model_attempt
+from tests.unittest._telemetry_helpers import build_in_memory_tracer
 
 
 def _make_settings(overrides=None):
@@ -2823,6 +2825,11 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeyp
     sleep = AsyncMock()
     for handler in (LiteLLMAIHandler, AgentAIHandler):
         monkeypatch.setattr(handler._chat_completion_with_retry.retry, "sleep", sleep)
+    tracer, exporter = build_in_memory_tracer()
+    monkeypatch.setattr(model_attempt, "get_tracer", lambda: tracer)
+    monkeypatch.setattr(model_attempt, "global_settings", {
+        "LITELLM.SUCCESS_CALLBACK": ["otel"], "LITELLM.FAILURE_CALLBACK": ["otel"],
+    })
     rejected = type(content) is int
     requests, closed = [], []
     reading, disconnected = asyncio.Event(), asyncio.Event()
@@ -2940,6 +2947,11 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeyp
                      or (error is openai.APITimeoutError and reason) or stream == "retry_length")
         attempts = 3 if rejected else 1 + int(bool(immediate))
         assert before_candidate == attempts and len(requests) == 2 * attempts
+        spans = exporter.get_finished_spans()
+        assert len(spans) == (0 if error is asyncio.CancelledError else attempts)  # one export per model attempt
+        if error is None and not stream:
+            assert {name: spans[-1].attributes[name] for name in ("gen_ai.system", "gen_ai.response.id")} == {
+                "gen_ai.system": "openai", "gen_ai.response.id": "fixture"}
         assert legacy_sleeps == attempts - 1
         assert [call.args for call in sleep.await_args_list] == [(7.0 if rejected else 0.0,)] * (2 * (attempts - 1))
         if stream:
