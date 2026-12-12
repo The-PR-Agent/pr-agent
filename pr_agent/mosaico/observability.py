@@ -7,7 +7,13 @@ raises) so partial/absent metadata degrades gracefully rather than failing the
 A2A request."""
 import contextlib
 from collections.abc import Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
 from uuid import UUID
+
+from opentelemetry import trace
+from opentelemetry.context import Context
+from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
 
 from pr_agent.log import get_logger
 
@@ -127,3 +133,67 @@ def langfuse_span(meta, context_id):
             stack.close()
         except Exception as e:
             get_logger().warning(f"MOSAICO: Langfuse span cleanup failed: {e}")
+
+
+@dataclass(frozen=True)
+class LangfuseParent:
+    """Explicit parent for model children, never bound to the ambient context.
+
+    Pass ``context`` as the child's ``parent_context`` and put ``attributes`` (session and trace name) on the child."""
+
+    context: Context
+    attributes: Mapping[str, str] = field(repr=False)
+
+
+@contextlib.contextmanager
+def langfuse_parent(tracer, meta, context_id, *, environment: str | None = None):
+    """Yield a private MOSAICO parent, or None for empty metadata.
+
+    Use the parsed task IDs for correlation and keep the span outside the ambient context."""
+    meta = parse_observability_metadata(meta)
+    span = parent = None
+    if meta:
+        try:
+            span, parent = _start_parent(tracer, meta, context_id, environment)
+        except Exception as error:
+            get_logger().warning(f"MOSAICO: Langfuse parent setup failed: {type(error).__name__}")
+    failed = False
+    try:
+        yield parent
+    except Exception:
+        failed = True
+        raise
+    finally:
+        if span is not None:
+            try:
+                try:
+                    if failed:
+                        span.set_status(trace.Status(trace.StatusCode.ERROR))
+                finally:
+                    span.end()
+            except Exception as error:
+                get_logger().warning(f"MOSAICO: Langfuse parent cleanup failed: {type(error).__name__}")
+
+
+def _start_parent(tracer, meta, context_id, environment):
+    # Langfuse drops propagated values that are not strings or exceed 200 characters.
+    attributes = {
+        key: value
+        for key, value in (("session.id", context_id), ("langfuse.trace.name", meta.get("mosaico-root-task-name")))
+        if isinstance(value, str) and len(value) <= 200
+    }
+    root_attributes = {"langfuse.observation.type": "span", **attributes}
+    if environment is not None:
+        root_attributes["langfuse.environment"] = environment
+    context = Context()
+    if root_id := meta.get("mosaico-root-task-id"):
+        super_id = meta.get("mosaico-super-task-id")
+        span_id = int(super_id.replace("-", "")[-16:], 16) if super_id else RandomIdGenerator().generate_span_id()
+        remote = trace.NonRecordingSpan(trace.SpanContext(
+            int(root_id.replace("-", ""), 16), span_id, is_remote=False,
+            trace_flags=trace.TraceFlags(trace.TraceFlags.SAMPLED),
+        ))
+        context = trace.set_span_in_context(remote, context)
+        root_attributes["langfuse.internal.as_root"] = True
+    span = tracer.start_span(AGENT_NAME, context=context, attributes=root_attributes)
+    return span, LangfuseParent(trace.set_span_in_context(span, Context()), MappingProxyType(attributes))
