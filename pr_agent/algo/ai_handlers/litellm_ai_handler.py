@@ -3800,27 +3800,7 @@ class LiteLLMAIHandler(BaseAiHandler):
             else:
                 get_logger().info(f"Using streaming mode for model {model}")
             streaming = True
-        extra_body = kwargs.get("extra_body")
-        return CompletionRequest(
-            model=model, transport_model=kwargs["model"], messages=kwargs.get("messages"),
-            bedrock_model_id=kwargs.get("model_id"),
-            bedrock_nontext_options=tuple(
-                name for name in ("guardrailConfig", "cache_control_injection_points") if kwargs.get(name) is not None
-            ),
-            timeout=kwargs.get("timeout"), streaming=streaming, temperature=kwargs.get("temperature"),
-            reasoning_effort=kwargs.get("reasoning_effort"), max_tokens=kwargs.get("max_tokens"),
-            max_completion_tokens=kwargs.get("max_completion_tokens"), seed=kwargs.get("seed"),
-            service_tier=kwargs.get("service_tier"),
-            extra_body_reasoning_effort=extra_body.get("reasoning_effort") if isinstance(extra_body, dict) else None,
-            user=kwargs.get("user", extra_body.get("user") if isinstance(extra_body, dict) else None),
-            repetition_penalty=kwargs.get("repetition_penalty"),
-            processing_mode=kwargs.get("processing_mode"), chat_template_kwargs=kwargs.get("chat_template_kwargs"),
-            thinking_token_budget=kwargs.get("thinking_token_budget"), thinking=kwargs.get("thinking"),
-            output_config=kwargs.get("output_config"),
-            cache_control_injection_points=kwargs.get("cache_control_injection_points"),
-            openrouter_reasoning=extra_body.get("reasoning") if isinstance(extra_body, dict) else None,
-            openrouter_provider=extra_body.get("provider") if isinstance(extra_body, dict) else None,
-        )
+        return CompletionRequest.from_prepared_options(model, kwargs, streaming=streaming)
 
     async def _get_completion(self, *, _stream_cleanup=None, **kwargs):
         """Dispatch chat and collect the result with the selected streaming behavior."""
