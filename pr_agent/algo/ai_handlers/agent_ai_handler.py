@@ -81,8 +81,17 @@ async def complete_prepared_chat(
             request, route, base_url=base_url, api_key=api_key, auth_token=auth_token,
             extra_headers=extra_headers, http_client_factory=http_client_factory,
         )
+    if route.transport == "gemini":
+        from pr_agent.algo.ai_handlers.providers.gemini_developer import complete_gemini_developer
+
+        if auth_token is not None:
+            raise ValueError("Gemini Developer API uses API-key authentication")
+        return await complete_gemini_developer(
+            request, route, base_url=base_url, api_key=api_key, extra_headers=extra_headers,
+            http_client_factory=http_client_factory,
+        )
     if route.transport not in ("openai", "vercel_ai_gateway"):
-        raise ValueError("Expected a prepared OpenAI, Vercel, or native Anthropic route")
+        raise ValueError("Expected a prepared OpenAI, Vercel, Anthropic, or Gemini route")
 
     async def build_model(http_client):
         return await build_openai_chat_model(

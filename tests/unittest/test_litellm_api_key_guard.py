@@ -5,7 +5,7 @@ import atexit
 import inspect
 import json
 import os
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -2984,11 +2984,25 @@ async def test_azure_deployment_selects_sdk_header_boundary(monkeypatch, entrypo
     assert litellm_handler._SDK_HEADER_MARKER not in request.headers
 
 
+def _call_empty_sdk_chat(api_key="handler-key", *, response_id="test", extra_headers=None):
+    captured = []
+
+    def send(request):
+        captured.append(request)
+        return httpx.Response(200, request=request, json={
+            "id": response_id, "object": "chat.completion", "created": 0, "model": "gpt-4o", "choices": [],
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(send)) as http_client:
+        with openai.OpenAI(api_key=api_key, http_client=http_client) as client:
+            client.chat.completions.create(model="gpt-4o", messages=[], extra_headers=extra_headers)
+    return captured
+
+
 @pytest.mark.parametrize("custom_value", ("custom-account", ""))
 @pytest.mark.parametrize("override", (None, "explicit-account", "omit"))
 def test_sdk_account_defaults_preserve_explicit_override_and_omit(custom_value, override):
     litellm_handler._install_sdk_header_bridge()
-    captured = []
     headers = {"OpenAI-Organization": custom_value, "OpenAI-Project": custom_value}
     explicit = {} if override is None else {
         name.lower(): openai.Omit() if override == "omit" else override for name in headers
@@ -3002,15 +3016,7 @@ def test_sdk_account_defaults_preserve_explicit_override_and_omit(custom_value, 
     }
     request_headers[litellm_handler._SDK_HEADER_MARKER] = litellm_handler._SDKHeaderSnapshot(snapshot)
 
-    def send(request):
-        captured.append(request)
-        return httpx.Response(200, request=request, json={
-            "id": "test", "object": "chat.completion", "created": 0, "model": "gpt-4o", "choices": [],
-        })
-
-    with httpx.Client(transport=httpx.MockTransport(send)) as http_client:
-        with openai.OpenAI(api_key="handler-key", http_client=http_client) as client:
-            client.chat.completions.create(model="gpt-4o", messages=[], extra_headers=request_headers)
+    captured = _call_empty_sdk_chat(extra_headers=request_headers)
     assert len(captured) == 1
     for name in headers:
         expected = [] if override == "omit" else [custom_value if override is None else override]
@@ -3022,18 +3028,9 @@ def test_unmarked_sdk_request_keeps_native_headers_inside_handler_context(monkey
     litellm_handler._install_sdk_header_bridge()
     monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "Authorization: Bearer callback-token")
     token = litellm_handler._sdk_request_headers.set({"custom_headers": {"Authorization": "Bearer handler-token"}})
-    captured = []
-
-    def send(request):
-        captured.append(request)
-        return httpx.Response(200, request=request, json={
-            "id": "callback", "object": "chat.completion", "created": 0, "model": "gpt-4o", "choices": [],
-        })
 
     try:
-        with httpx.Client(transport=httpx.MockTransport(send)) as http_client:
-            with openai.OpenAI(api_key="callback-key", http_client=http_client) as client:
-                client.chat.completions.create(model="gpt-4o", messages=[])
+        captured = _call_empty_sdk_chat("callback-key", response_id="callback")
     finally:
         litellm_handler._sdk_request_headers.reset(token)
     assert len(captured) == 1
@@ -3095,7 +3092,6 @@ def test_sdk_wire_string_sentinels_are_restored_by_build_headers(override):
     from pr_agent.algo.ai_handlers import cloud_auth
 
     litellm_handler._install_sdk_header_bridge()
-    captured = []
     headers = {"OpenAI-Organization": "custom-account", "OpenAI-Project": "custom-account"}
     explicit = {} if override is None else {
         name.lower(): openai.Omit() if override == "omit" else override for name in headers
@@ -3108,17 +3104,8 @@ def test_sdk_wire_string_sentinels_are_restored_by_build_headers(override):
     request_headers["X-Dropped"] = cloud_auth._OMITTED_HEADER_VALUE
     request_headers[litellm_handler._SDK_HEADER_MARKER] = token
     assert all(isinstance(value, str) for value in request_headers.values())
-
-    def send(request):
-        captured.append(request)
-        return httpx.Response(200, request=request, json={
-            "id": "test", "object": "chat.completion", "created": 0, "model": "gpt-4o", "choices": [],
-        })
-
     try:
-        with httpx.Client(transport=httpx.MockTransport(send)) as http_client:
-            with openai.OpenAI(api_key="handler-key", http_client=http_client) as client:
-                client.chat.completions.create(model="gpt-4o", messages=[], extra_headers=request_headers)
+        captured = _call_empty_sdk_chat(extra_headers=request_headers)
     finally:
         cloud_auth._sdk_header_snapshots.pop(token, None)
     assert len(captured) == 1
@@ -3228,37 +3215,57 @@ async def test_manus_responses_transport_uses_request_local_credentials(monkeypa
     assert captured[0].headers["api_key"] == (initial_key or DUMMY_LITELLM_API_KEY)
 
 
-@pytest.mark.parametrize("initial_key", (None, "handler-palm-key"))
+@pytest.mark.parametrize(("initial_key", "cap", "reason", "finish"), (
+    (None, 0, "STOP", "stop"), ("handler-palm-key", 0, "STOP", "stop"), ("handler-palm-key", 8192, "STOP", "stop"),
+    ("handler-palm-key", 0, "MAX_TOKENS", "length"), ("handler-palm-key", 0, "MALFORMED_FUNCTION_CALL", "stop"),
+    ("handler-palm-key", 0, "OTHER", "content_filter"), ("handler-palm-key", 0, "SAFETY", None),
+))
 @pytest.mark.asyncio
-async def test_gemini_palm_transport_uses_request_local_credentials(monkeypatch, initial_key):
-    for variable in ("GOOGLE_API_KEY", "GEMINI_API_KEY", "PALM_API_KEY"):
-        monkeypatch.delenv(variable, raising=False)
-    monkeypatch.setattr(litellm, "api_key", None)
+async def test_gemini_palm_transport_uses_request_local_credentials(monkeypatch, initial_key, cap, reason, finish):
+    model, endpoint = "gemini/gemini-2.5-pro", "https://gemini-palm.invalid/v1beta"
+    monkeypatch.setenv("GEMINI_API_BASE", endpoint)
     if initial_key:
         monkeypatch.setenv("PALM_API_KEY", initial_key)
+    settings = _make_settings()
+    settings.config.get = {"max_output_tokens": cap}.get
+    monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
     handler = LiteLLMAIHandler()
+    plans, routes = _record_prepared_chat(monkeypatch, handler)
     monkeypatch.setenv("PALM_API_KEY", "another-handler-palm-key")
     captured = []
 
-    async def send(client, request, **kwargs):
-        captured.append(request)
-        return httpx.Response(200, request=request, json={
-            "candidates": [{
-                "content": {"role": "model", "parts": [{"text": "ok"}]},
-                "finishReason": "STOP",
-                "index": 0,
-            }],
-            "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 1, "totalTokenCount": 3},
-        })
+    def respond(request):
+        assert (request.method, request.url) == ("POST", httpx.URL(f"{endpoint}/models/gemini-2.5-pro:generateContent"))
+        assert request.headers.get_list("x-goog-api-key") == [initial_key or DUMMY_LITELLM_API_KEY]
+        captured.append(request.content)
+        candidate = {"content": {"role": "model", "parts": [{"text": "  ok  "}]}, "finishReason": reason, "index": 0}
+        return httpx.Response(200, json={"candidates": [candidate], "usageMetadata": {
+            "promptTokenCount": 2, "candidatesTokenCount": 1, "totalTokenCount": 3,
+        }})
 
-    # Keep native Gemini dispatch and authentication; intercept only HTTP.
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
-    async with _native_chat_logging_worker(monkeypatch):
-        result = await handler.chat_completion(model="gemini/gemini-2.5-pro", system="sys", user="usr")
+    transport = httpx.MockTransport(respond)
+    outcome = nullcontext() if finish else pytest.raises(openai.APIError, match="finish_reason: content_filter")
+    with monkeypatch.context() as legacy_http, outcome:
+        legacy_http.setattr(httpx.AsyncClient, "_transport_for_url", lambda client, url: transport)
+        async with _native_chat_logging_worker(legacy_http):
+            legacy = await handler.chat_completion(model, "sys", "usr", temperature=0.3)
+    legacy_sends = 1 if finish else 2
+    assert len(captured) == legacy_sends and (finish is None or legacy == ("  ok  ", finish))
+    if initial_key is None:
+        return
 
-    assert result == ("ok", "stop")
-    assert len(captured) == 1
-    assert captured[0].headers["x-goog-api-key"] == (initial_key or DUMMY_LITELLM_API_KEY)
+    pytest.importorskip("langchain_google_genai")
+    monkeypatch.setenv("GOOGLE_API_KEY", "late-google-key")
+    prepared = handler._get_provider_request_params(model)
+    with outcome:
+        result, usage = await complete_prepared_chat(
+            plans[0], routes[0], base_url=prepared["api_base"], api_key=prepared["api_key"],
+            http_client_factory=lambda: httpx.AsyncClient(transport=transport),
+        )
+        assert (result.text, result.finish_reason) == legacy
+        assert [usage[key] for key in ("input_tokens", "output_tokens", "total_tokens")] == [2, 1, 3]
+    assert len(captured) == legacy_sends + 1
+    assert all(json.loads(body) == json.loads(captured[0]) for body in captured[1:])
 
 
 @pytest.mark.parametrize("model", ("gemini-2.5-pro", "gemini-3-flash-preview"))
@@ -3303,10 +3310,7 @@ async def test_native_gemini_executor_boundary(
         monkeypatch.setattr(handler, "_requires_streaming", lambda model: True)
     async with _native_chat_logging_worker(monkeypatch):
         with pytest.raises(_TransportReached):
-            if entrypoint == "probe":
-                await handler.probe_completion(f"gemini/{model}")
-            else:
-                await handler.chat_completion(f"gemini/{model}", "sys", "usr")
+            await _invoke_chat_or_probe(handler, f"gemini/{model}", "probe" if entrypoint == "probe" else "chat")
     assert len(boundaries) == len(captured) == 1
     version = "v1alpha" if "gemini-3" in model else "v1beta"
     base = initial_base or f"https://generativelanguage.googleapis.com/{version}"
