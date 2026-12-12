@@ -23,6 +23,7 @@ from pr_agent.algo.ai_handlers.provider_settings import (
     capture_request_headers,
     coerce_request_tokens,
     configured_request_output_cap,
+    configured_request_seed,
     experimental_openai_raw_http_enabled,
 )
 from pr_agent.algo.ai_handlers.providers.bedrock_mantle_cost import estimate_mantle_chat_cost
@@ -82,6 +83,21 @@ def _capture_service_tier(extra_body: object) -> str | None:
     if options or not (tier is None or isinstance(tier, str)):
         raise ValueError("AgentAIHandler supports only a string LITELLM.EXTRA_BODY service_tier")
     return tier
+
+
+def _request_seed(setting: object, temperature: float, model: str) -> int | None:
+    """Return the configured fixed seed, failing like the LiteLLM path when the caller temperature is above zero."""
+    seed = configured_request_seed(setting, warn=lambda message: get_logger().warning(message))
+    if seed < 0:
+        return None
+    try:
+        if temperature > 0:
+            raise ValueError(f"Seed ({seed}) is not supported with temperature ({temperature}) > 0")
+    except (TypeError, ValueError) as error:
+        get_logger().warning(f"Unknown error during LLM inference: {error}")
+        raise openai.APIError(str(error), request=httpx.Request("POST", model), body=None) from error
+    get_logger().info(f"Using fixed seed of {seed}")
+    return seed
 
 
 async def run_agent_attempt(
@@ -439,6 +455,7 @@ class AgentAIHandler(BaseAiHandler):
         self._service_tier = None
         self._send_request_user = False
         self._send_request_session = False
+        self._seed_setting = -1
         self._account = {}
         self._base_url = base_url
         self._api_key = api_key
@@ -453,8 +470,6 @@ class AgentAIHandler(BaseAiHandler):
 
         settings = get_settings()
         unsupported = [name for name in _UNSUPPORTED_SETTINGS if settings.get(name, None)]
-        if settings.config.get("seed", -1) != -1:
-            unsupported.append("CONFIG.SEED")
         if experimental_openai_raw_http_enabled(os.environ):
             unsupported.append("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER")
         if unsupported:
@@ -492,6 +507,7 @@ class AgentAIHandler(BaseAiHandler):
             settings.litellm.get("add_session_id_to_requests", False),
             setting_name="LITELLM.ADD_SESSION_ID_TO_REQUESTS",
         )
+        handler._seed_setting = settings.config.get("seed", -1)
         handler._max_output_tokens = configured_request_output_cap(
             settings.config.get("max_output_tokens", 0), warn=lambda message: get_logger().warning(message),
         )
@@ -562,6 +578,7 @@ class AgentAIHandler(BaseAiHandler):
                 model.removeprefix("openai/"),
                 normalize_configured_reasoning_effort(effort, warn=lambda message: get_logger().warning(message)),
             )
+        seed = _request_seed(self._seed_setting, temperature, model)
         request_user = None
         if self._send_request_user:
             from pr_agent.git_providers.git_provider import redact_credentials
@@ -570,7 +587,7 @@ class AgentAIHandler(BaseAiHandler):
         request = CompletionRequest(
             model=model, transport_model=model, messages=messages, timeout=self._timeout,
             streaming=False, reasoning_effort=effort, temperature=temperature if effort is None else None,
-            service_tier=self._service_tier,
+            service_tier=self._service_tier, seed=seed,
             user=request_user,
             **({output_token_limit_param(model, "openai"): self._max_output_tokens} if self._max_output_tokens else {}),
         )

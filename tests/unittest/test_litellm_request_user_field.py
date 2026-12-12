@@ -179,22 +179,10 @@ class TestStringFalseFlags:
 
 class TestSeedSetting:
 
-    @pytest.mark.asyncio
-    async def test_numeric_string_seed_is_sent_as_int(self, monkeypatch):
-        kwargs = await _run(monkeypatch, "gpt-4o", False, temperature=0,
-                            config_values={"seed": "42"})
-        assert kwargs["seed"] == 42
-
-    @pytest.mark.asyncio
-    async def test_invalid_seed_is_ignored(self, monkeypatch):
-        kwargs = await _run(monkeypatch, "gpt-4o", False, temperature=0,
-                            config_values={"seed": "abc"})
-        assert "seed" not in kwargs
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("value", [True, -0.5, 3.7])
-    async def test_bool_or_fractional_seed_is_ignored(self, monkeypatch, value):
-        # int() would quietly turn these into 1, 0 or 3 and switch a fixed seed on
-        kwargs = await _run(monkeypatch, "gpt-4o", False, temperature=0,
-                            config_values={"seed": value})
-        assert "seed" not in kwargs
+    @pytest.mark.parametrize(("value", "sent"), [
+        ("42", 42), (123, 123), ("abc", None), (True, None), (-0.5, None), (3.7, None),
+    ])
+    async def test_seed_is_sent_only_as_a_valid_integer(self, monkeypatch, value, sent):
+        # int() would quietly turn True, -0.5 and 3.7 into 1, 0 and 3 and switch a fixed seed on
+        kwargs = await _run(monkeypatch, "gpt-4o", False, temperature=0, config_values={"seed": value})
+        assert ("seed" in kwargs, kwargs.get("seed")) == (sent is not None, sent)

@@ -119,19 +119,6 @@ def _install_fake_image_probe(monkeypatch, status):
 
 
 @pytest.mark.asyncio
-async def test_chat_completion_passes_seed_when_temperature_is_zero(monkeypatch):
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: FakeSettings(config_values={"seed": 123}))
-
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
-        mock_call.return_value = _mock_response()
-        handler = litellm_handler.LiteLLMAIHandler()
-
-        await handler.chat_completion(model="gpt-4o", system="sys", user="usr", temperature=0)
-
-    assert mock_call.call_args.kwargs["seed"] == 123
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("request_opt_out", "host_opt_out", "expected_hidden"),
     [(False, False, False), (True, False, True), ("true", False, True), (False, True, True),

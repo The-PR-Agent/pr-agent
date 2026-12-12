@@ -5,11 +5,12 @@ from functools import partial
 from unittest.mock import AsyncMock, Mock
 
 import httpx
+import openai
 import pytest
 from starlette_context import request_cycle_context
 
 from pr_agent.agent.pr_agent import PRAgent, parse_command
-from pr_agent.algo.ai_handlers.agent_ai_handler import AgentAIHandler
+from pr_agent.algo.ai_handlers.agent_ai_handler import AgentAIHandler, _request_seed
 from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
 from pr_agent.algo.ai_handlers.request_attribution import PROCESS_SESSION_ID
 from pr_agent.algo.review_json_output import review_json_output_path
@@ -289,12 +290,14 @@ async def test_commands_through_diff_provider_mocked_llm(
     assert expected_output in capsys.readouterr().out
 
 
-@pytest.mark.parametrize(("tier", "attribution", "headers"), (
-    (None, False, None), ("flex", True, None), (None, "true", '{"X-LiteLLM-Session-ID": "operator"}'),
-    ("flex", False, '{"x-litellm-session-id": "operator"}'),
+@pytest.mark.parametrize(("tier", "attribution", "headers", "seed"), (
+    (None, False, None, -1), ("flex", True, None, "42"), (None, "true", '{"X-LiteLLM-Session-ID": "operator"}', 0),
+    ("flex", False, '{"x-litellm-session-id": "operator"}', "abc"),
 ))
 @pytest.mark.parametrize("effort", (None, "medium", "none", "minimal", "bogus"))
-async def test_injected_agent_answers_local_diff(tmp_path, monkeypatch, capsys, effort, tier, attribution, headers):
+async def test_injected_agent_answers_local_diff(
+    tmp_path, monkeypatch, capsys, effort, tier, attribution, headers, seed,
+):
     pytest.importorskip("langchain.agents")
     pytest.importorskip("langchain_openai")
     from langsmith import Client, tracing_context
@@ -328,7 +331,8 @@ async def test_injected_agent_answers_local_diff(tmp_path, monkeypatch, capsys, 
         "config.model": model, "config.model_weak": model, "config.reasoning_effort": effort,
         "litellm.extra_body": json.dumps({"service_tier": tier}) if tier else None,
         "config.add_user_to_requests": attribution, "litellm.add_session_id_to_requests": attribution,
-        "litellm.extra_headers": headers,
+        "litellm.extra_headers": headers, "config.seed": seed,
+        "config.temperature": 0 if configured and seed in ("42", 0) else 0.2,
         "config.fallback_models": [served] if configured else [], "config.publish_output": True,
         **({"openai.key": "test-key", "openai.api_base": base, "config.ai_timeout": 15} if configured else {}),
         "config.system_instructions": "Protected test instructions.",
@@ -345,10 +349,12 @@ async def test_injected_agent_answers_local_diff(tmp_path, monkeypatch, capsys, 
     wire_user = '{"command":"ask","pr_url":"local_diff"}' if configured and on else None
     sid = "operator" if headers else "pr-agent-local_diff-9bf64587beca635b"
     session = [sid] if configured and (on or headers) else []
+    wire_seed = {"42": 42, 0: 0}.get(seed) if configured else None  # the explicit constructor ignores config.seed
     for request, wire_model, wire_effort in zip(requests, models, expected, strict=True):
         payload = json.loads(request.content)
-        wire = (payload["model"], *map(payload.get, ("reasoning_effort", "service_tier", "user")))
-        assert wire == (wire_model, wire_effort, tier if configured else None, wire_user)
+        wire = (payload["model"], *map(payload.get, ("reasoning_effort", "service_tier", "user", "seed")))
+        assert wire == (wire_model, wire_effort, tier if configured else None, wire_user, wire_seed)
+        assert ("seed" in payload, payload.get("temperature")) == (wire_seed is not None, None if configured else 0.2)
         assert request.headers.get_list("x-litellm-session-id") == session
         assert str(request.url) == f"{base}/chat/completions"
         assert request.headers.get_list("authorization") == ["Bearer test-key"]
@@ -358,6 +364,9 @@ async def test_injected_agent_answers_local_diff(tmp_path, monkeypatch, capsys, 
         assert user["role"] == "user" and "line2-changed" in user["content"]
     assert "The second line changed." in capsys.readouterr().out
     assert ("Invalid reasoning_effort 'bogus'" in str(logger.warning.call_args_list)) is (effort == "bogus")
+    logs = str(logger.method_calls)  # one log per model attempt, none at construction or for the explicit constructor
+    assert logs.count("Ignoring invalid config.seed") == 2 * (configured and seed == "abc")
+    assert logs.count("Using fixed seed") == 2 * (configured and seed in ("42", 0))
 
 
 @pytest.mark.parametrize(("flag", "sent"), (("FALSE", False), ("yes", True), ("maybe", False)))
@@ -375,16 +384,32 @@ async def test_configured_agent_reads_string_attribution_flags(flag, sent, pr_ur
     with _local_diff_request(DIFF, {
         "config.model": "gpt-6.1-sol", "config.model_weak": None, "config.fallback_models": [],
         "openai.key": "test-key", "config.add_user_to_requests": flag, "litellm.add_session_id_to_requests": flag,
+        "config.seed": 42,
     }), get_logger().contextualize(command="ask" if pr_url else None, pr_url=pr_url):
         handler = AgentAIHandler.from_settings(lambda: httpx.AsyncClient(transport=httpx.MockTransport(send)))
-        await handler.chat_completion("gpt-6.1-sol", "system", "user")
+        await handler.chat_completion("gpt-6.1-sol", "system", "user", 0)
         await handler.probe_completion("gpt-6.1-sol")
     chat, probe = [json.loads(request.content) for request in seen]
+    assert (chat["seed"], "seed" in probe) == (42, False)
     user = {"command": "ask", "pr_url": "https://github.com/owner/repo/pull/123"} if sent and pr_url else None
     assert ("user" in chat, "user" in probe) == (user is not None, False)
     assert json.loads(chat.get("user", "null")) == user
     session_id = "pr-agent-github-com-owner-repo-pull-123-b065a0b1d1c7b721" if pr_url else PROCESS_SESSION_ID
     assert [r.headers.get("x-litellm-session-id") for r in seen] == [session_id if sent else None] * 2
+
+
+@pytest.mark.parametrize(("setting", "temperature", "seed"), (
+    ("42", 0, 42), (0, -0.3, 0), (-5, 0.2, None), ("abc", 0.2, None), (True, 0.0, None),
+))
+def test_configured_seed_applies_unless_negative_or_invalid(setting, temperature, seed):
+    assert _request_seed(setting, temperature, "gpt-6.1-sol") == seed
+
+
+@pytest.mark.parametrize(("setting", "temperature"), (("42", 0.2), (0, 1), (7, 1e-9)))
+def test_configured_seed_rejects_positive_caller_temperature_as_legacy_does(setting, temperature):
+    with pytest.raises(openai.APIError, match=r"Seed \(\d+\) is not supported with temperature") as raised:
+        _request_seed(setting, temperature, "gpt-6.1-sol")
+    assert isinstance(raised.value.__cause__, ValueError)
 
 
 @pytest.fixture
