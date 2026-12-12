@@ -270,30 +270,34 @@ async def complete_gemini(
     invalid_base = path.scheme not in ("http", "https") or not path.hostname or path.query or path.fragment
     headers = {name.lower(): value for name, value in (extra_headers or {}).items()}
     minimum_level = _GEMINI_3_MIN_THINKING_LEVEL.get(model)
+    get_adc_bearer = None
     if vertex:
         api_version = "v1"
+        adc_project = None
         if model != _GEMINI_25_PRO or (
             base_url and (invalid_base or path.username is not None or path.path.rstrip("/") not in ("", "/v1"))
         ):
             raise ValueError("Expected a Gemini 2.5 Pro Vertex AI v1 route")
         if vertex_adc_snapshot is not None:
-            from pr_agent.algo.ai_handlers.providers.vertex_adc import VertexAuthorizedUserADC
+            from pr_agent.algo.ai_handlers.providers.vertex_adc import prepare_captured_vertex_adc
 
             if vertex_adc is not None or auth_token is not None:
                 raise ValueError("Vertex AI requires one captured ADC source or a resolved bearer token")
-            vertex_adc = VertexAuthorizedUserADC(vertex_adc_snapshot, vertex_project)
+            get_adc_bearer, adc_project = prepare_captured_vertex_adc(vertex_adc_snapshot, vertex_project)
         if vertex_adc is not None:
             if auth_token is not None:
                 raise ValueError("Vertex AI requires one captured ADC source or a resolved bearer token")
-            if vertex_project is not None and vertex_project != vertex_adc.project:
+            get_adc_bearer, adc_project = vertex_adc.bearer_token, vertex_adc.project
+        if adc_project is not None:
+            if vertex_project is not None and vertex_project != adc_project:
                 raise ValueError("Captured Vertex ADC does not match the requested resource project")
-            vertex_project = vertex_adc.project
+            vertex_project = adc_project
         if not re.fullmatch(r"[a-zA-Z0-9_-]+", vertex_project or "") or not re.fullmatch(
             r"[a-z][a-z0-9-]*", vertex_location or ""
         ):
             raise ValueError("Vertex AI requires a resolved project and location")
         if api_key or headers.keys() & {"authorization", "x-goog-api-key"} or (
-            vertex_adc is None and (not auth_token or not auth_token.strip())
+            get_adc_bearer is None and (not auth_token or not auth_token.strip())
         ):
             raise ValueError("Vertex AI requires a resolved bearer token")
         if not base_url:
@@ -355,7 +359,7 @@ async def complete_gemini(
         config["max_output_tokens"] = request.max_tokens
 
     async def build_model(http_client):
-        bearer = await vertex_adc.bearer_token() if vertex_adc is not None else auth_token
+        bearer = await get_adc_bearer() if get_adc_bearer is not None else auth_token
         return _GeminiChat(
             http_client=http_client,
             api_key=SecretStr(api_key) if api_key else None,

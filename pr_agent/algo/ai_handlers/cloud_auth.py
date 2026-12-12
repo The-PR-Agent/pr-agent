@@ -28,6 +28,7 @@ import openai
 
 from pr_agent.algo.ai_handlers.providers.vertex_adc import (
     VERTEX_ADC_SCOPE,
+    load_captured_vertex_service_adc,
     load_captured_vertex_user_adc,
     resolve_vertex_adc_project,
 )
@@ -1535,10 +1536,7 @@ def _load_vertex_default_adc(snapshot, project_id):
         if credential_type == "authorized_user":
             return load_captured_vertex_user_adc(snapshot, project_id)
         elif credential_type == "service_account":
-            from google.oauth2.service_account import Credentials
-
-            loaded = Credentials.from_service_account_info(info, scopes=scopes)
-            credential_project = loaded.project_id
+            return load_captured_vertex_service_adc(snapshot, project_id)
         elif credential_type == "impersonated_service_account":
             from google.auth.impersonated_credentials import Credentials
 

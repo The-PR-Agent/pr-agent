@@ -7,9 +7,11 @@ from threading import Lock
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Awaitable, Callable, Mapping
 
+    from google.auth.credentials import Credentials as GoogleCredentials
     from google.oauth2.credentials import Credentials
+    from google.oauth2.service_account import Credentials as ServiceAccountCredentials
 
 VERTEX_ADC_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 
@@ -28,21 +30,53 @@ def resolve_vertex_adc_project(
     return resolved_project
 
 
+def _captured_credential_info(snapshot: Mapping[str, object], credential_type: str) -> dict[str, object]:
+    if snapshot["error"]:
+        raise ValueError(f"Unable to snapshot default Vertex credentials: {snapshot['error']}")
+    info = snapshot["info"]
+    if not isinstance(info, dict) or info.get("type") != credential_type:
+        raise ValueError(f"Vertex AI requires a captured {credential_type.replace('_', '-')} ADC file")
+    return info
+
+
 def load_captured_vertex_user_adc(
     snapshot: Mapping[str, object], project_id: str | None,
 ) -> tuple[Credentials, str]:
     """Load an authorized-user credential from an existing file snapshot."""
     from google.oauth2.credentials import Credentials
 
-    if snapshot["error"]:
-        raise ValueError(f"Unable to snapshot default Vertex credentials: {snapshot['error']}")
-    info = snapshot["info"]
-    if not isinstance(info, dict) or info.get("type") != "authorized_user":
-        raise ValueError("Vertex AI requires a captured authorized-user ADC file")
+    info = _captured_credential_info(snapshot, "authorized_user")
     credentials = Credentials.from_authorized_user_info(info, scopes=[VERTEX_ADC_SCOPE])
     if quota_project := snapshot["quota_project"]:
         credentials = credentials.with_quota_project(quota_project)
     return credentials, resolve_vertex_adc_project(snapshot, project_id)
+
+
+def load_captured_vertex_service_adc(
+    snapshot: Mapping[str, object], project_id: str | None,
+) -> tuple[ServiceAccountCredentials, str]:
+    """Load a service account from an existing ADC file snapshot."""
+    from google.oauth2.service_account import Credentials
+
+    info = _captured_credential_info(snapshot, "service_account")
+    credentials = Credentials.from_service_account_info(info, scopes=[VERTEX_ADC_SCOPE])
+    if quota_project := snapshot["quota_project"]:
+        credentials = credentials.with_quota_project(quota_project)
+    return credentials, resolve_vertex_adc_project(snapshot, project_id, credentials.project_id)
+
+
+def _read_access_token(credentials: GoogleCredentials) -> str:
+    token = credentials.token
+    if not isinstance(token, str) or not token.strip():
+        raise ValueError("Captured Vertex ADC did not provide an access token")
+    return token
+
+
+def _refresh_access_token(credentials: GoogleCredentials) -> str:
+    from google.auth.transport.requests import Request
+
+    credentials.refresh(Request())
+    return _read_access_token(credentials)
 
 
 class VertexAuthorizedUserADC:
@@ -65,16 +99,30 @@ class VertexAuthorizedUserADC:
 
     def _read_or_refresh_token(self) -> str:
         from google.auth.credentials import TokenState
-        from google.auth.transport.requests import Request
 
         credentials = self._credentials
         with self._refresh_lock:
             # The first exchange uses the captured refresh credential, as the legacy cold path does.
             if not self._refreshed or credentials.expiry is None or credentials.token_state is not TokenState.FRESH:
                 self._refreshed = False
-                credentials.refresh(Request())
-            token = credentials.token
-            if not isinstance(token, str) or not token.strip():
-                raise ValueError("Captured Vertex ADC did not provide an access token")
+                token = _refresh_access_token(credentials)
+            else:
+                token = _read_access_token(credentials)
             self._refreshed = True
             return token
+
+
+def prepare_captured_vertex_adc(
+    snapshot: Mapping[str, object], project_id: str | None,
+) -> tuple[Callable[[], Awaitable[str]], str]:
+    """Bind a captured credential to the generation request that will refresh it."""
+    info = snapshot["info"]
+    if isinstance(info, dict) and info.get("type") == "service_account":
+        credentials, project = load_captured_vertex_service_adc(snapshot, project_id)
+
+        async def bearer_token() -> str:
+            return await asyncio.to_thread(_refresh_access_token, credentials)
+
+        return bearer_token, project
+    credential = VertexAuthorizedUserADC(snapshot, project_id)
+    return credential.bearer_token, credential.project
