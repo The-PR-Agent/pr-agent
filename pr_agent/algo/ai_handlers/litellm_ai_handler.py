@@ -3818,10 +3818,8 @@ class LiteLLMAIHandler(BaseAiHandler):
                     else:
                         stream_cleanup.append(response)
 
-    async def _get_completion(self, *, _stream_cleanup=None, **kwargs):
-        """
-        Wrapper that automatically handles streaming for required models.
-        """
+    def _prepare_chat_dispatch(self, kwargs: dict) -> tuple[str, bool]:
+        """Prepare outbound kwargs in place and return the original model and streaming choice."""
         model = kwargs["model"]
         custom_llm_provider = str(kwargs.get("custom_llm_provider") or "").strip().lower()
         # Double the prefix so LiteLLM strips its provider prefix but preserves
@@ -3842,6 +3840,13 @@ class LiteLLMAIHandler(BaseAiHandler):
                 )
             else:
                 get_logger().info(f"Using streaming mode for model {model}")
+            return model, True
+        return model, False
+
+    async def _get_completion(self, *, _stream_cleanup=None, **kwargs):
+        """Dispatch chat and collect the result with the selected streaming behavior."""
+        model, streaming = self._prepare_chat_dispatch(kwargs)
+        if streaming:
             response = await self._acompletion(**kwargs)
             if _stream_cleanup is None:
                 return await _handle_streaming_response(response, model=model)
