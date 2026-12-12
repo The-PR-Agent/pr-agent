@@ -182,7 +182,8 @@ def _start_parent(tracer, meta, context_id, environment):
         for key, value in (("session.id", context_id), ("langfuse.trace.name", meta.get("mosaico-root-task-name")))
         if isinstance(value, str) and len(value) <= 200
     }
-    root_attributes = {"langfuse.observation.type": "span", **attributes}
+    # The private tracer exports this application boundary and its model children only.
+    root_attributes = {"langfuse.observation.type": "span", "langfuse.internal.is_app_root": True, **attributes}
     if environment is not None:
         root_attributes["langfuse.environment"] = environment
     context = Context()

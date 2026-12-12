@@ -21,7 +21,7 @@ from tests.unittest._telemetry_helpers import build_in_memory_tracer, capture_lo
 ROOT, SUPER, MARKER = "123e4567-e89b-12d3-a456-426614174000", "00112233-4455-6677-8899-aabbccddeeff", "private-marker"
 TRACE, PARENT = int(ROOT.replace("-", ""), 16), 0x8899AABBCCDDEEFF
 IDS = {"mosaico-root-task-id": ROOT, "mosaico-super-task-id": SUPER, "mosaico-root-task-name": "root-task"}
-SPAN = {"langfuse.observation.type": "span", "session.id": "ctx"}
+SPAN = {"langfuse.observation.type": "span", "langfuse.internal.is_app_root": True, "session.id": "ctx"}
 NAME, AS_ROOT = "langfuse.trace.name", "langfuse.internal.as_root"
 
 
