@@ -5,10 +5,10 @@ from openai import AsyncOpenAI
 from tenacity import retry, retry_if_exception_type, retry_if_not_exception_type, stop_after_attempt
 
 from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
-from pr_agent.algo.ai_handlers.litellm_ai_handler import _message_logging_disabled
 from pr_agent.algo.run_details import record_ai_call
-from pr_agent.config_loader import get_settings
+from pr_agent.config_loader import get_settings, global_settings
 from pr_agent.log import get_logger
+from pr_agent.telemetry.message_logging import message_logging_disabled
 
 OPENAI_RETRIES = 5
 
@@ -52,8 +52,8 @@ class OpenAIHandler(BaseAiHandler):
             if img_path:
                 get_logger().warning(f"Image path is not supported for OpenAIHandler. Ignoring image path: {img_path}")
             # Prompts and responses carry the PR diff: keep them at DEBUG and honor the
-            # message-logging opt-out, as the LiteLLM handler does.
-            hide_message_logs = _message_logging_disabled(get_settings())
+            # message-logging opt-out.
+            hide_message_logs = message_logging_disabled(get_settings(), host_settings=global_settings)
             if not hide_message_logs:
                 get_logger().debug("Prompts", artifact={"system": system, "user": user})
             messages = self.build_request_messages(model, system, user)

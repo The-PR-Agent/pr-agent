@@ -166,16 +166,11 @@ from pr_agent.algo.url_safety import with_safe_redirects
 from pr_agent.algo.utils import ReasoningEffort
 from pr_agent.config_loader import get_settings, get_verbosity_level, global_settings
 from pr_agent.log import get_logger
+from pr_agent.telemetry.message_logging import message_logging_disabled
 
 
 def _message_logging_disabled(settings) -> bool:
-    """Do not let repository settings weaken a deployment-level logging opt-out."""
-    key = "LITELLM.TURN_OFF_MESSAGE_LOGGING"
-    return (
-        _as_bool_setting(global_settings.get(key, False), setting_name=key)
-        or (context.exists() and context.get("_pr_agent_host_message_logging_disabled", False))
-        or _as_bool_setting(settings.get(key, False), setting_name=key)
-    )
+    return message_logging_disabled(settings, host_settings=global_settings)
 
 
 # Lowest config.max_output_tokens honored; Bedrock Claude with thinking needs this much to answer.

@@ -28,6 +28,10 @@ from pr_agent.custom_merge_loader import MAX_TOML_SIZE_IN_BYTES, validate_file_s
 from pr_agent.git_providers import get_git_provider_with_context
 from pr_agent.git_providers.git_provider import get_config_branch
 from pr_agent.log import get_logger
+from pr_agent.telemetry.message_logging import (
+    HOST_MESSAGE_LOGGING_DISABLED_CONTEXT_KEY,
+    MESSAGE_LOGGING_DISABLED_SETTING,
+)
 
 _MAX_EXTRA_CONFIG_BYTES = 1 * 1024 * 1024  # 1 MB cap for a remote .toml
 _FETCH_TIMEOUT_SECONDS = 10
@@ -358,7 +362,7 @@ def _extra_config_disables_message_logging(contents: dict | None) -> bool:
         if section.lower() == "litellm" and isinstance(values, dict):
             for key, value in values.items():
                 if key.lower() == "turn_off_message_logging":
-                    disabled = _as_bool_setting(value, setting_name="LITELLM.TURN_OFF_MESSAGE_LOGGING")
+                    disabled = _as_bool_setting(value, setting_name=MESSAGE_LOGGING_DISABLED_SETTING)
     return disabled
 
 
@@ -393,13 +397,13 @@ def apply_host_settings():
                         except Exception as error:
                             get_logger().error(f"Failed to remove temp extra config {extra_path}: {error}")
             # Only elevate an effective opt-out that originated in trusted host TOML.
-            key = "LITELLM.TURN_OFF_MESSAGE_LOGGING"
+            key = MESSAGE_LOGGING_DISABLED_SETTING
             if (
                 context.exists()
                 and _extra_config_disables_message_logging(trusted_settings)
                 and _as_bool_setting(get_settings().get(key, False), setting_name=key)
             ):
-                context["_pr_agent_host_message_logging_disabled"] = True
+                context[HOST_MESSAGE_LOGGING_DISABLED_CONTEXT_KEY] = True
         elif extra_source is not None and not isinstance(extra_source, str):
             get_logger().warning(f"Ignoring CONFIG.EXTRA_CONFIG_URL: expected str, got {type(extra_source).__name__}")
     finally:
