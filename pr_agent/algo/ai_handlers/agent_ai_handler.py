@@ -148,7 +148,7 @@ async def complete_prepared_chat(
             raise ValueError("Azure Chat Completions requires an Azure route and Azure credentials only")
     elif any(value is not None for value in (api_version, azure_ad_token, azure_oidc)):
         raise ValueError("Azure credentials require an Azure route")
-    if route.transport not in ("azure", "openai", "vercel_ai_gateway") and any(
+    if route.transport not in ("azure", "openai", "vercel_ai_gateway", "custom_openai") and any(
         value is not None for value in (organization, project, default_headers)
     ):
         raise ValueError("OpenAI account options require an OpenAI-compatible route")

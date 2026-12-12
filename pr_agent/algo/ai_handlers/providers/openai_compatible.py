@@ -31,6 +31,7 @@ COMPATIBLE_CHAT_BASE_URLS = {
     "perplexity": "https://api.perplexity.ai",
     "cerebras": "https://api.cerebras.ai/v1",
     "volcengine": "https://ark.cn-beijing.volces.com/api/v3",
+    "custom_openai": "",
     # Hosted and Studio routes need explicit endpoints. Local engines have fixed loopback defaults.
     "hosted_vllm": "",
     "lm_studio": "",
@@ -59,13 +60,17 @@ def read_xai_chat_cost(usage: object) -> Decimal | None:
 def _build_named_compatible_chat(
     request: CompletionRequest, route: CompletionRoute, *, base_url: str, api_key: str,
     http_async_client: AsyncClient, extra_headers: Mapping[str, str | Omit] | None,
+    organization: str | None = None, project: str | None = None, default_headers: Mapping[str, str] | None = None,
 ) -> ChatOpenAI:
     from openai import Omit
 
-    provider, _, model = request.transport_model.partition("/")
+    provider = route.transport
+    model = request.transport_model.removeprefix(f"{provider}/")
     api_key = api_key or _KEYLESS_API_KEYS.get(provider, api_key)
     if (
-        provider != route.provider or provider != route.transport or route.transport_model != request.transport_model
+        provider != route.provider or route.transport_model != request.transport_model
+        or (provider != "custom_openai" and model == request.transport_model)
+        or request.transport_model == "custom_openai"
         or not model.strip() or model.startswith(("responses/", "messages/", "text-completion/", "text/"))
         or (provider == "fireworks_ai" and not model.startswith("accounts/"))
         or (provider == "mistral" and "magistral" in model.lower())
@@ -80,7 +85,10 @@ def _build_named_compatible_chat(
         raise ValueError("OpenAI-compatible Chat Completions requires a prepared non-streaming text request")
     if (
         request.bedrock_nontext_options
-        or any(name.lower() in ("authorization", "api-key", "x-api-key") for name in extra_headers or {})
+        or any(
+            name.lower() in ("authorization", "api-key", "x-api-key")
+            for headers in (default_headers, extra_headers) for name in headers or {}
+        )
         or any(value is not None for value in (
             request.max_completion_tokens, request.seed, request.service_tier, request.extra_body_reasoning_effort,
             request.user, request.repetition_penalty, request.processing_mode, request.chat_template_kwargs,
@@ -102,7 +110,7 @@ def _build_named_compatible_chat(
             reasoning_effort = "high"
 
     base_url = base_url or COMPATIBLE_CHAT_BASE_URLS[provider]
-    if provider not in ("lm_studio", "llamafile", "docker_model_runner"):
+    if provider not in ("lm_studio", "llamafile", "docker_model_runner", "custom_openai"):
         base_url = base_url.rstrip("/")
     try:
         endpoint = urlsplit(base_url)
@@ -133,6 +141,7 @@ def _build_named_compatible_chat(
     return build_openai_compatible_model(
         model=model, base_url=base_url, api_key=api_key, http_async_client=http_async_client,
         timeout=request.timeout, temperature=request.temperature, reasoning_effort=reasoning_effort,
+        organization=organization, project=project, default_headers=default_headers,
         extra_headers=extra_headers, extra_body=extra_body, mantle=provider == "bedrock_mantle",
     )
 
@@ -160,9 +169,12 @@ async def build_openai_chat_model(
             raise ValueError("Expected the prepared Bedrock Mantle Chat Completions model and captured region")
         base_url = base_url or f"https://bedrock-mantle.{mantle_region}.api.aws/v1"
     if (route.transport in COMPATIBLE_CHAT_BASE_URLS or route.transport == "bedrock_mantle") and not probe:
+        account = dict(organization=organization, project=project, default_headers=default_headers) if (
+            route.transport == "custom_openai"
+        ) else {}
         return _build_named_compatible_chat(
             request, route, base_url=base_url, api_key=api_key,
-            http_async_client=http_async_client, extra_headers=extra_headers,
+            http_async_client=http_async_client, extra_headers=extra_headers, **account,
         )
     azure_api_version = None
     if route.transport == "azure":

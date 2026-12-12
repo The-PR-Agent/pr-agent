@@ -679,7 +679,6 @@ async def test_pending_azure_oidc_exchange(monkeypatch, separate_loops, case, po
     ("token", None), ("key", ""), ("header", "owned-scope"),
     ("401", None), ("missing_token", None), ("missing_expiry", None),
 ))
-@pytest.mark.asyncio
 async def test_paired_native_azure_oidc_exchange_and_reuse(monkeypatch, native_azure_oidc, version, case, scope):
     from litellm.llms.azure import common_utils as azure_common
 
@@ -877,7 +876,6 @@ async def test_native_azure_oidc_thread_boundary_snapshot(monkeypatch, native_az
 @pytest.mark.parametrize("token_kind", ("ordinary", "oidc"))
 @pytest.mark.parametrize("key", (None, "owned-key", "dummy_key"))
 @pytest.mark.parametrize("late_key", (None, "api_key", "azure_key", "AZURE_API_KEY", "AZURE_OPENAI_API_KEY"))
-@pytest.mark.asyncio
 async def test_native_azure_token_executor_boundary(
     monkeypatch, native_azure_oidc, transport, token_kind, key, late_key,
 ):
@@ -940,7 +938,6 @@ async def test_native_azure_token_executor_boundary(
 
 
 @pytest.mark.parametrize("identity", ("same", "client", "tenant", "authority", "scope", "default", "empty", "legacy"))
-@pytest.mark.asyncio
 async def test_native_azure_oidc_scope_cache(monkeypatch, native_azure_oidc, identity):
     state = native_azure_oidc
     if identity == "default":
@@ -974,7 +971,6 @@ async def test_native_azure_oidc_scope_cache(monkeypatch, native_azure_oidc, ide
 
 
 @pytest.mark.parametrize("refresh", ("unchanged", "assertion", "expiry"))
-@pytest.mark.asyncio
 async def test_native_azure_oidc_assertion_rotation(monkeypatch, native_azure_oidc, refresh):
     state = native_azure_oidc
     # Responses executes token selection per request, so this exercises the
@@ -1000,7 +996,6 @@ async def test_native_azure_oidc_assertion_rotation(monkeypatch, native_azure_oi
 @pytest.mark.parametrize("failure", (
     "assertion", "exchange", "network", "interface", "interface_kind", "interface_default", "snapshot",
 ))
-@pytest.mark.asyncio
 async def test_native_azure_oidc_fail_closed(monkeypatch, native_azure_oidc, failure):
     from litellm.llms.azure import common_utils as azure_common
 
@@ -1050,7 +1045,6 @@ async def test_native_azure_oidc_fail_closed(monkeypatch, native_azure_oidc, fai
 
 @pytest.mark.parametrize("mutation", ("changed", "removed"))
 @pytest.mark.parametrize("guard_key", (False, True))
-@pytest.mark.asyncio
 async def test_native_azure_oidc_bridge_responses(monkeypatch, native_azure_oidc, mutation, guard_key):
     from litellm.llms.azure import common_utils as azure_common
 
@@ -1078,7 +1072,6 @@ async def test_native_azure_oidc_bridge_responses(monkeypatch, native_azure_oidc
 @pytest.mark.parametrize("entrypoint", ("chat", "probe"))
 @pytest.mark.parametrize("key", (None, "owned-key", "dummy_key"))
 @pytest.mark.parametrize("ambient", ("none", "global", "azure", "environment"))
-@pytest.mark.asyncio
 async def test_native_azure_ad_responses_guard(monkeypatch, native_azure_oidc, entrypoint, key, ambient):
     state = native_azure_oidc
     state.use_responses()
@@ -1106,7 +1099,6 @@ async def test_native_azure_ad_responses_guard(monkeypatch, native_azure_oidc, e
 @pytest.mark.parametrize("timing", ("initial", "late"))
 @pytest.mark.parametrize("guard_key", (False, True))
 @pytest.mark.parametrize("refresh", (False, True))
-@pytest.mark.asyncio
 async def test_native_azure_ad_responses_companion(monkeypatch, native_azure_oidc, source, timing, guard_key, refresh):
     import azure.identity
 
@@ -1153,7 +1145,6 @@ async def test_native_azure_ad_responses_companion(monkeypatch, native_azure_oid
         provider.assert_not_called()
 
 
-@pytest.mark.asyncio
 async def test_native_azure_ad_responses_scopes_companion_client_cache(monkeypatch, native_azure_oidc):
     import azure.identity
 
@@ -1184,7 +1175,6 @@ async def test_native_azure_ad_responses_scopes_companion_client_cache(monkeypat
 @pytest.mark.parametrize("guard_key", (False, True))
 @pytest.mark.parametrize("key", (None, "owned-key", "dummy_key"))
 @pytest.mark.parametrize("refresh", (False, True))
-@pytest.mark.asyncio
 async def test_native_azure_ad_sdk_companion(
     monkeypatch, native_azure_oidc, transport, entrypoint, source, timing, guard_key, key, refresh,
 ):
@@ -1261,7 +1251,6 @@ async def test_native_azure_ad_sdk_companion(
 @pytest.mark.parametrize("transport", ("classic", "v1"))
 @pytest.mark.parametrize("guard_key", (False, True))
 @pytest.mark.parametrize("entrypoint", ("chat", "probe"))
-@pytest.mark.asyncio
 async def test_native_azure_ad_sdk_rejects_implicit_refresh(
     monkeypatch, native_azure_oidc, transport, guard_key, entrypoint
 ):
@@ -1293,7 +1282,6 @@ async def test_native_azure_ad_sdk_rejects_implicit_refresh(
 
 
 @pytest.mark.parametrize("guard_key", (False, True))
-@pytest.mark.asyncio
 async def test_native_azure_ad_sdk_reuses_safe_client_when_refresh_enabled(monkeypatch, native_azure_oidc, guard_key):
     from litellm.llms.azure import common_utils as azure_common
 
@@ -1349,7 +1337,6 @@ async def native_companion_auth(monkeypatch, native_azure_oidc):
 @pytest.mark.parametrize("source", ("client_secret", "password"))
 @pytest.mark.parametrize("key", (None, "owned-key", "dummy_key"))
 @pytest.mark.parametrize("guard_key", (False, True))
-@pytest.mark.asyncio
 async def test_native_tokenless_azure_companion(
     monkeypatch, native_azure_oidc, native_companion_auth, transport, entrypoint, source, key, guard_key,
 ):
@@ -1479,7 +1466,6 @@ async def test_tokenless_azure_nested_contexts(monkeypatch, native_azure_oidc, t
 
 @pytest.mark.parametrize("host", ("https://owned.example", "https://owned.services.ai.azure.com"))
 @pytest.mark.parametrize("headers", ({}, {"api-key": "gateway-key"}, {"Authorization": "Basic explicit"}))
-@pytest.mark.asyncio
 async def test_native_raw_azure_companion_snapshot(
     monkeypatch, native_azure_oidc, native_companion_auth, host, headers
 ):
@@ -1516,7 +1502,6 @@ async def test_native_raw_azure_companion_snapshot(
 
 
 @pytest.mark.parametrize("source", ("azure_key", "AZURE_API_KEY", "AZURE_OPENAI_API_KEY", "AZURE_AD_TOKEN"))
-@pytest.mark.asyncio
 async def test_native_raw_azure_companion_preserves_initial_auth(
     monkeypatch, native_azure_oidc, native_companion_auth, source,
 ):
@@ -1546,7 +1531,6 @@ async def test_native_raw_azure_companion_preserves_initial_auth(
 @pytest.mark.parametrize("token", (None, "owned-ad-token"))
 @pytest.mark.parametrize("guard_key", (False, True))
 @pytest.mark.parametrize("refresh", (False, True))
-@pytest.mark.asyncio
 async def test_native_azure_ad_sdk_cache_and_refresh(monkeypatch, native_azure_oidc, field, token, guard_key, refresh):
     import azure.identity
 
@@ -1606,7 +1590,6 @@ async def test_native_azure_ad_sdk_cache_and_refresh(monkeypatch, native_azure_o
     assert state.exchanged == []
 
 
-@pytest.mark.asyncio
 async def test_ordinary_azure_sdk_context_does_not_select_oidc(monkeypatch, native_azure_oidc):
     from litellm.llms.azure import common_utils as azure_common
 
@@ -1629,7 +1612,6 @@ async def test_ordinary_azure_sdk_context_does_not_select_oidc(monkeypatch, nati
 
 
 @pytest.mark.parametrize("concurrent", (False, True))
-@pytest.mark.asyncio
 async def test_native_azure_ad_responses_context(monkeypatch, native_azure_oidc, concurrent):
     from litellm.llms.azure import common_utils as azure_common
 
@@ -2266,24 +2248,35 @@ _XAI_CHAT = ("xai/grok-3-mini", "XAI", "XAI_API_BASE")
        and (variant != "double_slash" or name != "hosted_vllm")),
     *((*_TOGETHER_CHAT, "together", entrypoint, with_headers, {}, None)
       for entrypoint, with_headers in product(("chat", "probe"), (False, True))),
+    ("vendor/model", "OPENAI", "OPENAI_API_BASE", "full", "chat", True, {}, None),
+    ("custom_openai/my-model", "OPENAI", "OPENAI_API_BASE", "double_slash", "chat", True, {}, None),
 ))
 @pytest.mark.usefixtures("native_endpoint_runtime")
 async def test_named_compatible_chat_wire(monkeypatch, model, key_prefix, base_env, variant, entrypoint, with_headers,
                                           extra_usage, costs):
-    settings = _make_settings({
-        "LITELLM.EXTRA_HEADERS": '{"X-Request":"handler-value"}' if with_headers else None,
-        "config.output_run_cost": costs is not None and variant != "cost_disabled",
-    })
-    settings.config.reasoning_effort = "medium" if variant != "together" else None
-    settings.config.get = {"max_output_tokens": 4096 if variant in ("override", "full") else 0}.get
-    for module in (litellm_handler, litellm_helpers, agent_ai_handler):
-        monkeypatch.setattr(module, "get_settings", lambda **_: settings)
-    monkeypatch.setattr(litellm_handler, "fetch_model_context", AsyncMock(return_value=None))
     base_url = {"default": None, "cost_disabled": None, "direct": "https://api.x.ai/v1",
                 "direct_terminal": "https://api.x.ai/v1/chat/completions/",
                 "full": "https://owned.invalid/relay/chat/completions/",
                 "together": "https://owned.invalid/v1", "double_slash": "https://owned.invalid/v1//"
                 }.get(variant, "https://owned.invalid/gateway/v2")
+    custom = key_prefix == "OPENAI"
+    overrides = {
+        "LITELLM.EXTRA_HEADERS": '{"X-Request":"handler-value"}' if with_headers else None,
+        "config.output_run_cost": costs is not None and variant != "cost_disabled",
+    }
+    if custom:
+        overrides.update({"OPENAI.API_BASE": base_url, "OPENAI.KEY": "handler-key"})
+        monkeypatch.setenv("OPENAI_ORG_ID", "captured-org")
+        monkeypatch.setenv("OPENAI_PROJECT_ID", "captured-project")
+        monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "X-Sdk: captured-sdk")
+    settings = _make_settings(overrides)
+    if custom and not model.startswith("custom_openai/"):
+        settings.litellm.custom_llm_provider = "custom_openai"
+    settings.config.reasoning_effort = "medium" if variant != "together" else None
+    settings.config.get = {"max_output_tokens": 4096 if variant in ("override", "full") else 0}.get
+    for module in (litellm_handler, litellm_helpers, agent_ai_handler):
+        monkeypatch.setattr(module, "get_settings", lambda **_: settings)
+    monkeypatch.setattr(litellm_handler, "fetch_model_context", AsyncMock(return_value=None))
     key_env = f"{key_prefix}_API_KEY"
     if variant not in ("keyless", "guarded"):
         monkeypatch.setenv(key_env, "handler-key")
@@ -2291,6 +2284,8 @@ async def test_named_compatible_chat_wire(monkeypatch, model, key_prefix, base_e
         monkeypatch.setenv(base_env, base_url)
     handler = LiteLLMAIHandler()
     plans, routes = _record_prepared_chat(monkeypatch, handler)
+    if custom:
+        monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "X-Foreign: late")
     if variant != "keyless":
         monkeypatch.setenv(key_env, "another-handler-key")
     if base_url is not None:
@@ -2303,7 +2298,7 @@ async def test_named_compatible_chat_wire(monkeypatch, model, key_prefix, base_e
     def respond(request):
         sent.append((str(request.url), request.method, json.loads(request.content), request.extensions["timeout"],
                      [request.headers.get_list(name) for name in (
-                         "authorization", "x-request", "openai-organization", "openai-project", "x-foreign",
+                         "authorization", "x-request", "openai-organization", "openai-project", "x-sdk", "x-foreign",
                      )]))
         request.url = request.url.copy_with(host="owned.invalid")
         return transport.handle_request(request)
@@ -2318,7 +2313,8 @@ async def test_named_compatible_chat_wire(monkeypatch, model, key_prefix, base_e
     assert len(sent) == 1
     bearer = {"keyless": {"llamafile": "fake-api-key", "docker_model_runner": "dummy-key"}.get(
         model.partition("/")[0], "dummy_key"), "guarded": "dummy_key"}.get(variant, "handler-key")
-    assert sent[0][-1] == [[f"Bearer {bearer}"], ["handler-value"] if with_headers else [], [], [], []]
+    account_headers = [["captured-org"], ["captured-project"], ["captured-sdk"]] if custom else [[], [], []]
+    assert sent[0][-1] == [[f"Bearer {bearer}"], ["handler-value"] if with_headers else [], *account_headers, []]
     if variant == "together":
         assert sent[0][0] == "https://owned.invalid/v1/chat/completions"
     if entrypoint == "probe":
@@ -2326,11 +2322,14 @@ async def test_named_compatible_chat_wire(monkeypatch, model, key_prefix, base_e
     assert legacy == (" visible result ", "stop")
     monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "Authorization: Bearer foreign\nX-Foreign: unexpected")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://foreign.invalid")
-    kwargs = handler._get_provider_request_params(model)
+    kwargs = handler._get_provider_request_params(model, provider=routes[0].provider)
+    sdk = handler._sdk_header_defaults
+    account = dict(organization=sdk["organization"], project=sdk["project"], default_headers=sdk["custom_headers"])
     result, usage = await complete_prepared_chat(
         plans[0], routes[0], base_url=kwargs.get("api_base") or "",
         api_key="" if variant == "keyless" else kwargs["api_key"], extra_headers=_prepared_sdk_headers(kwargs),
         http_client_factory=lambda: httpx.AsyncClient(transport=transport),
+        **(account if custom else {}),
     )
     assert len(sent) == 2 and sent[0] == sent[1]
     assert (result.text, result.finish_reason) == legacy
@@ -2346,6 +2345,12 @@ async def test_named_compatible_chat_wire(monkeypatch, model, key_prefix, base_e
     ("volcengine/doubao-pro-32k", "", {"streaming": True}),
     *((f"{name}/model", "", {}) for name in ("hosted_vllm", "lm_studio")),
     ("hosted_vllm/model", "https://owned.invalid/chat/completions/v1", {}),
+    ("custom_openai/my-model", "", {}),
+    ("custom_openai/my-model", "https://owned.invalid/v1", {"streaming": True}),
+    ("custom_openai/responses/my-model", "https://owned.invalid/v1", {}),
+    ("custom_openai", "https://owned.invalid/v1", {}),
+    ("custom_openai/my-model", "https://owned.invalid/v1", {"default_headers": {"API-Key": "foreign"}}),
+    ("mistral-small-latest", "https://owned.invalid/v1", {"route_provider": "mistral"}),
     ("openai/responses/gpt-5.2", "", {"reasoning_effort": "medium"}),
     *(("openai/responses/gpt-6.1-sol", "", {"reasoning_effort": effort}) for effort in ("none", "minimal", None)),
     *(("openai/responses/o3", "", {"reasoning_effort": "low", **option}) for option in (
@@ -2354,12 +2359,15 @@ async def test_named_compatible_chat_wire(monkeypatch, model, key_prefix, base_e
     )),
 ))
 async def test_named_compatible_chat_rejects_unverified_requests(model, base_url, options):
+    options = options.copy()
+    provider = options.pop("route_provider", model.partition("/")[0])
+    default_headers = options.pop("default_headers", None)
     request = replace(CompletionRequest(model, model, [{"role": "user", "content": "usr"}], 30, False), **options)
-    provider, _, _ = model.partition("/")
     route = CompletionRoute(provider, provider, model)
     with pytest.raises(ValueError, match="OpenAI-compatible Chat Completions|OpenAI Responses"):
         await build_openai_chat_model(
-            request, route, base_url=base_url, api_key="handler-key", http_async_client=MagicMock(),
+            request, route, base_url=base_url, api_key="handler-key", default_headers=default_headers,
+            http_async_client=MagicMock(),
         )
 
 
@@ -3714,12 +3722,14 @@ def test_keyless_registry_provider_does_not_read_a_missing_environment_name(monk
     registry.get.assert_called_with("keyless")
 
 
-@pytest.mark.parametrize("key", (None, "native-openai-key"))
-async def test_native_openai_key_is_request_local(monkeypatch, key):
+@pytest.mark.parametrize(("model", "key"), (
+    ("gpt-4o", None), ("gpt-4o", "native-openai-key"), ("custom_openai/my-model", "native-openai-key"),
+))
+async def test_native_openai_key_is_request_local(monkeypatch, model, key):
     if key is not None:
         monkeypatch.setenv("OPENAI_API_KEY", key)
         monkeypatch.setattr(litellm, "api_key", "another-request-key")
-    assert (await _call(LiteLLMAIHandler(), "gpt-4o"))["api_key"] == (key or DUMMY_LITELLM_API_KEY)
+    assert (await _call(LiteLLMAIHandler(), model))["api_key"] == (key or DUMMY_LITELLM_API_KEY)
     assert os.environ.get("OPENAI_API_KEY") == key
     assert litellm.api_key == ("another-request-key" if key else None)
     if key is None:
@@ -4488,16 +4498,6 @@ async def test_openai_endpoint_added_after_handler_does_not_redirect_request(
 
     assert kwargs["api_key"] == "request-openai-key"
     assert kwargs["api_base"] == litellm_handler.OPENAI_DEFAULT_API_BASE
-
-
-async def test_native_custom_openai_key_shadows_residual_global(monkeypatch):
-    monkeypatch.setenv("OPENAI_API_KEY", "native-openai-key")
-    monkeypatch.setattr(litellm, "api_key", "another-request-key")
-
-    kwargs = await _call(LiteLLMAIHandler(), "custom_openai/my-model")
-
-    assert kwargs["api_key"] == "native-openai-key"
-    assert litellm.api_key == "another-request-key"
 
 
 @pytest.mark.parametrize("global_name", ("api_key", "openai_key"))
