@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -16,6 +17,8 @@ if TYPE_CHECKING:
 
 _AZURE_DEFAULT_API_VERSION = "2025-02-01-preview"
 _AZURE_V1_API_VERSIONS = {"preview", "latest", "v1"}
+_MANTLE_CHAT_MODEL = "bedrock_mantle/openai.gpt-oss-120b"
+_EFFORT_LEVELS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 COMPATIBLE_CHAT_BASE_URLS = {
     "mistral": "https://api.mistral.ai/v1",
     "deepseek": "https://api.deepseek.com/beta",
@@ -75,12 +78,13 @@ def _build_named_compatible_chat(
 
     reasoning_effort = request.reasoning_effort
     if reasoning_effort is not None:
-        if (provider, model) != ("mistral", "mistral-small-latest") or reasoning_effort not in (
-            "none", "minimal", "low", "medium", "high", "xhigh", "max",
+        if reasoning_effort not in _EFFORT_LEVELS or (
+            provider != "bedrock_mantle" and (provider, model) != ("mistral", "mistral-small-latest")
         ):
             raise ValueError("Unsupported prepared OpenAI-compatible reasoning effort")
-        # This Mistral model accepts only none and high.
-        reasoning_effort = "none" if reasoning_effort == "none" else "high"
+        if provider == "mistral" and reasoning_effort != "none":
+            # This Mistral model accepts only none and high.
+            reasoning_effort = "high"
 
     base_url = base_url or COMPATIBLE_CHAT_BASE_URLS[provider]
     if provider not in ("lm_studio", "llamafile", "docker_model_runner"):
@@ -100,7 +104,7 @@ def _build_named_compatible_chat(
             raise ValueError("Mistral Chat Completions requires a base endpoint")
         if not endpoint.path.endswith("/v1"):
             base_url += "/v1"
-    elif provider in ("deepseek", "together_ai", "fireworks_ai", "xai", "hosted_vllm"):
+    elif provider in ("deepseek", "together_ai", "fireworks_ai", "xai", "hosted_vllm", "bedrock_mantle"):
         # These legacy transports also recognize chat/completions embedded in the path.
         terminal_path = endpoint.path.endswith(chat_path)
         if provider != "deepseek" and chat_path.removeprefix("/") in endpoint.path and not terminal_path:
@@ -132,10 +136,15 @@ async def build_openai_chat_model(
     api_version: str | None = None,
     azure_ad_token: str | None = None,
     azure_oidc: AzureOIDCExchange | None = None,
+    mantle_region: str | None = None,
     probe: bool = False,
 ) -> ChatOpenAI:
     """Build a native Chat Completions model from a prepared request and owned credentials."""
-    if route.transport in COMPATIBLE_CHAT_BASE_URLS and not probe:
+    if route.transport == "bedrock_mantle" and not probe:
+        if request.transport_model != _MANTLE_CHAT_MODEL or not re.fullmatch(r"[a-z0-9-]{1,63}", mantle_region or ""):
+            raise ValueError("Expected the prepared Bedrock Mantle Chat Completions model and captured region")
+        base_url = base_url or f"https://bedrock-mantle.{mantle_region}.api.aws/v1"
+    if (route.transport in COMPATIBLE_CHAT_BASE_URLS or route.transport == "bedrock_mantle") and not probe:
         return _build_named_compatible_chat(
             request, route, base_url=base_url, api_key=api_key,
             http_async_client=http_async_client, extra_headers=extra_headers,

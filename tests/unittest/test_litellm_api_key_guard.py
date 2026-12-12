@@ -2766,11 +2766,14 @@ async def test_unusable_agent_model_call_limit_fails_before_client_creation(monk
 @pytest.mark.parametrize(("provider", "transport", "inputs"), (
     ("openai", "azure", {}), ("azure", "azure", {"auth_token": "t"}), ("openai", "openai", {"azure_ad_token": "t"}),
     ("gemini", "gemini", {"organization": "o"}),
+    ("bedrock_mantle", "bedrock_mantle", {}), ("openai", "openai", {"mantle_region": "us-east-1"}),
+    ("bedrock_mantle", "bedrock_mantle", {"api_key": "foreign-key", "auth_token": "owned-bearer"}),
 ))
 async def test_mixed_provider_identity_fails_before_client_creation(provider, transport, inputs):
     plan, route = CompletionRequest("m", "m", [], 1, False), CompletionRoute(provider, transport, "m")
-    with pytest.raises(ValueError, match="Azure|OpenAI account"):
-        await complete_prepared_chat(plan, route, base_url="", api_key="", http_client_factory=None, **inputs)
+    expected = "requires a captured bearer token" if transport == "bedrock_mantle" else "Azure|OpenAI account|Mantle"
+    with pytest.raises(ValueError, match=expected):
+        await complete_prepared_chat(plan, route, base_url="", http_client_factory=None, **({"api_key": ""} | inputs))
 
 
 @pytest.mark.usefixtures("native_endpoint_runtime")
@@ -4832,7 +4835,6 @@ async def test_bedrock_bearer_uses_captured_authentication(monkeypatch, provider
     assert "aws_secret_access_key" not in kwargs
 
 
-@pytest.mark.asyncio
 async def test_late_bedrock_bearer_region_is_rejected(monkeypatch):
     monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "request-bearer-token")
     handler = LiteLLMAIHandler()
@@ -8427,121 +8429,120 @@ async def test_arn_routing_region(monkeypatch, route, resource):
     assert len(seen) == 4
 
 
-@pytest.mark.parametrize("auth", ("sigv4", "late_foreign", "captured_bearer"))
-@pytest.mark.parametrize("entrypoint", ("chat", "probe"))
-@pytest.mark.usefixtures("native_endpoint_runtime")
-@pytest.mark.asyncio
-async def test_mantle_http_auth(monkeypatch, auth, entrypoint):
-    settings = _make_settings({
-        "aws.AWS_ACCESS_KEY_ID": "owned-key", "aws.AWS_SECRET_ACCESS_KEY": "owned-secret",
-        "aws.AWS_SESSION_TOKEN": "owned-session", "aws.AWS_REGION_NAME": "us-east-1",
-    })
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
-    if auth == "captured_bearer":
-        monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "owned-bearer")
-    handler = LiteLLMAIHandler()
-    if auth != "sigv4":
-        monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "foreign-bearer")
-        monkeypatch.setattr(litellm, "api_key", "foreign-global")
-    seen = _intercept_native_send(monkeypatch)
-    model = "bedrock_mantle/openai.gpt-oss-120b"
-    with pytest.raises(_TransportReached):
-        await _invoke_chat_or_probe(handler, model, entrypoint)
-    assert len(seen) == 1
-    request = seen[0]
-    assert str(request.url) == "https://bedrock-mantle.us-east-1.api.aws/v1/chat/completions"
-    authorization = request.headers["Authorization"]
-    if auth == "captured_bearer":
-        assert authorization == "Bearer owned-bearer"
-    else:
-        assert authorization.startswith("AWS4-HMAC-SHA256 ")
-        assert "Credential=owned-key/" in authorization
-        assert "/us-east-1/bedrock/aws4_request" in authorization
-        assert request.headers["X-Amz-Security-Token"] == "owned-session"
-    assert "foreign" not in str(request.headers)
-    assert litellm_handler.DUMMY_LITELLM_API_KEY not in authorization
-    import json
-
-    body = json.loads(request.content)
-    assert not set(litellm_handler.BEDROCK_MANTLE_REQUEST_BODY_EXCLUDED_KEYS).intersection(body)
-    assert all(secret.encode() not in request.content for secret in ("owned-secret", "owned-session", "foreign"))
-    assert litellm_handler._bedrock_mantle_request_credentials.get() is None
-    assert litellm_handler._bedrock_mantle_block_bearer.get() is False
-
-
-@pytest.mark.usefixtures("native_endpoint_runtime")
-@pytest.mark.parametrize("auth", ("sigv4", "bearer", "bearer_only"))
-@pytest.mark.parametrize("entrypoint", ("chat", "probe"))
-@pytest.mark.parametrize(("selection", "environment", "expected_region", "expected_base"), (
+_MANTLE_REGIONS = (
     ("absent", {}, "us-east-1", None),
     ("default", {"AWS_DEFAULT_REGION": "eu-west-1"}, "us-east-1", None),
-    ("default_late", {}, "us-east-1", None),
-    ("region_late", {}, "us-east-1", None),
-    ("region_name_late", {}, "us-east-1", None),
-    ("mantle_late", {}, "us-east-1", None),
+    *((f"{name}_late", {}, "us-east-1", None) for name in ("default", "region", "region_name", "mantle")),
     ("region", {"AWS_DEFAULT_REGION": "eu-west-1", "AWS_REGION": "us-west-2"}, "us-west-2", None),
     ("region_name", {"AWS_REGION": "us-west-2", "AWS_REGION_NAME": "eu-west-1"}, "eu-west-1", None),
     ("mantle", {"AWS_REGION_NAME": "eu-west-1", "BEDROCK_MANTLE_REGION": "us-east-1"}, "us-east-1", None),
     ("settings", {"AWS_DEFAULT_REGION": "eu-west-1"}, "us-west-2", None),
     ("host", {"BEDROCK_MANTLE_API_BASE": "https://bedrock-mantle.eu-west-1.api.aws/v1"},
      "eu-west-1", "https://bedrock-mantle.eu-west-1.api.aws/v1"),
-    ("custom", {"BEDROCK_MANTLE_API_BASE": "https://mantle.example/v1", "AWS_REGION": "us-west-2"},
-     "us-west-2", "https://mantle.example/v1"),
+    ("custom", {"BEDROCK_MANTLE_API_BASE": "https://mantle-fixture.invalid/v1", "AWS_REGION": "us-west-2"},
+     "us-west-2", "https://mantle-fixture.invalid/v1"),
+    ("full", {"BEDROCK_MANTLE_API_BASE": "https://mantle-fixture.invalid/gateway/chat/completions/"},
+     "us-east-1", "https://mantle-fixture.invalid/gateway"),
+)
+
+
+@pytest.mark.usefixtures("native_endpoint_runtime")
+@pytest.mark.parametrize("entrypoint", ("chat", "probe"))
+@pytest.mark.parametrize(("auth", "selection", "env", "expected_region", "expected_base"), (
+    *((auth, *case) for auth, case in product(("sigv4", "bearer", "bearer_only"), _MANTLE_REGIONS)),
+    *((auth, "http_auth", {}, "us-east-1", None) for auth in ("sigv4", "late_foreign", "captured_bearer")),
+    ("bearer_only", "settings_bearer", {}, "ap-northeast-1", None),
 ))
-@pytest.mark.asyncio
-async def test_native_mantle_region(
-    monkeypatch, auth, entrypoint, selection, environment, expected_region, expected_base
-):
+async def test_native_mantle_region(monkeypatch, auth, entrypoint, selection, env, expected_region, expected_base):
     for name in ("AWS_REGION_NAME", "AWS_REGION", "AWS_DEFAULT_REGION", "DEFAULT_REGION", "BEDROCK_MANTLE_REGION"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("AWS_USE_IMDS", "false")
-    for name, value in environment.items():
+    for name, value in env.items():
         monkeypatch.setenv(name, value)
     credentials = {"aws_access_key_id": "owned-key", "aws_secret_access_key": "owned-secret",
                    "aws_session_token": "owned-session"}
-    if auth != "bearer_only":
-        for name, value in credentials.items():
-            monkeypatch.setenv(name.upper(), value)
-    native_params = dict(credentials)
-    if auth != "sigv4":
-        monkeypatch.setenv("BEDROCK_MANTLE_API_KEY", "owned-bearer")
-        native_params = {"api_key": "owned-bearer"}
-    settings = _make_settings({"aws.AWS_REGION_NAME": expected_region} if selection == "settings" else {})
-    if selection == "settings":
-        # The core deliberately supports settings-only region for Mantle.
-        native_params["aws_region_name"] = expected_region
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
-    seen = _intercept_native_send(monkeypatch)
+    overrides = {"aws.AWS_REGION_NAME": expected_region} if selection.startswith(("settings", "http_auth")) else {}
+    if selection == "http_auth":
+        overrides.update({f"aws.{key.upper()}": value for key, value in credentials.items()})
+    elif auth != "bearer_only":
+        for key, value in credentials.items():
+            monkeypatch.setenv(key.upper(), value)
+    bearer = auth in ("bearer", "bearer_only", "captured_bearer")
+    if bearer:
+        key_variable = "AWS_BEARER_TOKEN_BEDROCK" if auth == "captured_bearer" else "BEDROCK_MANTLE_API_KEY"
+        monkeypatch.setenv(key_variable, "owned-bearer")
+    settings = _make_settings({**overrides, "LITELLM.EXTRA_HEADERS": '{"X-Owned":"captured"}'})
+    settings.config.ai_timeout, settings.config.reasoning_effort = 7.25, "high"
+    settings.config.get = {"max_output_tokens": 8192 if expected_base else 0, "num_retries": 0}.get
+    for module in (litellm_handler, litellm_helpers):
+        monkeypatch.setattr(module, "get_settings", lambda: settings)
+
     model = "bedrock_mantle/openai.gpt-oss-120b"
-    with pytest.raises(_TransportReached):
-        await litellm.acompletion(model=model, messages=[{"role": "user", "content": "usr"}], **native_params)
-    base = expected_base or f"https://bedrock-mantle.{expected_region}.api.aws/v1"
-    assert str(seen[0].url) == base + "/chat/completions"
+    host = expected_base or f"https://bedrock-mantle.{expected_region}.api.aws/v1"
+    seen, send_answer = [], False
 
-    def assert_auth(request):
-        if auth != "sigv4":
-            assert request.headers["Authorization"] == "Bearer owned-bearer"
-        else:
-            assert request.headers["Authorization"].startswith("AWS4-HMAC-SHA256 ")
-            assert "Credential=owned-key/" in request.headers["Authorization"]
-            assert f"/{expected_region}/bedrock/aws4_request" in request.headers["Authorization"]
-            assert request.headers["X-Amz-Security-Token"] == "owned-session"
+    def respond(request):
+        seen.append(request)
+        if not send_answer:
+            raise _TransportReached
+        return _sdk_chat_response(request, model="openai.gpt-oss-120b", content="  visible Mantle answer  ",
+                                  finish_reason="length", completion_tokens=2)
 
-    assert_auth(seen[0])
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(httpx.AsyncClient, "_transport_for_url", lambda client, url: transport)
+    if selection != "http_auth":
+        native = {"api_key": "owned-bearer"} if bearer else credentials
+        region = {"aws_region_name": expected_region} if selection.startswith("settings") else {}
+        with pytest.raises(_TransportReached):
+            await litellm.acompletion(model=model, messages=[{"role": "user", "content": "usr"}], **(native | region))
     handler = LiteLLMAIHandler()
     captured = dict(handler._aws_active_creds)
-    late_variable = {
-        "default_late": "AWS_DEFAULT_REGION", "region_late": "AWS_REGION",
-        "region_name_late": "AWS_REGION_NAME", "mantle_late": "BEDROCK_MANTLE_REGION",
-    }.get(selection)
+    late_variable = {"default_late": "AWS_DEFAULT_REGION", "region_late": "AWS_REGION",
+                     "region_name_late": "AWS_REGION_NAME", "mantle_late": "BEDROCK_MANTLE_REGION"}.get(selection)
     if late_variable:
         monkeypatch.setenv(late_variable, "eu-west-1")
-    with pytest.raises(_TransportReached):
-        await _invoke_chat_or_probe(handler, model, entrypoint)
-    assert len(seen) == 2
-    assert seen[1].url == seen[0].url
-    assert_auth(seen[1])
+    if auth == "late_foreign" or bearer:
+        monkeypatch.setenv(key_variable if bearer else "AWS_BEARER_TOKEN_BEDROCK", "foreign-bearer")
+        monkeypatch.setattr(litellm, "api_key", "foreign-global")
+
+    send_answer = bearer and entrypoint == "chat"
+    if send_answer:
+        plans, routes = _record_prepared_chat(monkeypatch, handler)
+        result = await handler.chat_completion(model, "sys", "usr")
+        params = handler._get_provider_request_params(model)
+        monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "Authorization: Bearer foreign\nX-Foreign: late")
+        completed, usage = await complete_prepared_chat(
+            plans[0], routes[0], base_url=params.get("api_base") or "", api_key="", auth_token=params["api_key"],
+            mantle_region=params["aws_region_name"], extra_headers=_prepared_sdk_headers(params),
+            http_client_factory=lambda: httpx.AsyncClient(transport=transport),
+        )
+        assert (completed.text, completed.finish_reason) == result == ("  visible Mantle answer  ", "length")
+        assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (1, 2, 3)
+        old, new = seen[-2:]
+        assert json.loads(old.content) == json.loads(new.content)
+        timeout = dict.fromkeys(("connect", "read", "write", "pool"), 7.25)
+        assert old.extensions["timeout"] == new.extensions["timeout"] == timeout
+        assert old.headers.get_list("x-owned") == new.headers.get_list("x-owned") == ["captured"]
+    else:
+        with pytest.raises(_TransportReached):
+            await _invoke_chat_or_probe(handler, model, entrypoint)
+    assert len(seen) == 1 + (selection != "http_auth") + send_answer
+    for request in seen:
+        assert str(request.url) == f"{host}/chat/completions"
+        authorization = request.headers["Authorization"]
+        if bearer:
+            assert authorization == "Bearer owned-bearer"
+        else:
+            assert authorization.startswith("AWS4-HMAC-SHA256 Credential=owned-key/")
+            assert f"/{expected_region}/bedrock/aws4_request" in authorization
+            assert request.headers["X-Amz-Security-Token"] == "owned-session"
+        assert "foreign" not in str(request.headers)
+        assert litellm_handler.DUMMY_LITELLM_API_KEY not in authorization
+        assert set(litellm_handler.BEDROCK_MANTLE_REQUEST_BODY_EXCLUDED_KEYS).isdisjoint(json.loads(request.content))
+        assert all(value.encode() not in request.content for value in ("owned-secret", "owned-session", "foreign"))
     assert handler._aws_active_creds == captured
+    assert litellm_handler._bedrock_mantle_request_credentials.get() is None
+    assert litellm_handler._bedrock_mantle_block_bearer.get() is False
 
 
 @pytest.mark.usefixtures("native_endpoint_runtime")
@@ -8624,7 +8625,6 @@ async def test_volcengine_chat_ignores_ark_only_key(monkeypatch, entrypoint):
     "AWS_REGION_NAME", "AWS_REGION", "AWS_DEFAULT_REGION", "settings", "static", "imds",
 ))
 @pytest.mark.parametrize("auth", ("sigv4", "bearer"))
-@pytest.mark.asyncio
 async def test_native_bedrock_model_region_precedence(monkeypatch, model_source, region_source, auth, route):
     if route != "converse" and model_source == "region_path":
         pytest.skip("Native region/model syntax is only supported by Converse")

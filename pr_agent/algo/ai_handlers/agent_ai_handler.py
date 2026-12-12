@@ -113,6 +113,7 @@ async def complete_prepared_chat(
     vertex_location: str | None = None,
     vertex_adc_snapshot: Mapping[str, object] | None = None,
     vertex_adc: VertexAuthorizedUserADC | None = None,
+    mantle_region: str | None = None,
     extra_headers: Mapping[str, str | openai.Omit] | None = None,
     bedrock_credentials: BedrockSigV4Credentials | None = None,
     api_version: str | None = None,
@@ -125,6 +126,8 @@ async def complete_prepared_chat(
     """Run the prepared route with request-owned endpoint and authentication."""
     if (vertex_adc_snapshot is not None or vertex_adc is not None) and route.transport != "vertex_ai":
         raise ValueError("A captured Vertex ADC source requires a Vertex AI route")
+    if mantle_region is not None and route.transport != "bedrock_mantle":
+        raise ValueError("A captured Mantle region requires a Bedrock Mantle route")
     if route.transport == "azure":
         foreign = (auth_token, vertex_project, vertex_location, bedrock_credentials)
         if route.provider != "azure" or any(value is not None for value in foreign):
@@ -170,7 +173,13 @@ async def complete_prepared_chat(
             request, route, base_url=base_url, api_key=api_key, extra_headers=extra_headers,
             http_client_factory=http_client_factory,
         )
-    if route.transport in COMPATIBLE_CHAT_BASE_URLS:
+    if route.transport == "bedrock_mantle":
+        if not auth_token or api_key or any(
+            value is not None for value in (bedrock_credentials, vertex_project, vertex_location)
+        ):
+            raise ValueError("Bedrock Mantle Chat Completions requires a captured bearer token")
+        api_key = auth_token
+    elif route.transport in COMPATIBLE_CHAT_BASE_URLS:
         if auth_token is not None or bedrock_credentials is not None or vertex_project or vertex_location:
             raise ValueError("OpenAI-compatible Chat Completions uses API-key authentication")
     elif route.transport not in ("azure", "openai", "vercel_ai_gateway"):
@@ -182,7 +191,7 @@ async def complete_prepared_chat(
         return await build_openai_chat_model(
             request, route, base_url=base_url, api_key=api_key, http_async_client=http_client,
             organization=organization, project=project, default_headers=default_headers, extra_headers=extra_headers,
-            api_version=api_version, azure_ad_token=azure_ad_token, azure_oidc=azure_oidc,
+            api_version=api_version, azure_ad_token=azure_ad_token, azure_oidc=azure_oidc, mantle_region=mantle_region,
         )
 
     return await complete_agent_attempt(
