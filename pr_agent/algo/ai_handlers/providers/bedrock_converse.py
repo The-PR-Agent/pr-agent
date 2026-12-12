@@ -217,11 +217,26 @@ class _BedrockConverseChatModel(BaseChatModel):
         else:
             if not response.is_success:
                 raise _converse_response_error(response)
-            payload = response.json()
-            if self.guardrail_config is not None and isinstance(payload, dict):
+            try:
+                payload = response.json()
+            except (ValueError, RecursionError):
+                payload = None
+            if not isinstance(payload, dict):
+                request = httpx.Request("POST", "/converse")
+                raise openai.BadRequestError(
+                    "Invalid Bedrock Converse response", response=httpx.Response(400, request=request), body=None,
+                )
+            if self.guardrail_config is not None:
                 # Trace assessments may include unmasked prompt and response content.
                 payload.pop("trace", None)
-            message = _parse_response(payload)
+            try:
+                message = _parse_response(payload)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                message = None
+            if message is None:
+                raise openai.APIError(
+                    "Invalid Bedrock Converse response", request=httpx.Request("POST", "/converse"), body=None,
+                )
         message.response_metadata.setdefault("finish_reason", message.response_metadata.get("stopReason"))
         message.response_metadata["model_provider"] = "bedrock_converse"
         return ChatResult(generations=[ChatGeneration(message=message)])

@@ -103,6 +103,13 @@ _GEMINI_API_BASE = re.compile(re.escape(_GEMINI_ORIGIN) + r"/(v1|v1alpha|v1beta)
 # The Vertex AI model verified for this route, with the ADC file types it accepts.
 _VERTEX_MODEL = "vertex_ai/gemini-2.5-pro"
 _VERTEX_ADC_TYPES = ("service_account", "authorized_user")
+# The Bedrock Runtime Converse model verified for this route, as a plain id or a same-region inference profile.
+_BEDROCK_PREFIX = "bedrock/converse/"
+_BEDROCK_MODEL = "anthropic.claude-3-5-sonnet-20240620-v1:0"
+_BEDROCK_REGION = r"(?:us|eu|ap|ca|sa|me|af|il|mx)-[a-z]+-\d"
+_BEDROCK_PROFILE = re.compile(
+    rf"arn:aws:bedrock:({_BEDROCK_REGION}):\d{{12}}:inference-profile/{re.escape(_BEDROCK_MODEL)}"
+)
 # The input window the pinned LiteLLM metadata reports for each model, so budgeting needs no LiteLLM import.
 _GEMINI_MODEL_INFO = dict.fromkeys(
     (*(f"gemini/{name}" for name in _GEMINI_VERSIONS), _VERTEX_MODEL), {"max_input_tokens": 1_048_576},
@@ -464,6 +471,97 @@ def _capture_openrouter_route(settings, models: tuple[str, ...], request_headers
         }
     return {"api_key": key, "headers": _openrouter_attribution_headers(request_headers), "models": controls,
             **_capture_openrouter_controls(settings)}
+
+
+def _bedrock_target(model: object) -> tuple[str, str | None] | None:
+    """Split a verified bedrock/converse/ model into its id and the region its inference profile carries."""
+    name = model.removeprefix(_BEDROCK_PREFIX) if isinstance(model, str) and model.startswith(_BEDROCK_PREFIX) else ""
+    match = _BEDROCK_PROFILE.fullmatch(name)
+    return (name, match[1] if match else None) if match or name == _BEDROCK_MODEL else None
+
+
+def _bedrock_model_info(model: str) -> dict[str, int] | None:
+    return {"max_input_tokens": 200_000} if _bedrock_target(model) else None
+
+
+def _capture_bedrock_guardrail(settings) -> dict[str, str] | None:
+    """Capture the Bedrock guardrail with the legacy handler's validation."""
+    identifier, version = (
+        str(settings.get(f"BEDROCK.GUARDRAIL_{name}", "") or "").strip() for name in ("IDENTIFIER", "VERSION")
+    )
+    trace = str(settings.get("BEDROCK.GUARDRAIL_TRACE", "") or "disabled").strip().lower()
+    if not identifier and not version:
+        return None
+    if not identifier or not version:
+        raise ValueError("BEDROCK.GUARDRAIL_IDENTIFIER and BEDROCK.GUARDRAIL_VERSION must be set together")
+    if trace not in ("enabled", "enabled_full", "disabled"):
+        raise ValueError("BEDROCK.GUARDRAIL_TRACE must be one of: enabled, enabled_full, disabled")
+    return {"guardrailIdentifier": identifier, "guardrailVersion": version, "trace": trace}
+
+
+def _capture_bedrock_route(settings, models: tuple[str, ...], request_headers: Mapping[str, object]) -> dict:
+    """Capture the Bedrock Runtime Converse route verified for Claude 3.5 Sonnet with static SigV4 credentials."""
+    from pr_agent.algo.ai_handlers.providers.bedrock_sigv4 import BedrockSigV4Credentials
+
+    if any(_bedrock_target(model) is None for model in models):
+        raise ValueError(f"Configured Bedrock AgentAIHandler requires {_BEDROCK_PREFIX}{_BEDROCK_MODEL} models")
+    selectors = (*PROVIDER_API_KEY_ENV_VARS["bedrock"], "AWS_PROFILE_NAME", "AWS_ROLE_NAME")
+    if os.environ.get("AWS_USE_IMDS", "").strip().lower() in ("1", "true", "yes") or any(
+        os.environ.get(name) for name in selectors
+    ) or request_headers:
+        raise ValueError("Configured Bedrock AgentAIHandler requires static AWS keys and no extra request headers")
+    access = settings.get("AWS.AWS_ACCESS_KEY_ID", None)
+    if access:
+        secret, region = (settings.get(f"AWS.AWS_{name}", None) for name in ("SECRET_ACCESS_KEY", "REGION_NAME"))
+        token = settings.get("AWS.AWS_SESSION_TOKEN", None) or None
+        complete = bool(secret and region)
+    else:
+        access, secret = os.environ.get("AWS_ACCESS_KEY_ID"), os.environ.get("AWS_SECRET_ACCESS_KEY")
+        token = os.environ.get("AWS_SESSION_TOKEN") or None
+        region = (
+            os.environ.get("AWS_REGION_NAME") or settings.get("AWS.AWS_REGION_NAME", None)
+            or os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
+        )
+        complete = bool(access and secret)
+    if not complete or not all(
+        isinstance(value, str) and _CREDENTIAL.fullmatch(value) for value in (access, secret, token or "-")
+    ):
+        raise ValueError("Configured Bedrock AgentAIHandler requires complete printable static AWS credentials")
+    model_id = settings.get("LITELLM.MODEL_ID", None)
+    if settings.get("LITELLM.MODEL_IDS", None) or (model_id and not (
+        isinstance(model_id, str) and _BEDROCK_PROFILE.fullmatch(model_id)
+    )):
+        raise ValueError("Bedrock AgentAIHandler supports only an inference profile ARN as litellm.model_id")
+    endpoint = settings.get("AWS.AWS_BEDROCK_RUNTIME_ENDPOINT", None) or os.environ.get("AWS_BEDROCK_RUNTIME_ENDPOINT")
+    config = settings.config
+    no_temperature = _capture_no_temperature_models(config)
+    additional = coerce_string_list_config(config.get("additional_reasoning_effort_models", None))
+    thinking_overrides = config.get("claude_adaptive_thinking_models_override", []) or config.get(
+        "claude_extended_thinking_models_override", [],
+    )
+    if additional is None or not all(isinstance(entry, str) and entry.strip() for entry in additional) or (
+        thinking_overrides or any(_listed(model, additional) for model in models)
+        or capture_cache_control_injection_points(settings.get("LITELLM.CACHE_CONTROL_INJECTION_POINTS", None))
+    ):
+        raise ValueError("Bedrock AgentAIHandler does not support Claude thinking, reasoning or prompt cache settings")
+    controls = {}
+    for model in models:
+        # A profile's own region takes precedence over the credentials' region, as in the legacy handler.
+        profile = model_id if model_id and model == config.model else None
+        model_region = (_BEDROCK_PROFILE.fullmatch(profile) if profile else None) or _BEDROCK_PROFILE.fullmatch(
+            _bedrock_target(model)[0],
+        )
+        request_region = model_region[1] if model_region else region
+        base_url = f"https://bedrock-runtime.{request_region}.amazonaws.com"
+        if not (isinstance(request_region, str) and re.fullmatch(_BEDROCK_REGION, request_region)) or (
+            endpoint and (not isinstance(endpoint, str) or endpoint.rstrip("/") != base_url)
+        ):
+            raise ValueError("Configured Bedrock AgentAIHandler requires a verified AWS region and canonical endpoint")
+        controls[model] = {
+            "base_url": base_url, "model_id": profile, "temperature": not _listed(model, no_temperature),
+            "credentials": BedrockSigV4Credentials(request_region, access, secret, token),
+        }
+    return {"models": controls, "guardrail": _capture_bedrock_guardrail(settings)}
 
 
 def _listed(model: str, names) -> bool:
@@ -923,7 +1021,7 @@ def _normalize_openrouter_prompts(model: str, system_prompt: str, user_prompt: s
 
 
 class AgentAIHandler(BaseAiHandler):
-    """Programmatic text chat for GPT-4o and GPT-6, or configured Azure, Claude, Gemini, Vertex AI or OpenRouter."""
+    """Programmatic text chat for GPT-4o and GPT-6, or configured Azure, Claude, Gemini, Vertex, OpenRouter, Bedrock."""
 
     def __init__(
         self,
@@ -960,6 +1058,7 @@ class AgentAIHandler(BaseAiHandler):
         self._gemini = None
         self._vertex = None
         self._openrouter = None
+        self._bedrock = None
         self._cache_points = None
         self._auth_token = None
         self._tracing = None
@@ -1004,12 +1103,13 @@ class AgentAIHandler(BaseAiHandler):
         is_openrouter = not is_azure and any(
             isinstance(model, str) and model.startswith("openrouter/") for model in models
         )
+        is_bedrock = not is_azure and any(isinstance(model, str) and model.startswith("bedrock/") for model in models)
         options = capture_openai_request_options(settings, os.environ)
         request_headers = capture_request_headers(settings)
         defaults = capture_openai_header_defaults(os.environ, request_headers)
         if (
             (organization := options.get("organization"))
-            and not (is_azure or is_anthropic or is_gemini or is_vertex or is_openrouter)
+            and not (is_azure or is_anthropic or is_gemini or is_vertex or is_openrouter or is_bedrock)
         ):
             request_headers = {name: value for name, value in request_headers.items() if name.lower() != _ORGANIZATION}
             request_headers["OpenAI-Organization"] = organization
@@ -1019,6 +1119,7 @@ class AgentAIHandler(BaseAiHandler):
         # The Vertex route shares the Gemini controls and request path, so it travels as that route's captured form.
         gemini = _capture_gemini_route(settings, models, request_headers) if is_gemini else vertex
         openrouter = _capture_openrouter_route(settings, models, request_headers) if is_openrouter else None
+        bedrock = _capture_bedrock_route(settings, models, request_headers) if is_bedrock else None
         if azure is not None:
             no_temperature = settings.get("CONFIG.NO_TEMPERATURE_MODELS", None) or []
             if not isinstance(no_temperature, list | tuple) or any(
@@ -1030,7 +1131,7 @@ class AgentAIHandler(BaseAiHandler):
                 raise ValueError(
                     "Langfuse model attempts require a non-streaming first-party OpenAI Chat Completions route"
                 )
-        elif anthropic is not None or gemini is not None or openrouter is not None:
+        elif anthropic is not None or gemini is not None or openrouter is not None or bedrock is not None:
             seed = configured_request_seed(
                 settings.config.get("seed", -1), warn=lambda message: get_logger().warning(message),
             )
@@ -1059,11 +1160,14 @@ class AgentAIHandler(BaseAiHandler):
             base_url, secret = _GEMINI_ORIGIN, gemini["api_key"] or "application-default-credentials"
         elif openrouter:
             base_url, secret = _OPENROUTER_BASE_URL, openrouter["api_key"]
+        elif bedrock:
+            # SigV4 credentials travel with each model, but the constructor requires a nonempty credential.
+            base_url, secret = next(iter(bedrock["models"].values()))["base_url"], "static-sigv4-credentials"
         else:
             base_url = options.get("api_base") or _DIRECT_OPENAI_CHAT_BASE_URL
             secret = options.get("api_key") or os.environ.get("OPENAI_API_KEY") or ""
         handler = cls(
-            model="gpt-4o" if azure or anthropic or gemini or openrouter else models[0], base_url=base_url,
+            model="gpt-4o" if azure or anthropic or gemini or openrouter or bedrock else models[0], base_url=base_url,
             api_key=secret,
             timeout=settings.config.ai_timeout, http_client_factory=http_client_factory,
         )
@@ -1072,7 +1176,7 @@ class AgentAIHandler(BaseAiHandler):
         if azure:
             handler._api_key, handler._azure = azure["api_key"], azure
         handler._reasoning_effort = (
-            None if azure or anthropic or gemini or openrouter else "medium" if effort is None else effort
+            None if azure or anthropic or gemini or openrouter or bedrock else "medium" if effort is None else effort
         )
         handler._service_tier = service_tier
         handler._send_request_user = _as_bool_setting(
@@ -1083,7 +1187,7 @@ class AgentAIHandler(BaseAiHandler):
             setting_name="LITELLM.ADD_SESSION_ID_TO_REQUESTS",
         )
         handler._seed_setting = settings.config.get("seed", -1)
-        handler._image_input = not (azure or anthropic or gemini or openrouter)
+        handler._image_input = not (azure or anthropic or gemini or openrouter or bedrock)
         handler._max_output_tokens = configured_request_output_cap(
             settings.config.get("max_output_tokens", 0), warn=lambda message: get_logger().warning(message),
         )
@@ -1114,6 +1218,12 @@ class AgentAIHandler(BaseAiHandler):
             handler._account = {"extra_headers": openrouter["headers"]}
             handler.get_output_token_limit = handler._openrouter_output_limit
             handler.normalize_request_prompts = _normalize_openrouter_prompts
+        if bedrock:
+            if handler._send_request_session:
+                raise ValueError("Bedrock AgentAIHandler does not support session attribution")
+            handler._api_key, handler._bedrock = "", bedrock
+            handler._account = {"extra_headers": {}}
+            handler.normalize_request_prompts = _normalize_claude_prompts
         handler.get_output_token_reserve = handler._get_configured_output_token_reserve
         return handler
 
@@ -1123,6 +1233,8 @@ class AgentAIHandler(BaseAiHandler):
 
         info = _AZURE_GPT4O_MODEL_INFO if self._azure else _GEMINI_MODEL_INFO if self._gemini else {}
         options = {"model_info_lookup": info.get} if model in info else {}
+        if self._bedrock:
+            options = {"model_info_lookup": _bedrock_model_info}
         route = {}
         if self._openrouter:
             # The built-in and custom limits are the only ones available without LiteLLM or an OpenRouter lookup.
@@ -1174,6 +1286,10 @@ class AgentAIHandler(BaseAiHandler):
         if self._anthropic:
             name = _anthropic_model_name(model)
             return name, CompletionRoute("anthropic", "anthropic", name), {"auth_token": self._auth_token}
+        if self._bedrock:
+            return model, CompletionRoute("bedrock", "bedrock", model), {
+                "bedrock_credentials": self._bedrock["models"][model]["credentials"],
+            }
         if self._vertex:
             adc = self._vertex["adc"]
             return model, CompletionRoute("vertex_ai", "vertex_ai", model), {
@@ -1210,7 +1326,7 @@ class AgentAIHandler(BaseAiHandler):
                 raise ValueError("AgentAIHandler supports text prompts")
             messages = self.build_request_messages(model, system, user, image_path=img_path)
             return await self._chat_completion_with_retry(model, messages, temperature, img_path)
-        if self._anthropic or self._openrouter:
+        if self._anthropic or self._openrouter or self._bedrock:
             system, _ = self.normalize_request_prompts(model, system, user)
         messages = self.build_request_messages(model, system, user)
         if self._cache_points:
@@ -1235,8 +1351,8 @@ class AgentAIHandler(BaseAiHandler):
 
     async def count_input_tokens(self, model: str, patch: str) -> int | None:
         """Count input for a model selected at construction."""
-        if self._azure or self._openrouter:
-            return 0  # Azure GPT-4o and OpenRouter use the local TokenHandler estimate.
+        if self._azure or self._openrouter or self._bedrock:
+            return 0  # Azure GPT-4o, OpenRouter and Bedrock Claude 3.5 Sonnet use the local TokenHandler estimate.
         if model not in self._models:
             return None
         if self._vertex:
@@ -1267,6 +1383,8 @@ class AgentAIHandler(BaseAiHandler):
             raise ValueError("AgentAIHandler requires the model selected at construction")
         if self._anthropic:
             raise ValueError("Anthropic AgentAIHandler does not support probes")
+        if self._bedrock:
+            raise ValueError("Bedrock AgentAIHandler does not support probes")
         if self._gemini:
             from pr_agent.algo.ai_handlers.providers.gemini_developer import complete_gemini
 
@@ -1348,6 +1466,17 @@ class AgentAIHandler(BaseAiHandler):
                 openrouter_reasoning=self._openrouter["reasoning"], openrouter_provider=self._openrouter["provider"],
             )
             return await self._complete_and_record(model, request, route, credentials)
+        if self._bedrock:
+            routed, route, credentials = self._route(model)
+            control = self._bedrock["models"][model]
+            guardrail = self._bedrock["guardrail"]
+            request = CompletionRequest(
+                model=routed, transport_model=routed, messages=messages, timeout=get_settings().config.ai_timeout,
+                streaming=False, temperature=temperature if control["temperature"] else None,
+                max_tokens=self._max_output_tokens or None, bedrock_model_id=control["model_id"],
+                bedrock_guardrail_config=guardrail, bedrock_nontext_options=("guardrailConfig",) if guardrail else (),
+            )
+            return await self._complete_and_record(model, request, route, credentials, base_url=control["base_url"])
         effort = self._reasoning_effort
         if effort is not None:
             effort = clamp_gpt6_reasoning_effort(
@@ -1384,10 +1513,13 @@ class AgentAIHandler(BaseAiHandler):
             **credentials,
         )
         cache_tokens = dict(result.reported_cache_tokens)
-        if self._gemini and usage is not None:
-            # This route reports its cache reads in the usage details, not in the response metadata.
-            if cache_read := run_details._read_token_field(usage.get("input_token_details"), "cache_read"):
+        if (self._gemini or self._bedrock) and usage is not None:
+            # These routes report their cache counts in the usage details, not in the response metadata.
+            details = usage.get("input_token_details")
+            if cache_read := run_details._read_token_field(details, "cache_read"):
                 cache_tokens["cache_read_input_tokens"] = cache_read
+            if self._bedrock and (cache_write := run_details._read_token_field(details, "cache_creation")):
+                cache_tokens["cache_creation_input_tokens"] = cache_write
         record_ai_call(
             {
                 "prompt_tokens": usage["input_tokens"],
