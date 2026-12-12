@@ -9,6 +9,32 @@ if TYPE_CHECKING:
     from httpx import AsyncClient
     from langchain_openai import ChatOpenAI
 
+    from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
+
+
+def build_openai_chat_model(
+    request: CompletionRequest,
+    route: CompletionRoute,
+    *,
+    base_url: str,
+    api_key: str,
+    http_async_client: AsyncClient,
+    organization: str | None = None,
+    project: str | None = None,
+    default_headers: Mapping[str, str] | None = None,
+    extra_headers: Mapping[str, str] | None = None,
+) -> ChatOpenAI:
+    """Build a native Chat Completions model from a prepared request and owned credentials."""
+    if route.transport not in ("openai", "vercel_ai_gateway") or route.transport_model != request.transport_model:
+        raise ValueError("Expected a resolved OpenAI or Vercel chat route for the prepared model")
+    return build_openai_compatible_model(
+        model=request.transport_model.removeprefix(f"{route.transport}/"),
+        base_url=base_url, api_key=api_key, http_async_client=http_async_client,
+        timeout=request.timeout, temperature=request.temperature, reasoning_effort=request.reasoning_effort,
+        streaming=request.streaming, organization=organization, project=project,
+        default_headers=default_headers, extra_headers=extra_headers,
+    )
+
 
 def build_openai_compatible_model(
     *,

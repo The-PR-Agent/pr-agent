@@ -13,7 +13,8 @@ from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
 from pr_agent.algo.ai_handlers.completion_errors import EmptyTruncatedResponseError
 from pr_agent.algo.ai_handlers.completion_results import CompletionResult
 from pr_agent.algo.ai_handlers.completion_retry import retry_sdk_completion
-from pr_agent.algo.ai_handlers.providers.openai_compatible import build_openai_compatible_model
+from pr_agent.algo.ai_handlers.providers.openai_compatible import build_openai_chat_model
+from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
 from pr_agent.algo.run_details import record_ai_call
 from pr_agent.config_loader import get_settings
 
@@ -103,10 +104,15 @@ class AgentAIHandler(BaseAiHandler):
     async def _chat_completion_with_retry(
         self, model: str, messages: list[dict], temperature: float,
     ) -> tuple[str, str | None]:
+        request = CompletionRequest(
+            model=model, transport_model=model, messages=messages, timeout=self._timeout,
+            streaming=False, temperature=temperature,
+        )
+        route = CompletionRoute("openai", "openai", model)
+
         def build_model(http_client):
-            return build_openai_compatible_model(
-                model=model.removeprefix("openai/"), base_url=self._base_url, api_key=self._api_key,
-                timeout=self._timeout, temperature=temperature, http_async_client=http_client,
+            return build_openai_chat_model(
+                request, route, base_url=self._base_url, api_key=self._api_key, http_async_client=http_client,
             )
 
         result, usage = await complete_agent_attempt(

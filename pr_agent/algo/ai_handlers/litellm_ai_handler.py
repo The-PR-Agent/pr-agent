@@ -150,7 +150,12 @@ from pr_agent.algo.ai_handlers.litellm_helpers import (
     get_repetition_penalty,
 )
 from pr_agent.algo.ai_handlers.openrouter_model_info import MODEL_CONTEXT_TIMEOUT, fetch_model_context
-from pr_agent.algo.ai_handlers.request_plan import CompletionRoute, build_message_payload, route_azure_model
+from pr_agent.algo.ai_handlers.request_plan import (
+    CompletionRequest,
+    CompletionRoute,
+    build_message_payload,
+    route_azure_model,
+)
 from pr_agent.algo.instruction_context import append_protected_system_instructions
 from pr_agent.algo.prompt_fragments import render_skills_prefix
 from pr_agent.algo.run_details import _as_decimal_cost, record_ai_call
@@ -3818,14 +3823,15 @@ class LiteLLMAIHandler(BaseAiHandler):
                     else:
                         stream_cleanup.append(response)
 
-    def _prepare_chat_dispatch(self, kwargs: dict) -> tuple[str, bool]:
-        """Prepare outbound kwargs in place and return the original model and streaming choice."""
+    def _prepare_chat_dispatch(self, kwargs: dict) -> CompletionRequest:
+        """Prepare outbound kwargs in place and retain the request's model and streaming choice."""
         model = kwargs["model"]
         custom_llm_provider = str(kwargs.get("custom_llm_provider") or "").strip().lower()
         # Double the prefix so LiteLLM strips its provider prefix but preserves
         # OpenRouter's native router ID; leave other explicit providers unchanged.
         kwargs["model"] = normalize_litellm_model(model, custom_llm_provider)
         force_streaming = self._force_streaming_for_request(custom_llm_provider, kwargs.get("api_base"))
+        streaming = False
 
         # Some OpenAI-compatible endpoints can return an empty-string
         # finish_reason on non-streaming responses, which LiteLLM rejects during
@@ -3840,13 +3846,18 @@ class LiteLLMAIHandler(BaseAiHandler):
                 )
             else:
                 get_logger().info(f"Using streaming mode for model {model}")
-            return model, True
-        return model, False
+            streaming = True
+        return CompletionRequest(
+            model=model, transport_model=kwargs["model"], messages=kwargs.get("messages"),
+            timeout=kwargs.get("timeout"), streaming=streaming, temperature=kwargs.get("temperature"),
+            reasoning_effort=kwargs.get("reasoning_effort"),
+        )
 
     async def _get_completion(self, *, _stream_cleanup=None, **kwargs):
         """Dispatch chat and collect the result with the selected streaming behavior."""
-        model, streaming = self._prepare_chat_dispatch(kwargs)
-        if streaming:
+        request = self._prepare_chat_dispatch(kwargs)
+        model = request.model
+        if request.streaming:
             response = await self._acompletion(**kwargs)
             if _stream_cleanup is None:
                 return await _handle_streaming_response(response, model=model)

@@ -13,6 +13,19 @@ class CompletionRoute:
     transport_model: str | None
 
 
+@dataclass(frozen=True)
+class CompletionRequest:
+    """Prepared chat inputs independent of endpoint credentials and provider bookkeeping."""
+
+    model: str
+    transport_model: str
+    messages: list[dict] | None
+    timeout: float | None
+    streaming: bool
+    temperature: float | None = None
+    reasoning_effort: str | None = None
+
+
 def route_azure_model(
     model: str,
     deployment_id: str | None,

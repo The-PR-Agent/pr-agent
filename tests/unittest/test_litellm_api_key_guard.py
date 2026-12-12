@@ -7,6 +7,7 @@ import json
 import os
 from contextlib import asynccontextmanager
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from itertools import product
@@ -34,7 +35,7 @@ from pr_agent.algo.ai_handlers.cloud_auth import _CapturedSDKHeader
 from pr_agent.algo.ai_handlers.completion_errors import EmptyTruncatedResponseError, InterruptedStreamError
 from pr_agent.algo.ai_handlers.completion_results import normalize_finish_reason
 from pr_agent.algo.ai_handlers.litellm_ai_handler import DUMMY_LITELLM_API_KEY, LiteLLMAIHandler
-from pr_agent.algo.ai_handlers.providers.openai_compatible import build_openai_compatible_model
+from pr_agent.algo.ai_handlers.providers.openai_compatible import build_openai_chat_model, build_openai_compatible_model
 from pr_agent.algo.run_details import init_run_details
 
 
@@ -2097,7 +2098,7 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
     if scenario in ("custom_accounts", "custom_accounts_over_env"):
         monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "openai-organization: custom-org\nOpenAI-Project: custom-project")
     handler = LiteLLMAIHandler()
-    prepared = {}
+    prepared, plans, routes = {}, [], []
     if shadow:
         native_dispatch = handler._acompletion
 
@@ -2106,6 +2107,16 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
             return await native_dispatch(**kwargs)
 
         monkeypatch.setattr(handler, "_acompletion", capture_dispatch)
+
+        def observe_result(method, results):
+            def observe(*args):
+                result = method(*args)
+                results.append(result)
+                return result
+            return observe
+
+        for name, results in (("_prepare_chat_dispatch", plans), ("_resolve_completion_route", routes)):
+            monkeypatch.setattr(handler, name, observe_result(getattr(handler, name), results))
     if streaming:
         handler._custom_llm_provider = handler.force_streaming_provider = provider
         handler.force_streaming_api_base_substrings = [".invalid"]
@@ -2211,15 +2222,20 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         defaults = handler._sdk_header_defaults
         headers = litellm_handler._merge_sdk_headers(prepared.get("headers", {}), prepared.get("extra_headers", {}))
         headers = {name: value for name, value in headers.items() if not isinstance(value, _CapturedSDKHeader)}
+        credentials = dict(
+            base_url=prepared["api_base"], api_key=prepared["api_key"], organization=defaults["organization"],
+            project=defaults["project"], default_headers=defaults["custom_headers"], extra_headers=headers,
+        )
 
         def build_model(client):
+            if entrypoint == "chat":
+                assert len(plans) == len(routes) == 1
+                return build_openai_chat_model(plans[0], routes[0], http_async_client=client, **credentials)
             return build_openai_compatible_model(
-                model=prepared["model"].removeprefix(f"{provider}/"), api_key=prepared["api_key"],
-                base_url=prepared["api_base"], timeout=prepared["timeout"], http_async_client=client,
-                temperature=prepared.get("temperature"), probe_max_tokens=prepared.get("max_tokens"),
-                reasoning_effort=prepared.get("reasoning_effort"), streaming=prepared.get("stream", False),
-                organization=defaults["organization"], project=defaults["project"],
-                default_headers=defaults["custom_headers"], extra_headers=headers,
+                model=prepared["model"].removeprefix(f"{provider}/"), timeout=prepared["timeout"],
+                http_async_client=client, temperature=prepared.get("temperature"),
+                probe_max_tokens=prepared.get("max_tokens"), reasoning_effort=prepared.get("reasoning_effort"),
+                streaming=prepared.get("stream", False), **credentials,
             )
 
         async def observe_agent(chat_model, messages):
@@ -2228,7 +2244,7 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
             return state
 
         transport = httpx.MockTransport(lambda request: send(None, request))
-        messages = prepared["messages"]
+        messages = plans[0].messages if entrypoint == "chat" else prepared["messages"]
         if entrypoint == "chat":
             monkeypatch.setattr(agent_ai_handler, "run_agent_attempt", observe_agent)
             result, usage = await complete_agent_attempt(
@@ -2411,8 +2427,8 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeyp
         legacy = LiteLLMAIHandler()
         if stream:
             legacy.streaming_required_models = ["gpt-4o"]
-            monkeypatch.setattr(agent_ai_handler, "build_openai_compatible_model",
-                                lambda **kwargs: build_openai_compatible_model(**kwargs, streaming=True))
+            monkeypatch.setattr(agent_ai_handler, "build_openai_chat_model", lambda request, route, **kwargs:
+                                build_openai_chat_model(replace(request, streaming=True), route, **kwargs))
         expected = await attempt(legacy)
         before_candidate = len(requests)
         legacy_sleeps = sleep.await_count
@@ -3682,23 +3698,14 @@ async def test_unknown_provider_blocks_openai_environment_added_after_handler_cr
     assert kwargs["api_key"] == DUMMY_LITELLM_API_KEY
 
 
+@pytest.mark.parametrize(("model", "api_key"), (
+    ("future_provider/model", None),
+    *product(("hosted_vllm/model", "lm_studio/model"), (None, "gateway-key")),
+))
 @pytest.mark.asyncio
-async def test_keyless_gateway_gets_request_local_placeholder(monkeypatch):
-    monkeypatch.setattr(
-        litellm_handler,
-        "get_settings",
-        lambda: _make_settings({"OPENAI.API_BASE": "https://gateway.example/v1"}),
-    )
-
-    kwargs = await _call(LiteLLMAIHandler(), "future_provider/model")
-
-    assert kwargs["api_base"] == "https://gateway.example/v1"
-    assert kwargs["api_key"] == DUMMY_LITELLM_API_KEY
-
-
-@pytest.mark.parametrize("model", ("hosted_vllm/model", "lm_studio/model"))
-@pytest.mark.asyncio
-async def test_keyless_compatible_gateway_gets_request_local_placeholder(monkeypatch, model):
+async def test_gateway_uses_request_local_openai_key_or_placeholder(monkeypatch, model, api_key):
+    if api_key is not None:
+        monkeypatch.setenv("OPENAI_API_KEY", api_key)
     monkeypatch.setattr(
         litellm_handler,
         "get_settings",
@@ -3708,23 +3715,7 @@ async def test_keyless_compatible_gateway_gets_request_local_placeholder(monkeyp
     kwargs = await _call(LiteLLMAIHandler(), model)
 
     assert kwargs["api_base"] == "https://gateway.example/v1"
-    assert kwargs["api_key"] == DUMMY_LITELLM_API_KEY
-
-
-@pytest.mark.parametrize("model", ("hosted_vllm/model", "lm_studio/model"))
-@pytest.mark.asyncio
-async def test_compatible_gateway_forwards_request_local_openai_environment_key(monkeypatch, model):
-    monkeypatch.setenv("OPENAI_API_KEY", "gateway-key")
-    monkeypatch.setattr(
-        litellm_handler,
-        "get_settings",
-        lambda: _make_settings({"OPENAI.API_BASE": "https://gateway.example/v1"}),
-    )
-
-    kwargs = await _call(LiteLLMAIHandler(), model)
-
-    assert kwargs["api_base"] == "https://gateway.example/v1"
-    assert kwargs["api_key"] == "gateway-key"
+    assert kwargs["api_key"] == (api_key or DUMMY_LITELLM_API_KEY)
 
 
 @pytest.mark.parametrize(("model", "environment_variable"), (
