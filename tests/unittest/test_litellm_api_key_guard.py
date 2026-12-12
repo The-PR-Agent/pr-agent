@@ -2096,10 +2096,10 @@ def test_moved_text_completion_transport_helper_remains_exposed_on_handler():
     assert not helper("gpt-4o", "openai")
 
 
-async def _invoke_chat_or_probe(handler, model, entrypoint):
+async def _invoke_chat_or_probe(handler, model, entrypoint, **options):
     if entrypoint == "chat":
-        return await handler.chat_completion(model, "sys", "usr")
-    return await handler.probe_completion(model)
+        return await handler.chat_completion(model, "sys", "usr", **options)
+    return await handler.probe_completion(model, **options)
 
 
 def _observe_openai_sdk_clients(monkeypatch):
@@ -2440,7 +2440,7 @@ async def test_copilot_transport_preserves_native_headers(monkeypatch, tmp_path,
     assert request.headers.get("x-request") == explicit.get("X-Request")
 
 
-@pytest.mark.parametrize(("provider", "entrypoint", "scenario", "model_id"), (
+@pytest.mark.parametrize(("provider", "entrypoint", "scenario", "selected_model"), (
     *((*case, "gpt-4o") for case in product(("openai", "vercel_ai_gateway"), ("chat", "probe"), (
         "initial_accounts", "late_accounts", "initial_headers", "late_headers", "warm", "warm_accounts", "retry",
         "custom_accounts", "custom_accounts_over_env", "explicit_headers", "langchain_shadow",
@@ -2449,7 +2449,9 @@ async def test_copilot_transport_preserves_native_headers(monkeypatch, tmp_path,
     *((provider, "probe", f"langchain_probe_{case}", "gpt-4o") for provider, case in product(
         ("openai", "vercel_ai_gateway"), ("empty", "omitted", "null", "400", "429", "500", "timeout"),
     )),
-    ("openai", "probe", "langchain_probe_programmatic", "gpt-4o"),
+    ("openai", "probe", "langchain_probe_programmatic", "openai/gpt-4o"),
+    *(("openai", entrypoint, f"langchain_{entrypoint}_programmatic", f"{prefix}{model}")
+      for entrypoint, prefix, model in product(("chat", "probe"), ("", "openai/"), ("gpt-6.1-sol", "gpt-6-luna"))),
     ("openai", "chat", "langchain_shadow", "gpt-6-luna"),
     ("vercel_ai_gateway", "chat", "langchain_stream", "gpt-4o"),
     *(("openai", "chat", "langchain_options", model) for model in ("gpt-4o", "gpt-6.1-sol", "gpt-6-luna")),
@@ -2464,19 +2466,21 @@ async def test_copilot_transport_preserves_native_headers(monkeypatch, tmp_path,
     *(("azure", "probe", f"langchain_{version}_key_{case}", "deployed-blue")
       for version, case in product(("classic", "v1"), ("empty", "omitted", "null", "400", "429", "500", "timeout"))),
 ))
-async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, scenario, model_id):
+async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, scenario, selected_model):
     is_azure = provider == "azure"
+    programmatic = scenario.endswith("_programmatic")
+    model_id = selected_model.removeprefix("openai/") if programmatic else selected_model
+    direct_defaults = programmatic and model_id.startswith("gpt-6")
     version, _, azure_auth = scenario.removeprefix("langchain_").partition("_")
     azure_auth, _, probe_case = azure_auth.partition("_")
     classic = is_azure and version == "classic"
     origin = f"https://{provider.replace('_', '-')}-{entrypoint}-{scenario.replace('_', '-')}.invalid"
-    endpoint = origin if is_azure else f"{origin}/v1"
+    endpoint = origin if is_azure else "https://api.openai.com/v1" if direct_defaults else f"{origin}/v1"
     if is_azure and azure_auth == "explicit":
         endpoint += "/openai/deployments/existing-slot/" if classic else "/openai/v1/"
     streaming = scenario.startswith("langchain_stream")
     options = scenario in ("langchain_options", "langchain_stream_options")
     shadow = scenario.startswith("langchain_")
-    programmatic = scenario == "langchain_probe_programmatic"
     body_controls = (options and model_id == "gpt-4o") or scenario in ("langchain_body", "langchain_stream_body")
     body_fields = {"processing_mode": "deterministic", "chat_template_kwargs": {"enable_thinking": False},
                    "thinking_token_budget": 128}
@@ -2486,9 +2490,8 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
                         else "not supported with temperature" if scenario == "invalid_seed" else None)
     explicit_headers = (scenario == "explicit_headers" or (scenario == "langchain_shadow" and entrypoint == "chat")
                         or (is_azure and azure_auth == "explicit"))
-    initial_accounts = scenario == "initial_accounts" or (
-        shadow and not programmatic and (provider == "openai" or streaming)
-    )
+    uses_legacy_account_defaults = shadow and not programmatic and (provider == "openai" or streaming)
+    initial_accounts = scenario == "initial_accounts" or uses_legacy_account_defaults
     overrides = {"config.output_run_cost": model_id == "gpt-4o" and not streaming}
     if body_controls:
         overrides.update({"HUGGINGFACE.REPETITION_PENALTY": 1.15, "LITELLM.DROP_PARAMS": True})
@@ -2521,6 +2524,8 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
     settings = _make_settings(overrides)
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
     effort = "xhigh" if options and model_id == "gpt-6.1-sol" else "medium"
+    if direct_defaults:
+        settings.config.ai_timeout, settings.config.reasoning_effort = 120, effort
     if options or body_controls or validation_error:
         config = {"max_output_tokens": 8192, "seed": 71} if options else (
             {"seed": 71} if scenario == "invalid_seed" else {})
@@ -2577,8 +2582,7 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         monkeypatch.setenv("OPENAI_PROJECT_ID", "another-project")
     captured, clients = [], _observe_openai_sdk_clients(monkeypatch)
     details = init_run_details()
-    content = "  ok  " if entrypoint == "chat" else ""
-    finish_reason = "length" if entrypoint == "chat" else "stop"
+    content, finish_reason = ("  ok  ", "length") if entrypoint == "chat" else ("", "stop")
     failure = {"error": {"message": "fixture"}}
     status, probe_body, probe_error = {
         "empty": (200, {"choices": []}, None), "omitted": (200, {}, openai.InternalServerError),
@@ -2605,7 +2609,7 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
             return httpx.Response(200, request=request, headers={"content-type": "text/event-stream"}, content=body)
         usage = dict(prompt_tokens=4, total_tokens=6, cache_read_input_tokens=1, cache_creation_input_tokens=2)
         response = _sdk_chat_response(request, model=model_id, content=content, finish_reason=finish_reason,
-                                      completion_tokens=2, **(usage if programmatic else {}))
+                                      completion_tokens=2, **(usage if programmatic and entrypoint == "probe" else {}))
         if probe_body is not None:
             body = response.json() if status == 200 else {}
             body.pop("choices", None)
@@ -2613,8 +2617,12 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         return response
 
     model = model_id if model_id.startswith("gpt-6") else f"{provider}/{model_id}"
-    if is_azure:
-        model = "azure/gpt-4o"
+    if is_azure or programmatic:
+        model = "azure/gpt-4o" if is_azure else selected_model
+    probe_options = {} if direct_defaults and model == model_id else {"max_tokens": 13, "timeout": 7}
+    request_options = ({"temperature": 0 if options else 0.6 if direct_defaults else 0.2}
+                       if entrypoint == "chat" else probe_options)
+    expected_result = (content, finish_reason) if entrypoint == "chat" else None
     calls = 2 if scenario in ("warm", "warm_accounts") else 1
     with monkeypatch.context() as baseline_http, litellm_handler.get_logger().contextualize(**attribution):
         baseline_http.setattr(httpx.AsyncClient, "send", send)
@@ -2624,25 +2632,20 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
                     await handler.chat_completion(model, "sys", "usr")
                 assert not captured and not clients and details.num_ai_calls == 0
                 return
+            # LiteLLM reports Azure server errors through its generic APIError.
+            legacy = litellm.APIError if is_azure and probe_error is openai.InternalServerError else probe_error
             for _ in range(calls):
-                if entrypoint == "chat":
-                    result = await handler.chat_completion(model, "sys", "usr", temperature=0 if options else 0.2)
-                    assert result == ("  ok  ", "length")
-                else:
-                    # LiteLLM reports Azure server errors through its generic APIError.
-                    legacy = litellm.APIError if is_azure and probe_error is openai.InternalServerError else probe_error
-                    with pytest.raises(legacy) if probe_error else nullcontext():
-                        assert await handler.probe_completion(model, max_tokens=13, timeout=7) is None
-                if scenario == "warm":
-                    monkeypatch.delenv("OPENAI_CUSTOM_HEADERS", raising=False)
-                if scenario == "warm_accounts":
-                    monkeypatch.delenv("OPENAI_ORG_ID", raising=False)
-                    monkeypatch.delenv("OPENAI_PROJECT_ID", raising=False)
+                with pytest.raises(legacy) if probe_error else nullcontext():
+                    assert await _invoke_chat_or_probe(handler, model, entrypoint, **request_options) == expected_result
+                for name in {"warm": ("OPENAI_CUSTOM_HEADERS",),
+                             "warm_accounts": ("OPENAI_ORG_ID", "OPENAI_PROJECT_ID")}.get(scenario, ()):
+                    monkeypatch.delenv(name, raising=False)
 
     probe_retries = 2 if status in (429, 500) or probe_error is openai.APITimeoutError else 0
     before_candidate = calls + int(scenario == "retry") + probe_retries
     assert len(captured) == before_candidate
     completed = calls if entrypoint == "chat" else 0
+    counts = completed, completed, 2 * completed, 3 * completed
     if provider == "openai" and overrides["config.output_run_cost"]:
         assert details.total_cost_usd == Decimal("0.0000225") * completed
         assert details.cost_status == ("complete" if completed else "unavailable")
@@ -2651,6 +2654,8 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         assert payload["model"] == model_id
         if model_id.startswith("gpt-6") and entrypoint == "chat":
             assert payload["reasoning_effort"] == effort and "temperature" not in payload
+            if not options:
+                assert {"max_tokens", "max_completion_tokens"}.isdisjoint(payload)
         if body_controls:
             assert {name: payload[name] for name in body_fields} == body_fields
             assert payload["repetition_penalty"] == 1.15 and "litellm_session_id" not in payload
@@ -2678,8 +2683,10 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         else:
             assert payload["messages"] == [{"role": "system", "content": "Say ping"}]
             cap = "max_completion_tokens" if model_id.startswith("gpt-6") else "max_tokens"
-            assert payload == {"model": model_id, "messages": payload["messages"], cap: 13}
-            assert set(request.extensions["timeout"].values()) == {7}
+            assert payload == {
+                "model": model_id, "messages": payload["messages"], cap: probe_options.get("max_tokens", 10),
+            }
+            assert set(request.extensions["timeout"].values()) == {probe_options.get("timeout", 10)}
         if is_azure:
             path = (f"/openai/deployments/{'existing-slot' if explicit_headers else model_id}"
                     if classic else "/openai/v1")
@@ -2746,16 +2753,24 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         agent_steps = AsyncMock(wraps=observe_agent)
         monkeypatch.setattr(agent_ai_handler, "run_agent_attempt", agent_steps)
         assert len(routes) == 1 and len(plans) == int(entrypoint == "chat")
-        if entrypoint == "chat":
+        if programmatic:
+            arguments = dict(model=model, api_key="handler-key", timeout=settings.config.ai_timeout,
+                             http_client_factory=client)
+            if direct_defaults:
+                with pytest.raises(ValueError, match="direct OpenAI API base"):
+                    AgentAIHandler(base_url="https://proxy.invalid/v1", **arguments)
+            agent_handler = AgentAIHandler(base_url=endpoint + "//" if direct_defaults else endpoint, **arguments)
+            run = init_run_details()
+            if direct_defaults:
+                assert await agent_handler.count_input_tokens(model, "fixture") is None
+            assert await _invoke_chat_or_probe(agent_handler, model, entrypoint, **request_options) == expected_result
+            assert (run.num_ai_calls, run.prompt_tokens, run.completion_tokens, run.total_tokens) == counts
+            baseline_cache = (details.cache_read_tokens, details.cache_creation_tokens)
+            assert (run.cache_read_tokens, run.cache_creation_tokens) == baseline_cache == (0, 0)
+        elif entrypoint == "chat":
             result, usage = await complete_prepared_chat(plans[0], routes[0], http_client_factory=client, **credentials)
-            assert (result.text, result.finish_reason) == (content, finish_reason)
+            assert (result.text, result.finish_reason) == expected_result
             assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (1, 2, 3)
-        elif programmatic:
-            candidate = AgentAIHandler(
-                model="openai/gpt-4o", base_url=endpoint, api_key="handler-key", timeout=30, http_client_factory=client,
-            )
-            assert await candidate.probe_completion("openai/gpt-4o", max_tokens=13, timeout=7) is None
-            assert (details.cache_read_tokens, details.cache_creation_tokens) == (0, 0)
         else:
             request = handler._prepare_chat_dispatch(dict(prepared))
             with pytest.raises(probe_error) if probe_error else nullcontext():
@@ -2770,9 +2785,7 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
                 assert candidate.headers.get_list(header) == baseline.headers.get_list(header)
             # The baseline omits the stream flag, and ChatOpenAI sends the default explicitly.
             assert json.loads(candidate.content) == {"stream": False, **json.loads(baseline.content)}
-    assert (details.num_ai_calls, details.prompt_tokens, details.completion_tokens, details.total_tokens) == (
-        completed, completed, 2 * completed, 3 * completed,
-    )
+    assert (details.num_ai_calls, details.prompt_tokens, details.completion_tokens, details.total_tokens) == counts
 
 
 @pytest.mark.parametrize(("wire_reason", "finish_reason"), (
@@ -6635,38 +6648,28 @@ async def test_non_openai_request_does_not_inspect_responses_model_info(monkeypa
     get_model_info.assert_not_called()
 
 
-@pytest.mark.parametrize("model", ("gpt-4o", "cerebras/model"))
-async def test_experimental_openai_raw_http_handler_does_not_forward_omit_headers(monkeypatch, model):
-    monkeypatch.setenv("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", "true")
-
-    kwargs = await _call(LiteLLMAIHandler(), model)
-
-    assert "headers" not in kwargs
-
-
-@pytest.mark.parametrize("value", ("1", "yes"))
-async def test_unrecognized_experimental_handler_values_keep_sdk_omit_headers(monkeypatch, value):
-    monkeypatch.setenv("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", value)
-
-    kwargs = await _call(LiteLLMAIHandler(), "gpt-4o")
-
-    assert isinstance(kwargs["headers"]["OpenAI-Organization"], openai.Omit)
-    assert isinstance(kwargs["headers"]["OpenAI-Project"], openai.Omit)
-
-
-@pytest.mark.parametrize("model", (
-    "text-completion-openai/gpt-3.5-turbo-instruct", "gpt-3.5-turbo-instruct",
-    "ft:babbage-002:acme::abc", "ft:davinci-002:acme::abc",
+@pytest.mark.parametrize(("model", "value", "sdk_headers", "text_completion"), (
+    *((model, "true", False, False) for model in ("gpt-4o", "cerebras/model")),
+    *(("gpt-4o", value, True, False) for value in ("1", "yes")),
+    *((model, "true", True, True) for model in (
+        "text-completion-openai/gpt-3.5-turbo-instruct", "gpt-3.5-turbo-instruct",
+        "ft:babbage-002:acme::abc", "ft:davinci-002:acme::abc",
+    )),
 ))
-async def test_text_completion_ignores_experimental_chat_handler(monkeypatch, model):
-    monkeypatch.setenv("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", "true")
-    monkeypatch.setattr(litellm, "headers", {"X-Another-Request": "secret"})
+async def test_experimental_chat_handler_sdk_header_boundary(monkeypatch, model, value, sdk_headers, text_completion):
+    monkeypatch.setenv("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", value)
+    if text_completion:
+        monkeypatch.setattr(litellm, "headers", {"X-Another-Request": "secret"})
 
     kwargs = await _call(LiteLLMAIHandler(), model)
 
-    assert isinstance(kwargs["headers"]["OpenAI-Organization"], openai.Omit)
-    assert isinstance(kwargs["headers"]["OpenAI-Project"], openai.Omit)
-    assert "X-Another-Request" not in kwargs["headers"]
+    if sdk_headers:
+        assert isinstance(kwargs["headers"]["OpenAI-Organization"], openai.Omit)
+        assert isinstance(kwargs["headers"]["OpenAI-Project"], openai.Omit)
+        if text_completion:
+            assert "X-Another-Request" not in kwargs["headers"]
+    else:
+        assert "headers" not in kwargs
 
 
 @pytest.mark.parametrize(("model", "route_all", "uses_sdk_headers"), (
@@ -6802,27 +6805,24 @@ async def test_openai_request_merges_explicit_extra_headers(monkeypatch):
     assert "extra_headers" not in kwargs
 
 
-@pytest.mark.parametrize("model", ("anthropic/claude-x", "cohere/command-r"))
-async def test_non_openai_request_rejects_residual_global_headers(monkeypatch, model):
-    monkeypatch.setattr(litellm, "headers", {"Authorization": "Bearer another-request-token"})
+@pytest.mark.parametrize(("model", "snapshot"), (
+    ("anthropic/claude-x", False), ("cohere/command-r", False), ("anthropic/claude-x", True),
+))
+async def test_non_openai_request_uses_only_snapshotted_headers(monkeypatch, model, snapshot):
+    if snapshot:
+        monkeypatch.setattr(litellm_handler, "get_settings",
+                            lambda: _make_settings({"LITELLM.EXTRA_HEADERS": '{"X-Request": "request-value"}'}))
+        handler = LiteLLMAIHandler()
+    foreign_headers = {"Authorization": "Bearer another-request-token"}
+    monkeypatch.setattr(litellm, "headers", foreign_headers)
 
-    with pytest.raises(ValueError, match="Refusing process-wide LiteLLM headers fallback"):
-        await _call(LiteLLMAIHandler(), model)
-
-
-async def test_non_openai_request_uses_snapshotted_extra_headers(monkeypatch):
-    monkeypatch.setattr(
-        litellm_handler,
-        "get_settings",
-        lambda: _make_settings({"LITELLM.EXTRA_HEADERS": '{"X-Request": "request-value"}'}),
-    )
-    handler = LiteLLMAIHandler()
-    monkeypatch.setattr(litellm, "headers", {"Authorization": "Bearer another-request-token"})
-
-    kwargs = await _call(handler, "anthropic/claude-x")
-
-    assert kwargs["headers"] == {"X-Request": "request-value"}
-    assert litellm.headers == {"Authorization": "Bearer another-request-token"}
+    if snapshot:
+        kwargs = await _call(handler, model)
+        assert kwargs["headers"] == {"X-Request": "request-value"}
+        assert litellm.headers == foreign_headers
+    else:
+        with pytest.raises(ValueError, match="Refusing process-wide LiteLLM headers fallback"):
+            await _call(LiteLLMAIHandler(), model)
 
 
 @pytest.mark.parametrize(("model", "key_source"), (

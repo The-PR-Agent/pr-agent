@@ -41,6 +41,9 @@ if TYPE_CHECKING:
     from pr_agent.algo.ai_handlers.providers.bedrock_converse import BedrockSigV4Credentials
     from pr_agent.algo.ai_handlers.providers.vertex_adc import VertexAuthorizedUserADC
 
+_PROGRAMMATIC_OPENAI_REASONING_MODELS = ("gpt-6.1-sol", "gpt-6-luna")
+_DIRECT_OPENAI_CHAT_BASE_URL = "https://api.openai.com/v1"
+
 
 async def run_agent_attempt(
     model: BaseChatModel, messages: list[dict], *, max_model_iterations: int = 1,
@@ -322,7 +325,7 @@ async def count_prepared_input_tokens(
 
 
 class AgentAIHandler(BaseAiHandler):
-    """Programmatic API-key handler for GPT-4o on Chat Completions."""
+    """Programmatic API-key Chat Completions for GPT-4o and the direct GPT-6 defaults."""
 
     def __init__(
         self,
@@ -333,13 +336,20 @@ class AgentAIHandler(BaseAiHandler):
         timeout: float,
         http_client_factory: Callable[[], httpx.AsyncClient] = httpx.AsyncClient,
     ):
-        if model not in ("gpt-4o", "openai/gpt-4o"):
-            raise ValueError("AgentAIHandler requires gpt-4o or openai/gpt-4o")
+        model_name = model.removeprefix("openai/") if isinstance(model, str) else None
+        reasoning_model = model_name in _PROGRAMMATIC_OPENAI_REASONING_MODELS
+        if model_name != "gpt-4o" and not reasoning_model:
+            raise ValueError("AgentAIHandler requires gpt-4o, gpt-6.1-sol, or gpt-6-luna, with optional openai/ prefix")
         if not base_url or not base_url.strip() or not api_key or not api_key.strip():
             raise ValueError("AgentAIHandler requires an explicit base URL and API key")
         if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not isfinite(timeout) or timeout <= 0:
             raise ValueError("AgentAIHandler timeout must be a positive finite number of seconds")
+        if reasoning_model:
+            if base_url.rstrip("/") != _DIRECT_OPENAI_CHAT_BASE_URL:
+                raise ValueError("AgentAIHandler requires the direct OpenAI API base for GPT-6 chat and probes")
+            base_url = _DIRECT_OPENAI_CHAT_BASE_URL
         self._model = model
+        self._reasoning_effort = "medium" if reasoning_model else None
         self._base_url = base_url
         self._api_key = api_key
         self._timeout = timeout
@@ -361,8 +371,8 @@ class AgentAIHandler(BaseAiHandler):
         return await self._chat_completion_with_retry(model, messages, temperature)
 
     async def count_input_tokens(self, model: str, patch: str) -> int | None:
-        """Count input for the configured direct OpenAI model, if supported."""
-        if model != self._model:
+        """Count input for the configured GPT-4o model."""
+        if model != self._model or self._reasoning_effort is not None:
             return None
         return await count_prepared_input_tokens(
             CompletionRoute("openai", "openai", model), patch, base_url=self._base_url, api_key=self._api_key,
@@ -375,7 +385,9 @@ class AgentAIHandler(BaseAiHandler):
             raise ValueError("AgentAIHandler requires the model selected at construction")
         request = CompletionRequest(
             model=model, transport_model=model, messages=[{"role": "system", "content": "Say ping"}],
-            timeout=timeout, streaming=False, max_tokens=max_tokens,
+            timeout=timeout, streaming=False,
+            max_tokens=max_tokens if self._reasoning_effort is None else None,
+            max_completion_tokens=max_tokens if self._reasoning_effort is not None else None,
         )
         await probe_prepared_chat(
             request, CompletionRoute("openai", "openai", model), base_url=self._base_url, api_key=self._api_key,
@@ -388,7 +400,8 @@ class AgentAIHandler(BaseAiHandler):
     ) -> tuple[str, str | None]:
         request = CompletionRequest(
             model=model, transport_model=model, messages=messages, timeout=self._timeout,
-            streaming=False, temperature=temperature,
+            streaming=False, reasoning_effort=self._reasoning_effort,
+            temperature=temperature if self._reasoning_effort is None else None,
         )
         route = CompletionRoute("openai", "openai", model)
 
