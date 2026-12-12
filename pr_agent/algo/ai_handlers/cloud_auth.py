@@ -27,10 +27,17 @@ import litellm
 import openai
 
 from pr_agent.algo.ai_handlers.provider_settings import (
+    _SDK_HEADER_MARKER as _SDK_HEADER_MARKER,
+)
+from pr_agent.algo.ai_handlers.provider_settings import (
     PROVIDER_API_BASE_ENV_VARS,
     PROVIDER_API_KEY_ENV_VARS,
     PROVIDER_ROUTING_ENV_VARS,
     PROVIDER_SETTING_ALIASES,
+    experimental_openai_raw_http_enabled,
+)
+from pr_agent.algo.ai_handlers.provider_settings import (
+    _check_sdk_marker_collision as _check_sdk_marker_collision,
 )
 from pr_agent.algo.ai_handlers.providers.vertex_adc import (
     VERTEX_ADC_SCOPE,
@@ -535,7 +542,6 @@ def _uses_provider_api_key(provider: str) -> bool:
     return provider in PROVIDER_API_KEY_ENV_VARS or _resolve_provider_registry().exists(provider)
 
 
-_SDK_HEADER_MARKER = "x-pr-agent-sdk-header-snapshot"
 _sdk_request_headers = ContextVar("pr_agent_sdk_request_headers", default=None)
 
 
@@ -627,11 +633,6 @@ def _merge_sdk_headers(*layers):
             canonical = names.setdefault(lower, name)
             result[canonical] = value
     return result
-
-
-def _check_sdk_marker_collision(headers):
-    if any(name.lower() == _SDK_HEADER_MARKER for name in headers):
-        raise ValueError("Request headers contain a reserved SDK isolation header")
 
 
 class _SDKHeaderLoggingProxy:
@@ -811,11 +812,8 @@ def _request_local_openai_headers(provider: str, organization=None, model: str |
         if provider == "openai" and organization:
             return {"OpenAI-Organization": organization}
         return None
-    experimental_raw_http_handler = os.environ.get(
-        "EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", ""
-    ).strip().lower() == "true"
     uses_raw_http_handler = transport_provider in OPENAI_RAW_HTTP_REQUEST_PROVIDERS or (
-        experimental_raw_http_handler
+        experimental_openai_raw_http_enabled(os.environ)
         and not _uses_openai_text_completion_transport(model, transport_provider)
         and (
             transport_provider == "openai"

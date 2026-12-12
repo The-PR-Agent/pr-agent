@@ -287,49 +287,55 @@ async def test_commands_through_diff_provider_mocked_llm(
     assert expected_output in capsys.readouterr().out
 
 
-async def test_injected_agent_answers_local_diff(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("configured", (False, True))
+async def test_injected_agent_answers_local_diff(tmp_path, monkeypatch, capsys, configured):
     pytest.importorskip("langchain.agents")
     pytest.importorskip("langchain_openai")
     from langsmith import Client, tracing_context
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("LANGSMITH_TRACING_V2", "true")
-    trace_client = Mock(spec=Client)
-    requests = []
+    trace_client, requests, clients = Mock(spec=Client), [], []
+    model, served = ("gpt-6.1-sol", "gpt-6-luna") if configured else ("openai/gpt-4o", "gpt-4o")
+    base = "https://api.openai.com/v1" if configured else "https://agent.invalid/v1"
 
     def send(request):
         requests.append(request)
+        if configured and len(requests) == 1:
+            return httpx.Response(400, json={"error": {"message": "fixture", "type": "invalid_request_error"}})
         return httpx.Response(200, json={
-            "model": "gpt-4o",
+            "model": served, "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
             "choices": [{"message": {"role": "assistant", "content": "  The second line changed.  "},
                          "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
         })
 
-    client = httpx.AsyncClient(transport=httpx.MockTransport(send))
-    factory = partial(
-        AgentAIHandler, model="openai/gpt-4o", base_url="https://agent.invalid/v1", api_key="test-key", timeout=15,
-        http_client_factory=lambda: client,
+    def client():
+        clients.append(httpx.AsyncClient(transport=httpx.MockTransport(send)))
+        return clients[-1]
+
+    factory = partial(AgentAIHandler.from_settings, http_client_factory=client) if configured else partial(
+        AgentAIHandler, model=model, base_url=base, api_key="test-key", timeout=15, http_client_factory=client,
     )
     with _local_diff_request(DIFF, {
-        "config.model": "openai/gpt-4o", "config.model_weak": "openai/gpt-4o",
+        "config.model": model, "config.model_weak": model, "config.fallback_models": [served] if configured else [],
+        **({"openai.key": "test-key", "openai.api_base": base, "config.ai_timeout": 15} if configured else {}),
         "config.publish_output": True, "config.system_instructions": "Protected test instructions.",
     }), tracing_context(enabled=True, client=trace_client):
         assert await PRAgent(ai_handler=factory).handle_request("local_diff", "/ask What changed?") is True
         run = get_run_details()
         assert (run.num_ai_calls, run.prompt_tokens, run.completion_tokens, run.total_tokens) == (1, 1, 2, 3)
+        assert run.fallback_used is configured
 
-    request, = requests
-    trace_client.create_run.assert_not_called()
-    trace_client.update_run.assert_not_called()
-    assert str(request.url) == "https://agent.invalid/v1/chat/completions" and client.is_closed
-    assert request.headers.get_list("authorization") == ["Bearer test-key"]
-    assert request.extensions["timeout"]["read"] == 15
-    payload = json.loads(request.content)
-    assert payload["model"] == "gpt-4o"
-    system, user = payload["messages"]
-    assert system["role"] == "system" and "Protected test instructions." in system["content"]
-    assert user["role"] == "user" and "line2-changed" in user["content"]
+    assert not trace_client.method_calls
+    assert all(client.is_closed for client in clients)
+    assert [json.loads(r.content)["model"] for r in requests] == ([model, served] if configured else [served])
+    for request in requests:
+        assert str(request.url) == f"{base}/chat/completions"
+        assert request.headers.get_list("authorization") == ["Bearer test-key"]
+        assert request.extensions["timeout"]["read"] == 15
+        system, user = json.loads(request.content)["messages"]
+        assert system["role"] == "system" and "Protected test instructions." in system["content"]
+        assert user["role"] == "user" and "line2-changed" in user["content"]
     assert "The second line changed." in capsys.readouterr().out
 
 
@@ -628,14 +634,7 @@ async def test_publishing_commands_reject_truncated_responses(
     )
     calls = []
 
-    class FakeAiHandler(BaseAiHandler):
-        def __init__(self):
-            pass
-
-        @property
-        def deployment_id(self):
-            return "fake"
-
+    class FakeAiHandler(_StubAiHandler):
         async def chat_completion(self, model, system, user, temperature=0.2, img_path=None):
             reason = finish_reasons[len(calls)]
             calls.append((model, user))

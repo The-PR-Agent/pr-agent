@@ -412,8 +412,21 @@ def capture_request_headers(settings) -> dict:
     return request_headers
 
 
+_SDK_HEADER_MARKER = "x-pr-agent-sdk-header-snapshot"
+
+
+def _check_sdk_marker_collision(headers):
+    if any(name.lower() == _SDK_HEADER_MARKER for name in headers):
+        raise ValueError("Request headers contain a reserved SDK isolation header")
+
+
+def experimental_openai_raw_http_enabled(environment: Mapping[str, str]) -> bool:
+    return environment.get("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", "").strip().lower() == "true"
+
+
 def capture_openai_header_defaults(
-    environment: Mapping[str, str], request_headers: Mapping[str, object], *, validate: Callable[[Mapping], None],
+    environment: Mapping[str, str], request_headers: Mapping[str, object], *,
+    validate: Callable[[Mapping], None] = _check_sdk_marker_collision,
 ) -> dict:
     """Snapshot OpenAI SDK organization, project, and custom headers after marker validation."""
     sdk_headers = {}

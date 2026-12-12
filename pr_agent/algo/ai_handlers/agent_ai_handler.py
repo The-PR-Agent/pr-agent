@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Awaitable, Callable, Mapping
 from functools import partial
 from math import isfinite
@@ -16,6 +17,14 @@ from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
 from pr_agent.algo.ai_handlers.completion_errors import EmptyTruncatedResponseError
 from pr_agent.algo.ai_handlers.completion_results import CompletionResult
 from pr_agent.algo.ai_handlers.completion_retry import retry_sdk_completion
+from pr_agent.algo.ai_handlers.provider_settings import (
+    capture_openai_header_defaults,
+    capture_openai_request_options,
+    capture_request_headers,
+    coerce_request_tokens,
+    configured_request_output_cap,
+    experimental_openai_raw_http_enabled,
+)
 from pr_agent.algo.ai_handlers.providers.bedrock_mantle_cost import estimate_mantle_chat_cost
 from pr_agent.algo.ai_handlers.providers.mistral_chat_cost import estimate_mistral_chat_cost
 from pr_agent.algo.ai_handlers.providers.openai_chat_cost import estimate_openai_chat_cost
@@ -28,6 +37,7 @@ from pr_agent.algo.ai_handlers.providers.openai_compatible import (
 from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute, output_token_limit_param
 from pr_agent.algo.run_details import read_positive_response_cost, record_ai_call
 from pr_agent.config_loader import get_settings
+from pr_agent.log import get_logger
 from pr_agent.telemetry.model_attempt import model_attempt
 
 if TYPE_CHECKING:
@@ -43,6 +53,17 @@ if TYPE_CHECKING:
 
 _PROGRAMMATIC_OPENAI_REASONING_MODELS = ("gpt-6.1-sol", "gpt-6-luna")
 _DIRECT_OPENAI_CHAT_BASE_URL = "https://api.openai.com/v1"
+_ORGANIZATION = "openai-organization"
+# Efforts LiteLLM sends unchanged to these models; none and minimal are clamped per model.
+_DIRECT_OPENAI_REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+# Settings whose LiteLLM request or routing effects this route does not reproduce.
+_UNSUPPORTED_SETTINGS = (
+    "OPENAI.API_TYPE", "OPENAI.API_VERSION", "OPENAI.DEPLOYMENT_ID", "OPENAI.FALLBACK_DEPLOYMENTS",
+    "AZURE_AD.CLIENT_ID",
+    "LITELLM.CUSTOM_LLM_PROVIDER", "LITELLM.EXTRA_BODY", "LITELLM.ADD_SESSION_ID_TO_REQUESTS",
+    "CONFIG.CUSTOM_REASONING_MODEL", "CONFIG.ADD_USER_TO_REQUESTS", "HUGGINGFACE.REPETITION_PENALTY",
+    "MODEL_ROUTING.ENABLE",
+)
 
 
 async def run_agent_attempt(
@@ -394,12 +415,65 @@ class AgentAIHandler(BaseAiHandler):
             if base_url.rstrip("/") != _DIRECT_OPENAI_CHAT_BASE_URL:
                 raise ValueError("AgentAIHandler requires the direct OpenAI API base for GPT-6 models")
             base_url = _DIRECT_OPENAI_CHAT_BASE_URL
-        self._model = model
+        self._models = (model,)
         self._reasoning_effort = "medium" if reasoning_model else None
+        self._max_output_tokens = 0
+        self._account = {}
         self._base_url = base_url
         self._api_key = api_key
         self._timeout = timeout
         self._http_client_factory = http_client_factory
+
+    @classmethod
+    def from_settings(cls, http_client_factory: Callable[[], httpx.AsyncClient] = httpx.AsyncClient):
+        """Capture the configured direct OpenAI route once, so one handler serves every configured fallback."""
+        from pr_agent.algo.pr_processing import _get_all_models
+        from pr_agent.algo.utils import ModelType
+
+        settings = get_settings()
+        unsupported = [name for name in _UNSUPPORTED_SETTINGS if settings.get(name, None)]
+        if settings.config.get("seed", -1) != -1:
+            unsupported.append("CONFIG.SEED")
+        if experimental_openai_raw_http_enabled(os.environ):
+            unsupported.append("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER")
+        if unsupported:
+            raise ValueError(f"AgentAIHandler does not support the configured {', '.join(unsupported)}")
+        options = capture_openai_request_options(settings, os.environ)
+        request_headers = capture_request_headers(settings)
+        defaults = capture_openai_header_defaults(os.environ, request_headers)
+        if organization := options.get("organization"):
+            request_headers = {name: value for name, value in request_headers.items() if name.lower() != _ORGANIZATION}
+            request_headers["OpenAI-Organization"] = organization
+        models = tuple(dict.fromkeys(name for kind in ModelType for name in _get_all_models(kind)))
+        if any(not isinstance(model, str) or model.removeprefix("openai/") not in _PROGRAMMATIC_OPENAI_REASONING_MODELS
+               for model in models):
+            raise ValueError("Configured AgentAIHandler requires direct GPT-6.1 Sol or GPT-6 Luna models")
+        effort = getattr(settings.config, "reasoning_effort", None)
+        if effort is None:
+            effort = "medium"
+        if effort not in _DIRECT_OPENAI_REASONING_EFFORTS:
+            raise ValueError(f"AgentAIHandler reasoning effort must be one of {_DIRECT_OPENAI_REASONING_EFFORTS}")
+        handler = cls(
+            model=models[0],
+            base_url=options.get("api_base") or _DIRECT_OPENAI_CHAT_BASE_URL,
+            api_key=options.get("api_key") or os.environ.get("OPENAI_API_KEY") or "",
+            timeout=settings.config.ai_timeout,
+            http_client_factory=http_client_factory,
+        )
+        handler._models = models
+        handler._reasoning_effort = effort
+        handler._max_output_tokens = configured_request_output_cap(
+            settings.config.get("max_output_tokens", 0), warn=lambda message: get_logger().warning(message),
+        )
+        handler._account = {
+            "organization": defaults["organization"], "project": defaults["project"],
+            "default_headers": defaults["custom_headers"], "extra_headers": request_headers,
+        }
+        handler.get_output_token_reserve = handler._get_configured_output_token_reserve
+        return handler
+
+    def _get_configured_output_token_reserve(self, model: str, default_output_tokens: int) -> int:
+        return self._max_output_tokens or coerce_request_tokens(default_output_tokens)
 
     @property
     def deployment_id(self) -> None:
@@ -408,7 +482,7 @@ class AgentAIHandler(BaseAiHandler):
     async def chat_completion(
         self, model: str, system: str, user: str, temperature: float = 0.2, img_path: str | None = None,
     ) -> tuple[str, str | None]:
-        if model != self._model:
+        if model not in self._models:
             raise ValueError("AgentAIHandler requires the model selected at construction")
         if img_path:
             raise ValueError("AgentAIHandler supports text prompts")
@@ -417,8 +491,8 @@ class AgentAIHandler(BaseAiHandler):
         return await self._chat_completion_with_retry(model, messages, temperature)
 
     async def count_input_tokens(self, model: str, patch: str) -> int | None:
-        """Count input for the model selected at construction."""
-        if model != self._model:
+        """Count input for a model selected at construction."""
+        if model not in self._models:
             return None
         return await count_prepared_input_tokens(
             CompletionRoute("openai", "openai", model), patch, base_url=self._base_url, api_key=self._api_key,
@@ -426,8 +500,8 @@ class AgentAIHandler(BaseAiHandler):
         )
 
     async def probe_completion(self, model: str, *, max_tokens: int = 10, timeout: float = 10) -> None:
-        """Check the configured model using the handler's request-owned client."""
-        if model != self._model:
+        """Check a configured model using the handler's request-owned client."""
+        if model not in self._models:
             raise ValueError("AgentAIHandler requires the model selected at construction")
         request = CompletionRequest(
             model=model, transport_model=model, messages=[{"role": "system", "content": "Say ping"}],
@@ -436,7 +510,7 @@ class AgentAIHandler(BaseAiHandler):
         )
         await probe_prepared_chat(
             request, CompletionRoute("openai", "openai", model), base_url=self._base_url, api_key=self._api_key,
-            http_client_factory=self._http_client_factory,
+            http_client_factory=self._http_client_factory, **self._account,
         )
 
     @retry_sdk_completion(lambda: get_settings())
@@ -447,12 +521,13 @@ class AgentAIHandler(BaseAiHandler):
             model=model, transport_model=model, messages=messages, timeout=self._timeout,
             streaming=False, reasoning_effort=self._reasoning_effort,
             temperature=temperature if self._reasoning_effort is None else None,
+            **({output_token_limit_param(model, "openai"): self._max_output_tokens} if self._max_output_tokens else {}),
         )
         route = CompletionRoute("openai", "openai", model)
 
         result, usage = await complete_prepared_chat(
             request, route, base_url=self._base_url, api_key=self._api_key,
-            http_client_factory=self._http_client_factory,
+            http_client_factory=self._http_client_factory, **self._account,
         )
         record_ai_call(
             {
