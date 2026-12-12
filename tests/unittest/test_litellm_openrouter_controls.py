@@ -487,6 +487,22 @@ class TestOpenRouterControls:
         assert "extra_body" not in kwargs
         assert "max_tokens" not in kwargs
 
+        resolved_model, provider, _, _ = get_llm_provider(routed_model)
+        assert (resolved_model, provider) == (model, "openrouter")
+        explicit_model, explicit_provider, _, _ = get_llm_provider(
+            routed_model,
+            custom_llm_provider="openrouter",
+        )
+        assert (explicit_model, explicit_provider) == (model, "openrouter")
+        request = OpenrouterConfig().transform_request(
+            model=resolved_model,
+            messages=[{"role": "user", "content": "test"}],
+            optional_params={},
+            litellm_params={},
+            headers={},
+        )
+        assert request["model"] == model
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("custom_llm_provider", "expected_model", "expected_provider"),
@@ -505,34 +521,6 @@ class TestOpenRouterControls:
         kwargs = await _run(monkeypatch, "openrouter/auto", {}, custom_llm_provider=custom_llm_provider)
         assert kwargs["model"] == expected_model
         assert kwargs["custom_llm_provider"] == expected_provider
-
-    @pytest.mark.parametrize(
-        ("model", "routed_model"),
-        [
-            ("openrouter/auto", "openrouter/openrouter/auto"),
-            ("openrouter/free", "openrouter/openrouter/free"),
-            ("openrouter/fusion", "openrouter/openrouter/fusion"),
-            ("openrouter/pareto-code", "openrouter/openrouter/pareto-code"),
-        ],
-    )
-    def test_router_model_preserves_openrouter_slug(self, model, routed_model):
-        resolved_model, provider, _, _ = get_llm_provider(routed_model)
-        assert resolved_model == model
-        assert provider == "openrouter"
-        explicit_model, explicit_provider, _, _ = get_llm_provider(
-            routed_model,
-            custom_llm_provider="openrouter",
-        )
-        assert explicit_model == model
-        assert explicit_provider == "openrouter"
-        request = OpenrouterConfig().transform_request(
-            model=resolved_model,
-            messages=[{"role": "user", "content": "test"}],
-            optional_params={},
-            litellm_params={},
-            headers={},
-        )
-        assert request["model"] == model
 
     @pytest.mark.asyncio
     async def test_non_openrouter_model_unaffected(self, monkeypatch):

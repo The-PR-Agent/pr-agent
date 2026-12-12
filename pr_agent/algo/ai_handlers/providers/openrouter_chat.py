@@ -8,15 +8,48 @@ from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 
 import httpx
+import openai
 from langchain_openrouter import ChatOpenRouter
 from openrouter import OpenRouter
+from openrouter.errors import OpenRouterError
 from openrouter.utils import RetryConfig
+
+from pr_agent.algo.ai_handlers.completion_retry import retry_after_seconds
 
 if TYPE_CHECKING:
     from langchain_core.messages import UsageMetadata
 
     from pr_agent.algo.ai_handlers.completion_results import CompletionResult
     from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
+
+
+_STATUS_ERRORS = {
+    400: openai.BadRequestError,
+    401: openai.AuthenticationError,
+    404: openai.NotFoundError,
+    422: openai.BadRequestError,
+    429: openai.RateLimitError,
+}
+
+
+def _response_error(status: int | str | None, headers: httpx.Headers | None = None) -> openai.APIError:
+    request = httpx.Request("POST", "/chat/completions")
+    retry_after = retry_after_seconds(headers)
+    message = "OpenRouter request failed"
+    # A 5xx code inside a successful response is not a rejected HTTP request.
+    if type(status) is not int or (status >= 500 and status != 504 and headers is None):
+        error = openai.APIError(message, request=request, body=None)
+        error.status_code = status
+        return error
+    response = httpx.Response(
+        status, request=request, headers={"Retry-After": str(retry_after)} if retry_after is not None else {},
+    )
+    if status in (408, 504):
+        error = openai.APITimeoutError(request=request)
+        error.status_code = status
+        error.response = response
+        return error
+    return _STATUS_ERRORS.get(status, openai.APIStatusError)(message, response=response, body=None)
 
 
 class _OpenRouterHTTPClient:
@@ -38,7 +71,51 @@ class _OpenRouterHTTPClient:
         )
 
     async def send(self, request: httpx.Request, *, stream: bool = False) -> httpx.Response:
-        return await self._client.send(request, stream=stream, auth=None, follow_redirects=False)
+        failure = cause = None
+        try:
+            try:
+                response = await self._client.send(request, stream=stream, auth=None, follow_redirects=False)
+            except httpx.ConnectError:
+                # The legacy transport reconnects once if the connection fails before a response.
+                response = await self._client.send(request, stream=stream, auth=None, follow_redirects=False)
+        except httpx.TransportError as error:
+            clean_request = httpx.Request("POST", "/chat/completions")
+            if isinstance(error, httpx.TimeoutException):
+                failure = _response_error(408)
+            else:
+                failure = openai.APIConnectionError(request=clean_request)
+                failure.status_code = 500
+                cause = type(error)("OpenRouter transport failed", request=clean_request)
+        if failure is not None:
+            raise failure from cause
+
+        if not response.is_success:
+            raise _response_error(response.status_code, response.headers)
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+        if not isinstance(payload, dict):
+            raise _response_error(response.status_code)
+        if provider_error := payload.get("error"):
+            status = provider_error.get("code", 400) if isinstance(provider_error, dict) else 400
+            if type(status) is not int and not (
+                isinstance(status, str) and len(status) == 3 and status.isascii() and status.isdecimal()
+            ):
+                status = None
+            raise _response_error(status)
+        if payload.get("choices") is None:
+            raise _response_error(500)
+        if not payload["choices"]:
+            raise _response_error(None)
+        if response.status_code == 200 and "system_fingerprint" in payload:
+            return response
+        # The SDK expects a 200 and a nullable fingerprint on successful completions.
+        payload.setdefault("system_fingerprint", None)
+        headers = httpx.Headers(response.headers)
+        headers.pop("content-encoding", None)
+        headers.pop("content-length", None)
+        return httpx.Response(200, request=request, headers=headers, json=payload)
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -104,6 +181,10 @@ async def complete_openrouter_chat(
                 model_kwargs={"user": request.user} if request.user is not None else {},
             )
 
-        return await complete_agent_attempt(
-            request.model, request.messages, http_client_factory=http_client_factory, build_model=build_model,
-        )
+        try:
+            return await complete_agent_attempt(
+                request.model, request.messages, http_client_factory=http_client_factory, build_model=build_model,
+            )
+        except OpenRouterError as error:
+            failure = _response_error(error.status_code)
+        raise failure

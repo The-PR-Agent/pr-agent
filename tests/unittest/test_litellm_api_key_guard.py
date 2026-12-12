@@ -6977,43 +6977,40 @@ async def test_openai_gateway_base_does_not_override_compatible_provider_environ
     assert "api_base" not in kwargs
 
 
-@pytest.mark.parametrize(("api_base", "environment_key"), ((None, False), ("", False), (None, True)))
-@pytest.mark.asyncio
-async def test_openrouter_credentials_use_default_endpoint(monkeypatch, api_base, environment_key):
+@pytest.mark.parametrize(("api_base", "key_source"), ((None, "settings"), ("", "settings"),
+                                                    (None, "env"), (None, "missing")))
+async def test_openrouter_uses_only_native_credentials_and_endpoint(monkeypatch, api_base, key_source):
     overrides = {"OPENAI.API_BASE": "https://gateway.example/v1"}
-    key = "native-openrouter-key" if environment_key else "openrouter-key"
-    if environment_key:
-        monkeypatch.setenv("OPENROUTER_API_KEY", key)
-    else:
-        overrides.update({"OPENROUTER.KEY": key, "OPENROUTER.API_BASE": api_base})
+    if key_source == "env":
+        monkeypatch.setenv("OPENROUTER_API_KEY", "router-key")
+    elif key_source == "settings":
+        overrides.update({"OPENROUTER.KEY": "router-key", "OPENROUTER.API_BASE": api_base})
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
 
     kwargs = await _call(LiteLLMAIHandler(), "openrouter/model")
-    assert kwargs["api_key"] == key
-    assert kwargs["api_base"] == "https://openrouter.ai/api/v1"
-
-
-@pytest.mark.asyncio
-async def test_openrouter_without_key_ignores_openai_gateway(monkeypatch):
-    monkeypatch.setattr(
-        litellm_handler,
-        "get_settings",
-        lambda: _make_settings({"OPENAI.API_BASE": "https://gateway.example/v1"}),
-    )
-
-    kwargs = await _call(LiteLLMAIHandler(), "openrouter/model")
-
-    assert "api_base" not in kwargs
+    if key_source == "missing":
+        assert "api_base" not in kwargs
+    else:
+        assert (kwargs["api_key"], kwargs["api_base"]) == ("router-key", "https://openrouter.ai/api/v1")
 
 
 @pytest.mark.usefixtures("native_endpoint_runtime")
-@pytest.mark.parametrize(("floor", "finish", "status"), ((False, None, 200), (True, "length", 200),
-                                                        (False, "stop", 500)))
-@pytest.mark.asyncio
-async def test_prepared_native_openrouter_wire_and_reported_cost(monkeypatch, caplog, floor, finish, status):
+@pytest.mark.parametrize(("floor", "finish", "status", "error_type", "waits", "sends"), (
+    (False, None, None, None, [], 1), (True, "length", None, None, [], 1),
+    (False, "stop", 400, openai.BadRequestError, [], 1), (False, "stop", 422, openai.BadRequestError, [], 1),
+    (False, "stop", 401, openai.AuthenticationError, [], 1), (False, "stop", 403, openai.APIStatusError, [0], 2),
+    (False, "stop", 408, openai.APITimeoutError, [0], 2), (False, "stop", 504, openai.APITimeoutError, [0], 2),
+    (False, "stop", 429, openai.RateLimitError, [7, 7], 3), (False, "stop", 500, openai.APIStatusError, [7, 7], 3),
+    (False, "stop", (200, 429), openai.RateLimitError, [0.5, 0.5], 3),
+    (False, "stop", (200, 503), openai.APIError, [0], 2),
+    (False, "stop", httpx.ConnectError, openai.APIConnectionError, [0.5, 0.5], 6),
+    (False, "stop", httpx.ReadError, openai.APIConnectionError, [0.5, 0.5], 3),
+))
+async def test_prepared_native_openrouter_wire_and_reported_cost(
+    monkeypatch, caplog, floor, finish, status, error_type, waits, sends,
+):
     pytest.importorskip("langchain.agents")
     pytest.importorskip("langchain_openrouter")
-    from openrouter.errors import OpenRouterError
 
     model = "google/gemini-2.5-pro:floor" if floor else "openrouter/auto"
     endpoint = "https://openrouter-fixture.invalid/api/v1"
@@ -7024,9 +7021,9 @@ async def test_prepared_native_openrouter_wire_and_reported_cost(monkeypatch, ca
         "openrouter": {"provider_only": ["google"], "reasoning_max_tokens": 2048, "max_tokens": 8192} if floor else {},
     })
     settings.litellm.custom_llm_provider = "openrouter" if floor else ""
-    settings.config.get = {"num_retries": 1, "add_user_to_requests": floor}.get
-    for module in (litellm_handler, litellm_helpers):
-        monkeypatch.setattr(module, "get_settings", lambda: settings)
+    settings.config.get = {"num_retries": 2, "add_user_to_requests": floor}.get
+    for module in (litellm_handler, litellm_helpers, agent_ai_handler):
+        monkeypatch.setattr(module, "get_settings", lambda **kwargs: settings)
     monkeypatch.setattr(litellm_handler, "fetch_model_context", AsyncMock(return_value=None))
     handler = LiteLLMAIHandler()
     monkeypatch.setattr(handler, "_get_request_user_field", lambda: "synthetic-router-user")
@@ -7034,18 +7031,19 @@ async def test_prepared_native_openrouter_wire_and_reported_cost(monkeypatch, ca
     dispatch = AsyncMock(wraps=handler._acompletion)
     monkeypatch.setattr(handler, "_acompletion", dispatch)
     captured, messages = [], []
+    http_status, error_code = status if isinstance(status, tuple) else (status, status)
 
     def send(request):
         captured.append(request)
-        if len(captured) > 1 and status == 500:
-            return httpx.Response(status, request=request, json={"error": {"code": status, "message": "synthetic"}})
-        return httpx.Response(200, request=request, json={
-            "id": "fixture", "object": "chat.completion", "model": model, "created": 1, "system_fingerprint": None,
-            "choices": [{"index": 0, "finish_reason": finish, "message": {
-                "role": "assistant", "content": "  owned answer  ", "reasoning": "hidden thought",
-            }}],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12, "cost": 0.0042},
-        })
+        if len(captured) > 1 and status:
+            if isinstance(status, type):
+                raise status("upstream private detail", request=request)
+            return httpx.Response(http_status, headers={"Retry-After": "7", "X-Private": "private header"},
+                                  json={"error": {"code": error_code, "message": "upstream private detail"}})
+        payload = _sdk_chat_response(request, model=model, content="  owned answer  ", finish_reason=finish).json()
+        payload["choices"][0]["message"]["reasoning"] = "hidden thought"
+        payload["usage"].update(prompt_tokens=10, completion_tokens=2, total_tokens=12, cost=0.0042)
+        return httpx.Response(200, request=request, json=payload)
 
     transport = httpx.MockTransport(send)
     run = init_run_details()
@@ -7065,26 +7063,40 @@ async def test_prepared_native_openrouter_wire_and_reported_cost(monkeypatch, ca
 
     monkeypatch.setattr(agent_ai_handler, "run_agent_attempt", capture_attempt)
     args = dispatch.await_args.kwargs
-    client = httpx.AsyncClient(transport=transport, auth=("foreign", "foreign"))
-    context = pytest.raises(OpenRouterError) if status == 500 else nullcontext()
+    clients = [httpx.AsyncClient(transport=transport, auth=("foreign", "foreign")) for _ in range(len(waits) + 1)]
+    client_factory = iter(clients).__next__
+
+    @completion_retry.retry_sdk_completion(lambda: settings)
+    async def attempt():
+        return await complete_prepared_chat(
+            plans[0], routes[0], base_url=args["api_base"], api_key=args["api_key"], extra_headers=args["headers"],
+            http_client_factory=client_factory,
+        )
+
+    wait = AsyncMock()
+    monkeypatch.setattr(attempt.retry, "sleep", wait)
+    monkeypatch.setattr(completion_retry, "wait_random_exponential", lambda **kwargs: lambda state: 0.5)
+    context = pytest.raises(error_type, match="OpenRouter|Connection|timed out") if error_type else nullcontext()
     caplog.clear()
     with caplog.at_level("DEBUG"), context as error:
-        output, usage = await complete_prepared_chat(
-            plans[0], routes[0], base_url=args["api_base"], api_key=args["api_key"], extra_headers=args["headers"],
-            http_client_factory=lambda: client,
-        )
+        output, usage = await attempt()
+    assert [call.args[0] for call in wait.await_args_list] == waits
     if error:
-        assert error.value.status_code == status
+        assert error.value.status_code == (500 if isinstance(status, type) else error_code)
+        assert error.value.body is None and not error.value.request.content
+        assert set(getattr(error.value, "response", httpx.Response(200)).headers) <= {"retry-after"}
+        assert "upstream private detail" not in repr(error.value.__cause__)
     else:
         assert (output.text, output.finish_reason) == result == ("  owned answer  ", finish or "stop")
         assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (
             run.prompt_tokens, run.completion_tokens, run.total_tokens,
         ) == (10, 2, 12)
         assert Decimal(str(messages[0].response_metadata["cost"])) == run.total_cost_usd == Decimal("0.0042")
-    assert client.is_closed
-    assert not any(value in caplog.text for value in ("owned-key", "owned answer", "synthetic-prompt"))
-    before, after = captured
-    assert before.method == after.method == "POST"
+    assert all(client.is_closed for client in clients)
+    assert not any(value in caplog.text for value in ("owned-key", "owned answer", "synthetic-prompt",
+                                                       "upstream private detail", "private header"))
+    before, after, *_ = captured
+    assert (len(captured), before.method, after.method) == (1 + sends, "POST", "POST")
     assert str(before.url) == str(after.url) == f"{endpoint}/chat/completions"
     assert json.loads(before.content) == json.loads(after.content)
     assert json.loads(after.content).get("user") == ("synthetic-router-user" if floor else None)
