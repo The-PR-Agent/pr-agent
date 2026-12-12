@@ -14,6 +14,7 @@ from langchain_openai import ChatOpenAI
 from openai import APIError, AsyncOpenAI, BadRequestError, InternalServerError
 from openai.types.chat import ChatCompletion
 
+from pr_agent.algo.ai_handlers.completion_errors import InterruptedStreamError
 from pr_agent.algo.ai_handlers.completion_results import normalize_finish_reason
 
 _ResponseT = TypeVar("_ResponseT")
@@ -91,17 +92,25 @@ class OpenAIStreamingChatModel(ChatOpenAI):
     ) -> AsyncIterator[ChatGenerationChunk]:
         reason = None
         usage = None
-        async with aclosing(super()._astream(messages, stop, run_manager, **kwargs)) as stream:
-            async for chunk in stream:
-                if chunk.generation_info and (finish := chunk.generation_info.pop("finish_reason", None)):
-                    # LiteLLM preserves the upstream reason on a delta carrying text.
-                    reason = finish if chunk.text else _chat_finish_reason(finish)
-                if isinstance(chunk.message, AIMessageChunk) and chunk.message.usage_metadata is not None:
-                    usage = chunk.message.usage_metadata
-                    chunk.message.usage_metadata = None
-                yield chunk
+        try:
+            async with aclosing(super()._astream(messages, stop, run_manager, **kwargs)) as stream:
+                async for chunk in stream:
+                    if chunk.generation_info and (finish := chunk.generation_info.pop("finish_reason", None)):
+                        # LiteLLM preserves the upstream reason on a delta carrying text.
+                        reason = finish if chunk.text else _chat_finish_reason(finish)
+                    if isinstance(chunk.message, AIMessageChunk) and chunk.message.usage_metadata is not None:
+                        usage = chunk.message.usage_metadata
+                        chunk.message.usage_metadata = None
+                    yield chunk
+        except (httpx.ReadError, httpx.ReadTimeout, httpx.RemoteProtocolError) as exc:
+            if not reason or isinstance(exc, httpx.ReadTimeout):
+                raise InterruptedStreamError(
+                    "Connection interrupted while reading the stream",
+                    request=httpx.Request("POST", self.model_name),
+                    body=None,
+                ) from exc
         if not reason:
-            raise APIError(
+            raise InterruptedStreamError(
                 "Stream ended before a finish reason was received",
                 request=httpx.Request("POST", self.model_name),
                 body=None,

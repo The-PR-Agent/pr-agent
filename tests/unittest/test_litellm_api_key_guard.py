@@ -21,9 +21,9 @@ from litellm.exceptions import MidStreamFallbackError
 from litellm.litellm_core_utils.core_helpers import _FINISH_REASON_MAP
 
 import pr_agent.algo.ai_handlers.litellm_ai_handler as litellm_handler
-from pr_agent.algo.ai_handlers import agent_ai_handler, litellm_helpers
+from pr_agent.algo.ai_handlers import agent_ai_handler, completion_retry, litellm_helpers
 from pr_agent.algo.ai_handlers.agent_ai_handler import AgentAIHandler, CompletionResult, run_agent_attempt
-from pr_agent.algo.ai_handlers.completion_errors import EmptyTruncatedResponseError
+from pr_agent.algo.ai_handlers.completion_errors import EmptyTruncatedResponseError, InterruptedStreamError
 from pr_agent.algo.ai_handlers.completion_results import normalize_finish_reason
 from pr_agent.algo.ai_handlers.litellm_ai_handler import DUMMY_LITELLM_API_KEY, LiteLLMAIHandler
 from pr_agent.algo.ai_handlers.providers.openai_compatible import build_openai_compatible_model
@@ -2209,6 +2209,10 @@ def test_agent_result_uses_visible_text_and_native_finish_reason(wire_reason, fi
         {}, {"choices": None}, {"choices": ["invalid"]}, {"choices": [{}]}, {"error": {"code": 500}},
     )),
     ({"choices": [], "error": {"message": "fixture"}}, None, openai.BadRequestError, None),
+    (429, None, openai.RateLimitError, None),
+    (500, None, openai.InternalServerError, None),
+    (None, True, openai.APITimeoutError, None),
+    (None, False, openai.APITimeoutError, None),
     ("  answer  ", "stop", None, "usage"),
     ("  answer  ", "max_tokens", None, "usage"),
     ("  answer  ", "max_tokens", None, "combined"),
@@ -2218,7 +2222,12 @@ def test_agent_result_uses_visible_text_and_native_finish_reason(wire_reason, fi
     ("fixture", "ProviderSpecific", None, "no_usage"),
     ("partial", None, MidStreamFallbackError, "eof"),
     ("partial", "", MidStreamFallbackError, "usage"),
+    *(("partial", None, MidStreamFallbackError, interruption)
+      for interruption in (httpx.ReadError, httpx.ReadTimeout, httpx.RemoteProtocolError)),
+    *(("  answer  ", "stop", None, interruption) for interruption in (httpx.ReadError, httpx.RemoteProtocolError)),
+    ("partial", "stop", MidStreamFallbackError, httpx.ReadTimeout),
     ("", "length", EmptyTruncatedResponseError, "usage"),
+    ("", "length", EmptyTruncatedResponseError, "retry_length"),
     ("partial", None, asyncio.CancelledError, "cancel"),
 ))
 async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeypatch, content, reason, error, stream):
@@ -2227,9 +2236,15 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeyp
     from litellm.llms.openai.openai import OpenAIChatCompletion
 
     endpoint = "https://completion.invalid/v1"
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings({
-        "OPENAI.KEY": "test-key", "OPENAI.API_BASE": endpoint,
-    }))
+    settings = _make_settings({"OPENAI.KEY": "test-key", "OPENAI.API_BASE": endpoint})
+    settings.config.get = {"num_retries": 2, "retry_same_model_on_timeout": reason is True,
+                           "retry_same_model_on_length": stream == "retry_length"}.get
+    for module in (litellm_handler, agent_ai_handler):
+        monkeypatch.setattr(module, "get_settings", lambda: settings)
+    sleep = AsyncMock()
+    for handler in (LiteLLMAIHandler, AgentAIHandler):
+        monkeypatch.setattr(handler._chat_completion_with_retry.retry, "sleep", sleep)
+    rejected = type(content) is int
     requests, closed = [], []
     reading, disconnected = asyncio.Event(), asyncio.Event()
 
@@ -2252,8 +2267,10 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeyp
             yield event({"content": content[4:]}, reason if combined else None, (1, 2, 3) if cumulative else None)
             if reason is not None and not combined:
                 yield event({}, reason)
-            if stream in ("usage", "combined", "cumulative"):
+            if stream in ("usage", "combined", "cumulative") or (isinstance(stream, type) and reason):
                 yield event(counts=(2, 4, 6) if cumulative else (1, 2, 3))
+            if isinstance(stream, type):
+                raise stream("stream interruption")
             if stream != "eof":
                 yield b"data: [DONE]\n\n"
 
@@ -2264,6 +2281,10 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeyp
     def send(request):
         requests.append(request)
         assert request.url == httpx.URL(f"{endpoint}/chat/completions")
+        if rejected:
+            return httpx.Response(content, headers={"retry-after": "7"}, json={"error": {"message": "fixture"}})
+        if error is openai.APITimeoutError:
+            raise httpx.ReadTimeout("fixture timeout", request=request)
         if stream:
             payload = json.loads(request.content)
             assert payload["stream"] is True and payload["stream_options"] == {"include_usage": True}
@@ -2299,14 +2320,16 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeyp
             expected = {"cumulative": (2, 4, 6), "no_usage": (0, 0, 0) if candidate else (13, 1, 14)}
             assert run.num_ai_calls == 1 and counts == expected.get(stream, (1, 2, 3))
             return result
-        expected_error = openai.APIError if candidate and error is MidStreamFallbackError else error
+        expected_error = InterruptedStreamError if candidate and error is MidStreamFallbackError else error
         with pytest.raises(expected_error) as raised:
             await completion
         assert run.num_ai_calls == 0
-        if expected_error is not MidStreamFallbackError:
+        if not rejected and expected_error is not MidStreamFallbackError:
             assert raised.value.body is None
-        assert not litellm_handler._is_rejected_request(raised.value)
-        if expected_error not in (openai.InternalServerError, openai.BadRequestError):
+        classify = completion_retry.is_rejected_request if candidate else litellm_handler._is_rejected_request
+        assert classify(raised.value) is rejected
+        if not rejected and expected_error not in (openai.InternalServerError, openai.BadRequestError,
+                                                   openai.APITimeoutError):
             assert type(raised.value) is expected_error
         if error is MidStreamFallbackError:
             assert litellm_handler._should_retry_same_model(raised.value)
@@ -2325,19 +2348,27 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeyp
                                 lambda **kwargs: build_openai_compatible_model(**kwargs, streaming=True))
         expected = await attempt(legacy)
         before_candidate = len(requests)
+        legacy_sleeps = sleep.await_count
         candidate = AgentAIHandler(
             model="gpt-4o", base_url=endpoint, api_key="test-key", timeout=10, http_client_factory=client,
         )
         actual = await attempt(candidate)
-        if error in (openai.InternalServerError, openai.BadRequestError):
+        if rejected:
+            assert (expected, actual) == (content, content)
+        elif error is openai.APITimeoutError:
+            assert (expected, actual) == (408, None)
+        elif error in (openai.InternalServerError, openai.BadRequestError):
             assert (expected, actual) == (500 if error is openai.InternalServerError else 422, 200)
         else:
             assert actual == expected
         if error is None:
             assert actual == (content, reason if stream == "combined" else _FINISH_REASON_MAP.get(reason, "stop"))
-        assert before_candidate == (2 if error in (openai.APIError, openai.InternalServerError, MidStreamFallbackError)
-                                    else 1)
-        assert len(requests) == before_candidate + 1
+        immediate = (error in (openai.APIError, openai.InternalServerError, MidStreamFallbackError)
+                     or (error is openai.APITimeoutError and reason) or stream == "retry_length")
+        attempts = 3 if rejected else 1 + int(bool(immediate))
+        assert before_candidate == attempts and len(requests) == 2 * attempts
+        assert legacy_sleeps == attempts - 1
+        assert [call.args for call in sleep.await_args_list] == [(7.0 if rejected else 0.0,)] * (2 * (attempts - 1))
         if stream:
             assert len(set(closed)) == len(requests)
         if content == {"choices": []}:
@@ -2350,7 +2381,7 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeyp
                 response = await probe.root_async_client.chat.completions.create(
                     model="gpt-4o", messages=[{"role": "system", "content": "Say ping"}], max_tokens=10,
                 )
-            assert response.choices == [] and len(requests) == before_candidate + 3
+            assert response.choices == [] and len(requests) == 2 * attempts + 2
 
 
 @pytest.mark.parametrize("azure", (False, True))

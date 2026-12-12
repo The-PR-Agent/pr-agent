@@ -4,7 +4,6 @@ import contextlib
 import copy
 import hashlib
 import json
-import math
 import os
 import re
 import shutil  # noqa: F401  (module attribute asserted by tests)
@@ -21,7 +20,7 @@ import openai
 from litellm import acompletion
 from litellm.exceptions import MidStreamFallbackError
 from starlette_context import context
-from tenacity import RetryCallState, retry, retry_if_exception, wait_random_exponential
+from tenacity import RetryCallState, retry, retry_if_exception
 
 try:
     from litellm.llms.anthropic.common_utils import AnthropicModelInfo
@@ -56,6 +55,7 @@ from pr_agent.algo import (
     USER_MESSAGE_ONLY_MODELS,
     normalize_litellm_model,
 )
+from pr_agent.algo.ai_handlers import completion_retry
 from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler, api_version_text
 from pr_agent.algo.ai_handlers.cloud_auth import (
     _BEDROCK_MANTLE_ORIGINAL_SIGNER,  # noqa: F401  (module attribute asserted by tests)
@@ -135,6 +135,10 @@ from pr_agent.algo.ai_handlers.cloud_auth import (
     _vertex_request_credentials,
     _vertex_request_default_adc,
 )
+from pr_agent.algo.ai_handlers.completion_retry import DEFAULT_NUM_RETRIES as DEFAULT_NUM_RETRIES
+from pr_agent.algo.ai_handlers.completion_retry import MAX_CONFIG_NUM_RETRIES as MAX_CONFIG_NUM_RETRIES
+from pr_agent.algo.ai_handlers.completion_retry import MAX_RETRY_AFTER_SECONDS as MAX_RETRY_AFTER_SECONDS
+from pr_agent.algo.ai_handlers.completion_retry import MODEL_RETRIES as MODEL_RETRIES
 from pr_agent.algo.ai_handlers.litellm_helpers import (
     EmptyTruncatedResponseError,
     _close_stream,
@@ -170,10 +174,6 @@ def _message_logging_disabled(settings) -> bool:
     )
 
 
-MODEL_RETRIES = 2
-DEFAULT_NUM_RETRIES = 4
-# Longest Retry-After honored; a longer one waits with jitter instead.
-MAX_RETRY_AFTER_SECONDS = 30
 # Lowest config.max_output_tokens honored; Bedrock Claude with thinking needs this much to answer.
 MIN_MAX_OUTPUT_TOKENS = 4096
 # Session id for requests without PR context; random so no repository data is sent.
@@ -288,114 +288,43 @@ def _coerce_string_list_config(value):
     return None
 
 
-MAX_CONFIG_NUM_RETRIES = 10
-
-
 def _configured_client_retries():
-    """config.num_retries as a non-negative int (unset/invalid = DEFAULT_NUM_RETRIES).
-
-    It is the number of same-model retries of a rejected request (see _is_rejected_request); the
-    completion client's own retries are always off, so this handler's retry is the only layer.
-
-    Invalid values are logged and ignored rather than raised: this is read on the request
-    path, and a config typo should not fail the run nor be wrapped and retried as an API
-    error by the caller's exception handling.
-    """
-    value = get_settings().config.get("num_retries", None)
-    if value is None:
-        return DEFAULT_NUM_RETRIES
-    try:
-        parsed = int(str(value).strip())
-    except ValueError:
-        get_logger().warning(f"Ignoring invalid config.num_retries: {value!r}")
-        return DEFAULT_NUM_RETRIES
-    if parsed < 0:
-        get_logger().warning(f"Ignoring negative config.num_retries: {parsed}")
-        return DEFAULT_NUM_RETRIES
-    if parsed > MAX_CONFIG_NUM_RETRIES:
-        get_logger().warning(
-            f"Clamping config.num_retries from {parsed} to {MAX_CONFIG_NUM_RETRIES}"
-        )
-        return MAX_CONFIG_NUM_RETRIES
-    return parsed
+    return completion_retry.configured_client_retries(get_settings().config.get("num_retries", None))
 
 
 def _should_retry_same_model(exc: BaseException) -> bool:
-    """Whether chat_completion retries the SAME model, before falling back to fallback_models.
+    return completion_retry.should_retry_same_model(exc, get_settings=get_settings)
 
-    With config.retry_same_model_on_timeout set to false, a timed-out call is handed to the
-    fallback-models loop instead of being replayed on the model that just missed the deadline.
-    Request validation errors also surface immediately rather than replaying the same request.
-    An empty, length-truncated response is deterministic for the same request and cap, so it is
-    not replayed unless config.retry_same_model_on_length enables it.
-    """
-    if isinstance(exc, (
-        openai.BadRequestError,
-        openai.UnprocessableEntityError,
-        openai.AuthenticationError,
-        openai.PermissionDeniedError,
-    )):
-        return False
-    if isinstance(exc, openai.APITimeoutError):
-        return _as_bool(get_settings().config.get("retry_same_model_on_timeout", True), default=True)
-    if isinstance(exc, EmptyTruncatedResponseError):
-        return _as_bool(get_settings().config.get("retry_same_model_on_length", False), default=False)
-    return isinstance(exc, openai.APIError)
+
+def _litellm_rejection_status(exc: openai.APIError) -> int | None:
+    if isinstance(exc, openai.RateLimitError):
+        return 429
+    status_code = getattr(exc, "status_code", None)
+    # LiteLLM may synthesize a 5xx status for a 200 that failed to parse.
+    answered = getattr(exc, "litellm_response_headers", None) is not None
+    return status_code if isinstance(status_code, int) and status_code >= 500 and answered else None
 
 
 def _is_rejected_request(exc: BaseException) -> bool:
-    """A 429, a 5xx answer or a connection error, worth replaying after a wait. A 200 that failed to
-    parse also reaches here as a 5xx or APIConnectionError, but with no answer and no transport error."""
-    if not isinstance(exc, openai.APIError):
-        return False
-    if isinstance(exc, (openai.APITimeoutError, MidStreamFallbackError)):
-        return False
-    if isinstance(exc, openai.RateLimitError):
-        return True
-    status_code = getattr(exc, "status_code", None)
-    answered = getattr(exc, "litellm_response_headers", None) is not None
-    if isinstance(status_code, int) and status_code >= 500 and answered:
-        return True
-    cause = exc.__cause__ or exc.__context__
-    while cause is not None:
-        if isinstance(cause, httpx.TransportError) and not isinstance(cause, httpx.TimeoutException):
-            return True
-        cause = cause.__cause__ or cause.__context__
-    return False
+    return not isinstance(exc, MidStreamFallbackError) and completion_retry.is_rejected_request(
+        exc, response_status=_litellm_rejection_status,
+    )
 
 
 def _retry_after_seconds(exc: BaseException) -> float | None:
-    """A finite, positive Retry-After of at most MAX_RETRY_AFTER_SECONDS, in seconds, or None."""
-    headers = getattr(exc, "litellm_response_headers", None)
-    if not headers:
-        return None
-    value = next((v for k, v in headers.items() if k.lower() == "retry-after"), None)
-    try:
-        seconds = float(value)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(seconds) or seconds <= 0 or seconds > MAX_RETRY_AFTER_SECONDS:
-        return None
-    return seconds
+    return completion_retry.retry_after_seconds(getattr(exc, "litellm_response_headers", None))
 
 
 def _stop_same_model_retries(retry_state: RetryCallState) -> bool:
-    """Stop after config.num_retries retries of a rejected request, or MODEL_RETRIES attempts otherwise."""
-    if _is_rejected_request(retry_state.outcome.exception()):
-        return retry_state.attempt_number > _configured_client_retries()
-    return retry_state.attempt_number >= MODEL_RETRIES
+    return completion_retry.stop_same_model_retries(
+        retry_state, is_rejected=_is_rejected_request, configured_retries=_configured_client_retries,
+    )
 
 
 def _same_model_retry_wait(retry_state: RetryCallState) -> float:
-    """Wait the provider's Retry-After, or exponential backoff with jitter, before replaying a rejected
-    request. Timeouts and empty responses are replayed at once, as before."""
-    exc = retry_state.outcome.exception()
-    if not _is_rejected_request(exc):
-        return 0
-    retry_after = _retry_after_seconds(exc)
-    if retry_after is not None:
-        return retry_after
-    return wait_random_exponential(multiplier=1, max=20)(retry_state)
+    return completion_retry.same_model_retry_wait(
+        retry_state, is_rejected=_is_rejected_request, retry_after=_retry_after_seconds,
+    )
 
 
 def _log_anthropic_cache_warning(model: str, reason: str) -> None:

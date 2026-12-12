@@ -8,3 +8,7 @@ class EmptyTruncatedResponseError(openai.APIError):
 
     The handler skips a same-model retry unless config.retry_same_model_on_length is enabled.
     """
+
+
+class InterruptedStreamError(openai.APIError):
+    """An opened completion stream stopped before a complete answer was received."""

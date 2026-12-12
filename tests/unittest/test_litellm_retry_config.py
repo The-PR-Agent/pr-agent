@@ -84,42 +84,26 @@ def _retry_state(error, attempt_number=1):
 
 
 class TestShouldRetrySameModel:
-    def test_default_retries_timeouts(self):
-        # Preserves pre-knob behavior: an unset flag keeps same-model retries on timeout.
-        assert _should_retry_same_model(_timeout_error()) is True
+    @pytest.mark.parametrize(("error", "expected"), [(_timeout_error, True), (_empty_truncated_error, False)])
+    def test_timeout_and_length_defaults(self, error, expected):
+        assert _should_retry_same_model(error()) is expected
 
-    @pytest.mark.parametrize("value", [False, 0, "false", "False", "0", "no", "off", "", "invalid"])
-    def test_disabled_hands_timeout_to_fallback(self, value):
-        get_settings().set("config.retry_same_model_on_timeout", value)
-        assert _should_retry_same_model(_timeout_error()) is False
+    @pytest.mark.parametrize(("key", "error"), zip(KEYS[:2], (_timeout_error, _empty_truncated_error), strict=True))
+    @pytest.mark.parametrize(("value", "expected"), [
+        *((value, True) for value in (True, 1, "true", "TRUE", "1", "yes", "on")),
+        *((value, False) for value in (False, 0, "false", "False", "0", "no", "off", "", "invalid")),
+    ])
+    def test_explicit_timeout_and_length_flags(self, key, error, value, expected):
+        get_settings().set(key, value)
+        assert _should_retry_same_model(error()) is expected
 
-    @pytest.mark.parametrize("value", [True, 1, "true", "TRUE", "1", "yes", "on"])
-    def test_enabled_keeps_retrying(self, value):
-        get_settings().set("config.retry_same_model_on_timeout", value)
-        assert _should_retry_same_model(_timeout_error()) is True
-
-    def test_rate_limit_retries_same_model(self):
-        err = openai.RateLimitError(
+    @pytest.mark.parametrize("error", [
+        openai.RateLimitError(
             "slow down", response=httpx.Response(429, request=httpx.Request("POST", "http://model.invalid")), body=None
-        )
-        assert _should_retry_same_model(err) is True
-
-    def test_other_api_errors_still_retry(self):
-        assert _should_retry_same_model(_api_error()) is True
-
-    def test_length_truncation_does_not_retry_same_model_by_default(self):
-        # An empty, length-capped response is deterministic for the same request and cap.
-        assert _should_retry_same_model(_empty_truncated_error()) is False
-
-    @pytest.mark.parametrize("value", [True, 1, "true", "TRUE", "1", "yes", "on"])
-    def test_length_truncation_retries_when_enabled(self, value):
-        get_settings().set("config.retry_same_model_on_length", value)
-        assert _should_retry_same_model(_empty_truncated_error()) is True
-
-    @pytest.mark.parametrize("value", [False, 0, "false", "False", "0", "no", "off"])
-    def test_length_truncation_hands_to_fallback_when_disabled(self, value):
-        get_settings().set("config.retry_same_model_on_length", value)
-        assert _should_retry_same_model(_empty_truncated_error()) is False
+        ), _api_error(),
+    ])
+    def test_rate_limit_and_other_api_errors_retry(self, error):
+        assert _should_retry_same_model(error) is True
 
     def test_empty_truncated_error_is_an_api_error(self):
         # retry_with_fallback_models advances to the next model only for openai.APIError subclasses.
@@ -152,30 +136,21 @@ class TestShouldRetrySameModel:
 
 class TestAsBool:
     def test_non_string_non_bool_falls_back_to_default(self):
-        assert _as_bool(object(), default=True) is True
-        assert _as_bool(None, default=False) is False
+        assert _as_bool(object(), default=True) is True and _as_bool(None, default=False) is False
 
 
 class TestConfiguredClientRetries:
-    def test_shipped_default(self):
+    @pytest.mark.parametrize("unset", (False, True))
+    def test_handler_default(self, unset):
+        if unset:
+            get_settings().set("config.num_retries", None)
         assert _configured_client_retries() == DEFAULT_NUM_RETRIES
 
-    def test_unset_means_handler_default(self):
-        get_settings().set("config.num_retries", None)
-        assert _configured_client_retries() == DEFAULT_NUM_RETRIES
-
-    @pytest.mark.parametrize("value,expected", [(0, 0), (2, 2), ("0", 0), (" 3 ", 3)])
-    def test_valid_values_parse(self, value, expected):
-        get_settings().set("config.num_retries", value)
-        assert _configured_client_retries() == expected
-
-    @pytest.mark.parametrize("value", ["abc", "1.5", "", -1, "-2"])
-    def test_invalid_values_are_ignored_not_raised(self, value):
-        get_settings().set("config.num_retries", value)
-        assert _configured_client_retries() == DEFAULT_NUM_RETRIES
-
-    @pytest.mark.parametrize("value,expected", [(11, 10), (100, 10), ("15", 10)])
-    def test_excessive_values_are_clamped(self, value, expected):
+    @pytest.mark.parametrize(("value", "expected"), [
+        (0, 0), (2, 2), ("0", 0), (" 3 ", 3), (11, 10), (100, 10), ("15", 10),
+        *((value, DEFAULT_NUM_RETRIES) for value in ("abc", "1.5", "", -1, "-2")),
+    ])
+    def test_configured_values_parse_use_default_or_clamp(self, value, expected):
         get_settings().set("config.num_retries", value)
         assert _configured_client_retries() == expected
 
@@ -212,15 +187,13 @@ class TestIsRejectedRequest:
 
 
 class TestRetryAfterSeconds:
-    @pytest.mark.parametrize("value,expected", [("7", 7.0), ("0.5", 0.5), (" 30 ", 30.0)])
-    def test_honored(self, value, expected):
-        assert _retry_after_seconds(_rate_limit_error({"Retry-After": value})) == expected
-
-    @pytest.mark.parametrize("value", [
-        "nan", "inf", "1e400", "-1", "0", "31", "86400", "soon", "Wed, 21 Oct 2026 07:28:00 GMT",
+    @pytest.mark.parametrize(("header", "value", "expected"), [
+        ("Retry-After", "7", 7.0), ("Retry-After", "0.5", 0.5), ("Retry-After", " 30 ", 30.0),
+        *(("retry-after", value, None) for value in
+          ("nan", "inf", "1e400", "-1", "0", "31", "86400", "soon", "Wed, 21 Oct 2026 07:28:00 GMT")),
     ])
-    def test_ignored(self, value):
-        assert _retry_after_seconds(_rate_limit_error({"retry-after": value})) is None
+    def test_honors_only_usable_values(self, header, value, expected):
+        assert _retry_after_seconds(_rate_limit_error({header: value})) == expected
 
     def test_missing(self):
         assert _retry_after_seconds(_rate_limit_error()) is None
@@ -228,8 +201,9 @@ class TestRetryAfterSeconds:
 
 
 class TestSameModelRetrySchedule:
-    def test_rejected_request_waits_retry_after(self):
-        assert _same_model_retry_wait(_retry_state(_rate_limit_error({"retry-after": "7"}))) == 7.0
+    @pytest.mark.parametrize("error,delay", [(_rate_limit_error({"retry-after": "7"}), 7.0), (_timeout_error(), 0)])
+    def test_retry_after_and_timeout_waits(self, error, delay):
+        assert _same_model_retry_wait(_retry_state(error)) == delay
 
     @pytest.mark.parametrize("value", [None, "nan", "-1", "0", "3600"])
     def test_rejected_request_without_usable_retry_after_waits_with_jitter(self, value):
@@ -238,17 +212,11 @@ class TestSameModelRetrySchedule:
             wait = _same_model_retry_wait(_retry_state(_rate_limit_error(headers), attempt))
             assert 0 <= wait <= min(20, 2 ** (attempt - 1))
 
-    def test_timeout_is_replayed_at_once(self):
-        assert _same_model_retry_wait(_retry_state(_timeout_error())) == 0
-
-    @pytest.mark.parametrize("num_retries,expected_attempts", [(None, DEFAULT_NUM_RETRIES + 1), (0, 1), (2, 3)])
-    def test_rejected_request_stops_after_num_retries(self, num_retries, expected_attempts):
+    @pytest.mark.parametrize(("error", "num_retries", "attempts"), [
+        (_rate_limit_error, None, DEFAULT_NUM_RETRIES + 1), (_rate_limit_error, 0, 1), (_rate_limit_error, 2, 3),
+        (_timeout_error, 0, MODEL_RETRIES), (_timeout_error, 7, MODEL_RETRIES),
+    ])
+    def test_rejected_requests_and_timeouts_stop_on_schedule(self, error, num_retries, attempts):
         get_settings().set("config.num_retries", num_retries)
-        stops = [_stop_same_model_retries(_retry_state(_rate_limit_error(), n)) for n in range(1, 8)]
-        assert stops.index(True) + 1 == expected_attempts
-
-    @pytest.mark.parametrize("num_retries", [0, 7])
-    def test_timeout_keeps_model_retries(self, num_retries):
-        get_settings().set("config.num_retries", num_retries)
-        stops = [_stop_same_model_retries(_retry_state(_timeout_error(), n)) for n in range(1, 8)]
-        assert stops.index(True) + 1 == MODEL_RETRIES
+        stops = [_stop_same_model_retries(_retry_state(error(), n)) for n in range(1, 8)]
+        assert stops.index(True) + 1 == attempts
