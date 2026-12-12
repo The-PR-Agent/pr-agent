@@ -94,15 +94,16 @@ def test_langfuse_attempts_respect_independent_outcomes_and_privacy(record_succe
     tracer, exporter = build_in_memory_tracer()
     observe = partial(langfuse_model_attempt, tracer, "openai", "gpt-4o", MESSAGES, include_content=False,
                       record_success=record_success, record_failure=record_failure)
-    outcome = RateLimited("SECRET-ERROR")
     with pytest.raises(RateLimited) as error, observe():
-        raise outcome
+        raise (outcome := RateLimited("SECRET-ERROR"))
     assert error.value is outcome
     with pytest.raises(CancelledError), observe():
         raise CancelledError
-    flags = TraceFlags(TraceFlags.SAMPLED if explicit_parent else TraceFlags.DEFAULT)
-    parent = NonRecordingSpan(SpanContext(1, 2, False, flags))
-    with use_span(parent), observe(parent_context=set_span_in_context(parent) if explicit_parent else None) as attempt:
+    flags = TraceFlags.SAMPLED if explicit_parent else TraceFlags.DEFAULT
+    parent = NonRecordingSpan(SpanContext(1, 2, False, TraceFlags(flags)))
+    options = {"parent_context": set_span_in_context(parent) if explicit_parent else None,
+               "parent_attributes": {"session.id": "session", "langfuse.trace.name": "x" * 201, "bad": "SECRET-EXTRA"}}
+    with use_span(parent), observe(**options) as attempt:
         attempt.response = SimpleNamespace(
             text="SECRET-ANSWER", usage_metadata={"input_tokens": 31, "input_token_details": {"cache_read": 5}},
             response_metadata=None,
@@ -117,6 +118,7 @@ def test_langfuse_attempts_respect_independent_outcomes_and_privacy(record_succe
         assert span.attributes["langfuse.observation.type"] == "generation"
         expected_parent = parent.get_span_context() if explicit_parent and span is spans[-1] else None
         assert span.parent == expected_parent
+        assert span.attributes.get("session.id") == ("session" if expected_parent else None)
         assert ("langfuse.trace.name" in span.attributes) == (expected_parent is None)
         assert span.end_time >= span.start_time
         assert "redacted-by-litellm" in span.attributes["langfuse.observation.input"]

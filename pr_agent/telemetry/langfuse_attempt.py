@@ -42,6 +42,7 @@ def langfuse_model_attempt(
     record_failure: bool,
     include_content: bool,
     parent_context: Context | None = None,
+    parent_attributes: Mapping[str, str] | None = None,
     temperature: float | None = None,
     environment: str | None = None,
 ) -> Iterator[LangfuseAttempt]:
@@ -61,6 +62,11 @@ def langfuse_model_attempt(
             attributes = _generation_attributes(
                 attempt, provider, model, messages, temperature, environment, include_content, is_root, ended_ns, error
             )
+            if not is_root and parent_attributes is not None:
+                for key in ("session.id", "langfuse.trace.name"):
+                    value = parent_attributes.get(key)
+                    if isinstance(value, str) and len(value) <= 200:
+                        attributes[key] = value
             span = tracer.start_span(SPAN_NAME, context=context, start_time=started_ns, attributes=attributes)
             try:
                 span.set_status(Status(StatusCode.OK if error is None else StatusCode.ERROR))

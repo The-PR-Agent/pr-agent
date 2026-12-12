@@ -33,18 +33,17 @@ def _install_fake_langfuse(monkeypatch, *, teardown_failure=False):
         captured.update(session_id=session_id, trace_name=trace_name)
         yield
 
-    class FakeClient:
-        @contextlib.contextmanager
-        def start_as_current_observation(self, **kwargs):
-            captured.update(kwargs)
-            try:
-                yield
-            finally:
-                if teardown_failure:
-                    raise RuntimeError("span flush failed")
+    @contextlib.contextmanager
+    def fake_observation(**kwargs):
+        captured.update(kwargs)
+        try:
+            yield
+        finally:
+            if teardown_failure:
+                raise RuntimeError("span flush failed")
 
     fake_langfuse = types.ModuleType("langfuse")
-    fake_langfuse.get_client = lambda: FakeClient()
+    fake_langfuse.get_client = lambda: types.SimpleNamespace(start_as_current_observation=fake_observation)
     fake_langfuse.propagate_attributes = fake_propagate_attributes
     monkeypatch.setitem(sys.modules, "langfuse", fake_langfuse)
     return captured
@@ -52,20 +51,18 @@ def _install_fake_langfuse(monkeypatch, *, teardown_failure=False):
 
 def _attempt(tracer, parent, environment=None):
     return langfuse_model_attempt(
-        tracer, "openai", "gpt-4o", [{"role": "user", "content": MARKER}], record_success=True,
-        record_failure=True, include_content=False, parent_context=parent.context, environment=environment,
+        tracer, "openai", "gpt-4o", [{"role": "user", "content": MARKER}], record_success=True, record_failure=True,
+        include_content=False, parent_context=parent.context, parent_attributes=parent.attributes,
+        environment=environment,
     )
 
 
 def _assert_outcome_preserved(context_manager, outcome):
-    try:
-        with context_manager:
-            if outcome is not None:
-                raise outcome
-    except BaseException as caught:
-        assert caught is outcome
-    else:
-        assert outcome is None
+    expected = pytest.raises(type(outcome)) if outcome is not None else contextlib.nullcontext()
+    with expected as caught, context_manager:
+        if outcome is not None:
+            raise outcome
+    assert caught is None if outcome is None else caught.value is outcome
 
 
 @pytest.mark.parametrize(("teardown_failure", "outcome"), [
@@ -109,7 +106,7 @@ def foreign_baggage():
     ({"mosaico-root-task-name": "task"}, None, SPAN | {NAME: "task"}),
     ({"mosaico-root-task-id": "broken", "mosaico-root-task-name": ""}, None, SPAN | {NAME: ""}),
     ({"mosaico-root-task-name": "é" * 201}, None, SPAN),
-    ({"mosaico-root-task-name": "é"}, None, SPAN | {NAME: "é"}),
+    ({"mosaico-root-task-name": "é" * 200}, None, SPAN | {NAME: "é" * 200}),
     ({}, None, None),
 ], ids=["full", "trace-only", "parent-only", "name-only", "invalid-and-name", "long-name", "short-non-ascii", "empty"])
 def test_parent_matches_root_context_matrix(meta, parent_id, attributes, ambient):
@@ -129,9 +126,10 @@ def test_parent_matches_root_context_matrix(meta, parent_id, attributes, ambient
     root, child = spans[AGENT_NAME], spans["litellm_request"]
     assert dict(root.attributes) == attributes | {"langfuse.environment": "staging"}
     assert child.attributes["langfuse.environment"] == "staging"
-    assert dict(parent.attributes) == {k: v for k, v in attributes.items() if k in (NAME, "session.id")}
-    assert child.parent == root.context and child.context.trace_id == root.context.trace_id
-    assert len(parent.context) == 1  # only the parent span, never ambient state
+    keys = (NAME, "session.id")
+    assert dict(parent.attributes) == {key: attributes[key] for key in keys if key in attributes}
+    assert {key: child.attributes[key] for key in keys if key in child.attributes} == dict(parent.attributes)
+    assert child.parent == root.context and child.context.trace_id == root.context.trace_id and len(parent.context) == 1
     assert (root.context.trace_id == TRACE) == (AS_ROOT in attributes)
     assert ambient_span is None or root.context.trace_id != ambient_span.context.trace_id
     if parent_id is None:
