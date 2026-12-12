@@ -91,7 +91,26 @@ _ANTHROPIC_MODELS = ("claude-sonnet-5", "claude-opus-4-6", "claude-opus-4-8")
 _ANTHROPIC_ADAPTIVE_MODELS = ("claude-sonnet-5", "claude-opus-4-8")
 _ANTHROPIC_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 _ANTHROPIC_BASE_URL = "https://api.anthropic.com"
-_ANTHROPIC_CREDENTIAL = re.compile(r"[!-~]+")
+_CREDENTIAL = re.compile(r"[!-~]+")
+# The direct Gemini Developer API models verified for this route, with each one's default API version.
+_GEMINI_VERSIONS = {
+    "gemini-2.5-pro": "v1beta", "gemini-3-flash-preview": "v1alpha", "gemini-3.7-flash": "v1alpha",
+    "gemini-3.8-flash": "v1alpha",
+}
+_GEMINI_ORIGIN = "https://generativelanguage.googleapis.com"
+_GEMINI_API_BASE = re.compile(re.escape(_GEMINI_ORIGIN) + r"/(v1|v1alpha|v1beta)/?")
+# The input window the pinned LiteLLM metadata reports for each model, so budgeting needs no LiteLLM import.
+_GEMINI_MODEL_INFO = dict.fromkeys((f"gemini/{name}" for name in _GEMINI_VERSIONS), {"max_input_tokens": 1_048_576})
+# The requested effort each model's prepared request carries. The 2.5 budget and 3.x level tables allow no others.
+_GEMINI_EFFORTS = {
+    "gemini-2.5-pro": {"medium": "medium"},
+    "gemini-3-flash-preview": {level: level for level in ("none", "minimal", "low", "medium", "high")},
+    **dict.fromkeys(("gemini-3.7-flash", "gemini-3.8-flash"), {
+        "none": "none", "minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "high",
+        "max": "high",
+    }),
+}
+_GEMINI_TEMPERATURE_MODELS = ("gemini-2.5-pro", "gemini-3-flash-preview")
 # Headers the Messages request owns. LiteLLM sends an explicit value beside its own instead of replacing it.
 _ANTHROPIC_OWNED_HEADERS = ("anthropic-beta", "anthropic-version", "authorization", "x-api-key")
 # Settings that Azure mode reproduces for the verified GPT-4o Chat Completions route.
@@ -202,11 +221,57 @@ def _capture_anthropic_route(settings, models: tuple[str, ...], request_headers:
     token = None if key else os.environ.get("ANTHROPIC_AUTH_TOKEN") or None
     credential = key or token
     if (
-        not isinstance(credential, str) or not _ANTHROPIC_CREDENTIAL.fullmatch(credential)
+        not isinstance(credential, str) or not _CREDENTIAL.fullmatch(credential)
         or credential.startswith(("oidc/", "sk-ant-oat"))
     ):
         raise ValueError("Configured Anthropic AgentAIHandler requires a captured API key or literal bearer")
     return {"api_key": key or "", "auth_token": token}
+
+
+def _gemini_model_name(model: object) -> str | None:
+    name = model.removeprefix("gemini/") if isinstance(model, str) and model.startswith("gemini/") else None
+    return name if name in _GEMINI_VERSIONS else None
+
+
+def _capture_gemini_route(settings, models: tuple[str, ...], request_headers: Mapping[str, object]) -> dict:
+    """Capture the first-party Developer API route verified for the supported Gemini models with a captured key."""
+    from pr_agent.algo.utils import normalize_configured_reasoning_effort
+
+    if any(_gemini_model_name(model) is None for model in models):
+        raise ValueError(f"Configured Gemini AgentAIHandler requires gemini/ {', '.join(_GEMINI_VERSIONS)} models")
+    base = next((value for name in PROVIDER_API_BASE_ENV_VARS["gemini"] if (value := os.environ.get(name))), None)
+    match = _GEMINI_API_BASE.fullmatch(base) if base is not None else None
+    if base is not None and match is None:
+        raise ValueError(f"Configured Gemini AgentAIHandler requires a {_GEMINI_ORIGIN}/v1, /v1alpha or /v1beta base")
+    names = [name.lower() for name in request_headers]
+    # Only the lowercase x-goog-api-key header replaces the captured key; LiteLLM sends other spellings beside it.
+    if (
+        len(set(names)) != len(names) or not all(isinstance(value, str) for value in request_headers.values())
+        or "authorization" in names or names.count("x-goog-api-key") != int("x-goog-api-key" in request_headers)
+        or not _CREDENTIAL.fullmatch(request_headers.get("x-goog-api-key", "-"))
+    ):
+        raise ValueError("Configured Gemini AgentAIHandler requires unique string headers and no authorization header")
+    key = settings.get(PROVIDER_SETTING_PATHS["gemini"]["api_key"], None) or next(
+        (value for name in PROVIDER_API_KEY_ENV_VARS["gemini"] if (value := os.environ.get(name))), None,
+    )
+    if not isinstance(key, str) or not _CREDENTIAL.fullmatch(key):
+        raise ValueError("Configured Gemini AgentAIHandler requires a captured API key")
+    config = settings.config
+    no_temperature = _capture_no_temperature_models(config)
+    effort = normalize_configured_reasoning_effort(
+        getattr(config, "reasoning_effort", None), warn=lambda message: get_logger().warning(message),
+    )
+    controls = {}
+    for model in models:
+        name = _gemini_model_name(model)
+        if effort not in _GEMINI_EFFORTS[name]:
+            raise ValueError(f"Gemini AgentAIHandler does not support reasoning_effort {effort} for {name}")
+        controls[model] = {
+            "base_url": f"{_GEMINI_ORIGIN}/{match[1] if match else _GEMINI_VERSIONS[name]}",
+            "effort": _GEMINI_EFFORTS[name][effort],
+            "temperature": name in _GEMINI_TEMPERATURE_MODELS and not _listed(model, no_temperature),
+        }
+    return {"api_key": key, "controls": controls}
 
 
 def _listed(model: str, names) -> bool:
@@ -217,6 +282,13 @@ def _listed(model: str, names) -> bool:
         isinstance(entry, str) and entry.strip() and (model == entry.strip() or model.endswith("/" + entry.strip()))
         for entry in names or ()
     )
+
+
+def _capture_no_temperature_models(config) -> list[str]:
+    names = config.get("no_temperature_models", None) or []
+    if not isinstance(names, list | tuple) or not all(isinstance(entry, str) and entry.strip() for entry in names):
+        raise ValueError("AgentAIHandler requires a list of no_temperature_models names")
+    return names
 
 
 def _capture_anthropic_controls(settings, models: tuple[str, ...], cap: int) -> dict[str, dict]:
@@ -232,11 +304,7 @@ def _capture_anthropic_controls(settings, models: tuple[str, ...], cap: int) -> 
         "claude_extended_thinking_models_override", [],
     ):
         raise ValueError("Anthropic AgentAIHandler does not support Claude thinking model overrides")
-    no_temperature = config.get("no_temperature_models", None) or []
-    if not isinstance(no_temperature, list | tuple) or not all(
-        isinstance(entry, str) and entry.strip() for entry in no_temperature
-    ):
-        raise ValueError("Anthropic AgentAIHandler requires a list of no_temperature_models names")
+    no_temperature = _capture_no_temperature_models(config)
     additional_reasoning = coerce_string_list_config(config.get("additional_reasoning_effort_models", None))
     if additional_reasoning is None or not all(
         isinstance(entry, str) and entry.strip() for entry in additional_reasoning
@@ -447,12 +515,14 @@ async def complete_prepared_chat(
 
         if route.transport == "gemini" and auth_token is not None:
             raise ValueError("Gemini Developer API uses API-key authentication")
-        return await complete_gemini(
+        result = await complete_gemini(
             request, route, base_url=base_url, api_key=api_key, auth_token=auth_token,
             vertex_project=vertex_project, vertex_location=vertex_location,
             vertex_adc_snapshot=vertex_adc_snapshot, vertex_adc=vertex_adc,
             extra_headers=extra_headers, http_client_factory=http_client_factory,
         )
+        assert result is not None
+        return result
     if route.transport == "bedrock":
         from pr_agent.algo.ai_handlers.providers.bedrock_converse import complete_bedrock_converse
 
@@ -652,7 +722,7 @@ def _normalize_claude_prompts(model: str, system_prompt: str, user_prompt: str) 
 
 
 class AgentAIHandler(BaseAiHandler):
-    """Programmatic text chat for GPT-4o and the direct GPT-6 defaults, or configured Azure GPT-4o and direct Claude."""
+    """Programmatic text chat for GPT-4o and the direct GPT-6 defaults, or configured Azure GPT-4o, Claude or Gemini."""
 
     def __init__(
         self,
@@ -686,6 +756,7 @@ class AgentAIHandler(BaseAiHandler):
         self._account = {}
         self._azure = None
         self._anthropic = None
+        self._gemini = None
         self._cache_points = None
         self._auth_token = None
         self._tracing = None
@@ -725,14 +796,16 @@ class AgentAIHandler(BaseAiHandler):
         is_anthropic = not is_azure and any(
             isinstance(model, str) and model.removeprefix("anthropic/").startswith("claude") for model in models
         )
+        is_gemini = not is_azure and any(isinstance(model, str) and model.startswith("gemini/") for model in models)
         options = capture_openai_request_options(settings, os.environ)
         request_headers = capture_request_headers(settings)
         defaults = capture_openai_header_defaults(os.environ, request_headers)
-        if (organization := options.get("organization")) and not is_azure and not is_anthropic:
+        if (organization := options.get("organization")) and not is_azure and not is_anthropic and not is_gemini:
             request_headers = {name: value for name, value in request_headers.items() if name.lower() != _ORGANIZATION}
             request_headers["OpenAI-Organization"] = organization
         azure = _capture_azure_route(settings, models) if is_azure else None
         anthropic = _capture_anthropic_route(settings, models, request_headers) if is_anthropic else None
+        gemini = _capture_gemini_route(settings, models, request_headers) if is_gemini else None
         if azure is not None:
             no_temperature = settings.get("CONFIG.NO_TEMPERATURE_MODELS", None) or []
             if not isinstance(no_temperature, list | tuple) or any(
@@ -744,12 +817,12 @@ class AgentAIHandler(BaseAiHandler):
                 raise ValueError(
                     "Langfuse model attempts require a non-streaming first-party OpenAI Chat Completions route"
                 )
-        elif anthropic is not None:
+        elif anthropic is not None or gemini is not None:
             seed = configured_request_seed(
                 settings.config.get("seed", -1), warn=lambda message: get_logger().warning(message),
             )
             if service_tier is not None or tracing is not None or seed >= 0:
-                raise ValueError("Anthropic AgentAIHandler does not support service_tier, a fixed seed, or tracing")
+                raise ValueError("This AgentAIHandler route does not support service_tier, a fixed seed or tracing")
         elif any(
             not isinstance(model, str) or model.removeprefix("openai/") not in _PROGRAMMATIC_OPENAI_REASONING_MODELS
             for model in models
@@ -768,18 +841,20 @@ class AgentAIHandler(BaseAiHandler):
                 import httpx2
 
                 http_client_factory = httpx2.AsyncClient  # The Anthropic SDK accepts only its own HTTPX client.
+        elif gemini:
+            base_url, secret = _GEMINI_ORIGIN, gemini["api_key"]
         else:
             base_url = options.get("api_base") or _DIRECT_OPENAI_CHAT_BASE_URL
             secret = options.get("api_key") or os.environ.get("OPENAI_API_KEY") or ""
         handler = cls(
-            model="gpt-4o" if azure or anthropic else models[0], base_url=base_url, api_key=secret,
+            model="gpt-4o" if azure or anthropic or gemini else models[0], base_url=base_url, api_key=secret,
             timeout=settings.config.ai_timeout, http_client_factory=http_client_factory,
         )
         handler._models = models
         handler._tracing = tracing
         if azure:
             handler._api_key, handler._azure = azure["api_key"], azure
-        handler._reasoning_effort = None if azure or anthropic else "medium" if effort is None else effort
+        handler._reasoning_effort = None if azure or anthropic or gemini else "medium" if effort is None else effort
         handler._service_tier = service_tier
         handler._send_request_user = _as_bool_setting(
             settings.config.get("add_user_to_requests", False), setting_name="CONFIG.ADD_USER_TO_REQUESTS",
@@ -789,7 +864,7 @@ class AgentAIHandler(BaseAiHandler):
             setting_name="LITELLM.ADD_SESSION_ID_TO_REQUESTS",
         )
         handler._seed_setting = settings.config.get("seed", -1)
-        handler._image_input = not (azure or anthropic)
+        handler._image_input = not (azure or anthropic or gemini)
         handler._max_output_tokens = configured_request_output_cap(
             settings.config.get("max_output_tokens", 0), warn=lambda message: get_logger().warning(message),
         )
@@ -808,6 +883,11 @@ class AgentAIHandler(BaseAiHandler):
             handler._account = {"extra_headers": request_headers}
             handler.get_output_token_limit = handler._anthropic_output_limit
             handler.normalize_request_prompts = _normalize_claude_prompts
+        if gemini:
+            handler._api_key, handler._gemini = gemini["api_key"], gemini["controls"]
+            handler._account = {"extra_headers": request_headers}
+            # LiteLLM validates these points for Gemini but never sends them.
+            capture_cache_control_injection_points(settings.get("LITELLM.CACHE_CONTROL_INJECTION_POINTS", None))
         handler.get_output_token_reserve = handler._get_configured_output_token_reserve
         return handler
 
@@ -815,10 +895,8 @@ class AgentAIHandler(BaseAiHandler):
         """Resolve the model window with the same override and clamp policy as the legacy handler."""
         from pr_agent.algo.token_budget import get_max_input_tokens, get_max_tokens
 
-        options = (
-            {"model_info_lookup": _AZURE_GPT4O_MODEL_INFO.get}
-            if self._azure and model in _AZURE_GPT4O_MODEL_INFO else {}
-        )
+        info = _AZURE_GPT4O_MODEL_INFO if self._azure else _GEMINI_MODEL_INFO if self._gemini else {}
+        options = {"model_info_lookup": info.get} if model in info else {}
         window = get_max_tokens(model, ignore_max_model_tokens=ignore_max_model_tokens, **options)
         return window, get_max_input_tokens(model)
 
@@ -854,6 +932,8 @@ class AgentAIHandler(BaseAiHandler):
         if self._anthropic:
             name = _anthropic_model_name(model)
             return name, CompletionRoute("anthropic", "anthropic", name), {"auth_token": self._auth_token}
+        if self._gemini:
+            return model, CompletionRoute("gemini", "gemini", model), {}
         if not self._azure:
             return model, CompletionRoute("openai", "openai", model), {}
         deployment_id = self.deployment_id or None
@@ -909,10 +989,13 @@ class AgentAIHandler(BaseAiHandler):
             return 0  # Azure GPT-4o uses the local TokenHandler estimate.
         if model not in self._models:
             return None
-        if self._anthropic:
+        if self._anthropic or self._gemini:
+            route = (
+                CompletionRoute("anthropic", "anthropic", _anthropic_model_name(model)) if self._anthropic
+                else CompletionRoute("gemini", "gemini", model)
+            )
             return await count_prepared_input_tokens(
-                CompletionRoute("anthropic", "anthropic", _anthropic_model_name(model)), patch,
-                base_url=self._base_url, api_key=self._api_key, timeout=self._timeout,
+                route, patch, base_url=self._base_url, api_key=self._api_key, timeout=self._timeout,
                 http_client_factory=self._http_client_factory, auth_token=self._auth_token,
             )
         return await count_prepared_input_tokens(
@@ -926,6 +1009,21 @@ class AgentAIHandler(BaseAiHandler):
             raise ValueError("AgentAIHandler requires the model selected at construction")
         if self._anthropic:
             raise ValueError("Anthropic AgentAIHandler does not support probes")
+        if self._gemini:
+            from pr_agent.algo.ai_handlers.providers.gemini_developer import complete_gemini
+
+            request = CompletionRequest(
+                model=model, transport_model=model, timeout=timeout, streaming=False, max_tokens=max_tokens,
+                messages=[{"role": "system", "content": "Say ping"}, {"role": "user", "content": "."}],
+            )
+            await complete_gemini(
+                request, CompletionRoute("gemini", "gemini", model),
+                base_url=self._gemini[model]["base_url"], api_key=self._api_key, auth_token=None,
+                vertex_project=None, vertex_location=None, vertex_adc=None, vertex_adc_snapshot=None,
+                extra_headers=self._request_account().get("extra_headers"),
+                http_client_factory=self._http_client_factory, probe=True,
+            )
+            return
         routed, route, credentials = self._route(model)
         request = CompletionRequest(
             model=routed, transport_model=routed, messages=[{"role": "system", "content": "Say ping"}],
@@ -957,6 +1055,15 @@ class AgentAIHandler(BaseAiHandler):
                 cache_control_injection_points=self._cache_points,
             )
             return await self._complete_and_record(model, request, route, credentials)
+        if self._gemini:
+            routed, route, credentials = self._route(model)
+            control = self._gemini[model]
+            request = CompletionRequest(
+                model=routed, transport_model=routed, messages=messages, timeout=self._timeout, streaming=False,
+                reasoning_effort=control["effort"], temperature=temperature if control["temperature"] else None,
+                max_tokens=self._max_output_tokens or None,
+            )
+            return await self._complete_and_record(model, request, route, credentials, base_url=control["base_url"])
         effort = self._reasoning_effort
         if effort is not None:
             effort = clamp_gpt6_reasoning_effort(
@@ -985,18 +1092,24 @@ class AgentAIHandler(BaseAiHandler):
 
     async def _complete_and_record(
         self, model: str, request: CompletionRequest, route: CompletionRoute, credentials: dict,
+        base_url: str | None = None,
     ) -> tuple[str, str | None]:
         result, usage = await complete_prepared_chat(
-            request, route, base_url=self._base_url, api_key=self._api_key,
+            request, route, base_url=base_url or self._base_url, api_key=self._api_key,
             http_client_factory=self._http_client_factory, tracing=self._tracing, **self._request_account(),
             **credentials,
         )
+        cache_tokens = dict(result.reported_cache_tokens)
+        if self._gemini and usage is not None:
+            # Gemini reports its cache reads in the usage details, not in the response metadata.
+            if cache_read := run_details._read_token_field(usage.get("input_token_details"), "cache_read"):
+                cache_tokens["cache_read_input_tokens"] = cache_read
         record_ai_call(
             {
                 "prompt_tokens": usage["input_tokens"],
                 "completion_tokens": usage["output_tokens"],
                 "total_tokens": usage["total_tokens"],
-                **result.reported_cache_tokens,
+                **cache_tokens,
             } if usage is not None else None,
             model=model, cost_usd=result.cost_usd,
         )

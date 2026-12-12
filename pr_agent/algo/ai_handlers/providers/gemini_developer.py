@@ -77,6 +77,7 @@ class _GeminiChat(BaseChatModel):
     request_headers: dict[str, str] = Field(exclude=True, repr=False)
     timeout: float | None
     generation_config: dict[str, object]
+    probe: bool = False
 
     @property
     def _llm_type(self) -> str:
@@ -171,6 +172,12 @@ class _GeminiChat(BaseChatModel):
                 if status in (408, 504):
                     failure = openai.APITimeoutError(request=request)
                     failure.status_code = status
+                elif self.probe and (300 <= error.code < 400 or status == 502):
+                    failure = openai.APIConnectionError(message=f"{label} request failed", request=request)
+                    failure.status_code = error.code
+                elif self.probe and status == 529:
+                    failure = openai.APIError(f"{label} request failed", request=request, body=None)
+                    failure.status_code = status
                 else:
                     default = openai.BadRequestError if status < 500 else openai.APIStatusError
                     error_type = openai.BadRequestError if status == 403 and body_code == 403 else (
@@ -260,9 +267,10 @@ async def complete_gemini(
     vertex_adc: VertexAuthorizedUserADC | None,
     extra_headers: Mapping[str, str] | None,
     http_client_factory: Callable[[], httpx.AsyncClient],
-) -> tuple[CompletionResult, UsageMetadata | None]:
-    """Send one native Gemini attempt using its resolved route and authentication."""
-    from pr_agent.algo.ai_handlers.agent_ai_handler import complete_agent_attempt
+    probe: bool = False,
+) -> tuple[CompletionResult, UsageMetadata | None] | None:
+    """Send a native Gemini completion or a single unrecorded Developer API probe."""
+    from pr_agent.algo.ai_handlers.agent_ai_handler import complete_agent_attempt, run_agent_attempt
 
     vertex = route.transport == "vertex_ai"
     priced_base_url = None
@@ -347,9 +355,10 @@ async def complete_gemini(
     messages = request.messages or []
     if (
         request.streaming
+        or (probe and vertex)
         or [message.get("role") for message in messages] != ["system", "user"]
         or any(not isinstance(message.get("content"), str) or not message["content"] for message in messages)
-        or effort not in allowed_efforts
+        or (effort is not None if probe else effort not in allowed_efforts)
         or any(value is not None for value in (
             request.max_completion_tokens, request.seed, request.service_tier, request.extra_body_reasoning_effort,
             request.user, request.repetition_penalty, request.processing_mode, request.chat_template_kwargs,
@@ -358,7 +367,7 @@ async def complete_gemini(
     ):
         raise ValueError("Gemini requires a prepared non-streaming text request with supported reasoning")
 
-    config: dict[str, object] = {"thinkingConfig": thinking_config}
+    config: dict[str, object] = {} if probe else {"thinkingConfig": thinking_config}
     if request.temperature is not None:
         config["temperature"] = request.temperature
     if request.max_tokens is not None:
@@ -378,7 +387,13 @@ async def complete_gemini(
             request_headers=headers,
             timeout=request.timeout,
             generation_config=config,
+            probe=probe,
         )
+
+    if probe:
+        async with http_client_factory() as http_client:
+            await run_agent_attempt(await build_model(http_client), messages)
+        return None
 
     return await complete_agent_attempt(
         request.model, messages, http_client_factory=http_client_factory, build_model=build_model,
