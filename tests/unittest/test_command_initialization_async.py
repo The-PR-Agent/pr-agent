@@ -9,6 +9,7 @@ import pytest
 from starlette_context import request_cycle_context
 
 from pr_agent.agent import pr_agent as agent
+from pr_agent.commands.pr_help_docs import PRHelpDocs
 from pr_agent.config_loader import get_settings, global_settings
 from pr_agent.git_providers import _GIT_PROVIDERS
 
@@ -243,3 +244,14 @@ async def test_shared_settings_and_other_commands_keep_initialization_on_the_loo
             assert isinstance(await agent.PRAgent()._create_command(LoopBoundCommand, URL), LoopBoundCommand)
     else:
         assert isinstance(await agent.PRAgent()._create_command(LoopBoundCommand, URL), LoopBoundCommand)
+
+
+@pytest.mark.parametrize("command_class", [*(agent.command2class[name] for name in (
+    "review", "describe", "ask", "ask_line", "add_docs", "update_changelog", "generate_labels")), PRHelpDocs])
+def test_direct_construction_uses_the_pr_agent_default_factory(monkeypatch, providers, command_class):
+    handler = SimpleNamespace()
+    monkeypatch.setattr(agent, "PRAgent", lambda: SimpleNamespace(ai_handler=lambda: handler))
+    with request_cycle_context({"settings": _settings()}):
+        command = command_class(URL)
+        getattr(command, "_ensure_ai_handler", lambda: None)()
+    assert command.ai_handler is handler
