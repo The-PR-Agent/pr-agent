@@ -2340,12 +2340,18 @@ async def test_named_compatible_chat_wire(monkeypatch, model, key_prefix, base_e
     ("volcengine/doubao-pro-32k", "", {"streaming": True}),
     *((f"{name}/model", "", {}) for name in ("hosted_vllm", "lm_studio")),
     ("hosted_vllm/model", "https://owned.invalid/chat/completions/v1", {}),
+    ("openai/responses/gpt-5.2", "", {"reasoning_effort": "medium"}),
+    *(("openai/responses/gpt-6.1-sol", "", {"reasoning_effort": effort}) for effort in ("none", "minimal", None)),
+    *(("openai/responses/o3", "", {"reasoning_effort": "low", **option}) for option in (
+        {"streaming": True}, {"extra_body_reasoning_effort": "low"}, {"thinking": {"type": "enabled"}},
+        {"temperature": 0.2},
+    )),
 ))
 async def test_named_compatible_chat_rejects_unverified_requests(model, base_url, options):
     request = replace(CompletionRequest(model, model, [{"role": "user", "content": "usr"}], 30, False), **options)
     provider, _, _ = model.partition("/")
     route = CompletionRoute(provider, provider, model)
-    with pytest.raises(ValueError, match="OpenAI-compatible Chat Completions"):
+    with pytest.raises(ValueError, match="OpenAI-compatible Chat Completions|OpenAI Responses"):
         await build_openai_chat_model(
             request, route, base_url=base_url, api_key="handler-key", http_async_client=MagicMock(),
         )
@@ -4458,25 +4464,6 @@ async def test_native_custom_openai_key_shadows_residual_global(monkeypatch):
 
     assert kwargs["api_key"] == "native-openai-key"
     assert litellm.api_key == "another-request-key"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("model", ("openai_like/my-model", "custom_openai/my-model"))
-async def test_openai_gateway_credentials_reach_compatible_aliases(monkeypatch, model):
-    overrides = {
-        "OPENAI.KEY": "openai-key",
-        "OPENAI.API_BASE": "https://gateway.example/v1",
-        "OPENAI.API_VERSION": "2026-01-01",
-        "OPENAI.ORG": "openai-org",
-    }
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
-
-    kwargs = await _call(LiteLLMAIHandler(), model)
-
-    assert kwargs["api_base"] == "https://gateway.example/v1"
-    assert kwargs["api_key"] == "openai-key"
-    assert "api_version" not in kwargs
-    assert "organization" not in kwargs
 
 
 @pytest.mark.parametrize("global_name", ("api_key", "openai_key"))
@@ -6651,13 +6638,18 @@ async def test_openai_responses_request_organization_isolation(monkeypatch, sour
 @pytest.mark.parametrize(("reason", "finish_reason"), (
     (None, "stop"), ("max_output_tokens", "length"), ("content_filter", "content_filter"),
 ))
+@pytest.mark.parametrize(("name", "effort"), (
+    ("gpt-4o", None), ("gpt-6.1-sol", "high"), ("gpt-6-luna", "max"), ("o3", "xhigh"), ("o4-mini", "low"),
+))
 @pytest.mark.asyncio
-async def test_openai_prepared_responses_matches_legacy(monkeypatch, reason, finish_reason):
+async def test_openai_prepared_responses_matches_legacy(monkeypatch, reason, finish_reason, name, effort):
     pytest.importorskip("langchain.agents")
     pytest.importorskip("langchain_openai")
-    model, endpoint = "openai/responses/gpt-4o", "https://responses.invalid/v1"
+    model, endpoint = f"openai/responses/{name}", "https://responses.invalid/v1"
     settings = _make_settings({"OPENAI.KEY": "owned-key", "OPENAI.API_BASE": endpoint, "OPENAI.ORG": "owned-org"})
-    settings.config.get = {"max_output_tokens": 8192, "seed": 71, "add_user_to_requests": True}.get
+    settings.config.reasoning_effort = effort
+    settings.config.get = {"max_output_tokens": 8192, "seed": 71, "add_user_to_requests": True,
+                           "no_temperature_models": [model] if effort else []}.get
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: settings)
     handler = LiteLLMAIHandler()
     monkeypatch.setattr(handler, "_get_request_user_field", lambda: "x" * 90)
@@ -6680,6 +6672,7 @@ async def test_openai_prepared_responses_matches_legacy(monkeypatch, reason, fin
     )
     assert len(sent) == 2 and sent[0] == sent[1]
     assert sent[0][0]["user"] == "x" * 64
+    assert (sent[0][0].get("reasoning"), "temperature" in sent[0][0]) == (effort and {"effort": effort}, not effort)
     assert (result.text, result.finish_reason) == expected == (" partial ", finish_reason)
     assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (1, 2, 3)
 
@@ -6769,9 +6762,12 @@ async def test_non_openai_request_uses_snapshotted_extra_headers(monkeypatch):
     assert litellm.headers == {"Authorization": "Bearer another-request-token"}
 
 
-@pytest.mark.parametrize("key_source", ("settings", "environment"))
+@pytest.mark.parametrize(("model", "key_source"), (
+    ("openai_like/my-model", "settings"), ("custom_openai/my-model", "settings"),
+    ("meta-llama/model", "settings"), ("meta-llama/model", "environment"),
+))
 @pytest.mark.asyncio
-async def test_openai_gateway_base_fallback_forwards_request_local_credentials(monkeypatch, key_source):
+async def test_openai_gateway_base_fallback_forwards_request_local_credentials(monkeypatch, model, key_source):
     overrides = {
         "OPENAI.API_BASE": "https://gateway.example/v1",
         "OPENAI.API_VERSION": "2026-01-01",
@@ -6783,7 +6779,7 @@ async def test_openai_gateway_base_fallback_forwards_request_local_credentials(m
         monkeypatch.setenv("OPENAI_API_KEY", "gateway-key")
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
 
-    kwargs = await _call(LiteLLMAIHandler(), "meta-llama/model")
+    kwargs = await _call(LiteLLMAIHandler(), model)
 
     assert kwargs["api_base"] == "https://gateway.example/v1"
     assert kwargs["api_key"] == "gateway-key"

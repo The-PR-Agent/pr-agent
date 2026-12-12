@@ -34,6 +34,8 @@ COMPATIBLE_CHAT_BASE_URLS = {
     "llamafile": "http://127.0.0.1:8080/v1",
     "docker_model_runner": "http://localhost:22088/engines/llama.cpp",
 }
+# Direct Responses reasoning models whose legacy request is reproduced exactly.
+_OPENAI_RESPONSES_REASONING_MODELS = ("gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "o3", "o4-mini")
 # Legacy keyless Authorization values: the captured-endpoint guard placeholder or LiteLLM's per-provider default.
 _KEYLESS_API_KEYS = {
     "hosted_vllm": "dummy_key", "lm_studio": "dummy_key", "llamafile": "fake-api-key",
@@ -171,12 +173,25 @@ async def build_openai_chat_model(
             api_key = api_key or azure_ad_token or ""
     elif route.transport in ("openai", "vercel_ai_gateway") and route.transport_model == request.transport_model:
         model = request.transport_model.removeprefix(f"{route.transport}/")
-        if route.provider == route.transport == "openai" and route.transport_model == "openai/responses/gpt-4o":
+        if route.provider == route.transport == "openai" and request.transport_model.startswith("openai/responses/"):
+            model = request.transport_model.removeprefix("openai/responses/")
+            if model != "gpt-4o" and (
+                # LiteLLM drops or rejects other temperatures and some efforts for these reasoning models.
+                model not in _OPENAI_RESPONSES_REASONING_MODELS or request.temperature not in (None, 1)
+                or request.reasoning_effort not in ("low", "medium", "high", "xhigh", "max")
+                or any(value is not None for value in (
+                    request.extra_body_reasoning_effort, request.thinking, request.output_config,
+                    request.cache_control_injection_points, request.bedrock_model_id,
+                    request.openrouter_reasoning, request.openrouter_provider,
+                )) or request.bedrock_nontext_options
+            ):
+                raise ValueError("Unsupported prepared OpenAI Responses model or options")
             if request.streaming:
                 raise ValueError("Expected a non-streaming OpenAI Responses request")
             return build_openai_compatible_model(
-                model="gpt-4o", base_url=base_url, api_key=api_key, http_async_client=http_async_client,
+                model=model, base_url=base_url, api_key=api_key, http_async_client=http_async_client,
                 timeout=request.timeout, temperature=request.temperature, service_tier=request.service_tier,
+                reasoning_effort=None if model == "gpt-4o" else request.reasoning_effort,
                 max_completion_tokens=(
                     request.max_completion_tokens if request.max_completion_tokens is not None else request.max_tokens
                 ),
