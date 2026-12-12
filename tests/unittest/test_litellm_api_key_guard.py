@@ -4847,7 +4847,6 @@ async def test_late_bedrock_bearer_region_is_rejected(monkeypatch):
 
 @pytest.mark.parametrize("provider", sorted(litellm_handler.AWS_REQUEST_PROVIDERS))
 @pytest.mark.parametrize("selector", litellm_handler.LITELLM_AWS_CREDENTIAL_SELECTOR_ENV_VARS)
-@pytest.mark.asyncio
 async def test_aws_provider_rejects_ambient_litellm_credential_selector(monkeypatch, provider, selector):
     monkeypatch.setattr(
         litellm_handler,
@@ -8477,11 +8476,12 @@ async def test_native_mantle_region(monkeypatch, auth, entrypoint, selection, en
     if bearer:
         key_variable = "AWS_BEARER_TOKEN_BEDROCK" if auth == "captured_bearer" else "BEDROCK_MANTLE_API_KEY"
         monkeypatch.setenv(key_variable, "owned-bearer")
+    overrides["config.output_run_cost"] = True
     settings = _make_settings({**overrides, "LITELLM.EXTRA_HEADERS": '{"X-Owned":"captured"}'})
     settings.config.ai_timeout, settings.config.reasoning_effort = 7.25, "high"
     settings.config.get = {"max_output_tokens": 8192 if expected_base else 0, "num_retries": 0}.get
-    for module in (litellm_handler, litellm_helpers):
-        monkeypatch.setattr(module, "get_settings", lambda: settings)
+    for module in (litellm_handler, litellm_helpers, agent_ai_handler):
+        monkeypatch.setattr(module, "get_settings", lambda **kwargs: settings)
 
     model = "bedrock_mantle/openai.gpt-oss-120b"
     host = expected_base or f"https://bedrock-mantle.{expected_region}.api.aws/v1"
@@ -8524,6 +8524,9 @@ async def test_native_mantle_region(monkeypatch, auth, entrypoint, selection, en
         )
         assert (completed.text, completed.finish_reason) == result == ("  visible Mantle answer  ", "length")
         assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (1, 2, 3)
+        regional_cost = {"eu-west-1": "0.00000158", "ap-northeast-1": "0.00000164"}
+        estimate = Decimal(regional_cost.get(expected_region, "0.00000135"))
+        assert completed.cost_usd == (None if selection in ("custom", "full") else estimate)
         old, new = seen[-2:]
         assert json.loads(old.content) == json.loads(new.content)
         timeout = dict.fromkeys(("connect", "read", "write", "pool"), 7.25)
@@ -8562,7 +8565,6 @@ async def test_native_mantle_region(monkeypatch, auth, entrypoint, selection, en
     ("volcengine/responses/doubao-pro-32k", "gateway_late"),
 ))
 @pytest.mark.parametrize("entrypoint", ("chat", "probe"))
-@pytest.mark.asyncio
 async def test_native_volcengine_key_precedence(monkeypatch, model, selection, entrypoint):
     if selection in ("volcengine", "both"):
         monkeypatch.setenv("VOLCENGINE_API_KEY", "owned-volcengine-key")
@@ -8596,7 +8598,6 @@ async def test_native_volcengine_key_precedence(monkeypatch, model, selection, e
 
 @pytest.mark.usefixtures("native_endpoint_runtime")
 @pytest.mark.parametrize("entrypoint", ("chat", "probe"))
-@pytest.mark.asyncio
 async def test_volcengine_responses_rejects_late_ark_key(monkeypatch, entrypoint):
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings())
     handler = LiteLLMAIHandler()
@@ -8609,7 +8610,6 @@ async def test_volcengine_responses_rejects_late_ark_key(monkeypatch, entrypoint
 
 @pytest.mark.usefixtures("native_endpoint_runtime")
 @pytest.mark.parametrize("entrypoint", ("chat", "probe"))
-@pytest.mark.asyncio
 async def test_volcengine_chat_ignores_ark_only_key(monkeypatch, entrypoint):
     monkeypatch.setenv("ARK_API_KEY", "owned-ark-key")
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings())
