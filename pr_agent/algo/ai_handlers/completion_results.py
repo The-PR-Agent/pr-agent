@@ -38,7 +38,5 @@ class CompletionResult(BaseModel):
 
     @classmethod
     def from_message(cls, message: AIMessage) -> CompletionResult:
-        return cls(
-            text=str(message.text),
-            finish_reason=normalize_finish_reason(message.response_metadata.get("finish_reason")),
-        )
+        reason = message.response_metadata.get("finish_reason")
+        return cls(text=str(message.text), finish_reason=reason if isinstance(reason, str) else None)

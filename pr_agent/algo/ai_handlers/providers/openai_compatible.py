@@ -23,12 +23,16 @@ def build_openai_compatible_model(
     project: str | None = None,
     default_headers: Mapping[str, str] | None = None,
     extra_headers: Mapping[str, str] | None = None,
+    streaming: bool = False,
 ) -> ChatOpenAI:
     """Use Chat Completions with the caller's request-scoped HTTP client."""
     from langchain_openai import ChatOpenAI
     from openai import AsyncOpenAI, Omit
 
-    from pr_agent.algo.ai_handlers.providers._openai_chat_completions import OpenAIChatCompletionsClient
+    from pr_agent.algo.ai_handlers.providers._openai_chat_completions import (
+        OpenAIChatCompletionsClient,
+        OpenAIStreamingChatModel,
+    )
 
     client_class = OpenAIChatCompletionsClient if probe_max_tokens is None else AsyncOpenAI
     client = client_class(
@@ -61,7 +65,9 @@ def build_openai_compatible_model(
     async def request_api_key() -> str:
         return api_key
 
-    return ChatOpenAI(
+    streaming = streaming and probe_max_tokens is None
+    chat_class = OpenAIStreamingChatModel if streaming else ChatOpenAI
+    return chat_class(
         model=model,
         base_url=base_url,
         api_key=request_api_key,
@@ -75,4 +81,5 @@ def build_openai_compatible_model(
         temperature=temperature,
         # The model's max_tokens option would be sent as max_completion_tokens.
         extra_body={"max_tokens": probe_max_tokens} if probe_max_tokens is not None else None,
+        **({"streaming": True, "stream_usage": True} if streaming else {}),
     )

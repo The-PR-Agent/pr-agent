@@ -1,8 +1,16 @@
-"""Preserve the legacy non-stream Chat Completions response contract."""
+"""Preserve the legacy Chat Completions response contract."""
 
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import aclosing
 from typing import TypeVar
 
 import httpx
+from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
+from langchain_core.messages import AIMessageChunk, BaseMessage
+from langchain_core.outputs import ChatGenerationChunk
+from langchain_openai import ChatOpenAI
 from openai import APIError, AsyncOpenAI, BadRequestError, InternalServerError
 from openai.types.chat import ChatCompletion
 
@@ -69,3 +77,36 @@ class OpenAIChatCompletionsClient(AsyncOpenAI):
             "choices": [{**choice, "finish_reason": _chat_finish_reason(choice.get("finish_reason"))}
                         for choice in choices],
         }
+
+
+class OpenAIStreamingChatModel(ChatOpenAI):
+    """Require a finished stream and keep the last provider usage report."""
+
+    async def _astream(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: AsyncCallbackManagerForLLMRun | None = None,
+        **kwargs,
+    ) -> AsyncIterator[ChatGenerationChunk]:
+        reason = None
+        usage = None
+        async with aclosing(super()._astream(messages, stop, run_manager, **kwargs)) as stream:
+            async for chunk in stream:
+                if chunk.generation_info and (finish := chunk.generation_info.pop("finish_reason", None)):
+                    # LiteLLM preserves the upstream reason on a delta carrying text.
+                    reason = finish if chunk.text else _chat_finish_reason(finish)
+                if isinstance(chunk.message, AIMessageChunk) and chunk.message.usage_metadata is not None:
+                    usage = chunk.message.usage_metadata
+                    chunk.message.usage_metadata = None
+                yield chunk
+        if not reason:
+            raise APIError(
+                "Stream ended before a finish reason was received",
+                request=httpx.Request("POST", self.model_name),
+                body=None,
+            )
+        yield ChatGenerationChunk(
+            message=AIMessageChunk(content="", usage_metadata=usage),
+            generation_info={"finish_reason": reason},
+        )

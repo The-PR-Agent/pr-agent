@@ -17,12 +17,14 @@ import litellm
 import openai
 import pytest
 from dynaconf import Dynaconf
+from litellm.exceptions import MidStreamFallbackError
 from litellm.litellm_core_utils.core_helpers import _FINISH_REASON_MAP
 
 import pr_agent.algo.ai_handlers.litellm_ai_handler as litellm_handler
-from pr_agent.algo.ai_handlers import litellm_helpers
+from pr_agent.algo.ai_handlers import agent_ai_handler, litellm_helpers
 from pr_agent.algo.ai_handlers.agent_ai_handler import AgentAIHandler, CompletionResult, run_agent_attempt
 from pr_agent.algo.ai_handlers.completion_errors import EmptyTruncatedResponseError
+from pr_agent.algo.ai_handlers.completion_results import normalize_finish_reason
 from pr_agent.algo.ai_handlers.litellm_ai_handler import DUMMY_LITELLM_API_KEY, LiteLLMAIHandler
 from pr_agent.algo.ai_handlers.providers.openai_compatible import build_openai_compatible_model
 from pr_agent.algo.run_details import init_run_details
@@ -56,6 +58,15 @@ def _mock_response():
     }[key]
     mock.dict.return_value = {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
     return mock
+
+
+def _sdk_chat_response(request, *, model="gpt-4o", content="ok", finish_reason="stop", completion_tokens=1):
+    return httpx.Response(200, request=request, json={
+        "id": "test", "object": "chat.completion", "created": 0, "model": model,
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": content},
+                     "finish_reason": finish_reason}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": completion_tokens, "total_tokens": 1 + completion_tokens},
+    })
 
 
 @pytest.fixture(autouse=True)
@@ -199,7 +210,6 @@ async def _assert_native_azure_ad_auth(
 ):
     from litellm.caching.caching import DualCache
     from litellm.caching.llm_caching_handler import LLMClientCache
-    from litellm.litellm_core_utils import logging_worker
     from litellm.llms.azure import common_utils as azure_common
 
     endpoint = "https://request.openai.azure.com"
@@ -270,18 +280,10 @@ async def _assert_native_azure_ad_auth(
             if len(captured) == 2:
                 both_started.set()
             await both_started.wait()
-        return httpx.Response(200, request=request, json={
-            "id": "test", "object": "chat.completion", "created": 0, "model": "gpt-4o",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
-                         "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-        })
+        return _sdk_chat_response(request)
 
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
-    worker = logging_worker.LoggingWorker()
-    atexit.unregister(worker._flush_on_exit)
-    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
-    try:
+    async with _native_chat_logging_worker(monkeypatch):
         async def invoke(selected):
             if entrypoint == "chat":
                 await selected.chat_completion("azure/gpt-4o", "sys", "usr")
@@ -295,12 +297,6 @@ async def _assert_native_azure_ad_auth(
         else:
             for _ in range(request_count):
                 await invoke(handler)
-    finally:
-        await asyncio.sleep(0)
-        try:
-            await worker.flush()
-        finally:
-            await worker.stop()
     assert len(captured) == request_count
     if transport == "v1":
         expected_url = f"{endpoint}/openai/v1/chat/completions"
@@ -455,7 +451,6 @@ async def test_azure_oidc_exchange_failure_cannot_use_guard_key(monkeypatch, nat
 async def native_azure_oidc(monkeypatch):
     from litellm.caching.caching import DualCache
     from litellm.caching.llm_caching_handler import LLMClientCache
-    from litellm.litellm_core_utils import logging_worker
     from litellm.llms.azure import common_utils as azure_common
 
     litellm_handler._azure_oidc_entra_provider.cache_clear()
@@ -527,12 +522,7 @@ async def native_azure_oidc(monkeypatch):
                 return httpx.Response(200, request=request, headers={"content-type": "text/event-stream"},
                                       content=f"data: {json.dumps(payload)}\n\ndata: [DONE]\n\n".encode())
             return httpx.Response(200, request=request, json=payload)
-        return httpx.Response(200, request=request, json={
-            "id": "test", "object": "chat.completion", "created": 0, "model": "gpt-4o",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
-                         "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-        })
+        return _sdk_chat_response(request)
 
     async def invoke(handler, entrypoint="probe", guard_key=True, model="azure/gpt-4o"):
         # Cover native keyless dispatch as well as the request-local guard used
@@ -558,19 +548,12 @@ async def native_azure_oidc(monkeypatch):
     state.invoke = invoke
     monkeypatch.setattr(azure_common.HTTPHandler, "post", staticmethod(exchange))
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
-    worker = logging_worker.LoggingWorker()
-    atexit.unregister(worker._flush_on_exit)
-    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
-    try:
-        yield state
-    finally:
-        litellm_handler._azure_oidc_entra_provider.cache_clear()
-        assert native.__globals__["os"] is os
-        await asyncio.sleep(0)
+    async with _native_chat_logging_worker(monkeypatch):
         try:
-            await worker.flush()
+            yield state
         finally:
-            await worker.stop()
+            litellm_handler._azure_oidc_entra_provider.cache_clear()
+            assert native.__globals__["os"] is os
 
 
 @pytest.mark.parametrize("field", ("AZURE_CLIENT_ID", "AZURE_TENANT_ID", "AZURE_AUTHORITY_HOST", "AZURE_SCOPE"))
@@ -1973,12 +1956,7 @@ async def test_together_transport_preserves_request_headers(monkeypatch, entrypo
 
     async def send(client, request, **kwargs):
         captured.append(request)
-        return httpx.Response(200, request=request, json={
-            "id": "test", "object": "chat.completion", "created": 0, "model": "test",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
-                         "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-        })
+        return _sdk_chat_response(request, model="test")
 
     # Exercise native header assembly: SDK Omit values must never reach httpx.
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
@@ -2019,12 +1997,7 @@ async def test_copilot_transport_preserves_native_headers(monkeypatch, tmp_path,
 
     async def send(client, request, **kwargs):
         captured.append(request)
-        return httpx.Response(200, request=request, json={
-            "id": "test", "object": "chat.completion", "created": 0, "model": "gpt-4o",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
-                         "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-        })
+        return _sdk_chat_response(request)
 
     # Keep native Copilot defaults and SDK assembly; stub token acquisition and HTTP only.
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
@@ -2112,12 +2085,7 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
         captured.append(request)
         if scenario == "retry" and len(captured) == 1:
             return httpx.Response(500, request=request, json={"error": {"message": "retry", "type": "server_error"}})
-        return httpx.Response(200, request=request, json={
-            "id": "test", "object": "chat.completion", "created": 0, "model": "gpt-4o",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": content},
-                         "finish_reason": finish_reason}],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
-        })
+        return _sdk_chat_response(request, content=content, finish_reason=finish_reason, completion_tokens=2)
 
     model = f"{provider}/gpt-4o"
     calls = 2 if scenario in ("warm", "warm_accounts") else 1
@@ -2225,23 +2193,35 @@ def test_agent_result_uses_visible_text_and_native_finish_reason(wire_reason, fi
         {"type": "text", "text": "second  "},
     ], response_metadata={"finish_reason": wire_reason})
     result = CompletionResult.from_message(response)
-    assert (result.text, result.finish_reason) == ("  first\nsecond  ", finish_reason)
+    assert (result.text, result.finish_reason) == ("  first\nsecond  ", wire_reason)
+    assert normalize_finish_reason(result.finish_reason) == finish_reason
 
 
 @pytest.mark.usefixtures("native_endpoint_runtime")
-@pytest.mark.parametrize(("content", "reason", "error"), (
-    *(("  answer  ", reason, None) for reason in (None, "", "ProviderSpecific", *_FINISH_REASON_MAP)),
-    (None, "length", EmptyTruncatedResponseError),
-    ("", "stop", openai.APIError),
-    (" \t ", "content_filter", openai.APIError),
-    ("  blocked  ", "content_filter", None),
-    ({"choices": []}, None, openai.APIError),
-    *((body, None, openai.InternalServerError) for body in (
+@pytest.mark.parametrize(("content", "reason", "error", "stream"), (
+    *(("  answer  ", reason, None, None) for reason in (None, "", "ProviderSpecific", *_FINISH_REASON_MAP)),
+    (None, "length", EmptyTruncatedResponseError, None),
+    ("", "stop", openai.APIError, None),
+    (" \t ", "content_filter", openai.APIError, None),
+    ("  blocked  ", "content_filter", None, None),
+    ({"choices": []}, None, openai.APIError, None),
+    *((body, None, openai.InternalServerError, None) for body in (
         {}, {"choices": None}, {"choices": ["invalid"]}, {"choices": [{}]}, {"error": {"code": 500}},
     )),
-    ({"choices": [], "error": {"message": "fixture"}}, None, openai.BadRequestError),
+    ({"choices": [], "error": {"message": "fixture"}}, None, openai.BadRequestError, None),
+    ("  answer  ", "stop", None, "usage"),
+    ("  answer  ", "max_tokens", None, "usage"),
+    ("  answer  ", "max_tokens", None, "combined"),
+    ("  answer  ", "ProviderSpecific", None, "combined"),
+    ("  \t   ", "max_tokens", openai.APIError, "combined"),
+    ("  answer  ", "stop", None, "cumulative"),
+    ("fixture", "ProviderSpecific", None, "no_usage"),
+    ("partial", None, MidStreamFallbackError, "eof"),
+    ("partial", "", MidStreamFallbackError, "usage"),
+    ("", "length", EmptyTruncatedResponseError, "usage"),
+    ("partial", None, asyncio.CancelledError, "cancel"),
 ))
-async def test_agent_chat_result_preserves_openai_finish_and_empty_handling(monkeypatch, content, reason, error):
+async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeypatch, content, reason, error, stream):
     pytest.importorskip("langchain.agents")
     pytest.importorskip("langchain_openai")
     from litellm.llms.openai.openai import OpenAIChatCompletion
@@ -2250,10 +2230,44 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_handling(monk
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings({
         "OPENAI.KEY": "test-key", "OPENAI.API_BASE": endpoint,
     }))
-    requests = []
+    requests, closed = [], []
+    reading, disconnected = asyncio.Event(), asyncio.Event()
+
+    def event(delta=None, finish=None, counts=None):
+        data = {"id": "fixture", "object": "chat.completion.chunk", "model": "gpt-4o", "choices": []}
+        if delta is not None:
+            data["choices"] = [{"index": 0, "delta": delta, "finish_reason": finish}]
+        if counts is not None:
+            data["usage"] = dict(zip(("prompt_tokens", "completion_tokens", "total_tokens"), counts, strict=True))
+        return f"data: {json.dumps(data)}\n\n".encode()
+
+    class SSE(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            cumulative = stream == "cumulative"
+            yield event({"role": "assistant", "content": content[:4]}, counts=(1, 1, 2) if cumulative else None)
+            if stream == "cancel":
+                reading.set()
+                await asyncio.Future()
+            combined = stream in ("combined", "cumulative")
+            yield event({"content": content[4:]}, reason if combined else None, (1, 2, 3) if cumulative else None)
+            if reason is not None and not combined:
+                yield event({}, reason)
+            if stream in ("usage", "combined", "cumulative"):
+                yield event(counts=(2, 4, 6) if cumulative else (1, 2, 3))
+            if stream != "eof":
+                yield b"data: [DONE]\n\n"
+
+        async def aclose(self):
+            closed.append(self)
+            disconnected.set()
 
     def send(request):
         requests.append(request)
+        assert request.url == httpx.URL(f"{endpoint}/chat/completions")
+        if stream:
+            payload = json.loads(request.content)
+            assert payload["stream"] is True and payload["stream_options"] == {"include_usage": True}
+            return httpx.Response(200, request=request, headers={"content-type": "text/event-stream"}, stream=SSE())
         body = content if isinstance(content, dict) else {
             "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": reason}],
         }
@@ -2264,17 +2278,39 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_handling(monk
 
     async def attempt(handler):
         run = init_run_details()
+        candidate = isinstance(handler, AgentAIHandler)
+        completion = handler.chat_completion("gpt-4o", "sys", "usr")
+        if error is asyncio.CancelledError:
+            disconnected.clear()
+            task = asyncio.create_task(completion)
+            try:
+                await asyncio.wait_for(reading.wait(), 5)
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            await asyncio.wait_for(disconnected.wait(), 5)
+            reading.clear()
+            assert run.num_ai_calls == 0
+            return None
         if error is None:
-            result = await handler.chat_completion("gpt-4o", "sys", "usr")
-            assert (run.num_ai_calls, run.prompt_tokens, run.completion_tokens, run.total_tokens) == (1, 1, 2, 3)
+            result = await completion
+            counts = (run.prompt_tokens, run.completion_tokens, run.total_tokens)
+            expected = {"cumulative": (2, 4, 6), "no_usage": (0, 0, 0) if candidate else (13, 1, 14)}
+            assert run.num_ai_calls == 1 and counts == expected.get(stream, (1, 2, 3))
             return result
-        with pytest.raises(error) as raised:
-            await handler.chat_completion("gpt-4o", "sys", "usr")
+        expected_error = openai.APIError if candidate and error is MidStreamFallbackError else error
+        with pytest.raises(expected_error) as raised:
+            await completion
         assert run.num_ai_calls == 0
-        assert raised.value.body is None
+        if expected_error is not MidStreamFallbackError:
+            assert raised.value.body is None
         assert not litellm_handler._is_rejected_request(raised.value)
-        if error not in (openai.InternalServerError, openai.BadRequestError):
-            assert type(raised.value) is error
+        if expected_error not in (openai.InternalServerError, openai.BadRequestError):
+            assert type(raised.value) is expected_error
+        if error is MidStreamFallbackError:
+            assert litellm_handler._should_retry_same_model(raised.value)
+            return None
         return getattr(raised.value, "status_code", None)
 
     def client():
@@ -2283,6 +2319,10 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_handling(monk
     async with client() as legacy_client:
         monkeypatch.setattr(OpenAIChatCompletion, "_get_async_http_client", staticmethod(lambda **_: legacy_client))
         legacy = LiteLLMAIHandler()
+        if stream:
+            legacy.streaming_required_models = ["gpt-4o"]
+            monkeypatch.setattr(agent_ai_handler, "build_openai_compatible_model",
+                                lambda **kwargs: build_openai_compatible_model(**kwargs, streaming=True))
         expected = await attempt(legacy)
         before_candidate = len(requests)
         candidate = AgentAIHandler(
@@ -2294,10 +2334,12 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_handling(monk
         else:
             assert actual == expected
         if error is None:
-            assert actual == (content, _FINISH_REASON_MAP.get(reason, "stop"))
-        assert before_candidate == (2 if error in (openai.APIError, openai.InternalServerError) else 1)
+            assert actual == (content, reason if stream == "combined" else _FINISH_REASON_MAP.get(reason, "stop"))
+        assert before_candidate == (2 if error in (openai.APIError, openai.InternalServerError, MidStreamFallbackError)
+                                    else 1)
         assert len(requests) == before_candidate + 1
-        assert requests[0].url == requests[-1].url
+        if stream:
+            assert len(set(closed)) == len(requests)
         if content == {"choices": []}:
             assert await legacy.probe_completion("gpt-4o") is None
             async with client() as probe_client:
@@ -2400,12 +2442,7 @@ async def test_concurrent_sdk_requests_isolate_cached_default_headers(monkeypatc
         if len(captured) == 2:
             entered.set()
         await asyncio.wait_for(entered.wait(), 5)
-        return httpx.Response(200, request=request, json={
-            "id": "test", "object": "chat.completion", "created": 0, "model": "gpt-4o",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
-                         "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-        })
+        return _sdk_chat_response(request)
 
     monkeypatch.setattr(OpenAIChatCompletion, "_get_openai_client", observe_client)
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
@@ -2441,12 +2478,7 @@ async def test_azure_deployment_selects_sdk_header_boundary(monkeypatch, entrypo
 
     async def send(client, request, **kwargs):
         captured.append(request)
-        return httpx.Response(200, request=request, json={
-            "id": "test", "object": "chat.completion", "created": 0, "model": "custom-deployment",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
-                         "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-        })
+        return _sdk_chat_response(request, model="custom-deployment")
 
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     async with _native_chat_logging_worker(monkeypatch):
@@ -3316,12 +3348,7 @@ async def test_native_azure_endpoint_alias_snapshot(monkeypatch, entrypoint, sce
 
     async def send(client, request, **kwargs):
         captured.append(request)
-        return httpx.Response(200, request=request, json={
-            "id": "test", "object": "chat.completion", "created": 0, "model": "gpt-4o",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
-                         "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-        })
+        return _sdk_chat_response(request)
 
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     async with _native_chat_logging_worker(monkeypatch):
@@ -7271,12 +7298,7 @@ async def test_native_gdc_rejects_uncaptured_routing(monkeypatch, entrypoint, ro
 
     async def send(client, request, **kwargs):
         sent.append(request)
-        return httpx.Response(200, request=request, json={
-            "id": "test", "object": "chat.completion", "created": 0, "model": "gemini",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
-                         "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-        })
+        return _sdk_chat_response(request, model="gemini")
 
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     async with _native_chat_logging_worker(monkeypatch):
@@ -7618,8 +7640,6 @@ def header_only_native_auth(monkeypatch):
 async def test_native_guard_header_only_equivalence(
     monkeypatch, header_only_native_auth, route, entrypoint, captured_key, header_name, authorization,
 ):
-    from litellm.litellm_core_utils import logging_worker
-
     if route.startswith("ragflow"):
         kind = "agent" if route == "ragflow_agent" else "chat"
         model = f"ragflow/{kind}/owned/test-model"
@@ -7658,10 +7678,7 @@ async def test_native_guard_header_only_equivalence(
         raise TransportReached
 
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
-    worker = logging_worker.LoggingWorker()
-    atexit.unregister(worker._flush_on_exit)
-    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
-    try:
+    async with _native_chat_logging_worker(monkeypatch):
         # Keep native dispatch/authentication as the oracle; stop only at HTTP.
         with pytest.raises(TransportReached):
             await litellm.acompletion(
@@ -7673,12 +7690,6 @@ async def test_native_guard_header_only_equivalence(
                 await handler.chat_completion(model, "sys", "usr")
             else:
                 await handler.probe_completion(model)
-    finally:
-        try:
-            await asyncio.sleep(0)
-            await worker.flush()
-        finally:
-            await worker.stop()
     assert len(sent) == 2
     for request in sent:
         assert str(request.url) == endpoint
@@ -7910,7 +7921,6 @@ def test_raw_guard_initial_auth_selection(
 @pytest.fixture
 async def native_endpoint_runtime(monkeypatch):
     from litellm.caching.llm_caching_handler import LLMClientCache
-    from litellm.litellm_core_utils import logging_worker
 
     cache = LLMClientCache()
     monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", cache)
@@ -7919,25 +7929,15 @@ async def native_endpoint_runtime(monkeypatch):
                  "_async_success_callback", "_async_failure_callback"):
         monkeypatch.setattr(litellm, name, [])
 
-    def deny_sync(*args, **kwargs):
-        raise AssertionError("Unexpected synchronous HTTP")
-
-    monkeypatch.setattr(httpx.Client, "send", deny_sync)
-    worker = logging_worker.LoggingWorker()
-    atexit.unregister(worker._flush_on_exit)
-    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
+    monkeypatch.setattr(httpx.Client, "send", MagicMock(side_effect=AssertionError("Unexpected synchronous HTTP")))
     try:
-        yield
+        async with _native_chat_logging_worker(monkeypatch):
+            yield
     finally:
-        await asyncio.sleep(0)
-        try:
-            await worker.flush()
-        finally:
-            await worker.stop()
-            for client in {id(value): value for value in cache.cache_dict.values()}.values():
-                result = client.close()
-                if inspect.isawaitable(result):
-                    await result
+        for client in {id(value): value for value in cache.cache_dict.values()}.values():
+            result = client.close()
+            if inspect.isawaitable(result):
+                await result
 
 
 @pytest.mark.usefixtures("native_endpoint_runtime")
