@@ -272,8 +272,17 @@ async def count_prepared_input_tokens(
     """Count a prepared direct input with one SDK request and an optional reconnect."""
     from pydantic import TypeAdapter
 
-    if route.provider != route.transport or route.transport not in ("openai", "anthropic"):
-        raise ValueError("Expected a direct OpenAI or Anthropic input count route")
+    if route.provider != route.transport or route.transport not in ("openai", "anthropic", "gemini"):
+        raise ValueError("Expected a direct OpenAI, Anthropic or Gemini input count route")
+    model = route.transport_model.removeprefix(f"{route.transport}/")
+    if route.transport == "gemini":
+        from pr_agent.algo.ai_handlers.providers.gemini_token_count import count_gemini_input_tokens
+
+        if auth_token is not None:
+            raise ValueError("Gemini CountTokens uses API-key authentication")
+        return await count_gemini_input_tokens(
+            model, patch, base_url=base_url, api_key=api_key, timeout=timeout, http_client_factory=http_client_factory,
+        )
     if route.transport == "anthropic":
         from anthropic import APIConnectionError
         from httpx2 import ConnectError
@@ -285,7 +294,6 @@ async def count_prepared_input_tokens(
     else:
         send = request_openai_input_count
         sdk_connection_error, transport_connect_error = openai.APIConnectionError, httpx.ConnectError
-    model = route.transport_model.removeprefix(f"{route.transport}/")
 
     async def count_once() -> int:
         async with http_client_factory() as http_client:

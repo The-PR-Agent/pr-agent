@@ -1,6 +1,7 @@
 import asyncio
 import json
 import threading
+from functools import partial
 from math import ceil
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -67,11 +68,7 @@ def test_oversized_claude_patch_falls_back_to_local_estimate(monkeypatch):
 
 def test_no_pr_handler_initializes_zero_prompt_tokens(monkeypatch):
     monkeypatch.setattr(token_handler, "get_settings", lambda use_context=True: _settings())
-    monkeypatch.setattr(
-        token_handler.TokenEncoder,
-        "get_token_encoder",
-        lambda _model=None: MagicMock(),
-    )
+    monkeypatch.setattr(token_handler.TokenEncoder, "get_token_encoder", lambda _model=None: MagicMock())
 
     handler = token_handler.TokenHandler(model="fallback-model")
 
@@ -122,11 +119,7 @@ def test_for_model_does_not_replace_configured_primary_encoder_cache(monkeypatch
         encoder.encode.return_value = []
         return encoder
 
-    monkeypatch.setattr(
-        token_handler.TokenEncoder,
-        "_create_encoder",
-        staticmethod(create_encoder),
-    )
+    monkeypatch.setattr(token_handler.TokenEncoder, "_create_encoder", staticmethod(create_encoder))
     handler = token_handler.TokenHandler(object(), {}, "system", "user")
     primary_encoder = token_handler.TokenEncoder._encoder_instance
 
@@ -157,10 +150,10 @@ def test_concurrent_model_switch_does_not_hand_out_previous_model_encoder(monkey
 
     switched = []
 
-    def switch_model():
-        switched.append(token_handler.TokenEncoder.get_token_encoder("new-model"))
+    def get_new_encoder(results):
+        results.append(token_handler.TokenEncoder.get_token_encoder("new-model"))
 
-    builder = threading.Thread(target=switch_model)
+    builder = threading.Thread(target=get_new_encoder, args=(switched,))
     builder.start()
     assert building.wait(5), "encoder build never started"
 
@@ -170,10 +163,7 @@ def test_concurrent_model_switch_does_not_hand_out_previous_model_encoder(monkey
 
     concurrent = []
 
-    def concurrent_call():
-        concurrent.append(token_handler.TokenEncoder.get_token_encoder("new-model"))
-
-    caller = threading.Thread(target=concurrent_call)
+    caller = threading.Thread(target=get_new_encoder, args=(concurrent,))
     caller.start()
     release.set()
     builder.join(5)
@@ -189,24 +179,14 @@ def test_concurrent_model_switch_does_not_hand_out_previous_model_encoder(monkey
 def test_concurrent_model_swap_after_unlock_does_not_replace_returned_encoder(monkeypatch):
     """A second request must not be able to swap the cache between the end of the
     critical section and the encoder the first request returns."""
-    per_thread_model = {}
-
-    def fake_get_settings(use_context=True):
-        settings = SimpleNamespace(config=SimpleNamespace(model=per_thread_model.get("a", "model-a")))
-        return settings
-
-    monkeypatch.setattr(token_handler, "get_settings", fake_get_settings)
+    monkeypatch.setattr(token_handler, "get_settings", lambda use_context=True: _settings(model="model-a"))
     monkeypatch.setattr(token_handler.TokenEncoder, "_model", None)
     monkeypatch.setattr(token_handler.TokenEncoder, "_encoder_instance", None)
 
     encoder_a = MagicMock(name="model-a-encoder")
     encoder_b = MagicMock(name="model-b-encoder")
     encoders = {"model-a": encoder_a, "model-b": encoder_b}
-    monkeypatch.setattr(
-        token_handler.TokenEncoder,
-        "_create_encoder",
-        staticmethod(lambda model: encoders[model]),
-    )
+    monkeypatch.setattr(token_handler.TokenEncoder, "_create_encoder", staticmethod(encoders.__getitem__))
 
     def second_request_replaces_the_cache():
         token_handler.TokenEncoder._model = "model-b"
@@ -288,28 +268,33 @@ def test_force_accurate_routes_to_litellm_acount_tokens(
         "no-content-type", "read-timeout", "deadline", "reconnect",
     )),
     ("claude-sonnet-4-6", "empty"),
+    *(("gemini/gemini-2.5-pro", outcome) for outcome in (200, 201, 307, 401, 429, 500, "decimal", "fraction",
+      "boolean", "string", "local", "bad-json", "missing", "read-timeout", "deadline", "reconnect")),
 ])
 def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatch, model, outcome):
     import httpx2
     import litellm
 
     is_openai = model.endswith("gpt-4o")
-    provider = "openai" if is_openai else "anthropic"
-    endpoint, timeout = f"https://{provider}-count.invalid/custom", 3.5
+    is_gemini = model.startswith("gemini/")
+    provider = "gemini" if is_gemini else "openai" if is_openai else "anthropic"
+    endpoint = "https://generativelanguage.googleapis.com" if is_gemini else f"https://{provider}-count.invalid/custom"
+    timeout = 3.5
     patch = "" if outcome == "empty" else "  synthetic patch—text\n"
     key = "" if "bearer" in str(outcome) else "sk-ant-oat-synthetic" if outcome == "oauth-key" else "owned-key"
     bearer = "sk-ant-oat-synthetic" if outcome == "oauth-bearer" else "owned-bearer"
     base = endpoint + ("/v1" if is_openai else "/v1/messages/v1/" if outcome == "bearer" else "")
-    settings = _settings(model=model, openai_key=key if is_openai else None, openai_api_base=base,
-                         anthropic_key=key if not is_openai else None, estimate_factor=0.3,
-                         ai_timeout=0.05 if outcome == "deadline" else 10)
+    settings = _settings(
+        model=model, openai_api_base=base, estimate_factor=0.3, ai_timeout=0.05 if outcome == "deadline" else 10,
+        **{f"{provider}_key": key},
+    )
     monkeypatch.setattr(token_handler, "get_settings", lambda: settings)
     monkeypatch.setattr(litellm, "request_timeout", timeout)
     requests, clients, canceled = [], [], []
     sends = 2 if outcome == "reconnect" else 1
     checked_headers = (
         "authorization", "content-type", "openai-organization", "openai-project", "x-foreign",
-        "x-api-key", "anthropic-version", "anthropic-beta", "traceparent",
+        "x-api-key", "anthropic-version", "anthropic-beta", "traceparent", "x-goog-api-key",
     )
 
     async def send(request, http=httpx):
@@ -332,19 +317,23 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
             return http.Response(200, json={})
         if outcome == "no-content-type":
             return http.Response(200, content=b'{"input_tokens": 42}')
-        return http.Response(outcome if isinstance(outcome, int) else 200, json={"input_tokens": "42"})
-
-    async def send_anthropic(request):
-        return await send(request, httpx2)
+        data = {"input_tokens": "42"}
+        if is_gemini:
+            count = {"decimal": 42.0, "fraction": 42.5, "boolean": True, "string": "42"}.get(outcome, 42)
+            data = {"totalTokens": count, "tokenizer_used": "local_tokenizer" if outcome == "local" else ""}
+        status = outcome if isinstance(outcome, int) else 200
+        headers = {"location": "https://foreign.invalid/count"} if status == 307 and clients else None
+        return http.Response(status, json=data, headers=headers)
 
     def make_client():
-        http = httpx if is_openai else httpx2
-        clients.append(http.AsyncClient(transport=http.MockTransport(send if is_openai else send_anthropic)))
+        http = httpx2 if provider == "anthropic" else httpx
+        options = {"auth": ("foreign", "token"), "params": {"late": 1}} if is_gemini else {}
+        clients.append(http.AsyncClient(transport=http.MockTransport(partial(send, http=http)), **options))
         return clients[-1]
 
     with monkeypatch.context() as legacy:
         legacy.setattr(httpx.AsyncClient, "_transport_for_url", lambda client, url: httpx.MockTransport(send))
-        if not is_openai:
+        if provider == "anthropic":
             legacy.setattr(litellm, "anthropic_key", None)
             legacy.setattr(litellm, "api_key", None)
             legacy.setenv("ANTHROPIC_API_BASE", base)
@@ -354,7 +343,7 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
         local = handler.count_tokens(patch)
         fallback = local if is_openai else ceil(local * 1.3)
         successful = outcome in (200, "no-content-type", "reconnect", "bearer", "oauth-key", "oauth-bearer", "empty")
-        expected = 42 if successful else fallback
+        expected = 42 if successful or (is_gemini and outcome in (201, "decimal")) else fallback
         assert handler.count_tokens(patch, force_accurate=True) == expected
 
     for name, value in {
@@ -366,6 +355,7 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
         monkeypatch.setenv(f"{provider.upper()}_{name}", value)
     unused = _patch_acount_tokens(monkeypatch, AsyncMock(side_effect=AssertionError("unexpected legacy count")))
     messages = [{"role": "user", "content": patch}]
+    native_model = model.removeprefix(f"{provider}/")
     if is_openai:
         handler.ai_handler = AgentAIHandler(
             model=model, base_url=base, api_key=key, timeout=timeout, http_client_factory=make_client,
@@ -376,8 +366,9 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
         class PreparedCount:
             async def count_input_tokens(self, model, patch):
                 return await count_prepared_input_tokens(
-                    CompletionRoute("anthropic", "anthropic", model), patch, base_url=base,
-                    api_key=key, auth_token=bearer, timeout=timeout, http_client_factory=make_client,
+                    CompletionRoute(provider, provider, model), patch, base_url="" if is_gemini else base,
+                    api_key=key, auth_token=None if is_gemini else bearer,
+                    timeout=timeout, http_client_factory=make_client,
                 )
 
         handler.ai_handler = PreparedCount()
@@ -387,13 +378,22 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
         auth_headers = (header, "application/json", None, None, None, key if not header else None,
                         "2023-06-01", beta, None)
 
+    phase_timeouts = dict.fromkeys(("connect", "read", "write", "pool"), timeout)
+    auth_headers += (None,)
+    if is_gemini:
+        path = f"/v1beta/models/{native_model}:countTokens"
+        payload = {"generateContentRequest": {"model": f"models/{native_model}",
+                   "contents": [{"role": "user", "parts": [{"text": patch}]}],
+                   "systemInstruction": {"parts": [{"text": "system"}]}}}
+        auth_headers = (None, "application/json", *([None] * 7), key)
+        phase_timeouts["connect"] = 5
+    else:
+        payload["model"] = native_model
     assert handler.count_tokens(patch, force_accurate=True) == expected
     unused.assert_not_awaited()
     assert len(clients) == sends and all(client.is_closed for client in clients)
-    native_model = model.removeprefix(f"{provider}/")
     url = (base if is_openai else endpoint) + path
-    assert requests == [("POST", url, {"model": native_model, **payload},
-                         dict.fromkeys(("connect", "read", "write", "pool"), timeout), auth_headers)] * (2 * sends)
+    assert requests == [("POST", url, payload, phase_timeouts, auth_headers)] * (2 * sends)
     assert len(canceled) == (2 if outcome == "deadline" else 0)
 
 
