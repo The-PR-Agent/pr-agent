@@ -198,31 +198,32 @@ def test_openrouter_claude_route_skips_route_warning(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("minimum", "prefix_tokens", "warning"), (
-    (4096, 120, "below the model's 4096 token minimum"),
-    (1024, 2000, None),
-    (None, None, None),
+@pytest.mark.parametrize(("model", "prefix_tokens", "warning"), (
+    ("claude-opus-4-6", 120, "below the model's 4096 token minimum"),
+    ("anthropic/claude-sonnet-5", 2000, None),
+    ("claude-sonnet-5", None, None),
 ))
-async def test_cache_prefix_warning_uses_available_metadata(monkeypatch, model_call, minimum, prefix_tokens, warning):
+async def test_cache_prefix_warning_uses_available_metadata(monkeypatch, model_call, model, prefix_tokens, warning):
     mock_logger = MagicMock()
     monkeypatch.setattr(litellm_handler, "get_logger", lambda: mock_logger)
     monkeypatch.setattr(litellm_handler, "_ANTHROPIC_CACHE_WARNING_LOG", set())
     monkeypatch.setattr(litellm_handler, "get_settings", _warn_settings())
-    if minimum is None:
+    if prefix_tokens is None:
         monkeypatch.setattr(
             litellm_handler.litellm.utils, "supports_prompt_caching", MagicMock(side_effect=RuntimeError("no model"))
         )
     else:
         monkeypatch.setattr(litellm_handler.litellm.utils, "supports_prompt_caching", lambda model: True)
         monkeypatch.setattr(
-            litellm_handler.litellm, "get_model_info", lambda model: {"prompt_cache_min_tokens": minimum}
+            litellm_handler.litellm, "get_model_info",
+            lambda model: pytest.fail("Documented minimum should not query LiteLLM"),
         )
         monkeypatch.setattr(
             litellm_handler.LiteLLMAIHandler, "_estimate_cached_prefix_tokens",
             staticmethod(lambda system, user, points: prefix_tokens),
         )
 
-    await litellm_handler.LiteLLMAIHandler().chat_completion(model="claude-sonnet-5", system="sys", user="usr")
+    await litellm_handler.LiteLLMAIHandler().chat_completion(model=model, system="sys", user="usr")
     model_call.assert_called_once()
     if warning is None:
         mock_logger.warning.assert_not_called()
