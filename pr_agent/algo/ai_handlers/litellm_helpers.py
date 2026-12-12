@@ -1,6 +1,5 @@
 import asyncio
 import inspect
-import json
 import sys
 from math import isfinite
 
@@ -9,6 +8,7 @@ import litellm
 import openai
 
 from pr_agent.algo.ai_handlers.completion_errors import EmptyTruncatedResponseError
+from pr_agent.algo.ai_handlers.request_plan import merge_extra_body_options
 from pr_agent.algo.run_details import _response_field
 from pr_agent.algo.setting_utils import _as_bool_setting
 from pr_agent.config_loader import get_settings
@@ -240,38 +240,9 @@ def _get_azure_ad_token(credential):
 
 
 def _process_litellm_extra_body(kwargs: dict) -> dict:
-    """
-    Process LITELLM.EXTRA_BODY configuration and update kwargs accordingly.
-
-    Args:
-        kwargs: The current kwargs dictionary to update
-
-    Returns:
-        Updated kwargs dictionary
-
-    Raises:
-        ValueError: If extra_body contains invalid JSON, unsupported keys, or colliding keys
-    """
-    allowed_extra_body_keys = {"processing_mode", "service_tier", "chat_template_kwargs", "thinking_token_budget"}
+    """Apply the legacy request settings to the shared body-option policy."""
     extra_body = getattr(getattr(get_settings(), "litellm", None), "extra_body", None)
-    if extra_body:
-        try:
-            litellm_extra_body = json.loads(extra_body)
-            if not isinstance(litellm_extra_body, dict):
-                raise ValueError("LITELLM.EXTRA_BODY must be a JSON object")
-            unsupported_keys = set(litellm_extra_body.keys()) - allowed_extra_body_keys
-            if unsupported_keys:
-                raise ValueError(
-                f"LITELLM.EXTRA_BODY contains unsupported keys: {', '.join(unsupported_keys)}. "
-                f"Allowed keys: {', '.join(allowed_extra_body_keys)}"
-            )
-            colliding_keys = kwargs.keys() & litellm_extra_body.keys()
-            if colliding_keys:
-                raise ValueError(f"LITELLM.EXTRA_BODY cannot override existing parameters: {', '.join(colliding_keys)}")
-            kwargs.update(litellm_extra_body)
-        except json.JSONDecodeError as e:
-            raise ValueError(f"LITELLM.EXTRA_BODY contains invalid JSON: {str(e)}") from e
-    return kwargs
+    return merge_extra_body_options(kwargs, extra_body)
 
 
 def _get_global_logging_worker():

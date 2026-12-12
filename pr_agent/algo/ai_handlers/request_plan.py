@@ -1,5 +1,6 @@
-"""Plan model routes and chat messages from prepared inputs."""
+"""Plan model routes, messages, and request controls."""
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -82,3 +83,26 @@ def build_message_payload(
         ]
     messages.append({"role": "user", "content": content})
     return messages
+
+
+def merge_extra_body_options(kwargs: dict, extra_body: str | bytes | bytearray | None) -> dict:
+    """Merge configured request options after validating all their keys."""
+    allowed_extra_body_keys = {"processing_mode", "service_tier", "chat_template_kwargs", "thinking_token_budget"}
+    if extra_body:
+        try:
+            options = json.loads(extra_body)
+            if not isinstance(options, dict):
+                raise ValueError("LITELLM.EXTRA_BODY must be a JSON object")
+            unsupported_keys = set(options.keys()) - allowed_extra_body_keys
+            if unsupported_keys:
+                raise ValueError(
+                f"LITELLM.EXTRA_BODY contains unsupported keys: {', '.join(unsupported_keys)}. "
+                f"Allowed keys: {', '.join(allowed_extra_body_keys)}"
+            )
+            colliding_keys = kwargs.keys() & options.keys()
+            if colliding_keys:
+                raise ValueError(f"LITELLM.EXTRA_BODY cannot override existing parameters: {', '.join(colliding_keys)}")
+            kwargs.update(options)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"LITELLM.EXTRA_BODY contains invalid JSON: {str(e)}") from e
+    return kwargs
