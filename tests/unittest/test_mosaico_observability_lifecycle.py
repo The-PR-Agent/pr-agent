@@ -3,7 +3,7 @@ import contextlib
 import sys
 import types
 from time import monotonic
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from opentelemetry import trace
@@ -14,7 +14,7 @@ from opentelemetry.trace import StatusCode
 
 from pr_agent.mosaico.observability import AGENT_NAME, langfuse_parent, langfuse_span, parse_observability_metadata
 from pr_agent.telemetry import langfuse_exporter
-from pr_agent.telemetry.langfuse_attempt import langfuse_model_attempt
+from pr_agent.telemetry.langfuse_attempt import LangfuseBinding
 from pr_agent.telemetry.langfuse_lifecycle import LangfuseTracerOwner
 from tests.unittest._telemetry_helpers import build_in_memory_tracer, capture_loguru
 
@@ -50,11 +50,10 @@ def _install_fake_langfuse(monkeypatch, *, teardown_failure=False):
 
 
 def _attempt(tracer, parent, environment=None):
-    return langfuse_model_attempt(
-        tracer, "openai", "gpt-4o", [{"role": "user", "content": MARKER}], record_success=True, record_failure=True,
-        include_content=False, parent_context=parent.context, parent_attributes=parent.attributes,
-        environment=environment,
-    )
+    binding = LangfuseBinding(tracer=tracer, environment=environment, record_success=True, record_failure=True,
+                              parent_context=parent.context, parent_attributes=parent.attributes)
+    with patch("pr_agent.telemetry.langfuse_attempt._content_exportable", return_value=False):
+        return binding.model_attempt("openai", "gpt-4o", [{"role": "user", "content": MARKER}])
 
 
 def _assert_outcome_preserved(context_manager, outcome):

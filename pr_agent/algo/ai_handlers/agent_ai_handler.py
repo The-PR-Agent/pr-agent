@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import ExitStack
 from functools import partial
 from math import isfinite
 from typing import TYPE_CHECKING
@@ -61,6 +62,7 @@ if TYPE_CHECKING:
     from pr_agent.algo.ai_handlers.providers.azure_oidc import AzureOIDCExchange
     from pr_agent.algo.ai_handlers.providers.bedrock_sigv4 import BedrockSigV4Credentials
     from pr_agent.algo.ai_handlers.providers.vertex_adc import VertexAuthorizedUserADC
+    from pr_agent.telemetry.langfuse_attempt import LangfuseBinding
 
 _PROGRAMMATIC_OPENAI_REASONING_MODELS = ("gpt-6.1-sol", "gpt-6-luna")
 _DIRECT_OPENAI_CHAT_BASE_URL = "https://api.openai.com/v1"
@@ -121,32 +123,11 @@ async def run_agent_attempt(
     return state["messages"]
 
 
-async def complete_agent_attempt[ClientT: "httpx.AsyncClient | AsyncClient2"](
-    model: str,
-    messages: list[dict],
-    *,
-    http_client_factory: Callable[[], ClientT],
-    build_model: Callable[[ClientT], Awaitable[BaseChatModel]],
-    estimate_cost: Callable[[dict], Decimal | None] | None = None,
-    read_reported_cost: Callable[[object], Decimal | None] | None = None,
-    provider: str | None = None,
-) -> tuple[CompletionResult, UsageMetadata | None]:
-    """Run one attempt and return its validated result and reported usage.
-
-    A provider name allows an explicitly configured model-attempt span for the verified route.
-    """
-    max_model_iterations = get_settings(use_context=False).config.get("max_model_iterations", 1)
-    if isinstance(max_model_iterations, str) and max_model_iterations.strip().isdecimal():
-        max_model_iterations = int(max_model_iterations)
-    if isinstance(max_model_iterations, bool) or not isinstance(max_model_iterations, int) or max_model_iterations <= 0:
-        raise ValueError("config.max_model_iterations must be a positive integer")
-
-    async with http_client_factory() as http_client:
-        chat_model = await build_model(http_client)
-        with model_attempt(provider, chat_model, messages) as attempt:
-            states = await run_agent_attempt(chat_model, messages, max_model_iterations=max_model_iterations)
-            response = attempt.response = states[-1]
-
+def _completion_result(
+    model: str, response: AnyMessage, estimate_cost: Callable[[dict], Decimal | None] | None,
+    read_reported_cost: Callable[[object], Decimal | None] | None,
+) -> CompletionResult:
+    """Validate one answered model attempt and attach its usage-derived cost."""
     result = CompletionResult.from_message(response)
     # Preserve the explicit cache counters recorded by the legacy Chat Completions path.
     reported_usage = response.response_metadata.get("token_usage")
@@ -174,6 +155,56 @@ async def complete_agent_attempt[ClientT: "httpx.AsyncClient | AsyncClient2"](
         except Exception:
             # Optional cost metadata must not replace a successful completion.
             pass
+    return result
+
+
+async def complete_agent_attempt[ClientT: "httpx.AsyncClient | AsyncClient2"](
+    model: str,
+    messages: list[dict],
+    *,
+    http_client_factory: Callable[[], ClientT],
+    build_model: Callable[[ClientT], Awaitable[BaseChatModel]],
+    estimate_cost: Callable[[dict], Decimal | None] | None = None,
+    read_reported_cost: Callable[[object], Decimal | None] | None = None,
+    provider: str | None = None,
+    tracing: LangfuseBinding | None = None,
+    temperature: float | None = None,
+) -> tuple[CompletionResult, UsageMetadata | None]:
+    """Run one attempt and return its validated result and reported usage.
+
+    A provider name allows an explicitly configured model-attempt span for the verified route. A host-owned binding
+    also records one Langfuse generation for the answer or failure of the model call; the validation and cost of an
+    answered attempt follow the provider outcome and never change it.
+    """
+    if tracing is not None and provider is None:
+        raise ValueError("Langfuse model attempts require a provider")
+    max_model_iterations = get_settings(use_context=False).config.get("max_model_iterations", 1)
+    if isinstance(max_model_iterations, str) and max_model_iterations.strip().isdecimal():
+        max_model_iterations = int(max_model_iterations)
+    if isinstance(max_model_iterations, bool) or not isinstance(max_model_iterations, int) or max_model_iterations <= 0:
+        raise ValueError("config.max_model_iterations must be a positive integer")
+
+    with ExitStack() as trace_scope:
+        async with http_client_factory() as http_client:
+            chat_model = await build_model(http_client)
+            observation = None
+            if tracing is not None:
+                observation = trace_scope.enter_context(
+                    tracing.model_attempt(provider, model.removeprefix("openai/"), messages, temperature=temperature)
+                )
+            with model_attempt(provider, chat_model, messages) as attempt:
+                states = await run_agent_attempt(chat_model, messages, max_model_iterations=max_model_iterations)
+                response = attempt.response = states[-1]
+                if observation is not None:
+                    observation.response = response
+
+        try:
+            result = _completion_result(model, response, estimate_cost, read_reported_cost)
+            if observation is not None:
+                observation.cost_usd = result.cost_usd
+        finally:
+            # The provider answered. Local response validation cannot make that generation fail.
+            trace_scope.close()
     return result, response.usage_metadata
 
 
@@ -198,8 +229,15 @@ async def complete_prepared_chat(
     organization: str | None = None,
     project: str | None = None,
     default_headers: Mapping[str, str] | None = None,
+    tracing: LangfuseBinding | None = None,
 ) -> tuple[CompletionResult, UsageMetadata | None]:
     """Run the prepared route with request-owned endpoint and authentication."""
+    if tracing is not None and not (
+        route.provider == route.transport == "openai" and not request.streaming
+        and base_url.rstrip("/") == _DIRECT_OPENAI_CHAT_BASE_URL
+        and request.transport_model.removeprefix("openai/") in _PROGRAMMATIC_OPENAI_REASONING_MODELS
+    ):
+        raise ValueError("Langfuse model attempts require a non-streaming first-party OpenAI Chat Completions route")
     if (vertex_adc_snapshot is not None or vertex_adc is not None) and route.transport != "vertex_ai":
         raise ValueError("A captured Vertex ADC source requires a Vertex AI route")
     if request.bedrock_guardrail_config is not None and route.transport != "bedrock":
@@ -288,6 +326,7 @@ async def complete_prepared_chat(
         request.model, request.messages or [], http_client_factory=http_client_factory, build_model=build_model,
         estimate_cost=estimate_cost, read_reported_cost=read_xai_chat_cost if direct_xai else None,
         provider=route.provider if route.transport in ("openai", "vercel_ai_gateway") else None,
+        tracing=tracing, temperature=request.temperature,
     )
 
 
@@ -461,14 +500,21 @@ class AgentAIHandler(BaseAiHandler):
         self._seed_setting = -1
         self._image_input = False
         self._account = {}
+        self._tracing = None
         self._base_url = base_url
         self._api_key = api_key
         self._timeout = timeout
         self._http_client_factory = http_client_factory
 
     @classmethod
-    def from_settings(cls, http_client_factory: Callable[[], httpx.AsyncClient] = httpx.AsyncClient):
-        """Capture the configured direct OpenAI route once, so one handler serves every configured fallback."""
+    def from_settings(
+        cls, http_client_factory: Callable[[], httpx.AsyncClient] = httpx.AsyncClient,
+        *, tracing: LangfuseBinding | None = None,
+    ):
+        """Capture the configured direct OpenAI route once, so one handler serves every configured fallback.
+
+        A host-owned Langfuse binding records model attempts using the host's private tracer.
+        """
         from pr_agent.algo.pr_processing import _get_all_models
         from pr_agent.algo.utils import ModelType
 
@@ -502,6 +548,7 @@ class AgentAIHandler(BaseAiHandler):
             http_client_factory=http_client_factory,
         )
         handler._models = models
+        handler._tracing = tracing
         handler._reasoning_effort = "medium" if effort is None else effort
         handler._service_tier = service_tier
         handler._send_request_user = _as_bool_setting(
@@ -615,7 +662,7 @@ class AgentAIHandler(BaseAiHandler):
 
         result, usage = await complete_prepared_chat(
             request, route, base_url=self._base_url, api_key=self._api_key,
-            http_client_factory=self._http_client_factory, **self._request_account(),
+            http_client_factory=self._http_client_factory, tracing=self._tracing, **self._request_account(),
         )
         record_ai_call(
             {
