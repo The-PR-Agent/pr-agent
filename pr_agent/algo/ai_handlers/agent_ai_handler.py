@@ -145,13 +145,15 @@ async def complete_prepared_chat(
         raise ValueError("A prepared Bedrock guardrail requires a Converse route")
     if mantle_region is not None and route.transport != "bedrock_mantle":
         raise ValueError("A captured Mantle region requires a Bedrock Mantle route")
-    if route.transport == "azure":
+    if route.transport in ("azure", "azure_text"):
         foreign = (auth_token, vertex_project, vertex_location, bedrock_credentials)
         if route.provider != "azure" or any(value is not None for value in foreign):
             raise ValueError("Azure Chat Completions requires an Azure route and Azure credentials only")
     elif any(value is not None for value in (api_version, azure_ad_token, azure_oidc)):
         raise ValueError("Azure credentials require an Azure route")
-    if route.transport not in ("azure", "openai", "vercel_ai_gateway", "custom_openai") and any(
+    if route.transport not in (
+        "azure", "azure_text", "openai", "text-completion-openai", "vercel_ai_gateway", "custom_openai",
+    ) and any(
         value is not None for value in (organization, project, default_headers)
     ):
         raise ValueError("OpenAI account options require an OpenAI-compatible route")
@@ -196,10 +198,10 @@ async def complete_prepared_chat(
         ):
             raise ValueError("Bedrock Mantle Chat Completions requires a captured bearer token")
         api_key = auth_token
-    elif route.transport in COMPATIBLE_CHAT_BASE_URLS:
+    elif route.transport in COMPATIBLE_CHAT_BASE_URLS or route.transport == "text-completion-openai":
         if auth_token is not None or bedrock_credentials is not None or vertex_project or vertex_location:
             raise ValueError("OpenAI-compatible Chat Completions uses API-key authentication")
-    elif route.transport not in ("azure", "openai", "vercel_ai_gateway"):
+    elif route.transport not in ("azure", "azure_text", "openai", "vercel_ai_gateway"):
         raise ValueError(
             "Expected a prepared OpenAI, Azure, Vercel, Anthropic, Gemini, Bedrock Converse, or OpenRouter route"
         )

@@ -478,7 +478,6 @@ async def test_native_cloudflare_initial_auth_choice(
 
 
 @pytest.mark.parametrize("model", ("azure_text/gpt-4o", "azure/responses/gpt-4o", "openai/gpt-4o"))
-@pytest.mark.asyncio
 async def test_azure_header_adapter_does_not_touch_other_transports(model):
     handler = LiteLLMAIHandler()
     completion = AsyncMock(return_value=_mock_response())
@@ -615,7 +614,6 @@ def _prepared_sdk_headers(prepared):
 @pytest.mark.parametrize(("separate_loops", "case", "post_count"), (
     (False, "cancel", 1), (False, "first", 2), (True, "first", 2), (False, "all", 3), (True, "all", 2),
 ))
-@pytest.mark.asyncio
 async def test_pending_azure_oidc_exchange(monkeypatch, separate_loops, case, post_count):
     monkeypatch.setenv("PR_AGENT_TEST_OIDC_ASSERTION", "owned-assertion")
     monkeypatch.setattr(azure_oidc, "_exchange_tokens", azure_oidc._AzureTokenCache())
@@ -1414,7 +1412,6 @@ async def test_native_tokenless_azure_companion(
 
 @pytest.mark.parametrize("transport", ("sdk", "responses", "raw"))
 @pytest.mark.parametrize("failure", (False, True))
-@pytest.mark.asyncio
 async def test_tokenless_azure_nested_contexts(monkeypatch, native_azure_oidc, transport, failure):
     monkeypatch.delenv("AZURE_AD_TOKEN")
     handlers = []
@@ -1650,7 +1647,6 @@ async def test_native_azure_ad_responses_context(monkeypatch, native_azure_oidc,
     assert azure_common.BaseAzureLLM._base_validate_azure_environment({}, params) == {"api-key": "foreign-key"}
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("guard_key", (False, True))
 async def test_native_azure_ad_responses_rejects_implicit_discovery(monkeypatch, native_azure_oidc, guard_key):
     from litellm.llms.azure import common_utils as azure_common
@@ -1981,7 +1977,6 @@ async def _call(handler, model):
     ("litellm.llms.openai_like.json_loader", "JSONProviderRegistry"),
     ("litellm.utils", "_get_model_info_helper"),
 ))
-@pytest.mark.asyncio
 async def test_missing_private_import_preserves_module_and_fails_closed(monkeypatch, module_name, symbol):
     import builtins
     import importlib.util
@@ -2154,7 +2149,6 @@ def _intercept_native_send(monkeypatch):
 
 @pytest.mark.parametrize("provider", ("aleph_alpha", "anyscale"))
 @pytest.mark.parametrize("initial_key", (None, "handler-key"))
-@pytest.mark.asyncio
 async def test_legacy_provider_transport_uses_request_local_credentials(monkeypatch, provider, initial_key):
     monkeypatch.setattr(openai, "organization", None)
     settings = _make_settings()
@@ -2403,7 +2397,6 @@ async def test_named_compatible_chat_rejects_unverified_requests(model, base_url
 @pytest.mark.parametrize("extra_headers", (None, {"X-Request": "handler-value"}, {
     "authorization": "Bearer explicit-handler-token", "editor-version": "request-editor",
 }))
-@pytest.mark.asyncio
 async def test_copilot_transport_preserves_native_headers(monkeypatch, tmp_path, entrypoint, extra_headers):
     from litellm.llms.github_copilot.authenticator import Authenticator
     from litellm.llms.github_copilot.common_utils import EDITOR_PLUGIN_VERSION
@@ -3123,7 +3116,8 @@ async def test_native_text_sdk_headers_survive_delayed_stream(monkeypatch, azure
         params = handler._get_provider_request_params(model)
         request_model = params.pop("model", model)
         response = await handler._acompletion(
-            model=request_model, messages=[{"role": "user", "content": "test"}], stream=stream, **params,
+            model=request_model, messages=[{"role": "user", "content": "test"}], temperature=0.2, timeout=30,
+            **({"stream": True} if stream else {}), **params,
         )
         assert litellm_handler._sdk_request_headers.get() is None
         if stream:
@@ -3143,6 +3137,110 @@ async def test_native_text_sdk_headers_survive_delayed_stream(monkeypatch, azure
     assert request.headers["x-request"] == "handler-value"
     assert "x-foreign" not in request.headers
     assert litellm_handler._SDK_HEADER_MARKER not in request.headers
+    if not stream:
+        pytest.importorskip("langchain.agents")
+        pytest.importorskip("langchain_openai")
+        monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "Authorization: Bearer foreign-late\nX-Foreign: late")
+        defaults, route = handler._sdk_header_defaults, handler._resolve_completion_route(model, "", None)
+        plan = CompletionRequest(model, request_model, [{"role": "user", "content": "test"}], 30, False,
+                                 temperature=0.2)
+        result, _ = await complete_prepared_chat(
+            plan, route, base_url=params["api_base"], api_key=params["api_key"],
+            api_version=params.get("api_version") if azure else None, organization=defaults["organization"],
+            project=defaults["project"], default_headers=defaults["custom_headers"],
+            extra_headers=_prepared_sdk_headers(params), http_client_factory=lambda: httpx.AsyncClient(),
+        )
+        assert (result.text, result.finish_reason) == ("ok", "stop") and len(captured) == 2
+        old, new = ((r.method, str(r.url), sorted(r.headers.multi_items()), json.loads(r.content),
+                     r.extensions["timeout"]) for r in captured)
+        assert old == new and old[3]["prompt"] == "test"
+
+
+def _text_completion_prepared(azure, plan_options=None):
+    pytest.importorskip("langchain.agents")
+    pytest.importorskip("langchain_openai")
+    model = "azure_text/gpt-3.5-turbo-instruct" if azure else "text-completion-openai/gpt-3.5-turbo-instruct"
+    route = CompletionRoute(*(("azure", "azure_text") if azure else ("openai", "text-completion-openai")), model)
+    messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "usr"}]
+    plan = CompletionRequest(model, model, messages, 9, False, temperature=0.2)
+    kwargs = {"base_url": "https://text.invalid" + ("" if azure else "/v1"), "api_key": "owned-key",
+              "api_version": "2024-06-01" if azure else None}
+    return replace(plan, **(plan_options or {})), route, kwargs
+
+
+@pytest.mark.parametrize("azure", (False, True))
+@pytest.mark.parametrize(("response", "expected"), (
+    *(({"choices": [{"text": " ok ", "finish_reason": reason}]}, (" ok ", _FINISH_REASON_MAP.get(reason, "stop"), 12))
+      for reason in (*_FINISH_REASON_MAP, None, "", "unmapped")),
+    ({"choices": [{"text": "first"}, {"text": "second", "finish_reason": "length"}]}, ("first", "stop", 12)),
+    ({"usage": None}, (" ok ", "stop", None)),
+    ({"usage": {"prompt_tokens": 5, "completion_tokens": 7}}, (" ok ", "stop", 12)),
+    ({"usage": {}}, (" ok ", "stop", 0)),
+    ({"choices": [{"text": " ", "finish_reason": "length"}]}, EmptyTruncatedResponseError),
+    *(({"choices": choices}, openai.APIError) for choices in ([], None, "x", ["x"], [{"text": None}], [{"text": 5}])),
+    ({"status": 429}, openai.RateLimitError), ({"status": 500}, openai.InternalServerError),
+    ({"body": b"<"}, openai.APIError),
+))
+async def test_prepared_text_completion_response_contract(azure, response, expected):
+    sent, body = [], {
+        "id": "x", "object": "text_completion", "created": 0, "model": "gpt-3.5-turbo-instruct",
+        "usage": {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12},
+        "choices": [{"index": 0, "text": " ok ", "finish_reason": "stop"}], **response,
+    }
+
+    def send(request):
+        sent.append(request)
+        if "status" in response:
+            return httpx.Response(response["status"], headers={"Retry-After": "7"},
+                                  json={"error": {"message": "PRIVATE-UPSTREAM"}})
+        if "body" in response:
+            return httpx.Response(200, content=response["body"], headers={"content-type": "application/json"})
+        return httpx.Response(200, json=body)
+
+    plan, route, kwargs = _text_completion_prepared(azure)
+    attempt = complete_prepared_chat(
+        plan, route, http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(send)), **kwargs,
+    )
+    if isinstance(expected, type):
+        with pytest.raises(expected) as caught:
+            await attempt
+        assert "PRIVATE-UPSTREAM" not in str(caught.value)
+        assert not caught.value.request.headers.get("authorization") and not caught.value.request.headers.get("api-key")
+        assert not caught.value.request.content and caught.value.__context__ is None
+        if isinstance(caught.value, openai.APIStatusError):
+            assert dict(caught.value.response.headers) == {"retry-after": "7.0"}
+    else:
+        result, usage = await attempt
+        assert (result.text, result.finish_reason, usage and usage["total_tokens"]) == expected
+    assert len(sent) == 1 and json.loads(sent[0].content)["prompt"] == ("sysusr" if azure else ["sys", "usr"])
+
+
+@pytest.mark.parametrize("azure", (False, True))
+@pytest.mark.parametrize(("plan", "extra"), (
+    *(({name: value}, {}) for name, value in (
+        ("reasoning_effort", "low"), ("max_completion_tokens", 5), ("service_tier", "flex"), ("user", "u"),
+        ("processing_mode", "d"), ("chat_template_kwargs", {"a": 1}), ("thinking_token_budget", 5),
+        ("thinking", {"type": "enabled"}), ("output_config", {"effort": "low"}), ("repetition_penalty", 1.1),
+        ("extra_body_reasoning_effort", "low"), ("cache_control_injection_points", [{}]), ("bedrock_model_id", "m"),
+        ("bedrock_nontext_options", ("guardrailConfig",)), ("openrouter_reasoning", {}), ("openrouter_provider", {}),
+        ("streaming", True), ("temperature", None), ("timeout", None), ("timeout", True), ("max_tokens", 0),
+        ("seed", True), ("seed", 1.5), ("transport_model", "other"), ("messages", None),
+        ("messages", [{"role": "assistant", "content": "x"}]),
+        ("messages", [{"role": "user", "content": [{"type": "text", "text": "x"}]}]),
+    )),
+    *(({}, extra) for extra in (
+        {"api_key": ""}, {"api_key": "dummy_key"}, {"api_key": "non-ascii-☃"},
+        {"azure_ad_token": "t"}, {"azure_oidc": object()},
+        {"api_version": "v1"}, {"base_url": "https://u:p@text.invalid/v1"}, {"base_url": "https://text.invalid/v1?x=1"},
+        {"base_url": "https://a.gateway.ai.cloudflare.com/v1"}, {"auth_token": "t"}, {"mantle_region": "us-east-1"},
+    )),
+))
+async def test_prepared_text_completion_rejects_unverified_requests(azure, plan, extra):
+    plan, route, kwargs = _text_completion_prepared(azure, plan)
+    transport = httpx.MockTransport(lambda request: pytest.fail("Unexpected text completion request"))
+    with pytest.raises(ValueError):
+        await complete_prepared_chat(plan, route, http_client_factory=lambda: httpx.AsyncClient(transport=transport),
+                                     **(kwargs | extra))
 
 
 async def test_concurrent_sdk_requests_isolate_cached_default_headers(monkeypatch):
@@ -3396,7 +3494,6 @@ async def test_sdk_snapshot_is_released_after_call_stream_close_and_discard():
 
 
 @pytest.mark.parametrize("initial_key", (None, "handler-key"))
-@pytest.mark.asyncio
 async def test_manus_responses_transport_uses_request_local_credentials(monkeypatch, initial_key):
     monkeypatch.delenv("MANUS_API_KEY", raising=False)
     if initial_key:
@@ -3665,7 +3762,6 @@ async def test_native_gemini_executor_boundary(
 ))
 @pytest.mark.parametrize("timing", (None, "before_params", "after_params"))
 @pytest.mark.parametrize("model_name", ("llama3.1-8b", "claude-3-5-sonnet"))
-@pytest.mark.asyncio
 async def test_snowflake_transport_keeps_credential_and_account_sources(
     monkeypatch, initial_key, initial_account, api_base, timing, model_name,
 ):
@@ -3776,7 +3872,6 @@ async def test_native_openai_key_is_request_local(monkeypatch, model, key):
       for name in ("api_key", "openai_key")),
     pytest.param({"OPENAI_API_KEY": "foreign"}, {}, {}, DUMMY_LITELLM_API_KEY, None, id="unrelated-openai-env"),
 ))
-@pytest.mark.asyncio
 async def test_openai_like_keeps_request_local_endpoint_and_key(monkeypatch, env, overrides, globals_, key, base):
     for variable, value in env.items():
         monkeypatch.setenv(variable, value)
@@ -3859,7 +3954,6 @@ async def test_native_provider_key_shadows_residual_global(monkeypatch, model, e
     ("GROQ_API_KEY", "later-provider-key", "groq/model"),
     ("OPENAI_API_KEY", "later-openai-key", "openai_like/model"),
 ))
-@pytest.mark.asyncio
 async def test_late_native_key_does_not_bypass_handler_snapshot(monkeypatch, variable, key, model):
     handler = LiteLLMAIHandler()
     monkeypatch.setenv(variable, key)
@@ -3904,7 +3998,6 @@ async def test_native_provider_environment_precedence(monkeypatch, model, prefer
 @pytest.mark.parametrize(("model", "iam_key"), (
     ("watsonx/model", "iam-api-key"), ("watsonx_text/model", "iam-api-key"), ("watsonx_text/model", None),
 ))
-@pytest.mark.asyncio
 async def test_watsonx_zen_auth_blocks_generic_api_key(monkeypatch, model, iam_key):
     if iam_key:
         monkeypatch.setenv("WX_API_KEY", iam_key)
@@ -4371,7 +4464,6 @@ def test_provider_global_guard_matrix_is_explicit(provider, global_name):
 
 
 @pytest.mark.parametrize("model", ("chatgpt/gpt-5", "github_copilot/gpt-4o"))
-@pytest.mark.asyncio
 async def test_managed_auth_provider_blocks_generic_credentials(monkeypatch, model):
     monkeypatch.setattr(litellm, "api_key", "another-request-key")
     monkeypatch.setattr(litellm, "openai_key", "another-openai-key")
@@ -4399,7 +4491,6 @@ async def test_managed_auth_provider_blocks_generic_credentials(monkeypatch, mod
     "fallback",
     ("litellm_api_key", "litellm_openai_key", "openai_environment", "openai_sdk_key"),
 )
-@pytest.mark.asyncio
 async def test_unknown_provider_blocks_residual_openai_credentials(monkeypatch, fallback):
     if fallback == "litellm_api_key":
         monkeypatch.setattr(litellm, "api_key", "another-request-key")
@@ -4482,7 +4573,6 @@ async def test_native_routing_environment_is_request_local(monkeypatch, model, b
         assert {name: kwargs[name] for name in expected} == expected
 
 
-@pytest.mark.asyncio
 async def test_known_unmapped_provider_blocks_residual_generic_global(monkeypatch):
     monkeypatch.setattr(litellm, "api_key", "another-request-key")
 
@@ -4524,7 +4614,6 @@ async def test_openai_endpoint_added_after_handler_does_not_redirect_request(
 
 
 @pytest.mark.parametrize("global_name", ("api_key", "openai_key"))
-@pytest.mark.asyncio
 async def test_residual_litellm_global_key_is_not_reused(monkeypatch, global_name):
     monkeypatch.setattr(litellm, global_name, "another-request-key")
 
@@ -4544,7 +4633,6 @@ async def test_residual_litellm_global_key_is_not_reused(monkeypatch, global_nam
         ("vertex_ai/gemini-2.5-pro", "vertex_location", "another-request-location", "vertex_location"),
     ),
 )
-@pytest.mark.asyncio
 async def test_residual_litellm_global_routing_is_rejected(
     monkeypatch,
     model,
@@ -4676,7 +4764,6 @@ async def test_native_provider_endpoint_is_snapshotted_with_its_api_key(
         ("chatgpt/gpt-5", "OPENAI_CHATGPT_API_BASE", False),
     ),
 )
-@pytest.mark.asyncio
 async def test_managed_auth_endpoint_uses_capture(monkeypatch, model, api_base_environment, changes_after_capture):
     monkeypatch.setenv(api_base_environment, "https://tenant-a.example/v1")
     handler = LiteLLMAIHandler()
@@ -4691,7 +4778,6 @@ async def test_managed_auth_endpoint_uses_capture(monkeypatch, model, api_base_e
 
 @pytest.mark.parametrize("api_base_environment", ("CHATGPT_API_BASE", "OPENAI_CHATGPT_API_BASE"))
 @pytest.mark.parametrize("late_value", ("https://tenant-b.example/v1", None))
-@pytest.mark.asyncio
 async def test_changed_chatgpt_endpoint_is_rejected(monkeypatch, api_base_environment, late_value):
     monkeypatch.setenv(api_base_environment, "https://tenant-a.example/v1")
     handler = LiteLLMAIHandler()
@@ -4709,7 +4795,6 @@ async def test_changed_chatgpt_endpoint_is_rejected(monkeypatch, api_base_enviro
      "https://api.cloudflare.com/client/v4/accounts/tenant-a-account/ai/v1"),
     ("CLOUDFLARE_API_BASE", "https://tenant-a.example/v1", "https://tenant-b.example/v1", "https://tenant-a.example/v1"),
 ))
-@pytest.mark.asyncio
 async def test_cloudflare_endpoint_is_snapshotted_with_its_api_key(monkeypatch, variable, initial, late, api_base):
     monkeypatch.setenv("CLOUDFLARE_API_KEY", "tenant-a-key")
     monkeypatch.setenv(variable, initial)
@@ -4747,7 +4832,6 @@ async def test_late_bedrock_static_request_input_is_rejected(monkeypatch, provid
 
 
 @pytest.mark.parametrize("model", ("watsonx/model", "watsonx_text/model"))
-@pytest.mark.asyncio
 async def test_watsonx_environment_routing_is_snapshotted(monkeypatch, model):
     monkeypatch.setenv("WATSONX_APIKEY", "tenant-a-key")
     monkeypatch.setenv("WATSONX_URL", "https://tenant-a.example")
@@ -4811,7 +4895,6 @@ async def test_watsonx_request_header_overrides_snapshotted_token(monkeypatch, m
 
 
 @pytest.mark.parametrize("model", ("watsonx/model", "watsonx_text/model"))
-@pytest.mark.asyncio
 async def test_watsonx_request_authorization_blocks_generic_api_key(monkeypatch, model):
     monkeypatch.setenv("WATSONX_APIKEY", "environment-api-key")
     handler = LiteLLMAIHandler()
@@ -4824,7 +4907,6 @@ async def test_watsonx_request_authorization_blocks_generic_api_key(monkeypatch,
 
 
 @pytest.mark.parametrize("model", ("watsonx/model", "watsonx_text/model"))
-@pytest.mark.asyncio
 async def test_watsonx_token_takes_precedence_without_forwarding_zen_key(monkeypatch, model):
     monkeypatch.setenv("WATSONX_TOKEN", "request-token")
     monkeypatch.setenv("WATSONX_ZENAPIKEY", "request-zen-key")
@@ -4848,7 +4930,6 @@ async def test_watsonx_token_takes_precedence_without_forwarding_zen_key(monkeyp
         ("WATSONX_ZENAPIKEY", "another-request-zen-key"),
     ),
 )
-@pytest.mark.asyncio
 async def test_late_watsonx_routing_environment_is_rejected(
     monkeypatch,
     model,
@@ -4916,7 +4997,6 @@ async def test_aws_provider_rejects_ambient_litellm_credential_selector(monkeypa
         await _call(LiteLLMAIHandler(), f"{provider}/model")
 
 
-@pytest.mark.asyncio
 async def test_openai_default_endpoint_ignores_residual_litellm_global(monkeypatch):
     monkeypatch.setattr(litellm, "api_base", "https://another-request.example/v1")
 
@@ -4933,7 +5013,6 @@ async def test_openai_default_endpoint_ignores_residual_litellm_global(monkeypat
     ("azure", "https://configured.example", "https://azure.example", False, False),
     ("azure", None, "https://azure-environment.example", False, True),
 ))
-@pytest.mark.asyncio
 async def test_azure_routing_precedence_and_snapshot(monkeypatch, mode, configured_base, environment_base, late,
                                                      use_environment):
     configured_version = None if late else "configured-version"
@@ -4958,7 +5037,6 @@ async def test_azure_routing_precedence_and_snapshot(monkeypatch, mode, configur
     ("api_type", "model"),
     (("azure", "azure/gpt-4o"), ("azure", "gpt-4o"), (None, "openai/gpt-4o")),
 )
-@pytest.mark.asyncio
 async def test_date_shaped_api_version_from_environment_is_sent_as_text(monkeypatch, api_type, model):
     # Read the value the way config_loader does: an unquoted date-shaped version is a TOML date.
     monkeypatch.setenv("OPENAI__API_VERSION", "2024-06-01")
@@ -4977,7 +5055,6 @@ async def test_date_shaped_api_version_from_environment_is_sent_as_text(monkeypa
 
 
 @pytest.mark.parametrize("ad_base", ("https://azure-ad.example", None))
-@pytest.mark.asyncio
 async def test_azure_ad_endpoint_and_openai_fallback(monkeypatch, ad_base):
     overrides = {"AZURE_AD.CLIENT_ID": "client-id", "AZURE_AD.API_BASE": ad_base,
                  "OPENAI.API_VERSION": "configured-version" if ad_base else None,
@@ -5000,7 +5077,6 @@ async def test_azure_ad_endpoint_and_openai_fallback(monkeypatch, ad_base):
     *(({}, {name: "another-request-token"}, None) for name in litellm_handler.AZURE_AD_TOKEN_ENV_VARS),
     ({"AZURE_AD_TOKEN": "litellm-token", "AZURE_OPENAI_AD_TOKEN": "openai-sdk-token"}, {}, "litellm-token"),
 ))
-@pytest.mark.asyncio
 async def test_azure_ad_environment_precedence_and_snapshot(monkeypatch, initial, late, expected):
     for name, value in initial.items():
         monkeypatch.setenv(name, value)
@@ -6442,7 +6518,6 @@ async def test_late_and_stale_vertex_credentials_are_rejected(monkeypatch, tmp_p
         await _call(handler, "vertex_ai/model")
 
 
-@pytest.mark.asyncio
 async def test_openai_sdk_global_does_not_suppress_litellm_placeholder(monkeypatch):
     monkeypatch.setattr(openai, "api_key", "openai-sdk-only-key")
 
@@ -6451,7 +6526,6 @@ async def test_openai_sdk_global_does_not_suppress_litellm_placeholder(monkeypat
     assert kwargs["api_key"] == DUMMY_LITELLM_API_KEY
 
 
-@pytest.mark.asyncio
 async def test_openai_request_settings_are_forwarded(monkeypatch):
     overrides = {
         "OPENAI.KEY": "request-openai-key",
@@ -6480,7 +6554,6 @@ async def test_openai_request_settings_are_forwarded(monkeypatch):
     "model",
     ("gpt-4o", "azure/gpt-4o", "deepinfra/model"),
 )
-@pytest.mark.asyncio
 async def test_openai_sdk_request_blocks_residual_organization_and_headers(monkeypatch, model):
     handler = LiteLLMAIHandler()
     monkeypatch.setattr(litellm, "organization", "another-request-organization")
@@ -6538,7 +6611,6 @@ async def test_raw_http_request_header_isolation(monkeypatch, model, late_header
         assert "headers" not in kwargs
 
 
-@pytest.mark.asyncio
 async def test_custom_aiohttp_openai_provider_does_not_forward_omit_headers(monkeypatch):
     settings = _make_settings()
     settings.litellm.custom_llm_provider = "aiohttp_openai"
@@ -6551,7 +6623,6 @@ async def test_custom_aiohttp_openai_provider_does_not_forward_omit_headers(monk
 
 
 @pytest.mark.parametrize("model", ("huggingface/model", "ollama/model", "lemonade/model"))
-@pytest.mark.asyncio
 async def test_non_openai_request_does_not_inspect_responses_model_info(monkeypatch, model):
     get_model_info = MagicMock(side_effect=AssertionError("unexpected model-info lookup"))
     monkeypatch.setattr(litellm_handler, "_get_model_info_helper", get_model_info)
@@ -6562,7 +6633,6 @@ async def test_non_openai_request_does_not_inspect_responses_model_info(monkeypa
 
 
 @pytest.mark.parametrize("model", ("gpt-4o", "cerebras/model"))
-@pytest.mark.asyncio
 async def test_experimental_openai_raw_http_handler_does_not_forward_omit_headers(monkeypatch, model):
     monkeypatch.setenv("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", "true")
 
@@ -6572,7 +6642,6 @@ async def test_experimental_openai_raw_http_handler_does_not_forward_omit_header
 
 
 @pytest.mark.parametrize("value", ("1", "yes"))
-@pytest.mark.asyncio
 async def test_unrecognized_experimental_handler_values_keep_sdk_omit_headers(monkeypatch, value):
     monkeypatch.setenv("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", value)
 
@@ -6586,7 +6655,6 @@ async def test_unrecognized_experimental_handler_values_keep_sdk_omit_headers(mo
     "text-completion-openai/gpt-3.5-turbo-instruct", "gpt-3.5-turbo-instruct",
     "ft:babbage-002:acme::abc", "ft:davinci-002:acme::abc",
 ))
-@pytest.mark.asyncio
 async def test_text_completion_ignores_experimental_chat_handler(monkeypatch, model):
     monkeypatch.setenv("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", "true")
     monkeypatch.setattr(litellm, "headers", {"X-Another-Request": "secret"})
@@ -6601,7 +6669,6 @@ async def test_text_completion_ignores_experimental_chat_handler(monkeypatch, mo
 @pytest.mark.parametrize(("model", "route_all", "uses_sdk_headers"), (
     ("gpt-4o", True, False), ("gpt-3.5-turbo-instruct", True, True), ("azure/codex-mini-latest", False, True),
 ))
-@pytest.mark.asyncio
 async def test_responses_routing_controls_sdk_headers(monkeypatch, model, route_all, uses_sdk_headers):
     if route_all:
         monkeypatch.setattr(litellm, "route_all_chat_openai_to_responses", True)
@@ -6618,7 +6685,6 @@ async def test_responses_routing_controls_sdk_headers(monkeypatch, model, route_
     ("global", "Refusing process-wide LiteLLM organization fallback"),
     ("late_environment", "Refusing live organization environment fallback"),
 ))
-@pytest.mark.asyncio
 async def test_openai_responses_request_organization_isolation(monkeypatch, source, error):
     owned, foreign = "request-organization", "another-request-organization"
     if source == "explicit":
@@ -6642,7 +6708,6 @@ async def test_openai_responses_request_organization_isolation(monkeypatch, sour
 @pytest.mark.parametrize(("name", "effort"), (
     ("gpt-4o", None), ("gpt-6.1-sol", "high"), ("gpt-6-luna", "max"), ("o3", "xhigh"), ("o4-mini", "low"),
 ))
-@pytest.mark.asyncio
 async def test_openai_prepared_responses_matches_legacy(monkeypatch, reason, finish_reason, name, effort):
     pytest.importorskip("langchain.agents")
     pytest.importorskip("langchain_openai")
@@ -6678,7 +6743,6 @@ async def test_openai_prepared_responses_matches_legacy(monkeypatch, reason, fin
     assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (1, 2, 3)
 
 
-@pytest.mark.asyncio
 async def test_azure_deployment_id_selects_sdk_header_guard(monkeypatch):
     overrides = {
         "OPENAI.API_TYPE": "azure",
@@ -6696,7 +6760,6 @@ async def test_azure_deployment_id_selects_sdk_header_guard(monkeypatch):
 
 
 @pytest.mark.parametrize("deployment_id", ("gpt-5-pro", "GPT-5-Pro"))
-@pytest.mark.asyncio
 async def test_azure_deployment_id_selects_responses_header_guard(monkeypatch, deployment_id):
     overrides = {"OPENAI.API_TYPE": "azure", "OPENAI.DEPLOYMENT_ID": deployment_id}
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
@@ -6707,7 +6770,6 @@ async def test_azure_deployment_id_selects_responses_header_guard(monkeypatch, d
     assert "headers" not in kwargs
 
 
-@pytest.mark.asyncio
 async def test_stacked_azure_openai_gpt5_prefix_selects_responses_header_guard():
     kwargs = await _call(LiteLLMAIHandler(), "azure/openai/gpt-5-pro")
 
@@ -6715,7 +6777,6 @@ async def test_stacked_azure_openai_gpt5_prefix_selects_responses_header_guard()
     assert "headers" not in kwargs
 
 
-@pytest.mark.asyncio
 async def test_openai_request_merges_explicit_extra_headers(monkeypatch):
     monkeypatch.setattr(
         litellm_handler,
@@ -6739,7 +6800,6 @@ async def test_openai_request_merges_explicit_extra_headers(monkeypatch):
 
 
 @pytest.mark.parametrize("model", ("anthropic/claude-x", "cohere/command-r"))
-@pytest.mark.asyncio
 async def test_non_openai_request_rejects_residual_global_headers(monkeypatch, model):
     monkeypatch.setattr(litellm, "headers", {"Authorization": "Bearer another-request-token"})
 
@@ -6747,7 +6807,6 @@ async def test_non_openai_request_rejects_residual_global_headers(monkeypatch, m
         await _call(LiteLLMAIHandler(), model)
 
 
-@pytest.mark.asyncio
 async def test_non_openai_request_uses_snapshotted_extra_headers(monkeypatch):
     monkeypatch.setattr(
         litellm_handler,
@@ -6767,7 +6826,6 @@ async def test_non_openai_request_uses_snapshotted_extra_headers(monkeypatch):
     ("openai_like/my-model", "settings"), ("custom_openai/my-model", "settings"),
     ("meta-llama/model", "settings"), ("meta-llama/model", "environment"),
 ))
-@pytest.mark.asyncio
 async def test_openai_gateway_base_fallback_forwards_request_local_credentials(monkeypatch, model, key_source):
     overrides = {
         "OPENAI.API_BASE": "https://gateway.example/v1",
@@ -6788,7 +6846,6 @@ async def test_openai_gateway_base_fallback_forwards_request_local_credentials(m
     assert "organization" not in kwargs
 
 
-@pytest.mark.asyncio
 async def test_openai_gateway_base_does_not_redirect_native_provider_credentials(monkeypatch):
     overrides = {
         "OPENAI.KEY": "gateway-key",
@@ -6836,7 +6893,6 @@ async def test_openai_gateway_base_does_not_redirect_native_provider_credentials
         ),
     ),
 )
-@pytest.mark.asyncio
 async def test_openai_gateway_base_does_not_redirect_native_provider_context(
     monkeypatch,
     model,
@@ -6857,7 +6913,6 @@ async def test_openai_gateway_base_does_not_redirect_native_provider_context(
     ("openrouter/mistralai/devstral-small", "https://openrouter.ai/api/v1"),
     ("xiaomi_mimo/mimo-v2-flash", "https://gateway.example/v1"),
 ))
-@pytest.mark.asyncio
 async def test_openai_gateway_credentials_reach_compatible_provider(monkeypatch, model, api_base):
     monkeypatch.setattr(litellm_handler, "get_settings",
                         lambda: _make_settings({"OPENAI.KEY": "gateway-key", "OPENAI.API_BASE": api_base}))
@@ -6866,7 +6921,6 @@ async def test_openai_gateway_credentials_reach_compatible_provider(monkeypatch,
     assert kwargs["api_base"] == api_base
 
 
-@pytest.mark.asyncio
 async def test_json_provider_environment_base_is_request_local(monkeypatch):
     monkeypatch.setenv("PUBLICAI_API_BASE", "https://request.example/v1")
     monkeypatch.setattr(
@@ -6882,7 +6936,6 @@ async def test_json_provider_environment_base_is_request_local(monkeypatch):
     assert kwargs["api_base"] == "https://request.example/v1"
 
 
-@pytest.mark.asyncio
 async def test_opencode_go_key_is_not_replaced_by_openai_guard(monkeypatch):
     monkeypatch.setenv("OPENCODE_API_KEY", "native-opencode-key")
     monkeypatch.setenv("OPENAI_API_KEY", "unrelated-openai-key")
@@ -7037,7 +7090,6 @@ async def test_prepared_native_openrouter_wire_and_reported_cost(
 
 
 @pytest.mark.parametrize("model", ("anthropic/claude-x", "openai_like/model", "openrouter/model"))
-@pytest.mark.asyncio
 async def test_azure_endpoint_is_not_used_for_non_azure_fallback(monkeypatch, model):
     overrides = {
         "OPENAI.API_TYPE": "azure",
@@ -7061,7 +7113,6 @@ async def test_azure_endpoint_is_not_used_for_non_azure_fallback(monkeypatch, mo
 @pytest.mark.parametrize(("model", "deployment_id"), (
     ("gpt-4o", "fallback-deployment"), ("openai/gpt-4o", "fallback-deployment"), ("gpt-4o", ""),
 ))
-@pytest.mark.asyncio
 async def test_deployment_id_follows_the_current_fallback_attempt(monkeypatch, model, deployment_id):
     overrides = {"OPENAI.API_TYPE": "azure", "OPENAI.DEPLOYMENT_ID": "primary-deployment"}
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
@@ -7076,7 +7127,6 @@ async def test_deployment_id_follows_the_current_fallback_attempt(monkeypatch, m
         assert "deployment_id" not in kwargs
 
 
-@pytest.mark.asyncio
 async def test_azure_deployment_id_is_not_used_for_non_azure_probe(monkeypatch):
     overrides = {
         "OPENAI.API_TYPE": "azure",
@@ -7129,7 +7179,6 @@ async def test_provider_key_is_forwarded_only_for_matching_model(monkeypatch, se
     assert openai_kwargs["api_key"] == DUMMY_LITELLM_API_KEY
 
 
-@pytest.mark.asyncio
 async def test_compactifai_configured_key_overrides_native_environment(monkeypatch):
     monkeypatch.setenv("COMPACTIFAI_API_KEY", "native-compactifai-key")
     monkeypatch.setattr(
@@ -7144,7 +7193,6 @@ async def test_compactifai_configured_key_overrides_native_environment(monkeypat
     assert os.environ["COMPACTIFAI_API_KEY"] == "native-compactifai-key"
 
 
-@pytest.mark.asyncio
 async def test_provider_specific_endpoints_do_not_cross_models(monkeypatch):
     overrides = {
         "MOONSHOT.KEY": "moonshot-key",
@@ -7164,7 +7212,6 @@ async def test_provider_specific_endpoints_do_not_cross_models(monkeypatch):
     assert ollama_kwargs["api_base"] == "http://ollama-a:11434"
 
 
-@pytest.mark.asyncio
 async def test_sequential_handlers_keep_request_credentials_isolated(monkeypatch):
     monkeypatch.setattr(
         litellm_handler,
@@ -7186,7 +7233,6 @@ async def test_sequential_handlers_keep_request_credentials_isolated(monkeypatch
     assert (tenant_b_kwargs["api_key"], tenant_b_kwargs["api_base"]) == ("tenant-b", "https://b.example/v1")
 
 
-@pytest.mark.asyncio
 async def test_concurrent_handlers_keep_request_credentials_isolated(monkeypatch):
     monkeypatch.setattr(
         litellm_handler,
@@ -7252,7 +7298,6 @@ async def test_provider_alias_uses_canonical_request_settings(monkeypatch, model
     assert kwargs[parameter] == expected_key
 
 
-@pytest.mark.asyncio
 async def test_explicit_azure_model_uses_native_key_outside_azure_mode(monkeypatch):
     monkeypatch.setenv("AZURE_API_KEY", "native-azure-key")
     monkeypatch.setattr(
@@ -7266,7 +7311,6 @@ async def test_explicit_azure_model_uses_native_key_outside_azure_mode(monkeypat
     assert kwargs["api_key"] == "native-azure-key"
 
 
-@pytest.mark.asyncio
 async def test_bare_model_provider_alias_uses_canonical_request_settings(monkeypatch):
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings({"ANTHROPIC.KEY": "anthropic-key"}))
     monkeypatch.setattr(litellm, "get_llm_provider", lambda model: (model, "anthropic_text", None, None))
@@ -7276,7 +7320,6 @@ async def test_bare_model_provider_alias_uses_canonical_request_settings(monkeyp
     assert kwargs["api_key"] == "anthropic-key"
 
 
-@pytest.mark.asyncio
 async def test_bare_model_provider_resolution_is_cached_per_handler(monkeypatch):
     resolve_provider = MagicMock(return_value=("gpt-4o", "openai", None, None))
     monkeypatch.setattr(litellm, "get_llm_provider", resolve_provider)
@@ -7294,7 +7337,6 @@ async def test_bare_model_provider_resolution_is_cached_per_handler(monkeypatch)
     resolve_provider.assert_called_once_with(model="gpt-4o")
 
 
-@pytest.mark.asyncio
 async def test_bare_model_provider_resolution_only_falls_back_for_bad_requests(monkeypatch):
     bad_request = litellm.BadRequestError(
         message="provider not found",
@@ -7313,7 +7355,6 @@ async def test_bare_model_provider_resolution_only_falls_back_for_bad_requests(m
         await _call(LiteLLMAIHandler(), "another-custom-model")
 
 
-@pytest.mark.asyncio
 async def test_azure_ad_token_and_endpoint_are_request_local(monkeypatch):
     overrides = {
         "AZURE_AD.CLIENT_ID": "client-id",
@@ -7364,7 +7405,6 @@ def test_azure_ad_token_error_redacts_provider_details(monkeypatch):
     assert "provider-secret" not in logger.error.call_args.args[0]
 
 
-@pytest.mark.asyncio
 async def test_health_probe_routes_azure_ad_token_per_request(monkeypatch):
     overrides = {
         "AZURE_AD.CLIENT_ID": "client-id",
@@ -7412,7 +7452,6 @@ def test_azure_ad_credential_creation_failure_is_logged(monkeypatch):
     assert secret not in logger.error.call_args.args[0]
 
 
-@pytest.mark.asyncio
 async def test_azure_ad_refresh_failure_is_not_retried(monkeypatch):
     overrides = {
         "AZURE_AD.CLIENT_ID": "client-id",
@@ -7439,7 +7478,6 @@ async def test_azure_ad_refresh_failure_is_not_retried(monkeypatch):
     completion.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_azure_ad_preserves_native_non_azure_provider_routing(monkeypatch):
     overrides = {
         "AZURE_AD.CLIENT_ID": "client-id",
@@ -7456,7 +7494,6 @@ async def test_azure_ad_preserves_native_non_azure_provider_routing(monkeypatch)
     assert "api_base" not in kwargs
 
 
-@pytest.mark.asyncio
 async def test_azure_mode_preserves_explicit_non_openai_provider(monkeypatch):
     overrides = {
         "OPENAI.API_TYPE": "azure",
@@ -7476,7 +7513,6 @@ async def test_azure_mode_preserves_explicit_non_openai_provider(monkeypatch):
     ("azure_text/gpt-3.5-turbo-instruct", "azure_text/gpt-3.5-turbo-instruct"),
     ("aiohttp_openai/gpt-4o", "azure/gpt-4o"),
 ))
-@pytest.mark.asyncio
 async def test_azure_mode_routes_openai_aliases_to_azure(monkeypatch, model, expected_model):
     monkeypatch.setattr(
         litellm_handler,
@@ -7497,16 +7533,13 @@ async def test_azure_mode_routes_openai_aliases_to_azure(monkeypatch, model, exp
     assert kwargs["api_version"] == "2026-01-01"
 
 
-@pytest.mark.parametrize(("model", "azure_mode"), (
-    ("text-completion-openai/gpt-3.5-turbo-instruct", True),
-    ("azure_text/gpt-3.5-turbo-instruct", True),
-    ("azure_text/gpt-3.5-turbo-instruct", False),
+@pytest.mark.parametrize(("prefix", "azure_mode", "probe"), (
+    ("text-completion-openai", True, False), ("azure_text", True, False), ("azure_text", False, False),
+    ("text-completion-openai", True, True), ("azure_text", True, True),
 ))
-@pytest.mark.asyncio
-async def test_azure_text_routes_to_deployment_id(monkeypatch, model, azure_mode):
+async def test_azure_text_routes_to_deployment_id(monkeypatch, prefix, azure_mode, probe):
     overrides = {
-        "OPENAI.API_BASE": "https://azure.example",
-        "OPENAI.API_VERSION": "2026-01-01",
+        "OPENAI.API_BASE": "https://azure.example", "OPENAI.API_VERSION": "2026-01-01",
         "OPENAI.DEPLOYMENT_ID": "azure-text-deployment",
     }
     if azure_mode:
@@ -7514,18 +7547,22 @@ async def test_azure_text_routes_to_deployment_id(monkeypatch, model, azure_mode
     else:
         monkeypatch.setenv("AZURE_API_KEY", "azure-key")
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
-
-    kwargs = await _call(LiteLLMAIHandler(), model)
+    handler = LiteLLMAIHandler()
+    model = f"{prefix}/gpt-3.5-turbo-instruct"
+    if probe:
+        completion = AsyncMock(return_value=_mock_response())
+        await handler.probe_completion(model, _completion=completion)
+        kwargs = completion.call_args.kwargs
+    else:
+        kwargs = await _call(handler, model)
 
     assert kwargs["model"] == "azure_text/azure-text-deployment"
     assert "deployment_id" not in kwargs
-    assert kwargs["api_key"] == "azure-key"
-    assert kwargs["api_base"] == "https://azure.example"
+    assert (kwargs["api_key"], kwargs["api_base"]) == ("azure-key", "https://azure.example")
     assert kwargs["api_version"] == "2026-01-01"
 
 
 @pytest.mark.parametrize("retry", (False, True))
-@pytest.mark.asyncio
 async def test_deployment_id_is_snapshotted_per_request(monkeypatch, retry):
     monkeypatch.setenv("AZURE_API_KEY", "azure-key")
     overrides = {
@@ -7567,36 +7604,7 @@ async def test_deployment_id_is_snapshotted_per_request(monkeypatch, retry):
         assert deployment_reads == 2
 
 
-@pytest.mark.parametrize("model", (
-    "text-completion-openai/gpt-3.5-turbo-instruct",
-    "azure_text/gpt-3.5-turbo-instruct",
-))
-@pytest.mark.asyncio
-async def test_azure_text_alias_probe_uses_deployment_id_as_model(monkeypatch, model):
-    overrides = {
-        "OPENAI.API_TYPE": "azure",
-        "OPENAI.KEY": "azure-key",
-        "OPENAI.API_BASE": "https://azure.example",
-        "OPENAI.API_VERSION": "2026-01-01",
-        "OPENAI.DEPLOYMENT_ID": "azure-text-deployment",
-    }
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
-    completion = AsyncMock(return_value=_mock_response())
-
-    await LiteLLMAIHandler().probe_completion(
-        model,
-        _completion=completion,
-    )
-
-    assert completion.call_args.kwargs["model"] == "azure_text/azure-text-deployment"
-    assert "deployment_id" not in completion.call_args.kwargs
-    assert completion.call_args.kwargs["api_key"] == "azure-key"
-    assert completion.call_args.kwargs["api_base"] == "https://azure.example"
-    assert completion.call_args.kwargs["api_version"] == "2026-01-01"
-
-
 @pytest.mark.parametrize("model", ("gpt-5_thinking", "openai/gpt-5_thinking"))
-@pytest.mark.asyncio
 async def test_health_probe_normalizes_gpt5_thinking_model(monkeypatch, model):
     monkeypatch.setattr(litellm_handler, "get_settings", _make_settings)
     completion = AsyncMock(return_value=_mock_response())
@@ -7607,7 +7615,6 @@ async def test_health_probe_normalizes_gpt5_thinking_model(monkeypatch, model):
 
 
 @pytest.mark.parametrize("initial_base", (None, "https://handler.example/v1"))
-@pytest.mark.asyncio
 async def test_image_wait_preserves_native_endpoint_isolation(monkeypatch, initial_base):
     monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings({"GROQ.KEY": "handler-key"}))
     if initial_base:
@@ -7642,7 +7649,6 @@ async def test_image_wait_preserves_native_endpoint_isolation(monkeypatch, initi
             assert not captured
 
 
-@pytest.mark.asyncio
 async def test_azure_ad_token_is_not_resolved_for_explicit_non_azure_provider(monkeypatch):
     overrides = {
         "AZURE_AD.CLIENT_ID": "client-id",
@@ -7664,7 +7670,6 @@ async def test_azure_ad_token_is_not_resolved_for_explicit_non_azure_provider(mo
 @pytest.mark.parametrize("entrypoint", ("chat", "probe"))
 @pytest.mark.parametrize("route", ("global", "captured", "host"))
 @pytest.mark.parametrize("timing", ("before", "after"))
-@pytest.mark.asyncio
 async def test_native_gdc_rejects_uncaptured_routing(monkeypatch, entrypoint, route, timing):
     endpoint = "https://owned.example/v1/projects/owned/locations/local/chat/completions"
     monkeypatch.setenv("GDC_API_KEY", "owned-gdc-token")
@@ -7716,7 +7721,6 @@ async def test_native_gdc_rejects_uncaptured_routing(monkeypatch, entrypoint, ro
 @pytest.mark.parametrize(("header_name", "authorization"), (
     ("Authorization", "Bearer owned-header"), ("aUtHoRiZaTiOn", "Basic owned-header"),
 ))
-@pytest.mark.asyncio
 async def test_native_raw_guard_preserves_explicit_authorization(
     monkeypatch, provider, entrypoint, captured_key, header_name, authorization,
 ):
@@ -7778,7 +7782,6 @@ async def test_raw_guard_bridge_boundaries(monkeypatch, control):
     assert litellm_handler._raw_api_key_guard_provider.get() is None
 
 
-@pytest.mark.asyncio
 async def test_raw_guard_nested_and_concurrent_contexts(monkeypatch):
     from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 
@@ -7823,7 +7826,6 @@ async def test_raw_guard_nested_and_concurrent_contexts(monkeypatch):
 @pytest.mark.parametrize("entrypoint", ("chat", "probe"))
 @pytest.mark.parametrize("source", ("settings", "environment"))
 @pytest.mark.parametrize("complete_url", (False, True))
-@pytest.mark.asyncio
 async def test_native_gdc_captured_host_routing(monkeypatch, entrypoint, source, complete_url):
     endpoint = "https://owned.example/v1/projects/owned/locations/local/chat/completions"
     monkeypatch.setenv("GDC_API_BASE", endpoint if complete_url else "https://owned.example")
@@ -7904,7 +7906,6 @@ async def test_vertex_location_alias_precedence(monkeypatch, configured):
     assert VertexBase.safe_get_vertex_ai_location(params) == expected
 
 
-@pytest.mark.asyncio
 async def test_gdc_handlers_keep_separate_routing(monkeypatch):
     monkeypatch.setenv("GDC_API_BASE", "https://owned.example")
     monkeypatch.setenv("GDC_API_KEY", "owned-token")
@@ -7921,7 +7922,6 @@ async def test_gdc_handlers_keep_separate_routing(monkeypatch):
 
 
 @pytest.mark.parametrize("complete_url", (False, True))
-@pytest.mark.asyncio
 async def test_native_gdc_service_account_host_routing(monkeypatch, complete_url):
     import requests
     from cryptography.hazmat.primitives import serialization
@@ -7996,7 +7996,6 @@ def header_only_native_auth(monkeypatch):
     ("Authorization", "Bearer owned-header"), ("authorization", "Basic owned-header"),
     ("aUtHoRiZaTiOn", "Bearer owned-header"),
 ))
-@pytest.mark.asyncio
 async def test_native_guard_header_only_equivalence(
     monkeypatch, header_only_native_auth, route, entrypoint, captured_key, header_name, authorization,
 ):
@@ -8107,7 +8106,6 @@ async def test_json_guard_normalization_boundaries(monkeypatch, header_only_nati
 
 
 @pytest.mark.parametrize("raise_error", (False, True))
-@pytest.mark.asyncio
 async def test_raw_guard_auth_snapshot_nested_concurrency(monkeypatch, header_only_native_auth, raise_error):
     first = LiteLLMAIHandler()
     monkeypatch.setattr(litellm, "api_key", "initial-key")

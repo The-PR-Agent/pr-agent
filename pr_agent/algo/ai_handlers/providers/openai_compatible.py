@@ -12,6 +12,7 @@ from pr_agent.algo.run_details import read_positive_response_cost
 
 if TYPE_CHECKING:
     from httpx import AsyncClient, Response
+    from langchain_core.language_models import BaseChatModel
     from langchain_openai import ChatOpenAI
     from openai import AsyncOpenAI, Omit
 
@@ -20,6 +21,7 @@ if TYPE_CHECKING:
 
 _AZURE_DEFAULT_API_VERSION = "2025-02-01-preview"
 _AZURE_V1_API_VERSIONS = {"preview", "latest", "v1"}
+TEXT_COMPLETION_TRANSPORTS = ("text-completion-openai", "azure_text")
 _MANTLE_CHAT_MODEL = "bedrock_mantle/openai.gpt-oss-120b"
 _EFFORT_LEVELS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 COMPATIBLE_CHAT_BASE_URLS = {
@@ -166,8 +168,19 @@ async def build_openai_chat_model(
     azure_oidc: AzureOIDCExchange | None = None,
     mantle_region: str | None = None,
     probe: bool = False,
-) -> ChatOpenAI:
+) -> BaseChatModel:
     """Build a native Chat Completions model from a prepared request and owned credentials."""
+    if route.transport in TEXT_COMPLETION_TRANSPORTS:
+        from pr_agent.algo.ai_handlers.providers.openai_text_completions import build_openai_text_completions_model
+
+        if probe:
+            raise ValueError("Health probes do not support text completions")
+        return build_openai_text_completions_model(
+            request, route, base_url=base_url, api_key=api_key, http_async_client=http_async_client,
+            organization=organization, project=project, default_headers=default_headers,
+            extra_headers=extra_headers, api_version=api_version, azure_ad_token=azure_ad_token,
+            azure_oidc=azure_oidc,
+        )
     if route.transport == "bedrock_mantle" and not probe:
         if request.transport_model != _MANTLE_CHAT_MODEL or not re.fullmatch(r"[a-z0-9-]{1,63}", mantle_region or ""):
             raise ValueError("Expected the prepared Bedrock Mantle Chat Completions model and captured region")
