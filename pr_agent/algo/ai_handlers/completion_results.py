@@ -39,6 +39,7 @@ class CompletionResult(BaseModel):
     text: str
     finish_reason: str | None = None
     cost_usd: Decimal | None = Field(default=None, exclude=True, repr=False)
+    reported_cache_tokens: dict[str, int] = Field(default_factory=dict, exclude=True, repr=False)
 
     @classmethod
     def from_message(cls, message: AIMessage) -> CompletionResult:

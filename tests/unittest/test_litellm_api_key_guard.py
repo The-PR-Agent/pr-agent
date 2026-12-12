@@ -2496,6 +2496,12 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
             body = response.json() if status == 200 else {}
             body.pop("choices", None)
             return httpx.Response(status, request=request, json=body | probe_body, headers={"retry-after": "0.01"})
+        if programmatic:
+            body = response.json()
+            body["usage"].update(
+                prompt_tokens=4, total_tokens=6, cache_read_input_tokens=1, cache_creation_input_tokens=2,
+            )
+            return httpx.Response(200, request=request, json=body)
         return response
 
     model = model_id if model_id.startswith("gpt-6") else f"{provider}/{model_id}"
@@ -2647,6 +2653,7 @@ async def test_native_sdk_header_snapshot(monkeypatch, provider, entrypoint, sce
                 model="openai/gpt-4o", base_url=endpoint, api_key="handler-key", timeout=30, http_client_factory=client,
             )
             assert await candidate.probe_completion("openai/gpt-4o", max_tokens=13, timeout=7) is None
+            assert (details.cache_read_tokens, details.cache_creation_tokens) == (0, 0)
         else:
             request = handler._prepare_chat_dispatch(dict(prepared))
             with pytest.raises(probe_error) if probe_error else nullcontext():
@@ -2891,8 +2898,15 @@ async def test_agent_chat_raw_body_preserves_model_fallback(monkeypatch, content
         requests.append(request)
         if invalid_body is not None and request.url.host == "primary.invalid":
             return httpx.Response(200, headers={"content-type": content_type}, content=invalid_body)
-        body = _sdk_chat_response(request, content="  answer  ").content
-        return httpx.Response(200, headers={"content-type": content_type} if content_type else {}, content=body)
+        body = _sdk_chat_response(request, content="  answer  ").json()
+        body["usage"].update(prompt_tokens=6, total_tokens=7,
+                             prompt_tokens_details={"cached_tokens": 4, "cache_write_tokens": 2})
+        if content_type == "application/json":
+            body["usage"].update(cache_read_input_tokens=1, cache_creation_input_tokens=2)
+        elif content_type == "text/plain":
+            body["usage"].update(cache_read_input_tokens=True, cache_creation_input_tokens="2")
+        return httpx.Response(200, headers={"content-type": content_type} if content_type else {},
+                              content=json.dumps(body).encode())
 
     async def invoke(model):
         handler = AgentAIHandler(
@@ -2911,6 +2925,9 @@ async def test_agent_chat_raw_body_preserves_model_fallback(monkeypatch, content
     details = init_run_details()
     result = await pr_processing.retry_with_fallback_models(invoke)
     assert result == ("  answer  ", "stop") and details.num_ai_calls == 1
+    assert (details.prompt_tokens, details.completion_tokens, details.total_tokens) == (6, 1, 7)
+    expected_cache = (1, 2) if content_type == "application/json" else (0, 0)
+    assert (details.cache_read_tokens, details.cache_creation_tokens) == expected_cache
     assert [request.url.host for request in requests] == (
         ["primary.invalid", "primary.invalid", "fallback.invalid"] if invalid_body else ["primary.invalid"]
     )

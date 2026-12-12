@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import httpx
 import openai
 
+from pr_agent.algo import run_details
 from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
 from pr_agent.algo.ai_handlers.completion_errors import EmptyTruncatedResponseError
 from pr_agent.algo.ai_handlers.completion_results import CompletionResult
@@ -63,6 +64,13 @@ async def complete_agent_attempt[ClientT: "httpx.AsyncClient | AsyncClient2"](
         response = (await run_agent_attempt(chat_model, messages, max_model_iterations=max_model_iterations))[-1]
 
     result = CompletionResult.from_message(response)
+    # Preserve the explicit cache counters recorded by the legacy Chat Completions path.
+    reported_usage = response.response_metadata.get("token_usage")
+    if isinstance(reported_usage, dict):
+        result.reported_cache_tokens = {
+            field: count for field in ("cache_read_input_tokens", "cache_creation_input_tokens")
+            if (count := run_details._read_token_field(reported_usage, field)) > 0
+        }
     if not result.text or result.text.isspace():
         error_type = EmptyTruncatedResponseError if result.finish_reason == "length" else openai.APIError
         raise error_type(
@@ -246,6 +254,7 @@ class AgentAIHandler(BaseAiHandler):
                 "prompt_tokens": usage["input_tokens"],
                 "completion_tokens": usage["output_tokens"],
                 "total_tokens": usage["total_tokens"],
+                **result.reported_cache_tokens,
             } if usage is not None else None,
             model=model, cost_usd=result.cost_usd,
         )
