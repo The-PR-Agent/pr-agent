@@ -3256,28 +3256,28 @@ async def test_manus_responses_transport_uses_request_local_credentials(monkeypa
     assert captured[0].headers["api_key"] == (initial_key or DUMMY_LITELLM_API_KEY)
 
 
-@pytest.mark.parametrize(("name", "initial_key", "cap", "effort", "stop"), (
-    ("gemini-2.5-pro", None, 0, None, ("STOP", "stop")),
-    ("gemini-2.5-pro", "handler-palm-key", 0, None, ("STOP", "stop")),
-    ("gemini-2.5-pro", "handler-palm-key", 8192, None, ("STOP", "stop")),
-    ("gemini-3-flash-preview", "handler-palm-key", 8192, "none", ("STOP", "stop")),
-    ("gemini-3.7-flash", "handler-palm-key", 0, None, ("STOP", "stop")),
-    ("gemini-3.7-flash", "handler-palm-key", 8192, "none", ("STOP", "stop")),
-    ("gemini-3.8-flash", "handler-palm-key", 8192, "max", ("STOP", "stop")),
-    ("vertex_ai/gemini-2.5-pro", "captured-adc-token", 8192, None, ("STOP", "stop")),
-    *(("gemini-2.5-pro", "handler-palm-key", 0, None, stop)
+@pytest.mark.parametrize(("name", "initial_key", "cap", "effort", "stop", "version"), (
+    *(("gemini-2.5-pro", key, cap, None, ("STOP", "stop"), None)
+      for key, cap in ((None, 0), ("handler-palm-key", 0), ("handler-palm-key", 8192))),
+    ("gemini-3-flash-preview", "handler-palm-key", 8192, "none", ("STOP", "stop"), None),
+    ("gemini-3.7-flash", "handler-palm-key", 0, None, ("STOP", "stop"), None),
+    ("gemini-3.7-flash", "handler-palm-key", 8192, "none", ("STOP", "stop"), None),
+    ("gemini-3.8-flash", "handler-palm-key", 8192, "max", ("STOP", "stop"), None),
+    ("vertex_ai/gemini-2.5-pro", "captured-adc-token", 8192, None, ("STOP", "stop"), None),
+    *(("gemini-2.5-pro", "handler-palm-key", 0, None, stop, None)
       for stop in (("MAX_TOKENS", "length"), ("MALFORMED_FUNCTION_CALL", "stop"),
                    ("OTHER", "content_filter"), ("SAFETY", None))),
+    *(("gemini-2.5-pro" if suffix == "v1" else "gemini-3.7-flash", "owned-palm-key", 0, None, ("STOP", "stop"), suffix)
+      for suffix in ("v1", "v1/", "v1alpha", "v1alpha/", "v1beta", "v1beta/", "relay//v1///")),
 ))
-@pytest.mark.asyncio
 async def test_gemini_text_transport_uses_request_local_credentials(monkeypatch, tmp_path, name, initial_key, cap,
-                                                                   effort, stop):
+                                                                   effort, stop, version):
     reason, finish = stop
     vertex = name.startswith("vertex_ai/")
     model = name if vertex else f"gemini/{name}"
     name = model.split("/", 1)[1]
-    version = "v1" if vertex else ("v1beta" if name == "gemini-2.5-pro" else "v1alpha")
-    endpoint, resource = f"https://gemini-palm.invalid/{version}", ""
+    default_version = "v1" if vertex else ("v1beta" if name == "gemini-2.5-pro" else "v1alpha")
+    endpoint, resource = f"https://gemini-palm.invalid/{version or default_version}", ""
     monkeypatch.setenv("CLOUDSDK_CONFIG", str(tmp_path))
     if vertex:
         _mock_vertex_default_adc(monkeypatch, tmp_path, initial_key, quota_project="unrelated-quota-project")
@@ -3297,7 +3297,8 @@ async def test_gemini_text_transport_uses_request_local_credentials(monkeypatch,
     captured = []
 
     def respond(request):
-        assert (request.method, str(request.url)) == ("POST", f"{endpoint}/{resource}models/{name}:generateContent")
+        expected_url = f"{endpoint.rstrip('/')}/{resource}models/{name}:generateContent"
+        assert (request.method, str(request.url)) == ("POST", expected_url)
         assert request.headers.get_list("authorization") == ([f"Bearer {initial_key}"] if vertex else [])
         assert request.headers.get_list("x-goog-api-key") == ([] if vertex else [initial_key or DUMMY_LITELLM_API_KEY])
         assert "x-goog-user-project" not in request.headers
@@ -3339,8 +3340,7 @@ async def test_gemini_text_transport_uses_request_local_credentials(monkeypatch,
         assert (result.text, result.finish_reason) == legacy
         assert [usage[key] for key in ("input_tokens", "output_tokens", "total_tokens")] == [2, 1, 3]
     attempt.assert_awaited_once()
-    assert len(captured) == legacy_sends + 1
-    assert all(json.loads(body) == json.loads(captured[0]) for body in captured[1:])
+    assert [json.loads(body) for body in captured] == [json.loads(captured[0])] * (legacy_sends + 1)
 
 
 @pytest.mark.parametrize(("failure", "error", "sends", "wait"), (

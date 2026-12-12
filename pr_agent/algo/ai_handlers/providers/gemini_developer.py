@@ -57,7 +57,7 @@ class _GeminiChat(BaseChatModel):
     access_token: SecretStr | None = Field(exclude=True)
     vertex_project: str | None
     vertex_location: str | None
-    base_url: str
+    base_url: str = Field(exclude=True, repr=False)
     model_name: str
     api_version: str
     request_headers: dict[str, str] = Field(exclude=True, repr=False)
@@ -258,17 +258,22 @@ async def complete_gemini(
                 base_url = f"https://{vertex_location}-aiplatform.googleapis.com"
             else:
                 base_url = f"https://aiplatform.{vertex_location}.rep.googleapis.com"
+        base_url = base_url.rstrip("/").removesuffix(f"/{api_version}")
     else:
-        api_version = "v1beta" if model == _GEMINI_25_PRO else "v1alpha"
+        base_url = base_url.rstrip("/")
+        api_version = path.path.rstrip("/").rsplit("/", 1)[-1]
         if (
             (model != _GEMINI_25_PRO and minimum_level is None)
             or invalid_base
-            or not path.path.rstrip("/").endswith(f"/{api_version}")
+            or api_version not in ("v1", "v1alpha", "v1beta")
+            or not base_url.endswith(f"/{api_version}")
         ):
             raise ValueError("Expected a supported Gemini Developer API model and version")
         api_key = headers.pop("x-goog-api-key", api_key)
         if not api_key.strip() or auth_token is not None or "authorization" in headers:
             raise ValueError("Gemini Developer API requires API-key authentication")
+        # Keep the separator so the SDK preserves the complete path prefix.
+        base_url = base_url.removesuffix(api_version)
 
     effort = request.reasoning_effort
     thinking_config: dict[str, object]
@@ -308,7 +313,7 @@ async def complete_gemini(
             access_token=SecretStr(auth_token) if auth_token else None,
             vertex_project=vertex_project if vertex else None,
             vertex_location=vertex_location if vertex else None,
-            base_url=base_url.rstrip("/").removesuffix(f"/{api_version}"),
+            base_url=base_url,
             model_name=model,
             api_version=api_version,
             request_headers=headers,
