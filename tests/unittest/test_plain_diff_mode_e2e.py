@@ -287,8 +287,9 @@ async def test_commands_through_diff_provider_mocked_llm(
     assert expected_output in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("tier", (None, "flex"))
 @pytest.mark.parametrize("effort", (None, "medium", "none", "minimal", "bogus"))
-async def test_injected_agent_answers_local_diff(tmp_path, monkeypatch, capsys, effort):
+async def test_injected_agent_answers_local_diff(tmp_path, monkeypatch, capsys, effort, tier):
     pytest.importorskip("langchain.agents")
     pytest.importorskip("langchain_openai")
     from langsmith import Client, tracing_context
@@ -320,6 +321,7 @@ async def test_injected_agent_answers_local_diff(tmp_path, monkeypatch, capsys, 
     )
     with _local_diff_request(DIFF, {
         "config.model": model, "config.model_weak": model, "config.reasoning_effort": effort,
+        "litellm.extra_body": json.dumps({"service_tier": tier}) if tier else None,
         "config.fallback_models": [served] if configured else [], "config.publish_output": True,
         **({"openai.key": "test-key", "openai.api_base": base, "config.ai_timeout": 15} if configured else {}),
         "config.system_instructions": "Protected test instructions.",
@@ -335,7 +337,9 @@ async def test_injected_agent_answers_local_diff(tmp_path, monkeypatch, capsys, 
     expected = {None: [None], "none": ["low", "none"], "minimal": ["low"] * 2}.get(effort, ["medium"] * 2)
     for request, wire_model, wire_effort in zip(requests, models, expected, strict=True):
         payload = json.loads(request.content)
-        assert (payload["model"], payload.get("reasoning_effort")) == (wire_model, wire_effort)
+        assert (payload["model"], payload.get("reasoning_effort"), payload.get("service_tier")) == (
+            wire_model, wire_effort, tier if configured else None,
+        )
         assert str(request.url) == f"{base}/chat/completions"
         assert request.headers.get_list("authorization") == ["Bearer test-key"]
         assert request.extensions["timeout"]["read"] == 15

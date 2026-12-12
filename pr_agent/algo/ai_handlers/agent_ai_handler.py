@@ -34,7 +34,12 @@ from pr_agent.algo.ai_handlers.providers.openai_compatible import (
     read_xai_chat_cost,
     request_openai_input_count,
 )
-from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute, output_token_limit_param
+from pr_agent.algo.ai_handlers.request_plan import (
+    CompletionRequest,
+    CompletionRoute,
+    merge_extra_body_options,
+    output_token_limit_param,
+)
 from pr_agent.algo.run_details import read_positive_response_cost, record_ai_call
 from pr_agent.config_loader import get_settings
 from pr_agent.log import get_logger
@@ -58,10 +63,24 @@ _ORGANIZATION = "openai-organization"
 _UNSUPPORTED_SETTINGS = (
     "OPENAI.API_TYPE", "OPENAI.API_VERSION", "OPENAI.DEPLOYMENT_ID", "OPENAI.FALLBACK_DEPLOYMENTS",
     "AZURE_AD.CLIENT_ID",
-    "LITELLM.CUSTOM_LLM_PROVIDER", "LITELLM.EXTRA_BODY", "LITELLM.ADD_SESSION_ID_TO_REQUESTS",
+    "LITELLM.CUSTOM_LLM_PROVIDER", "LITELLM.ADD_SESSION_ID_TO_REQUESTS",
     "CONFIG.CUSTOM_REASONING_MODEL", "CONFIG.ADD_USER_TO_REQUESTS", "HUGGINGFACE.REPETITION_PENALTY",
     "MODEL_ROUTING.ENABLE",
 )
+
+
+def _capture_service_tier(extra_body: object) -> str | None:
+    """Capture the one LITELLM.EXTRA_BODY control this route reproduces, using the shared body-option policy."""
+    try:
+        options = merge_extra_body_options({}, extra_body)
+    except (TypeError, ValueError, RecursionError):
+        options = None
+    if options is None:
+        raise ValueError("Invalid or unsupported configured LITELLM.EXTRA_BODY")
+    tier = options.pop("service_tier", None)
+    if options or not (tier is None or isinstance(tier, str)):
+        raise ValueError("AgentAIHandler supports only a string LITELLM.EXTRA_BODY service_tier")
+    return tier
 
 
 async def run_agent_attempt(
@@ -416,6 +435,7 @@ class AgentAIHandler(BaseAiHandler):
         self._models = (model,)
         self._reasoning_effort = "medium" if reasoning_model else None
         self._max_output_tokens = 0
+        self._service_tier = None
         self._account = {}
         self._base_url = base_url
         self._api_key = api_key
@@ -436,6 +456,7 @@ class AgentAIHandler(BaseAiHandler):
             unsupported.append("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER")
         if unsupported:
             raise ValueError(f"AgentAIHandler does not support the configured {', '.join(unsupported)}")
+        service_tier = _capture_service_tier(settings.get("LITELLM.EXTRA_BODY", None))
         options = capture_openai_request_options(settings, os.environ)
         request_headers = capture_request_headers(settings)
         defaults = capture_openai_header_defaults(os.environ, request_headers)
@@ -446,6 +467,10 @@ class AgentAIHandler(BaseAiHandler):
         if any(not isinstance(model, str) or model.removeprefix("openai/") not in _PROGRAMMATIC_OPENAI_REASONING_MODELS
                for model in models):
             raise ValueError("Configured AgentAIHandler requires direct GPT-6.1 Sol or GPT-6 Luna models")
+        if (service_tier or "").lower() == "ultrafast" and any(
+            model.removeprefix("openai/") != "gpt-6.1-sol" for model in models
+        ):
+            raise ValueError("AgentAIHandler supports the ultrafast service_tier only for GPT-6.1 Sol models")
         effort = getattr(settings.config, "reasoning_effort", None)
         handler = cls(
             model=models[0],
@@ -456,6 +481,7 @@ class AgentAIHandler(BaseAiHandler):
         )
         handler._models = models
         handler._reasoning_effort = "medium" if effort is None else effort
+        handler._service_tier = service_tier
         handler._max_output_tokens = configured_request_output_cap(
             settings.config.get("max_output_tokens", 0), warn=lambda message: get_logger().warning(message),
         )
@@ -522,6 +548,7 @@ class AgentAIHandler(BaseAiHandler):
         request = CompletionRequest(
             model=model, transport_model=model, messages=messages, timeout=self._timeout,
             streaming=False, reasoning_effort=effort, temperature=temperature if effort is None else None,
+            service_tier=self._service_tier,
             **({output_token_limit_param(model, "openai"): self._max_output_tokens} if self._max_output_tokens else {}),
         )
         route = CompletionRoute("openai", "openai", model)
