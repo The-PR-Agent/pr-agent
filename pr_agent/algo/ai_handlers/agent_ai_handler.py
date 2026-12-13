@@ -61,6 +61,7 @@ from pr_agent.algo.ai_handlers.providers.openai_compatible import (
     verified_azure_chat_stream_endpoint,
     verified_azure_responses_endpoint,
 )
+from pr_agent.algo.ai_handlers.providers.together_chat_cost import estimate_together_chat_cost
 from pr_agent.algo.ai_handlers.request_attribution import attach_session_header, request_user_field
 from pr_agent.algo.ai_handlers.request_plan import (
     CompletionRequest,
@@ -1310,9 +1311,10 @@ async def complete_prepared_chat(
     if route.transport == "bedrock_mantle":
         estimate_cost = partial(estimate_mantle_chat_cost, request, route, base_url, mantle_region)
     else:
-        price_chat = {"mistral": estimate_mistral_chat_cost, "cerebras": estimate_cerebras_chat_cost}.get(
-            route.transport, estimate_openai_chat_cost,
-        )
+        price_chat = {
+            "mistral": estimate_mistral_chat_cost, "cerebras": estimate_cerebras_chat_cost,
+            "together_ai": estimate_together_chat_cost,
+        }.get(route.transport, estimate_openai_chat_cost)
         estimate_cost = partial(price_chat, request, route, base_url)
     xai_base = COMPATIBLE_CHAT_BASE_URLS["xai"]
     direct_xai = (

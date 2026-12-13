@@ -446,8 +446,19 @@ class TogetherChatCompletionsClient(OpenAIChatCompletionsClient):
 
     @staticmethod
     def _normalize_chat_completion(data: object, response: httpx.Response) -> dict:
+        from pr_agent.algo.ai_handlers.providers.openai_compatible import COMPATIBLE_CHAT_BASE_URLS
+        from pr_agent.algo.ai_handlers.providers.together_chat_cost import (
+            TOGETHER_MUSE_TEXT_COUNTS,
+            together_muse_text_counts,
+        )
+
         parsed = OpenAIChatCompletionsClient._normalize_chat_completion(data, response)
         _validate_text_content(parsed, response, "Together AI")
+        usage = parsed.get("usage")
+        if isinstance(usage, dict):
+            direct_url = f"{COMPATIBLE_CHAT_BASE_URLS['together_ai']}/chat/completions"
+            counts = together_muse_text_counts(parsed) if str(response.request.url) == direct_url else None
+            parsed["usage"] = {**usage, TOGETHER_MUSE_TEXT_COUNTS: counts}
         return parsed
 
 
