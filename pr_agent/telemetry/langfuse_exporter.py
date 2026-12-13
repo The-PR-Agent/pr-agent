@@ -18,29 +18,21 @@ from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 from pr_agent.log import get_logger
 
 
-class LangfuseSpanExporter(SpanExporter):
-    """Use explicit credentials and a direct HTTP connection for each OTLP batch."""
+class _HTTPSpanExporter(SpanExporter):
+    """Send each prepared batch directly to its configured destination."""
 
-    @classmethod
-    def from_host_environment(cls, environment: Mapping[str, str], *, timeout: float) -> Self | None:
-        """Capture the trusted MOSAICO Langfuse configuration supplied by the host."""
-        host = environment.get("LANGFUSE_HOST")
-        public_key = environment.get("LANGFUSE_PUBLIC_KEY")
-        secret_key = environment.get("LANGFUSE_SECRET_KEY")
-        if not (host and public_key and secret_key):
-            return None
-        return cls(environment.get("LANGFUSE_OTEL_HOST") or host, public_key, secret_key, timeout=timeout)
+    def _encode(self, spans: Sequence[ReadableSpan]) -> bytes:
+        raise NotImplementedError
 
-    def __init__(self, host: str, public_key: str, secret_key: str, *, timeout: float):
-        if not (public_key and secret_key):
-            raise ValueError("Langfuse OTLP requires both project keys")
+    def _open(self, host: str, timeout: float) -> str:
+        """Validate the destination, bind its connection and return the path it is mounted at."""
         if not math.isfinite(timeout) or timeout <= 0:
-            raise ValueError("Langfuse OTLP requires a positive finite timeout")
+            raise ValueError(f"{self.label} requires a positive finite timeout")
         try:
             url = urlsplit(host if "://" in host else f"https://{host}")
             port = url.port
         except ValueError:
-            raise ValueError("Invalid Langfuse OTLP host") from None
+            raise ValueError(f"Invalid {self.label} host") from None
         if (
             url.scheme not in ("http", "https")
             or not url.hostname
@@ -49,7 +41,7 @@ class LangfuseSpanExporter(SpanExporter):
             or url.fragment
             or any(character.isspace() for character in host)
         ):
-            raise ValueError("Invalid Langfuse OTLP host")
+            raise ValueError(f"Invalid {self.label} host")
 
         # Use the bundled trust store and keep the destination independent of proxy or auth environment.
         if url.scheme == "https":
@@ -60,15 +52,9 @@ class LangfuseSpanExporter(SpanExporter):
             )
         else:
             self._connect = partial(HTTPConnection, url.hostname, HTTP_PORT if port is None else port, timeout=timeout)
-        self._path = f"{url.path.rstrip('/')}/api/public/otel/v1/traces"
-        auth = base64.b64encode(f"{public_key}:{secret_key}".encode()).decode("ascii")
-        self._headers = {
-            "Authorization": f"Basic {auth}",
-            "Content-Type": "application/x-protobuf",
-            "x-langfuse-ingestion-version": "4",
-        }
         self._closed = False
         self._shutdown_deadline = math.inf
+        return url.path.rstrip("/")
 
     def stop_after(self, deadline: float) -> None:
         """Stop new sends when the host's monotonic drain deadline elapses."""
@@ -84,7 +70,9 @@ class LangfuseSpanExporter(SpanExporter):
             return SpanExportResult.SUCCESS
 
         try:
-            payload = encode_spans(spans).SerializeToString()
+            payload = self._encode(spans)
+            if not payload:
+                return SpanExportResult.SUCCESS
             if not self._can_export():
                 return SpanExportResult.FAILURE
             connection = self._connect()
@@ -100,12 +88,12 @@ class LangfuseSpanExporter(SpanExporter):
             finally:
                 connection.close()
         except Exception as error:
-            get_logger().warning(f"Langfuse OTLP export failed ({type(error).__name__})")
+            get_logger().warning(f"{self.label} export failed ({type(error).__name__})")
             return SpanExportResult.FAILURE
 
         if 200 <= status < 300:
             return SpanExportResult.SUCCESS
-        get_logger().warning(f"Langfuse OTLP export failed (HTTP {status})")
+        get_logger().warning(f"{self.label} export failed (HTTP {status})")
         return SpanExportResult.FAILURE
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
@@ -114,3 +102,33 @@ class LangfuseSpanExporter(SpanExporter):
 
     def shutdown(self) -> None:
         self._closed = True
+
+
+class LangfuseSpanExporter(_HTTPSpanExporter):
+    """Export OTLP spans using the host's Langfuse project credentials."""
+
+    service, label = "Langfuse", "Langfuse OTLP"
+
+    @classmethod
+    def from_host_environment(cls, environment: Mapping[str, str], *, timeout: float) -> Self | None:
+        """Capture the trusted MOSAICO Langfuse configuration supplied by the host."""
+        host = environment.get("LANGFUSE_HOST")
+        public_key = environment.get("LANGFUSE_PUBLIC_KEY")
+        secret_key = environment.get("LANGFUSE_SECRET_KEY")
+        if not (host and public_key and secret_key):
+            return None
+        return cls(environment.get("LANGFUSE_OTEL_HOST") or host, public_key, secret_key, timeout=timeout)
+
+    def __init__(self, host: str, public_key: str, secret_key: str, *, timeout: float):
+        if not (public_key and secret_key):
+            raise ValueError("Langfuse OTLP requires both project keys")
+        self._path = f"{self._open(host, timeout)}/api/public/otel/v1/traces"
+        auth = base64.b64encode(f"{public_key}:{secret_key}".encode()).decode("ascii")
+        self._headers = {
+            "Authorization": f"Basic {auth}",
+            "Content-Type": "application/x-protobuf",
+            "x-langfuse-ingestion-version": "4",
+        }
+
+    def _encode(self, spans: Sequence[ReadableSpan]) -> bytes:
+        return encode_spans(spans).SerializeToString()

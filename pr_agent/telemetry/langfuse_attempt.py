@@ -65,6 +65,11 @@ class LangfuseBinding:
             {key: value for key, value in values.items() if isinstance(value, str) and len(value) <= 200}
         ))
 
+    @property
+    def time_stream(self) -> bool:
+        """A stream's first chunk is timed for a recorded success, which reports it."""
+        return self.record_success
+
     def model_attempt(
         self, provider: str, model: str, messages: Sequence[Mapping[str, str]], *, temperature: float | None = None,
         streaming: bool = False,

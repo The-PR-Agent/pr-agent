@@ -1,8 +1,10 @@
 """Verify request flush and shutdown for generic and private telemetry providers."""
 
 import gc
+import json
 import weakref
 from time import monotonic
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -14,9 +16,12 @@ from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcess
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.sdk.trace.sampling import ALWAYS_ON
 
-from pr_agent.telemetry import langfuse_exporter
+from pr_agent.telemetry import langfuse_exporter, langsmith_attempt
 from pr_agent.telemetry import shutdown as shutdown_module
+from pr_agent.telemetry.attempt_tracing import TracingGroup
+from pr_agent.telemetry.langfuse_attempt import LangfuseBinding
 from pr_agent.telemetry.langfuse_lifecycle import LangfuseTracerOwner
+from pr_agent.telemetry.langsmith_exporter import LangSmithRunExporter
 from pr_agent.telemetry.registry import provider_registry
 from pr_agent.telemetry.shutdown import (
     flush_telemetry,
@@ -66,59 +71,41 @@ def test_shutdown_flushes_pending_spans_then_shuts_down_exporter():
     events = []
     provider, exporter = _batched_provider(events)
 
-    with provider.get_tracer("test").start_as_current_span("pending-span"):
-        pass
+    provider.get_tracer("test").start_span("pending-span").end()
     assert exporter.get_finished_spans() == (), "span should still be queued, not exported"
 
     provider_registry.register(provider)
     shutdown_telemetry()
 
     exported_names = [s.name for s in exporter.get_finished_spans()]
-    assert exported_names == ["pending-span"], "queued span must be flushed during shutdown"
-    assert "exporter_shutdown" in events, "shutdown must cascade down to the exporter"
-    assert events.index("export") < events.index("exporter_shutdown"), \
-        "pending spans must be exported before the exporter is torn down"
+    assert exported_names == ["pending-span"]
+    assert events.index("export") < events.index("exporter_shutdown"), "export must precede shutdown"
 
 
 def test_shutdown_frees_provider_object_graph_memory():
-    """After shutdown, dropping our references must actually deallocate the
-    provider, processor, and exporter — the registry must not keep shut-down
-    providers alive."""
     exporter = InMemorySpanExporter()
     provider = TracerProvider(shutdown_on_exit=False)
     processor = SimpleSpanProcessor(exporter)
     provider.add_span_processor(processor)
 
-    with provider.get_tracer("test").start_as_current_span("span-before-shutdown"):
-        pass
-
-    provider_ref = weakref.ref(provider)
-    processor_ref = weakref.ref(processor)
-    exporter_ref = weakref.ref(exporter)
+    provider.get_tracer("test").start_span("span-before-shutdown").end()
+    refs = [weakref.ref(obj) for obj in (provider, processor, exporter)]
 
     provider_registry.register(provider)
     shutdown_telemetry()
     assert len(provider_registry) == 0, "shutdown must drop its provider references"
-
     del provider, processor, exporter
     gc.collect()
-
-    assert provider_ref() is None, "TracerProvider must be deallocated after shutdown"
-    assert processor_ref() is None, "span processor must be deallocated after shutdown"
-    assert exporter_ref() is None, "exporter (and its buffered spans) must be deallocated"
+    assert [ref() for ref in refs] == [None, None, None], "provider, processor and exporter must be deallocated"
 
 
 def test_shutdown_and_flush_are_noops_with_empty_registry():
-    """With telemetry disabled nothing was registered, so both lifecycle calls
-    must be silent no-ops."""
     assert len(provider_registry) == 0
     shutdown_telemetry()  # must not raise
     flush_telemetry()  # must not raise
 
 
 def test_shutdown_never_touches_process_global_provider(monkeypatch):
-    """The process-global provider may belong to a host application embedding
-    pr-agent — the lifecycle calls must not even look at it."""
     def _forbidden():
         raise AssertionError("telemetry lifecycle must not access the global TracerProvider")
 
@@ -137,25 +124,18 @@ def test_shutdown_swallows_exception_and_still_shuts_down_other_provider():
     provider_registry.register(meter_provider)
 
     with capture_loguru(level="WARNING") as captured:
-        shutdown_telemetry()  # must not raise
-
-    combined = "\n".join(captured)
-    assert "Error shutting down telemetry" in combined
-    assert "exporter connection reset" in combined
-    assert meter_provider._shutdown is True, \
-        "meter must still be shut down when the tracer shutdown fails"
+        shutdown_telemetry()
+    assert all(text in "\n".join(captured) for text in ("Error shutting down telemetry", "exporter connection reset"))
+    assert meter_provider._shutdown is True
 
 
 def test_flush_exports_queued_spans_without_shutting_down(monkeypatch):
-    """flush_telemetry is the per-request export used by serverless deployments:
-    it must push queued spans out but leave the provider fully usable."""
     monkeypatch.setenv("OTEL_TRACES_SAMPLER", "always_off")
     events = []
     provider, exporter = _batched_provider(events)
     provider_registry.register(provider)
 
-    with provider.get_tracer("test").start_as_current_span("first-request"):
-        pass
+    provider.get_tracer("test").start_span("first-request").end()
     flush_telemetry()
 
     assert [s.name for s in exporter.get_finished_spans()] == ["first-request"]
@@ -163,8 +143,7 @@ def test_flush_exports_queued_spans_without_shutting_down(monkeypatch):
     assert len(provider_registry) == 1, "flush must keep the provider registered"
 
     # The provider must still work for the next (warm) invocation.
-    with provider.get_tracer("test").start_as_current_span("second-request"):
-        pass
+    provider.get_tracer("test").start_span("second-request").end()
     flush_telemetry()
     assert [s.name for s in exporter.get_finished_spans()] == ["first-request", "second-request"]
 
@@ -195,37 +174,37 @@ def test_flush_deadline_follows_otel_configuration(monkeypatch, invalid_config):
 
 
 def test_register_shutdown_handler_registers_atexit_exactly_once(monkeypatch):
-    """register_shutdown_handler is lru_cache'd: repeated calls must produce a
-    single atexit registration, not one per call."""
-    registered = []
-
-    class FakeAtexit:
-        @staticmethod
-        def register(func):
-            registered.append(func)
-            return func
-
-    monkeypatch.setattr(shutdown_module, "atexit", FakeAtexit)
+    atexit = Mock()
+    monkeypatch.setattr(shutdown_module, "atexit", atexit)
     register_shutdown_handler.cache_clear()
-
-    register_shutdown_handler()
-    register_shutdown_handler()
-    register_shutdown_handler()
-
-    assert registered == [shutdown_telemetry], \
-        "atexit must receive shutdown_telemetry exactly once despite repeated calls"
+    for _ in range(3):
+        register_shutdown_handler()
+    atexit.register.assert_called_once_with(shutdown_telemetry)
 
 
 @pytest.mark.parametrize("shutdown_fails", [False, True])
-def test_private_langfuse_owner_closes_once_and_drains_in_isolation(monkeypatch, shutdown_fails):
+@pytest.mark.parametrize("smith", [False, True])
+def test_private_tracer_owner_closes_once_and_drains_in_isolation(monkeypatch, shutdown_fails, smith):
     monkeypatch.setenv("OTEL_TRACES_SAMPLER", "always_off")
     monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "host.secret=private-resource")
     global_provider = trace.get_tracer_provider()
     connection = MagicMock()
     connection.getresponse.return_value.__enter__.return_value.status = 200
     monkeypatch.setattr(langfuse_exporter, "HTTPSConnection", Mock(return_value=connection))
-    exporter = langfuse_exporter.LangfuseSpanExporter("sink.invalid", "pk-test", "sk-test", timeout=1)
-    owner = LangfuseTracerOwner(exporter)
+    if smith:
+        host = {"LANGSMITH_BASE_URL": "https://sink.invalid/relay", "LANGSMITH_API_KEY": "fixture-key",
+                "LANGSMITH_TENANT_ID": "fixture-tenant", "LANGSMITH_PROJECT": "fixture-project"}
+        selection = {"LITELLM.SUCCESS_CALLBACK": ["langsmith"]}
+        assert not hasattr(LangSmithRunExporter, "from_host_environment")
+        open_tracing = langsmith_attempt.open_langsmith_tracing
+        assert open_tracing(host, {}, timeout=1) is None
+        assert open_tracing(host | {"LANGSMITH_SAMPLING_RATE": "0"}, selection, timeout=1) is None
+        monkeypatch.setenv("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "100")
+        monkeypatch.setattr(langsmith_attempt, "_content_exportable", Mock(side_effect=[True, False]))
+        owner, binding = langsmith_attempt.open_langsmith_tracing(host, selection, timeout=1)
+    else:
+        exporter = langfuse_exporter.LangfuseSpanExporter("sink.invalid", "pk-test", "sk-test", timeout=1)
+        owner = LangfuseTracerOwner(exporter)
     real_shutdown = owner._provider.shutdown
 
     def shutdown():
@@ -235,8 +214,17 @@ def test_private_langfuse_owner_closes_once_and_drains_in_isolation(monkeypatch,
 
     close_provider = Mock(side_effect=shutdown)
     monkeypatch.setattr(owner._provider, "shutdown", close_provider)
-    with owner.tracer.start_as_current_span("pending"):
-        pass
+    if smith:
+        tracer = Mock()
+        group = TracingGroup(binding, LangfuseBinding(tracer=tracer, environment=None, record_success=True,
+                                                     record_failure=False))
+        with group.model_attempt("openai", "gpt-6.1-sol", [{"role": "user", "content": "private-content"}]) as attempt:
+            attempt.response = SimpleNamespace(text="private-answer", usage_metadata={}, response_metadata={})
+            attempt.cost_usd = 0.01
+        tracer.start_span.assert_called_once()
+        assert tracer.start_span.call_args.kwargs["attributes"]["llm.cost.total"] == 0.01
+    else:
+        owner.tracer.start_span("pending").end()
     flush_telemetry()
     assert not connection.request.called
     with capture_loguru(level="WARNING") as logs:
@@ -244,13 +232,21 @@ def test_private_langfuse_owner_closes_once_and_drains_in_isolation(monkeypatch,
         assert owner.close(monotonic() + 1) is not shutdown_fails
     assert "private shutdown detail" not in "".join(logs)
     assert bool(logs) is shutdown_fails
-    with owner.tracer.start_as_current_span("after-close"):
-        pass
+    owner.tracer.start_span("after-close").end()
     close_provider.assert_called_once_with()
     connection.request.assert_called_once()
-    payload = ExportTraceServiceRequest.FromString(connection.request.call_args.kwargs["body"])
-    assert [span.name for span in payload.resource_spans[0].scope_spans[0].spans] == ["pending"]
-    assert "private-resource" not in str(payload)
+    args, kwargs = connection.request.call_args
+    if smith:
+        assert args == ("POST", "/relay/api/v1/runs/batch")
+        assert kwargs["headers"] == {"x-api-key": "fixture-key", "x-tenant-id": "fixture-tenant",
+                                     "Content-Type": "application/json"}
+        (run,) = json.loads(kwargs["body"])["post"]
+        assert run["session_name"] == "fixture-project" and b"private-" not in kwargs["body"]
+        assert run["outputs"]["usage_metadata"]["total_cost"] == 0.01
+    else:
+        payload = ExportTraceServiceRequest.FromString(kwargs["body"])
+        assert [span.name for span in payload.resource_spans[0].scope_spans[0].spans] == ["pending"]
+        assert "private-resource" not in str(payload)
     assert trace.get_tracer_provider() is global_provider and len(provider_registry) == 0
 
 

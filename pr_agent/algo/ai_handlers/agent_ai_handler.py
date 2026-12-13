@@ -91,7 +91,7 @@ if TYPE_CHECKING:
     from pr_agent.algo.ai_handlers.providers.azure_oidc import AzureOIDCExchange
     from pr_agent.algo.ai_handlers.providers.bedrock_sigv4 import BedrockSigV4Credentials
     from pr_agent.algo.ai_handlers.providers.vertex_adc import VertexAuthorizedUserADC
-    from pr_agent.telemetry.langfuse_attempt import LangfuseBinding
+    from pr_agent.telemetry.attempt_tracing import AttemptTracing
 
 _OPENAI_RESPONSES_PREFIX = "openai/responses/"
 _ORGANIZATION = "openai-organization"
@@ -1137,7 +1137,7 @@ async def complete_agent_attempt[ClientT: "httpx.AsyncClient | AsyncClient2"](
     estimate_cost: Callable[[dict], Decimal | None] | None = None,
     read_reported_cost: Callable[[object], Decimal | None] | None = None,
     provider: str | None = None,
-    tracing: LangfuseBinding | None = None,
+    tracing: AttemptTracing | None = None,
     temperature: float | None = None,
     cache_usage_key: str = "token_usage",
     metrics: bool = False,
@@ -1146,8 +1146,8 @@ async def complete_agent_attempt[ClientT: "httpx.AsyncClient | AsyncClient2"](
     """Run one attempt and return its validated result and reported usage.
 
     A provider name allows an explicitly configured model-attempt span for the verified route. A host-owned binding
-    also records one Langfuse generation for the answer or failure of the model call; the validation and cost of an
-    answered attempt follow the provider outcome and never change it. A route verified for metrics records them too.
+    also records one Langfuse generation or LangSmith run for the answer or failure of the call; the validation and
+    cost of an answered attempt follow the provider outcome and never change it. A verified route records metrics too.
     """
     if tracing is not None and provider is None:
         raise ValueError("Langfuse model attempts require a provider")
@@ -1167,7 +1167,7 @@ async def complete_agent_attempt[ClientT: "httpx.AsyncClient | AsyncClient2"](
                 ))
             with model_attempt(
                 provider, chat_model, messages, metrics=metrics,
-                time_stream=streaming and observation is not None and tracing.record_success,
+                time_stream=streaming and observation is not None and tracing.time_stream,
             ) as attempt:
                 states = await run_agent_attempt(
                     chat_model, messages, max_model_iterations=max_model_iterations, **attempt.run_options,
@@ -1221,7 +1221,7 @@ async def complete_prepared_chat(
     organization: str | None = None,
     project: str | None = None,
     default_headers: Mapping[str, str] | None = None,
-    tracing: LangfuseBinding | None = None,
+    tracing: AttemptTracing | None = None,
 ) -> tuple[CompletionResult, UsageMetadata | None]:
     """Run the prepared route with request-owned endpoint and authentication."""
     direct_openai_chat = (
@@ -1601,11 +1601,11 @@ class AgentAIHandler(BaseAiHandler):
     @classmethod
     def from_settings(
         cls, http_client_factory: Callable[[], httpx.AsyncClient] = httpx.AsyncClient,
-        *, tracing: LangfuseBinding | None = None,
+        *, tracing: AttemptTracing | None = None,
     ):
         """Capture the configured direct OpenAI route once, so one handler serves every configured fallback.
 
-        A host-owned Langfuse binding records model attempts using the host's private tracer.
+        A host-owned Langfuse or LangSmith binding records model attempts using the host's private tracer.
         """
         from pr_agent.algo.pr_processing import _get_all_models
         from pr_agent.algo.utils import ModelType

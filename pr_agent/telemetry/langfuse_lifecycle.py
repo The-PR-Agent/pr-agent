@@ -1,4 +1,4 @@
-"""Own the private tracer and terminal drain for one Langfuse exporter."""
+"""Own the private tracer and terminal drain for one Langfuse or LangSmith exporter."""
 
 from threading import Lock, Thread
 from time import monotonic
@@ -10,18 +10,18 @@ from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.sdk.trace.sampling import ALWAYS_ON
 
 from pr_agent.log import get_logger
-from pr_agent.telemetry.langfuse_exporter import LangfuseSpanExporter
+from pr_agent.telemetry.langfuse_exporter import _HTTPSpanExporter
 
 
 class LangfuseTracerOwner:
     """Give the host a private tracer and a single bounded close."""
 
-    def __init__(self, exporter: LangfuseSpanExporter):
-        self._exporter = exporter
+    def __init__(self, exporter: _HTTPSpanExporter):
+        self._exporter, self._service = exporter, exporter.service
         meter_provider = NoOpMeterProvider()
         self._provider = TracerProvider(
             resource=Resource({"service.name": "pr_agent"}), sampler=ALWAYS_ON,
-            shutdown_on_exit=False, meter_provider=meter_provider,
+            shutdown_on_exit=False, meter_provider=meter_provider, span_limits=getattr(exporter, "span_limits", None),
         )
         self._provider.add_span_processor(BatchSpanProcessor(
             exporter, max_queue_size=2048, schedule_delay_millis=5000, max_export_batch_size=512,
@@ -39,12 +39,12 @@ class LangfuseTracerOwner:
             if self._deadline is None:
                 self._deadline = deadline
                 self._exporter.stop_after(deadline)
-                closer = Thread(target=self._shutdown, name="pr-agent-langfuse-close", daemon=True)
+                closer = Thread(target=self._shutdown, name=f"pr-agent-{self._service.lower()}-close", daemon=True)
                 try:
                     closer.start()
                 except RuntimeError as exc:
                     self._exporter.shutdown()
-                    get_logger().warning(f"Failed to start Langfuse tracer shutdown: {type(exc).__name__}")
+                    get_logger().warning(f"Failed to start {self._service} tracer shutdown: {type(exc).__name__}")
                 else:
                     self._closer = closer
             deadline, closer = self._deadline, self._closer
@@ -58,6 +58,6 @@ class LangfuseTracerOwner:
             self._provider.shutdown()
         except Exception as exc:
             self._exporter.shutdown()
-            get_logger().warning(f"Failed to shut down the Langfuse tracer: {type(exc).__name__}")
+            get_logger().warning(f"Failed to shut down the {self._service} tracer: {type(exc).__name__}")
         else:
             self._completed_at = monotonic()
