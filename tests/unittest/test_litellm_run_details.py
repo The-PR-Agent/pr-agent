@@ -1,5 +1,7 @@
 import asyncio
+import json
 from dataclasses import dataclass, replace
+from datetime import datetime
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -8,7 +10,7 @@ import httpx
 import openai
 import pytest
 
-from pr_agent.algo.ai_handlers import agent_ai_handler
+from pr_agent.algo.ai_handlers import agent_ai_handler, litellm_ai_handler
 from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
 from pr_agent.algo.ai_handlers.litellm_helpers import MockResponse
 from pr_agent.algo.ai_handlers.providers.anthropic_messages_cost import estimate_anthropic_messages_cost
@@ -34,22 +36,18 @@ def _response(usage):
 
 
 def _set_cost_collection(monkeypatch, enabled, base_models=None):
-    values = {"config.output_run_cost": enabled, "litellm.base_models": base_models}
-    settings = SimpleNamespace(config={}, get=values.get,
-                               litellm=SimpleNamespace(get=lambda key, default=None: default))
-    monkeypatch.setattr("pr_agent.algo.ai_handlers.litellm_ai_handler.get_settings", lambda: settings)
-    monkeypatch.setattr(agent_ai_handler, "get_settings", lambda **_: settings)
+    settings = SimpleNamespace(config={}, litellm={}, get={
+        "config.output_run_cost": enabled, "litellm.base_models": base_models}.get)
+    for module in (litellm_ai_handler, agent_ai_handler):
+        monkeypatch.setattr(module, "get_settings", lambda **_: settings)
 
 
 def test_record_completion_metadata_accumulates_usage():
     details = init_run_details()
     LiteLLMAIHandler._record_completion_metadata(_response(_Usage(100, 10, 110)))
     LiteLLMAIHandler._record_completion_metadata(_response(_Usage(50, 5, 55)))
-
-    assert details.num_ai_calls == 2
-    assert details.prompt_tokens == 150
-    assert details.completion_tokens == 15
-    assert details.total_tokens == 165
+    counts = (details.num_ai_calls, details.prompt_tokens, details.completion_tokens, details.total_tokens)
+    assert counts == (2, 150, 15, 165)
 
 
 # An opaque id such as a Bedrock inference profile ARN is priced through litellm.base_models.
@@ -64,8 +62,7 @@ def test_record_completion_metadata_prices_routed_model(monkeypatch, model, disp
     usage = _Usage(100, 10, 110)
     _set_cost_collection(monkeypatch, True, {model: base_model} if base_model else None)
     details = init_run_details()
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.litellm.completion_cost",
-               return_value=0.0842) as completion_cost:
+    with patch.object(litellm_ai_handler.litellm, "completion_cost", return_value=0.0842) as completion_cost:
         LiteLLMAIHandler._record_completion_metadata(_response(usage), model=model, display_model=display_model)
 
     assert details.total_cost_usd == Decimal("0.0842")
@@ -91,7 +88,7 @@ def test_record_completion_metadata_prices_routed_model(monkeypatch, model, disp
 def test_record_completion_metadata_inline_cost_without_catalog_lookup(monkeypatch, response, enabled, expected):
     _set_cost_collection(monkeypatch, enabled)
     details = init_run_details()
-    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.litellm.completion_cost") as completion_cost:
+    with patch.object(litellm_ai_handler.litellm, "completion_cost") as completion_cost:
         LiteLLMAIHandler._record_completion_metadata(response, model="model-a")
     assert details.num_ai_calls == 1
     assert details.total_cost_usd == (expected or Decimal(0))
@@ -169,19 +166,19 @@ async def test_prepared_openai_text_cost(monkeypatch, model, tier, requested, pr
     monkeypatch.setattr(agent_ai_handler, "estimate_openai_chat_cost", price)
     monkeypatch.setattr(model_attempt, "get_meter", lambda: meter)
     monkeypatch.setattr(model_attempt, "global_settings", {"LITELLM.SUCCESS_CALLBACK": ["otel"]})
-    monkeypatch.setenv(model_attempt.METRICS_ENV, str(report_cost).lower())  # host opt-in, read as LiteLLM did
+    monkeypatch.setenv(model_attempt.METRICS_ENV, str(report_cost).lower())
+    monkeypatch.setattr(model_attempt, "time", SimpleNamespace(time_ns=lambda: 1_700_000_000_000_000_000))
     endpoint = "https://api.openai.com/v1" if direct else "https://pricing-gateway.invalid/v1"
     responses, streaming = model.startswith("responses/"), direct == "stream"
     transport_model = f"openai/{model}" if responses else model
     billed_model = model.removeprefix("responses/")
     tracer = Mock()
     tracing = (LangfuseBinding(tracer=tracer, environment=None, record_success=True, record_failure=True)
-               if direct and not streaming and model in ("gpt-6.1-sol", "gpt-6-luna") else None)
+               if direct and model in ("gpt-6.1-sol", "gpt-6-luna") else None)
     details = {"cached_tokens": 30000, "cache_write_tokens": 20000}
     if long_writes is not None:
         details["cache_write_tokens_details"] = {"ttl_30m_tokens": 20000 - long_writes, "ttl_12h_tokens": long_writes}
     common = {"model": billed_model} | ({"service_tier": tier} if tier is not None else {})
-    usage = {"total_tokens": prompt + 10000}
 
     def send(request):
         assert str(request.url) == f"{endpoint}/{'responses' if responses else 'chat/completions'}"
@@ -190,21 +187,17 @@ async def test_prepared_openai_text_cost(monkeypatch, model, tier, requested, pr
                 "id": "resp_cost", "created_at": 0, "object": "response", "status": "completed", **common,
                 "output": [{"id": "msg_cost", "type": "message", "role": "assistant", "status": "completed",
                             "content": [{"type": "output_text", "text": "  answer  ", "annotations": []}]}],
-                "usage": usage | {"input_tokens": prompt, "output_tokens": 10000, "input_tokens_details": details,
-                                  "output_tokens_details": {"reasoning_tokens": 5000}},
+                "usage": {"input_tokens": prompt, "output_tokens": 10000, "total_tokens": prompt + 10000,
+                          "input_tokens_details": details, "output_tokens_details": {"reasoning_tokens": 5000}},
             })
         if streaming:
             events = (_sdk_chat_event({"role": "assistant", "content": "  answer  "}, "stop", model=model),
                       _sdk_chat_event(counts=(prompt, 10000, prompt + 10000), model=model), b"data: [DONE]\n\n")
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=b"".join(events))
-        return httpx.Response(200, json={
-            "id": "cost-fixture", "created": 0, "object": "chat.completion", **common,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "  answer  "},
-                         "finish_reason": "stop"}],
-            "usage": usage | {"prompt_tokens": prompt, "completion_tokens": 10000, "prompt_tokens_details": details,
-                              "completion_tokens_details": {"reasoning_tokens": 5000}, "response_cost": inline_cost},
-        })
-
+        chat = _sdk_chat_response(request, content="  answer  ", completion_tokens=10000, prompt_tokens=prompt,
+                                  total_tokens=prompt + 10000, prompt_tokens_details=details,
+                                  completion_tokens_details={"reasoning_tokens": 5000}, response_cost=inline_cost)
+        return httpx.Response(200, json=chat.json() | common)
     request = CompletionRequest(model, transport_model, [{"role": "user", "content": "usr"}], 5, streaming,
                                 service_tier=requested, reasoning_effort="high" if responses else None)
     respond = Mock(side_effect=send)
@@ -215,14 +208,22 @@ async def test_prepared_openai_text_cost(monkeypatch, model, tier, requested, pr
     assert respond.call_count == 1 and (result.text, result.finish_reason) == ("  answer  ", "stop")
     assert actual_usage["total_tokens"] == prompt + 10000
     assert result.cost_usd == (Decimal(expected) if report_cost and expected is not None else None)
-    costs = [call.kwargs["attributes"].get("llm.cost.total") for call in tracer.start_span.call_args_list]
-    assert costs == ([float(expected) if expected is not None else None] if tracing else [])
-    data = reader.get_metrics_data()  # only the direct Sol/Luna route meters, once per answer, with one shared price
+    attributes = [call.kwargs["attributes"] for call in tracer.start_span.call_args_list]
+    span_costs = [float(expected) if expected else None] if tracing else []
+    assert [attr.get("llm.cost.total") for attr in attributes] == span_costs
+    if streaming:
+        (span,) = attributes
+        assert span["llm.is_streaming"] == "True"
+        assert json.loads(span["llm.invocation_parameters"]) == {
+            "stream": True, "stream_options": {"include_usage": True}}
+        start = datetime.fromisoformat(json.loads(span["langfuse.observation.completion_start_time"]))
+        assert start.timestamp() == 1.7e9
+    data = reader.get_metrics_data()
     points = [(m.name, p) for r in (data.resource_metrics if data else ()) for s in r.scope_metrics
               for m in s.metrics for p in m.data.data_points]
     sums = {(name, p.attributes.get("gen_ai.token.type")): p.sum for name, p in points}
     labels = {"gen_ai.operation.name": "chat", "gen_ai.system": "openai", "gen_ai.request.model": model,
-              "gen_ai.framework": "litellm"}  # bounded labels only
+              "gen_ai.framework": "litellm"}
     assert all({k: v for k, v in p.attributes.items() if k != "gen_ai.token.type"} == labels for _, p in points)
     assert price.call_count <= 1 and len(sums) == bool((tracing or streaming) and report_cost) * (
         4 + bool(expected) + 2 * streaming)
@@ -339,12 +340,6 @@ def _bare_handler():
     return handler
 
 
-async def _async_chunks(*chunks):
-    for chunk in chunks:
-        yield chunk
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("usage", ({
     "prompt_tokens": 100,
     "completion_tokens": 20,
@@ -354,11 +349,11 @@ async def _async_chunks(*chunks):
     "completion_tokens_details": {"reasoning_tokens": 8},
 }, None))
 async def test_streamed_completion_preserves_finalized_usage_and_prices_only_known_cost(monkeypatch, usage):
-    content_chunk = SimpleNamespace(
-        choices=[SimpleNamespace(delta=SimpleNamespace(content="streamed"), finish_reason="stop")],
-        usage=None,
-    )
-    chunks = (content_chunk, SimpleNamespace(choices=[], usage=usage)) if usage else (content_chunk,)
+    async def chunks():
+        choice = SimpleNamespace(delta=SimpleNamespace(content="streamed"), finish_reason="stop")
+        yield SimpleNamespace(choices=[choice], usage=None)
+        if usage:
+            yield SimpleNamespace(choices=[], usage=usage)
     handler = LiteLLMAIHandler.__new__(LiteLLMAIHandler)
     handler._sdk_header_defaults = {"organization": None, "project": None, "custom_headers": {}}
     handler.streaming_required_models = ["streaming-model"]
@@ -366,21 +361,13 @@ async def test_streamed_completion_preserves_finalized_usage_and_prices_only_kno
     handler.force_streaming_api_base_substrings = []
     _set_cost_collection(monkeypatch, True)
 
-    with patch(
-        "pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion",
-        new_callable=AsyncMock,
-    ) as acompletion, patch(
-        "pr_agent.algo.ai_handlers.litellm_ai_handler.litellm.completion_cost",
-        return_value=0.071,
-    ) as completion_cost:
-        acompletion.return_value = _async_chunks(*chunks)
-        details = init_run_details()
-        resp, finish_reason, response = await handler._get_completion(
-            model="streaming-model",
-            messages=[{"role": "user", "content": "hello"}],
-        )
-        handler._record_completion_metadata(response, model="streaming-model")
-
+    acompletion, completion_cost = AsyncMock(return_value=chunks()), Mock(return_value=0.071)
+    monkeypatch.setattr(litellm_ai_handler, "acompletion", acompletion)
+    monkeypatch.setattr(litellm_ai_handler.litellm, "completion_cost", completion_cost)
+    details = init_run_details()
+    messages = [{"role": "user", "content": "hello"}]
+    resp, finish_reason, response = await handler._get_completion(model="streaming-model", messages=messages)
+    handler._record_completion_metadata(response, model="streaming-model")
     assert (resp, finish_reason) == ("streamed", "stop")
     assert response.usage is usage
     assert details.num_ai_calls == 1

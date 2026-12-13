@@ -50,6 +50,7 @@ from pr_agent.algo.ai_handlers.providers.vertex_adc import VertexAuthorizedUserA
 from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
 from pr_agent.algo.run_details import init_run_details
 from pr_agent.telemetry import model_attempt
+from pr_agent.telemetry.langfuse_attempt import LangfuseBinding
 from tests.unittest._telemetry_helpers import build_in_memory_tracer
 
 
@@ -2827,6 +2828,10 @@ async def test_unusable_agent_model_call_limit_fails_before_client_creation(monk
         ("bedrock_mantle", "bedrock_mantle", {}), ("openai", "openai", {"mantle_region": "us-east-1"}),
         ("bedrock_mantle", "bedrock_mantle", {"api_key": "foreign-key", "auth_token": "owned-bearer"}),
     )),
+    *((False, "openai", "openai", model, {"langfuse_role": role, "base_url": f"https://{host}/v1"})
+      for model, role, host in (("gpt-6.1-sol", "user", "gateway.invalid"), ("gpt-4o", "user", "api.openai.com"),
+                               ("openai/gpt-6.1-sol", "user", "api.openai.com"),
+                               ("gpt-6-luna", "assistant", "api.openai.com"))),
     *((True, *case) for case in (
         ("azure", "azure", "azure/responses/m", {}), ("azure", "azure", "m", {"azure_ad_token": "oidc/env/X"}),
         *(("azure", "azure", "m", {"base_url": f"https://{sub}gateway.ai.cloudflare.com"}) for sub in ("", "a.")),
@@ -2835,11 +2840,18 @@ async def test_unusable_agent_model_call_limit_fails_before_client_creation(monk
     )),
 ))
 async def test_prepared_route_rejects_inputs_before_client_creation(probe, provider, transport, model, inputs):
-    plan, route = CompletionRequest(model, model, [], 1, False), CompletionRoute(provider, transport, model)
+    kwargs = {"base_url": "", "api_key": "", "http_client_factory": MagicMock()} | inputs
+    role = kwargs.pop("langfuse_role", None)
+    expected = "Azure|OpenAI account|Mantle|requires a captured bearer token"
+    if role:
+        kwargs.update(api_key="fixture-key", tracing=LangfuseBinding(
+            tracer=MagicMock(), environment=None, record_success=True, record_failure=True))
+        expected = "Langfuse model attempts require a verified first-party"
+    plan = CompletionRequest(model, model, [{"role": role, "content": "fixture"}] if role else [], 1, bool(role))
     complete = probe_prepared_chat if probe else complete_prepared_chat
-    expected = "requires a captured bearer token" if transport == "bedrock_mantle" else "Azure|OpenAI account|Mantle"
     with pytest.raises(ValueError, match="Azure" if probe else expected):
-        await complete(plan, route, **({"base_url": "", "api_key": "", "http_client_factory": None} | inputs))
+        await complete(plan, CompletionRoute(provider, transport, model), **kwargs)
+    kwargs["http_client_factory"].assert_not_called()
 
 
 @pytest.mark.usefixtures("native_endpoint_runtime")

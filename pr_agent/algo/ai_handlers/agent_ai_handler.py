@@ -1141,6 +1141,7 @@ async def complete_agent_attempt[ClientT: "httpx.AsyncClient | AsyncClient2"](
     temperature: float | None = None,
     cache_usage_key: str = "token_usage",
     metrics: bool = False,
+    streaming: bool = False,
 ) -> tuple[CompletionResult, UsageMetadata | None]:
     """Run one attempt and return its validated result and reported usage.
 
@@ -1161,16 +1162,19 @@ async def complete_agent_attempt[ClientT: "httpx.AsyncClient | AsyncClient2"](
             chat_model = await build_model(http_client)
             observation = None
             if tracing is not None:
-                observation = trace_scope.enter_context(
-                    tracing.model_attempt(provider, model.removeprefix("openai/"), messages, temperature=temperature)
-                )
-            with model_attempt(provider, chat_model, messages, metrics=metrics) as attempt:
+                observation = trace_scope.enter_context(tracing.model_attempt(
+                    provider, model.removeprefix("openai/"), messages, temperature=temperature, streaming=streaming,
+                ))
+            with model_attempt(
+                provider, chat_model, messages, metrics=metrics,
+                time_stream=streaming and observation is not None and tracing.record_success,
+            ) as attempt:
                 states = await run_agent_attempt(
                     chat_model, messages, max_model_iterations=max_model_iterations, **attempt.run_options,
                 )
                 response = attempt.response = states[-1]
                 if observation is not None:
-                    observation.response = response
+                    observation.response, observation.first_chunk_ns = response, attempt.first_chunk_ns
 
         metadata = response.response_metadata
         trace_cost = observation is not None and tracing.record_success
@@ -1225,8 +1229,9 @@ async def complete_prepared_chat(
         and base_url.rstrip("/") == DIRECT_OPENAI_CHAT_BASE_URL
         and request.transport_model.removeprefix("openai/") in DIRECT_OPENAI_CHAT_MODELS
     )
-    if tracing is not None and not direct_openai_chat:
-        raise ValueError("Langfuse model attempts require a non-streaming first-party OpenAI Chat Completions route")
+    direct_stream = is_direct_openai_chat_stream(request, route, base_url)
+    if tracing is not None and not (direct_openai_chat or direct_stream):
+        raise ValueError("Langfuse model attempts require a verified first-party OpenAI Chat Completions route")
     if (vertex_adc_snapshot is not None or vertex_adc is not None) and route.transport != "vertex_ai":
         raise ValueError("A captured Vertex ADC source requires a Vertex AI route")
     if request.bedrock_guardrail_config is not None and route.transport != "bedrock":
@@ -1332,8 +1337,8 @@ async def complete_prepared_chat(
         request.model, request.messages or [], http_client_factory=http_client_factory, build_model=build_model,
         estimate_cost=estimate_cost, read_reported_cost=read_xai_chat_cost if direct_xai else None,
         provider=route.provider if route.transport in ("openai", "vercel_ai_gateway") else None,
-        tracing=tracing, temperature=request.temperature,
-        metrics=direct_openai_chat or is_direct_openai_chat_stream(request, route, base_url),
+        tracing=tracing, temperature=request.temperature, metrics=direct_openai_chat or direct_stream,
+        streaming=direct_stream,
     )
 
 
@@ -1706,9 +1711,7 @@ class AgentAIHandler(BaseAiHandler):
             ):
                 raise ValueError("Azure AgentAIHandler does not support no_temperature_models naming its model")
             if tracing is not None:
-                raise ValueError(
-                    "Langfuse model attempts require a non-streaming first-party OpenAI Chat Completions route"
-                )
+                raise ValueError("Langfuse model attempts require a verified first-party OpenAI Chat Completions route")
             if custom_provider == "azure" and azure["responses"]:
                 raise ValueError("Azure Chat streaming requires a Chat Completions route")
             if custom_provider == "azure" and not verified_azure_chat_stream_endpoint(
@@ -1723,9 +1726,7 @@ class AgentAIHandler(BaseAiHandler):
                 raise ValueError("Azure Responses AgentAIHandler does not support api-key or duplicate extra headers")
         elif responses is not None:
             if tracing is not None:
-                raise ValueError(
-                    "Langfuse model attempts require a non-streaming first-party OpenAI Chat Completions route"
-                )
+                raise ValueError("Langfuse model attempts require a verified first-party OpenAI Chat Completions route")
         elif any(
             route is not None
             for route in (
@@ -1807,10 +1808,8 @@ class AgentAIHandler(BaseAiHandler):
         streaming = custom_provider == stream_provider and custom_provider in ("openai", "azure", "anthropic") and any(
             substring in api_base for substring in stream_substrings
         )
-        if streaming and tracing is not None:
-            raise ValueError(
-                "Langfuse model attempts require a non-streaming first-party OpenAI Chat Completions route"
-            )
+        if streaming and tracing is not None and base_url.rstrip("/") != DIRECT_OPENAI_CHAT_BASE_URL:
+            raise ValueError("Langfuse model attempts require a verified first-party OpenAI Chat Completions route")
         if is_gemini and custom_provider == stream_provider == "gemini":
             for control in gemini["controls"].values():
                 # The legacy request matches the configured endpoint, or LiteLLM's default for the model.

@@ -41,14 +41,16 @@ class ModelAttempt:
 
     response = None
     seconds = None  # elapsed time until the provider answered, measured when the attempt ends
-    timer = None  # times the model call inside the graph run, present only while the metrics are selected
+    metrics = False  # the host selected the metrics for this attempt
+    timer = None  # times the model call inside the graph run, present while the metrics or a stream's start are timed
     call_seconds = None  # what the timer measured: absent when the call was never timed
     first_chunk = None  # when a verified stream processed its first chunk inside the timed model call
+    first_chunk_ns = None  # that moment on the wall clock, which a Langfuse generation reports as its completion start
     stream_seconds = None  # a stream's (time to its first chunk, time from it to the end), as that call measured
 
     @property
     def run_options(self) -> dict:
-        """What the graph run needs to time the model call: nothing unless the metrics are selected."""
+        """Supply the model timer when metrics or the stream's first chunk are being recorded."""
         return {} if self.timer is None else {"middleware": [self.timer]}
 
 
@@ -128,7 +130,7 @@ _timed = ContextVar("timed_model_attempt", default=None)
 def mark_first_chunk() -> None:
     """Note a stream's first processed chunk for the timed model call it runs in; anywhere else, do nothing."""
     if (attempt := _timed.get()) is not None and attempt.first_chunk is None:
-        attempt.first_chunk = _monotonic()
+        attempt.first_chunk, attempt.first_chunk_ns = _monotonic(), time.time_ns()
 
 
 def _start_timer(attempt):
@@ -139,7 +141,7 @@ def _start_timer(attempt):
 
     @wrap_model_call
     async def time_model_call(request, handler):
-        attempt.first_chunk = attempt.stream_seconds = None
+        attempt.first_chunk = attempt.first_chunk_ns = attempt.stream_seconds = None
         started = _monotonic()
         token = _timed.set(attempt)
         try:
@@ -162,7 +164,7 @@ def _histogram(meter, spec):
 
 def record_attempt_metrics(provider, chat_model, attempt, cost) -> None:
     """Record an answered attempt's metrics; a failure never changes its outcome. ``cost`` resolves once, lazily."""
-    if attempt.timer is None or attempt.response is None:
+    if not attempt.metrics or attempt.timer is None or attempt.response is None:
         return
     try:
         meter = get_meter()
@@ -206,10 +208,13 @@ def _report(provider, chat_model, messages, started_ns, attempt, error) -> None:
 
 
 @contextmanager
-def model_attempt(provider, chat_model, messages, *, metrics=False):
-    """Export one span for the model call in the block and time it; telemetry never changes the outcome."""
+def model_attempt(provider, chat_model, messages, *, metrics=False, time_stream=False):
+    """Export one span for the model call in the block and time it; telemetry never changes the outcome.
+
+    ``time_stream`` times a verified stream's first chunk even when the metrics are not selected."""
     attempt, started_ns, started = ModelAttempt(), time.time_ns(), _monotonic()
-    if metrics and provider is not None and metrics_selected():
+    attempt.metrics = metrics and provider is not None and metrics_selected()
+    if attempt.metrics or time_stream:
         attempt.timer = _start_timer(attempt)
     try:
         yield attempt

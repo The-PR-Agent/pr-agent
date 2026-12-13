@@ -67,6 +67,7 @@ class LangfuseBinding:
 
     def model_attempt(
         self, provider: str, model: str, messages: Sequence[Mapping[str, str]], *, temperature: float | None = None,
+        streaming: bool = False,
     ) -> AbstractContextManager[LangfuseAttempt]:
         """Open the generation for one attempt, capturing the request privacy before the model runs."""
         captured = _content_exportable()  # after the repo settings are applied; an opt-out is never loosened
@@ -74,7 +75,7 @@ class LangfuseBinding:
             self.tracer, provider, model, messages, record_success=self.record_success,
             record_failure=self.record_failure, include_content=lambda: captured and _content_exportable(),
             parent_context=self.parent_context, parent_attributes=self.parent_attributes, temperature=temperature,
-            environment=self.environment,
+            environment=self.environment, streaming=streaming,
         )
 
 
@@ -92,8 +93,9 @@ def langfuse_model_attempt(
     parent_attributes: Mapping[str, str] | None = None,
     temperature: float | None = None,
     environment: str | None = None,
+    streaming: bool = False,
 ) -> Iterator[LangfuseAttempt]:
-    """Record a non-streaming attempt with the caller's private tracer and policy.
+    """Record an attempt with the caller's private tracer and policy; a stream reports its first chunk's time.
 
     A callable ``include_content`` is read when the attempt ends, so a late opt-out still redacts the content.
     """
@@ -111,7 +113,8 @@ def langfuse_model_attempt(
         try:
             content = include_content() if callable(include_content) else include_content
             attributes = _generation_attributes(
-                attempt, provider, model, messages, temperature, environment, content, is_root, ended_ns, error
+                attempt, provider, model, messages, temperature, environment, content, is_root, ended_ns, error,
+                streaming,
             )
             if not is_root and parent_attributes is not None:
                 for key in _PROPAGATED:
@@ -138,16 +141,19 @@ def langfuse_model_attempt(
 
 
 def _generation_attributes(
-    attempt, provider, model, messages, temperature, environment, include_content, is_root, ended_ns, error
+    attempt, provider, model, messages, temperature, environment, include_content, is_root, ended_ns, error, streaming
 ) -> dict:
+    parameters = {} if temperature is None else {"temperature": temperature}
+    if streaming:
+        parameters |= {"stream": True, "stream_options": {"include_usage": True}}
     attributes = {
         "langfuse.observation.type": "generation",
         "openinference.span.kind": "LLM",
         "llm.model_name": model,
         "llm.provider": provider,
         "llm.request.type": CALL_TYPE,
-        "llm.is_streaming": "False",
-        "llm.invocation_parameters": json.dumps({} if temperature is None else {"temperature": temperature}),
+        "llm.is_streaming": str(streaming),
+        "llm.invocation_parameters": json.dumps(parameters),
         "llm.request.temperature": temperature,
         "langfuse.environment": environment,
     }
@@ -170,10 +176,12 @@ def _generation_attributes(
         usage = response.usage_metadata or {}
         metadata = response.response_metadata or {}
         output = str(response.text) if include_content else _REDACTED
-        # The legacy non-stream callback uses the end of the call for this field.
-        completion_start = datetime.fromtimestamp(ended_ns / 1_000_000_000).astimezone()
+        # The legacy callback uses a stream's first processed chunk, and the end of the call otherwise.
+        start_ns = attempt.first_chunk_ns if streaming else ended_ns
         attributes |= {
-            "langfuse.observation.completion_start_time": json.dumps(completion_start.isoformat()),
+            "langfuse.observation.completion_start_time": None if start_ns is None else json.dumps(
+                datetime.fromtimestamp(start_ns / 1_000_000_000).astimezone().isoformat()
+            ),
             "langfuse.observation.output": json.dumps({"role": "assistant", "content": output}),
             "llm.response.id": metadata.get("id"),
             "llm.response.model": metadata.get("model_name"),
