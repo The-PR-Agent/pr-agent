@@ -41,6 +41,7 @@ COMPATIBLE_CHAT_BASE_URLS = {
     "llamafile": "http://127.0.0.1:8080/v1",
     "docker_model_runner": "http://localhost:22088/engines/llama.cpp",
 }
+MISTRAL_CHAT_MODELS = ("mistral-small-latest", "mistral-medium-latest")
 # Direct Responses reasoning models whose legacy request is reproduced exactly.
 _OPENAI_RESPONSES_REASONING_MODELS = ("gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "o3", "o4-mini")
 # Legacy keyless Authorization values: the captured-endpoint guard placeholder or LiteLLM's per-provider default.
@@ -106,11 +107,12 @@ def _build_named_compatible_chat(
     reasoning_effort = request.reasoning_effort
     if reasoning_effort is not None:
         if reasoning_effort not in _EFFORT_LEVELS or (
-            provider != "bedrock_mantle" and (provider, model) != ("mistral", "mistral-small-latest")
+            provider != "bedrock_mantle"
+            and not (provider == "mistral" and model in MISTRAL_CHAT_MODELS)
         ):
             raise ValueError("Unsupported prepared OpenAI-compatible reasoning effort")
         if provider == "mistral" and reasoning_effort != "none":
-            # This Mistral model accepts only none and high.
+            # Verified Mistral models accept only none and high.
             reasoning_effort = "high"
 
     base_url = base_url or COMPATIBLE_CHAT_BASE_URLS[provider]
@@ -147,6 +149,9 @@ def _build_named_compatible_chat(
         timeout=request.timeout, temperature=request.temperature, reasoning_effort=reasoning_effort,
         organization=organization, project=project, default_headers=default_headers,
         extra_headers=extra_headers, extra_body=extra_body, mantle=provider == "bedrock_mantle", probe=probe,
+        chat_status_provider="mistral" if (
+            provider == "mistral" and model in MISTRAL_CHAT_MODELS and base_url == COMPATIBLE_CHAT_BASE_URLS["mistral"]
+        ) else None,
         verify_mistral_usage=(
             (provider, model) == ("mistral", "mistral-small-latest")
             and base_url == COMPATIBLE_CHAT_BASE_URLS["mistral"]
@@ -202,7 +207,9 @@ async def build_openai_chat_model(
         base_url = base_url or regional_base
         if probe and base_url.rstrip("/") != regional_base:
             raise ValueError("Bedrock Mantle probes require the captured AWS regional endpoint")
-    if route.transport == "bedrock_mantle" or (route.transport in COMPATIBLE_CHAT_BASE_URLS and not probe):
+    if route.transport == "bedrock_mantle" or (
+        route.transport in COMPATIBLE_CHAT_BASE_URLS and (not probe or route.transport == "mistral")
+    ):
         account = dict(organization=organization, project=project, default_headers=default_headers) if (
             route.transport == "custom_openai"
         ) else {}
@@ -361,11 +368,11 @@ def build_openai_compatible_model(
         VercelProbeCompletionsClient,
     )
 
-    # Health probes retain the legacy SDK retries within one agent step.
+    # Health probes retain the legacy SDK retries within one agent step, except on routes whose legacy probe has none.
     client_options = {
         "api_key": api_key, "admin_api_key": "", "organization": "", "project": "",
         "webhook_secret": "", "http_client": http_async_client, "timeout": timeout,
-        "max_retries": 2 if probe and not use_responses_api and not mantle else 0,
+        "max_retries": 2 if probe and not (use_responses_api or mantle or chat_status_provider == "mistral") else 0,
     }
     azure_responses = azure_api_version is not None and use_responses_api
     if not azure_responses and (azure_api_version is None or azure_api_version in _AZURE_V1_API_VERSIONS):
@@ -409,7 +416,7 @@ def build_openai_compatible_model(
         if azure_responses:
             client.response_probe = probe
         client.api_key = api_key if azure_ad_token is None else API_KEY_SENTINEL
-    if chat_status_provider is not None and not probe:
+    if chat_status_provider is not None and (not probe or chat_status_provider == "mistral"):
         client._chat_status_provider = chat_status_provider
     # Classic Azure adds auth per call. Azure v1 also needs explicit auth
     # omissions in this layer for the SDK to recognize them.
