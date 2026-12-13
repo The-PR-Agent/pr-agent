@@ -214,8 +214,9 @@ async def build_openai_chat_model(
             if request.streaming or not verified_azure_responses_endpoint(base_url, api_version):
                 raise ValueError("Expected a verified non-streaming Azure Responses endpoint")
             endpoint = urlsplit(base_url)
-            if (azure_ad_token and azure_ad_token.startswith("oidc/")) or not (api_key or azure_ad_token):
-                raise ValueError("Azure Responses requires a captured API key or literal Entra token")
+            oidc = not api_key and (azure_ad_token or "").startswith("oidc/")
+            if not (api_key or azure_ad_token) or (oidc and azure_oidc is None):
+                raise ValueError("Azure Responses requires a captured API key or Entra token")
             if any(value is not None for value in (
                 request.reasoning_effort, request.extra_body_reasoning_effort, request.service_tier,
                 request.repetition_penalty, request.processing_mode, request.chat_template_kwargs,
@@ -224,6 +225,10 @@ async def build_openai_chat_model(
                 request.openrouter_provider,
             )) or request.bedrock_nontext_options:
                 raise ValueError("Unsupported prepared Azure Responses options")
+            if oidc:
+                # LiteLLM resolves this on every call, without the Chat SDK client's token cache, in an executor
+                # thread that a cancelled caller leaves running.
+                azure_ad_token = await azure_oidc.resolve(azure_ad_token, defer_cancellation=False)
             return build_openai_compatible_model(
                 model="gpt-4o", base_url=endpoint._replace(path="/openai/v1" if v1 else "/openai").geturl(),
                 api_key=api_key, azure_ad_token=None if api_key else azure_ad_token, azure_api_version=api_version,

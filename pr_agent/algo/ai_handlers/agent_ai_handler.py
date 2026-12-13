@@ -88,8 +88,11 @@ _AZURE_RESPONSES_MODEL = "azure/responses/gpt-4o"
 _AZURE_GPT4O_MODEL_INFO = dict.fromkeys(
     ("gpt-4o", "openai/gpt-4o", _AZURE_ROUTE_MODEL), {"max_input_tokens": 128_000},
 )
-# The pinned Entra exchange uses a separate HTTP timeout from the model request.
-_AZURE_OIDC_EXCHANGE_TIMEOUT = 6000.0
+# The pinned Entra exchange uses LiteLLM's request timeout, read once at import: REQUEST_TIMEOUT or 6000 seconds.
+try:
+    _AZURE_OIDC_EXCHANGE_TIMEOUT = float(os.environ.get("REQUEST_TIMEOUT", "").strip())
+except ValueError:
+    _AZURE_OIDC_EXCHANGE_TIMEOUT = 6000.0
 _AZURE_OIDC_SELECTOR = "oidc/env/"
 _AZURE_OIDC_ENVIRONMENT = ("AZURE_CLIENT_ID", "AZURE_TENANT_ID", "AZURE_AUTHORITY_HOST", "AZURE_SCOPE")
 _AZURE_API_VERSION = re.compile(r"v1|\d{4}-\d{2}-\d{2}(?:-preview)?")
@@ -189,7 +192,7 @@ def _request_seed(setting: object, temperature: float, model: str) -> int | None
 
 
 def _capture_azure_route(settings, models: tuple[str, ...], attempts: int = 1) -> dict:
-    """Capture the Azure GPT-4o Chat Completions or Responses route with a captured key or literal Entra token."""
+    """Capture the Azure GPT-4o Chat or Responses route with a captured key, literal Entra token or OIDC selector."""
     routes = {
         route_azure_model(model, None, provider_aliases=PROVIDER_SETTING_ALIASES) if isinstance(model, str) else None
         for model in models
@@ -232,8 +235,8 @@ def _capture_azure_route(settings, models: tuple[str, ...], attempts: int = 1) -
         (value for name in PROVIDER_API_KEY_ENV_VARS["azure"] if (value := os.environ.get(name))), None,
     )
     oidc = (token or "").startswith("oidc/")
-    if oidc and (responses or not token.startswith(_AZURE_OIDC_SELECTOR) or token == _AZURE_OIDC_SELECTOR):
-        raise ValueError("Configured Azure AgentAIHandler supports only an oidc/env/ selector for Chat Completions")
+    if oidc and (not token.startswith(_AZURE_OIDC_SELECTOR) or token == _AZURE_OIDC_SELECTOR):
+        raise ValueError("Configured Azure AgentAIHandler supports only an oidc/env/ selector")
     if not (key or token):
         raise ValueError("Configured Azure AgentAIHandler requires a captured API key or literal Entra token")
     environment = os.environ.get

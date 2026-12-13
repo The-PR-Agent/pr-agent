@@ -133,7 +133,9 @@ class _ExchangeFlights:
             flight.task = None
         flight.result.set_result(result)
 
-    async def run(self, key: str, exchange: Callable[[], Coroutine[None, None, _ExchangeResult]]) -> str:
+    async def run(
+        self, key: str, exchange: Callable[[], Coroutine[None, None, _ExchangeResult]], defer_cancellation: bool = True,
+    ) -> str:
         loop = get_running_loop()
         independent = None
         retry_for: tuple[int, _ExchangeFailure] | None = None
@@ -165,7 +167,7 @@ class _ExchangeFlights:
                 outcome = await shield(result)
             except CancelledError:
                 # The initiating loop must stay alive until its shared POST finishes.
-                while lead and not result.done():
+                while lead and defer_cancellation and not result.done():
                     try:
                         await shield(result)
                     except CancelledError:
@@ -216,7 +218,7 @@ class AzureOIDCExchange:
             _sdk_auth.set(sdk_key, token, _SDK_AUTH_TTL_SECONDS)
         return token
 
-    async def resolve(self, selector: str) -> str:
+    async def resolve(self, selector: str, *, defer_cancellation: bool = True) -> str:
         if not selector.startswith(_ENV_SELECTOR):
             raise ValueError("Azure chat supports an OIDC environment variable selector")
         if self.client_id is None or self.tenant_id is None:
@@ -238,7 +240,7 @@ class AzureOIDCExchange:
             _exchange_tokens.set(exchange_key, token, ttl)
             return SecretStr(token)
 
-        return await _exchange_flights.run(exchange_key, exchange)
+        return await _exchange_flights.run(exchange_key, exchange, defer_cancellation)
 
     async def _exchange(self, authority: str, scope: str, assertion: str) -> tuple[str, float] | _ExchangeFailure:
         request = httpx.Request("POST", f"{authority}/{self.tenant_id}/oauth2/v2.0/token")
