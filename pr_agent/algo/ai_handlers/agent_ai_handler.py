@@ -1332,7 +1332,8 @@ async def complete_prepared_chat(
         request.model, request.messages or [], http_client_factory=http_client_factory, build_model=build_model,
         estimate_cost=estimate_cost, read_reported_cost=read_xai_chat_cost if direct_xai else None,
         provider=route.provider if route.transport in ("openai", "vercel_ai_gateway") else None,
-        tracing=tracing, temperature=request.temperature, metrics=direct_openai_chat,
+        tracing=tracing, temperature=request.temperature,
+        metrics=direct_openai_chat or is_direct_openai_chat_stream(request, route, base_url),
     )
 
 

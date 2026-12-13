@@ -6,6 +6,7 @@ import json
 import os
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from math import isfinite
 
 from opentelemetry.trace import Status, StatusCode
@@ -28,6 +29,10 @@ _OPERATION = ("gen_ai.client.operation.duration", "s", "GenAI operation duration
 _TOKENS = ("gen_ai.client.token.usage", "{token}", "GenAI token usage")
 _COST = ("gen_ai.usage.cost", "USD", "GenAI request cost")
 _RESPONSE = ("gen_ai.client.response.duration", "s", "Total LLM API generation time (excludes LiteLLM overhead)")
+_FIRST_TOKEN = ("gen_ai.server.time_to_first_token", "s", "Time to first token for streaming requests")
+_TOKEN_TIME = (
+    "gen_ai.server.time_per_output_token", "s", "Average time per output token (generation time / completion tokens)",
+)
 _monotonic = time.perf_counter
 
 
@@ -38,6 +43,8 @@ class ModelAttempt:
     seconds = None  # elapsed time until the provider answered, measured when the attempt ends
     timer = None  # times the model call inside the graph run, present only while the metrics are selected
     call_seconds = None  # what the timer measured: absent when the call was never timed
+    first_chunk = None  # when a verified stream processed its first chunk inside the timed model call
+    stream_seconds = None  # a stream's (time to its first chunk, time from it to the end), as that call measured
 
     @property
     def run_options(self) -> dict:
@@ -115,6 +122,15 @@ def metrics_selected() -> bool:
         return False
 
 
+_timed = ContextVar("timed_model_attempt", default=None)
+
+
+def mark_first_chunk() -> None:
+    """Note a stream's first processed chunk for the timed model call it runs in; anywhere else, do nothing."""
+    if (attempt := _timed.get()) is not None and attempt.first_chunk is None:
+        attempt.first_chunk = _monotonic()
+
+
 def _start_timer(attempt):
     try:
         from langchain.agents.middleware import wrap_model_call
@@ -123,9 +139,17 @@ def _start_timer(attempt):
 
     @wrap_model_call
     async def time_model_call(request, handler):
+        attempt.first_chunk = attempt.stream_seconds = None
         started = _monotonic()
-        response = await handler(request)
-        attempt.call_seconds = (attempt.call_seconds or 0.0) + _monotonic() - started
+        token = _timed.set(attempt)
+        try:
+            response = await handler(request)
+        finally:
+            _timed.reset(token)
+        ended = _monotonic()
+        attempt.call_seconds = (attempt.call_seconds or 0.0) + ended - started
+        if attempt.first_chunk is not None:
+            attempt.stream_seconds = attempt.first_chunk - started, ended - attempt.first_chunk
         return response
 
     return time_model_call
@@ -159,6 +183,13 @@ def record_attempt_metrics(provider, chat_model, attempt, cost) -> None:
             _histogram(meter, _COST).record(amount, labels)
         if attempt.call_seconds is not None and attempt.call_seconds > 0:
             _histogram(meter, _RESPONSE).record(attempt.call_seconds, labels)
+        if attempt.stream_seconds is not None:
+            first, generation = attempt.stream_seconds
+            if first >= 0:
+                _histogram(meter, _FIRST_TOKEN).record(first, labels)
+            output = usage.get("output_tokens")
+            if isinstance(output, int) and not isinstance(output, bool) and output > 0 and generation > 0:
+                _histogram(meter, _TOKEN_TIME).record(generation / output, labels)
     except Exception as exc:
         get_logger().warning(f"Failed to record the model attempt metrics: {type(exc).__name__}")
 

@@ -38,6 +38,7 @@ from tiktoken import get_encoding
 from pr_agent.algo.ai_handlers.completion_errors import InterruptedStreamError
 from pr_agent.algo.ai_handlers.completion_results import normalize_finish_reason
 from pr_agent.algo.ai_handlers.completion_retry import retry_after_seconds
+from pr_agent.telemetry.model_attempt import mark_first_chunk
 
 if TYPE_CHECKING:
     from openai import AsyncStream, Stream
@@ -815,7 +816,9 @@ class OpenAIDirectStreamingChatModel(OpenAIStreamingChatModel):
                     info.pop("model_name", None)
                     info.pop("service_tier", None)
                     text.append(chunk.text)
-                    if pending is not None:
+                    if pending is None:
+                        mark_first_chunk()  # before the lookahead holds this chunk back
+                    else:
                         yield pending
                     pending = chunk
         except InterruptedStreamError as exc:
