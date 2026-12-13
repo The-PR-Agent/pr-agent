@@ -258,7 +258,9 @@ async def build_openai_chat_model(
             if model != "gpt-4o" and (
                 # LiteLLM drops or rejects other temperatures and some efforts for these reasoning models.
                 model not in _OPENAI_RESPONSES_REASONING_MODELS or request.temperature not in (None, 1)
-                or request.reasoning_effort not in ("low", "medium", "high", "xhigh", "max")
+                or request.reasoning_effort not in (
+                    (None,) if probe else ("low", "medium", "high", "xhigh", "max")
+                )
                 or any(value is not None for value in (
                     request.extra_body_reasoning_effort, request.thinking, request.output_config,
                     request.cache_control_injection_points, request.bedrock_model_id,
@@ -277,7 +279,7 @@ async def build_openai_chat_model(
                 ),
                 user=request.user[:64] if request.user is not None else None,
                 organization=organization, project=project, default_headers=default_headers,
-                extra_headers=extra_headers, use_responses_api=True,
+                extra_headers=extra_headers, use_responses_api=True, probe=probe,
             )
     else:
         raise ValueError("Expected a resolved OpenAI or Vercel chat route for the prepared model")
@@ -354,12 +356,12 @@ def build_openai_compatible_model(
     }
     azure_responses = azure_api_version is not None and use_responses_api
     if not azure_responses and (azure_api_version is None or azure_api_version in _AZURE_V1_API_VERSIONS):
-        if probe:
-            client_class = OpenAIProbeCompletionsClient
-        elif use_responses_api:
+        if use_responses_api:
             from pr_agent.algo.ai_handlers.providers.openai_responses import OpenAIResponsesClient
 
             client_class = OpenAIResponsesClient
+        elif probe:
+            client_class = OpenAIProbeCompletionsClient
         elif mantle:
             client_class = BedrockMantleChatCompletionsClient
         elif verify_mistral_usage:
@@ -367,6 +369,8 @@ def build_openai_compatible_model(
         else:
             client_class = OpenAIChatCompletionsClient
         client = client_class(base_url=base_url, **client_options)
+        if use_responses_api:
+            client.response_probe = probe
     else:
         from openai.lib.azure import API_KEY_SENTINEL
 
@@ -428,7 +432,7 @@ def build_openai_compatible_model(
         model_kwargs=model_kwargs,
         extra_body=extra_body,
         **({"streaming": True, "stream_usage": True} if streaming else {}),
-        **({"response_probe": True} if azure_responses and probe else {}),
+        **({"response_probe": True} if use_responses_api and probe else {}),
     )
 
 

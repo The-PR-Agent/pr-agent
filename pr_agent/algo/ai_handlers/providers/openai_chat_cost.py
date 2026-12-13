@@ -5,7 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
-from pr_agent.algo.run_details import _as_decimal_cost
+from pr_agent.algo.run_details import _as_decimal_cost, read_positive_response_cost
 
 if TYPE_CHECKING:
     from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
@@ -51,6 +51,9 @@ def read_responses_cost_usage(payload: object) -> dict | None:
     counts = {key: usage.get(key) for key in keys}
     if any(type(value) is not int for value in counts.values()):
         return None
+    # A provider-billed amount keeps the shared precedence over the estimate.
+    if "response_cost" in usage or "cost" in usage:
+        counts["response_cost"] = read_positive_response_cost(None, usage)
     prompt = usage.get("input_tokens_details")
     if prompt is None:
         return counts
@@ -93,7 +96,7 @@ def estimate_openai_chat_cost(
         return None
 
     usage = metadata.get("openai_responses_cost_usage" if responses else "token_usage")
-    if not isinstance(usage, dict):
+    if not isinstance(usage, dict) or (responses and ("cost" in usage or "response_cost" in usage)):
         return None
     served_tier = metadata.get("service_tier")
     if not isinstance(served_tier, str):

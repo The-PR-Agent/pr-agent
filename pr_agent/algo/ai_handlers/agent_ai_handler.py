@@ -79,6 +79,7 @@ if TYPE_CHECKING:
 
 _PROGRAMMATIC_OPENAI_REASONING_MODELS = ("gpt-6.1-sol", "gpt-6-luna")
 _DIRECT_OPENAI_CHAT_BASE_URL = "https://api.openai.com/v1"
+_OPENAI_RESPONSES_PREFIX = "openai/responses/"
 _ORGANIZATION = "openai-organization"
 _AZURE_ROUTE_MODEL = "azure/gpt-4o"
 _AZURE_RESPONSES_MODEL = "azure/responses/gpt-4o"
@@ -239,6 +240,30 @@ def _capture_azure_route(settings, models: tuple[str, ...], attempts: int = 1) -
         "api_base": api_base, "api_key": key or "", "api_version": api_version, "azure_ad_token": token,
         "responses": responses,
     }
+
+
+def _openai_responses_name(model: object) -> str | None:
+    name = model.removeprefix(_OPENAI_RESPONSES_PREFIX) if isinstance(model, str) else ""
+    return name if model != name and name in _PROGRAMMATIC_OPENAI_REASONING_MODELS else None
+
+
+def _capture_openai_responses_route(settings, models: tuple[str, ...], request_headers: Mapping) -> dict:
+    """Capture the first-party Responses route verified for GPT-6.1 Sol and GPT-6 Luna, with each model's sampling."""
+    if any(_openai_responses_name(model) is None for model in models):
+        raise ValueError("Configured OpenAI Responses AgentAIHandler requires only openai/responses/ Sol or Luna")
+    names = [name.lower() for name in request_headers]
+    # LiteLLM sends explicit authorization spellings beside its own, not instead of it.
+    if (
+        len(set(names)) != len(names) or not all(isinstance(value, str) for value in request_headers.values())
+        or {"authorization", "api-key", "x-api-key"} & set(names)
+    ):
+        raise ValueError("OpenAI Responses AgentAIHandler requires unique string request headers without credentials")
+    seed = configured_request_seed(settings.config.get("seed", -1), warn=lambda message: get_logger().warning(message))
+    if seed >= 0:
+        raise ValueError("OpenAI Responses AgentAIHandler does not support a fixed seed")
+    no_temperature = _capture_no_temperature_models(settings.config)
+    # The legacy request sends temperature 1 to these reasoning models unless config.no_temperature_models lists them.
+    return {"sampled": {model: not _listed(model, no_temperature) for model in models}}
 
 
 def _plain_azure_deployment(value: object) -> bool:
@@ -693,7 +718,7 @@ def _response_cost(
     read_reported_cost: Callable[[object], Decimal | None] | None,
 ) -> Decimal | None:
     try:
-        usage = metadata.get("token_usage")
+        usage = metadata.get("token_usage", metadata.get("openai_responses_cost_usage"))
         cost = read_positive_response_cost(None, usage) if read_reported_cost is None else read_reported_cost(usage)
         return estimate_cost(metadata) if cost is None and estimate_cost is not None else cost
     except Exception:
@@ -1079,6 +1104,7 @@ class AgentAIHandler(BaseAiHandler):
         self._image_input = False
         self._account = {}
         self._azure = None
+        self._openai_responses = None
         self._anthropic = None
         self._gemini = None
         self._vertex = None
@@ -1129,6 +1155,9 @@ class AgentAIHandler(BaseAiHandler):
             isinstance(model, str) and model.startswith("openrouter/") for model in models
         )
         is_bedrock = not is_azure and any(isinstance(model, str) and model.startswith("bedrock/") for model in models)
+        is_responses = not is_azure and any(
+            isinstance(model, str) and model.startswith(_OPENAI_RESPONSES_PREFIX) for model in models
+        )
         options = capture_openai_request_options(settings, os.environ)
         request_headers = capture_request_headers(settings)
         defaults = capture_openai_header_defaults(os.environ, request_headers)
@@ -1148,6 +1177,7 @@ class AgentAIHandler(BaseAiHandler):
         gemini = _capture_gemini_route(settings, models, request_headers) if is_gemini else vertex
         openrouter = _capture_openrouter_route(settings, models, request_headers) if is_openrouter else None
         bedrock = _capture_bedrock_route(settings, models, request_headers) if is_bedrock else None
+        responses = _capture_openai_responses_route(settings, models, request_headers) if is_responses else None
         if azure is not None:
             no_temperature = settings.get("CONFIG.NO_TEMPERATURE_MODELS", None) or []
             if not isinstance(no_temperature, list | tuple) or any(
@@ -1168,6 +1198,11 @@ class AgentAIHandler(BaseAiHandler):
             ):
                 # LiteLLM sends these beside, not instead of, the SDK's own values.
                 raise ValueError("Azure Responses AgentAIHandler does not support api-key or duplicate extra headers")
+        elif responses is not None:
+            if tracing is not None:
+                raise ValueError(
+                    "Langfuse model attempts require a non-streaming first-party OpenAI Chat Completions route"
+                )
         elif anthropic is not None or gemini is not None or openrouter is not None or bedrock is not None:
             seed = configured_request_seed(
                 settings.config.get("seed", -1), warn=lambda message: get_logger().warning(message),
@@ -1180,7 +1215,7 @@ class AgentAIHandler(BaseAiHandler):
         ):
             raise ValueError("Configured AgentAIHandler requires direct GPT-6.1 Sol or GPT-6 Luna models")
         if (service_tier or "").lower() == "ultrafast" and any(
-            model.removeprefix("openai/") != "gpt-6.1-sol" for model in models
+            model.removeprefix("openai/").removeprefix("responses/") != "gpt-6.1-sol" for model in models
         ):
             raise ValueError("AgentAIHandler supports the ultrafast service_tier only for GPT-6.1 Sol models")
         effort = getattr(settings.config, "reasoning_effort", None)
@@ -1203,8 +1238,13 @@ class AgentAIHandler(BaseAiHandler):
         else:
             base_url = options.get("api_base") or _DIRECT_OPENAI_CHAT_BASE_URL
             secret = options.get("api_key") or os.environ.get("OPENAI_API_KEY") or ""
+            if responses:
+                if base_url.rstrip("/") != _DIRECT_OPENAI_CHAT_BASE_URL:
+                    raise ValueError("OpenAI Responses AgentAIHandler requires the direct OpenAI API base")
+                base_url = _DIRECT_OPENAI_CHAT_BASE_URL
         handler = cls(
-            model="gpt-4o" if azure or anthropic or gemini or openrouter or bedrock else models[0], base_url=base_url,
+            model="gpt-4o" if azure or anthropic or gemini or openrouter or bedrock or responses else models[0],
+            base_url=base_url,
             api_key=secret,
             timeout=settings.config.ai_timeout, http_client_factory=http_client_factory,
         )
@@ -1224,7 +1264,7 @@ class AgentAIHandler(BaseAiHandler):
             setting_name="LITELLM.ADD_SESSION_ID_TO_REQUESTS",
         )
         handler._seed_setting = settings.config.get("seed", -1)
-        handler._image_input = not (azure or anthropic or gemini or openrouter or bedrock)
+        handler._image_input = not (azure or anthropic or gemini or openrouter or bedrock or responses)
         handler._max_output_tokens = configured_request_output_cap(
             settings.config.get("max_output_tokens", 0), warn=lambda message: get_logger().warning(message),
         )
@@ -1232,7 +1272,9 @@ class AgentAIHandler(BaseAiHandler):
             "organization": defaults["organization"], "project": defaults["project"],
             "default_headers": defaults["custom_headers"], "extra_headers": request_headers,
         }
-        if azure and azure["responses"]:
+        if responses:
+            handler._openai_responses = responses
+        if responses or (azure and azure["responses"]):
             # LiteLLM's Responses transport ignores the OpenAI organization, project and custom-header environment.
             handler._account = {"extra_headers": request_headers}
         if anthropic:
@@ -1273,7 +1315,7 @@ class AgentAIHandler(BaseAiHandler):
 
         info = _AZURE_GPT4O_MODEL_INFO if self._azure else _GEMINI_MODEL_INFO if self._gemini else {}
         options = {"model_info_lookup": info.get} if model in info else {}
-        if self._azure and self._azure["responses"]:
+        if self._openai_responses or (self._azure and self._azure["responses"]):
             # LiteLLM metadata maps none of these Responses spellings, so only built-in and custom limits apply.
             options = {"model_info_lookup": lambda _: None}
         if self._bedrock:
@@ -1525,10 +1567,9 @@ class AgentAIHandler(BaseAiHandler):
             return await self._complete_and_record(model, request, route, credentials, base_url=control["base_url"])
         effort = self._reasoning_effort
         if effort is not None:
-            effort = clamp_gpt6_reasoning_effort(
-                model.removeprefix("openai/"),
-                normalize_configured_reasoning_effort(effort, warn=lambda message: get_logger().warning(message)),
-            )
+            effort = normalize_configured_reasoning_effort(effort, warn=lambda message: get_logger().warning(message))
+            if not self._openai_responses:  # LiteLLM rejects unsupported Responses efforts instead of clamping them.
+                effort = clamp_gpt6_reasoning_effort(model.removeprefix("openai/"), effort)
         routed, route, credentials = self._route(model)
         seed = _request_seed(self._seed_setting, temperature, routed)
         request_user = None
@@ -1536,9 +1577,15 @@ class AgentAIHandler(BaseAiHandler):
             from pr_agent.git_providers.git_provider import redact_credentials
 
             request_user = request_user_field(redact_url=redact_credentials) or None
+        request_temperature = temperature if effort is None else None
+        if self._openai_responses and self._openai_responses["sampled"][model]:
+            if isinstance(temperature, bool) or not isinstance(temperature, int | float) or temperature != 1:
+                # LiteLLM rejects any other temperature while reasoning is active.
+                raise ValueError("OpenAI Responses AgentAIHandler supports only temperature 1 for unlisted models")
+            request_temperature = temperature
         request = CompletionRequest(
             model=routed, transport_model=routed, messages=messages, timeout=self._timeout,
-            streaming=False, reasoning_effort=effort, temperature=temperature if effort is None else None,
+            streaming=False, reasoning_effort=effort, temperature=request_temperature,
             service_tier=self._service_tier, seed=seed,
             user=request_user,
             **(

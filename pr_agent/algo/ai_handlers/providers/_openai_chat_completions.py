@@ -160,6 +160,12 @@ def _redacted_openai_status_error(
             "maximum context length", "input is too long", "too many tokens",
         )):
             message += ": maximum context length exceeded"
+    elif (
+        endpoint == "/responses" and provider == "openai" and status in (408, 409, 413, 429, 500, 502, 503, 504)
+        and error.type == "invalid_request_error" and _classify_openai_status_error(error, provider) is BadRequestError
+    ):
+        # A validation envelope is terminal for this model even if its HTTP status is normally retryable.
+        error_type = BadRequestError
     elif provider == "openai" and status in (400, 409, 413):
         # Some validation envelopes are rate limits, including capacity and size messages.
         classified = _classify_openai_status_error(error, provider)
@@ -173,7 +179,9 @@ def _redacted_openai_status_error(
     )):
         message += ": insufficient_quota"
 
-    if isinstance(error, BadRequestError) or (status in (409, 413) and error_type is BadRequestError):
+    if isinstance(error, BadRequestError) or (
+        error_type is BadRequestError and (endpoint == "/responses" or status in (409, 413))
+    ):
         # Preserve the fixed LangChain markers without adding a reviewer reason for a different phrase.
         if error.code == "context_length_exceeded" or "context_length_exceeded" in str(error):
             message += ": context_length_exceeded"

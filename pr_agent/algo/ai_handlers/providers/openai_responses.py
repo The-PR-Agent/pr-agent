@@ -87,27 +87,34 @@ class OpenAIResponsesClient(_ResponsesTransport, openai.AsyncOpenAI):
     _client_types = (httpx.AsyncClient, httpx2.AsyncClient)
 
     _cost_usage: dict | None = None
+    response_probe = False
 
     async def _process_response(self, **kwargs):
         self._cost_usage = None
         response = kwargs["response"]
-        if str(response.request.url) == "https://api.openai.com/v1/responses":
+        payload = None
+        if self.response_probe or str(response.request.url) == "https://api.openai.com/v1/responses":
             try:
                 payload = response.json()
             except (TypeError, ValueError, RecursionError):
                 pass
             else:
                 self._cost_usage = read_responses_cost_usage(payload)
+        if self.response_probe and not (
+            isinstance(payload, dict) and payload.get("error") is None and payload.get("output")
+        ):
+            raise self._failure(200)
         return await super()._process_response(**kwargs)
 
     def _status_failure(self, response: httpx.Response) -> openai.APIError:
-        if response.status_code in (408, 504):
-            return self._failure(response.status_code)
         from pr_agent.algo.ai_handlers.providers._openai_chat_completions import _redacted_openai_status_error
 
-        return _redacted_openai_status_error(
+        failure = _redacted_openai_status_error(
             self._make_status_error_from_response(response), "openai", endpoint="/responses",
         )
+        if response.status_code in (408, 504) and not isinstance(failure, openai.BadRequestError):
+            return self._failure(response.status_code)
+        return failure
 
 
 class AzureResponsesClient(_ResponsesTransport, openai.AsyncAzureOpenAI):
