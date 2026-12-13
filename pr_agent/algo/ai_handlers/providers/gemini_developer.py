@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from functools import partial
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -14,7 +14,9 @@ import httpx
 import openai
 from langchain_core.language_models import BaseChatModel
 from pydantic import Field, SecretStr
+from tiktoken import get_encoding
 
+from pr_agent.algo.ai_handlers.completion_errors import InterruptedStreamError
 from pr_agent.algo.ai_handlers.completion_retry import retry_after_seconds
 from pr_agent.algo.ai_handlers.providers.gemini_developer_cost import estimate_gemini_developer_cost, gemini_cost_basis
 
@@ -65,6 +67,101 @@ def _redacted_request(request: httpx.Request) -> httpx.Request:
     return httpx.Request(request.method, url)
 
 
+def _normalized_finish(reason: object) -> str:
+    if reason in ("MAX_TOKENS", "CONTINUATION"):
+        return "length"
+    return "content_filter" if reason in _CONTENT_FILTER_REASONS else "stop"
+
+
+def _status_failure(
+    error: Exception, *, path: str, label: str, probe: bool, stream: bool = False,
+) -> openai.APIError:
+    """Translate an SDK status error, leaving a rejected stream open to a replay like the legacy stream."""
+    upstream = error.response
+    request = (
+        _redacted_request(upstream.request) if isinstance(upstream, httpx.Response) else httpx.Request("POST", path)
+    )
+    status = error.code
+    details = error.details.get("error") if isinstance(error.details, dict) else None
+    body_code = details.get("code") if isinstance(details, dict) else None
+    if isinstance(error.message, str) and "API key not valid." in error.message:
+        status = 401
+    elif 500 <= status < 600 and body_code == 429:
+        status = 429
+    elif 200 <= status < 300:
+        status = 422
+    elif 300 <= status < 400:
+        status = 500
+    if status in (408, 504):
+        failure = openai.APITimeoutError(request=request)
+        failure.status_code = status
+    elif probe and (300 <= error.code < 400 or status == 502):
+        failure = openai.APIConnectionError(message=f"{label} request failed", request=request)
+        failure.status_code = error.code
+    elif probe and status == 529:
+        failure = openai.APIError(f"{label} request failed", request=request, body=None)
+        failure.status_code = status
+    elif stream and (status == 429 or status >= 500):
+        # The legacy stream replays these once and without a delay, whatever the configured retries.
+        failure = openai.APIError(f"{label} request failed", request=request, body=None)
+        failure.status_code = status
+    else:
+        default = openai.BadRequestError if status < 500 else openai.APIStatusError
+        error_type = openai.BadRequestError if status == 403 and body_code == 403 else (
+            _STATUS_ERRORS.get(status, default)
+        )
+        headers = upstream.headers if isinstance(upstream, httpx.Response) else {}
+        retry_after = {"Retry-After": headers["retry-after"]} if retry_after_seconds(headers) else {}
+        clean = httpx.Response(status, request=request, headers=retry_after)
+        failure = error_type(f"{label} request failed", response=clean, body=None)
+    return failure
+
+
+def _stream_interruption() -> InterruptedStreamError:
+    return InterruptedStreamError(
+        "Gemini stream did not complete", request=httpx.Request("POST", "/streamGenerateContent"), body=None,
+    )
+
+
+def _stream_usage(reported: object, system: str, user: str, text: str, thoughts: str) -> UsageMetadata | None:
+    """Report the last streamed usage as the legacy stream does, or estimate it when the stream sent none."""
+    if reported is None:
+        try:
+            encoding = get_encoding("cl100k_base")
+
+            def count(value: str) -> int:
+                # Bound the BPE work on long runs of one character, as the legacy count does.
+                return sum(
+                    len(encoding.encode(value[start:start + 1024], disallowed_special=()))
+                    for start in range(0, len(value), 1024)
+                )
+
+            prompt = 3 + sum(3 + count(role) + count(content) for role, content in (("system", system), ("user", user)))
+            completion = count(text) + count(thoughts)
+        except Exception:
+            # A missing offline tokenizer must not discard a complete answer.
+            return None
+        return {"input_tokens": prompt, "output_tokens": completion, "total_tokens": prompt + completion}
+    if not isinstance(reported, dict):
+        raise _stream_interruption()
+    counts = [reported.get(name) or 0 for name in (
+        "promptTokenCount", "candidatesTokenCount", "toolUsePromptTokenCount", "thoughtsTokenCount",
+    )]
+    if any(type(count) is not int for count in counts):
+        raise _stream_interruption()
+    prompt, candidates, tool_use, thoughts_count = counts
+    # Candidates include the thoughts exactly when the reported total leaves no room for them.
+    inclusive = prompt + candidates + tool_use == reported.get("totalTokenCount", 0)
+    completion = candidates + (0 if inclusive else thoughts_count)
+    usage: UsageMetadata = {
+        "input_tokens": prompt + tool_use, "output_tokens": completion, "total_tokens": prompt + tool_use + completion,
+    }
+    cached = reported.get("cachedContentTokenCount")
+    if type(cached) is int and cached > 0:
+        usage["input_token_details"] = {"cache_read": cached}
+    return usage
+
+
 class _GeminiChat(BaseChatModel):
     http_client: httpx.AsyncClient = Field(exclude=True, repr=False)
     api_key: SecretStr | None = Field(exclude=True)
@@ -78,6 +175,7 @@ class _GeminiChat(BaseChatModel):
     timeout: float | None
     generation_config: dict[str, object]
     probe: bool = False
+    streaming: bool = False
 
     @property
     def _llm_type(self) -> str:
@@ -88,8 +186,8 @@ class _GeminiChat(BaseChatModel):
 
     @asynccontextmanager
     async def _request_sender(
-        self, path: str, body: dict[str, object],
-    ) -> AsyncIterator[Callable[[], Awaitable[str]]]:
+        self, path: str, body: dict[str, object], *, stream: bool = False,
+    ) -> AsyncIterator[Callable[[], Awaitable[object]]]:
         if self.access_token is not None:
             from google.genai.errors import APIError
 
@@ -107,7 +205,7 @@ class _GeminiChat(BaseChatModel):
             yield send_vertex
             return
 
-        from google.genai import Client, types
+        from google.genai import Client, errors, types
 
         options = types.HttpOptions(
             base_url=self.base_url,
@@ -125,7 +223,115 @@ class _GeminiChat(BaseChatModel):
                     response = await sdk._api_client.async_request("post", path, body)
                     return response.body
 
-                yield send_developer
+                if not stream:
+                    yield send_developer
+                    return
+
+                opened: list[httpx.Response] = []
+
+                async def stream_events(events):
+                    async with aclosing(events):
+                        try:
+                            async for event in events:
+                                yield event
+                        except errors.UnknownApiResponseError:
+                            # The legacy health probe treats a plain HTML success as an empty event stream.
+                            if not opened:
+                                raise
+                            content_type = opened[-1].headers.get("content-type", "").partition(";")[0]
+                            if content_type.lower() != "text/html":
+                                raise
+
+                async def send_stream():
+                    events = await sdk._api_client.async_request_streamed("post", path, body)
+                    return stream_events(events) if self.probe else events
+
+                async def keep(response: httpx.Response) -> None:
+                    opened.append(response)
+
+                self.http_client.event_hooks["response"].append(keep)
+                try:
+                    yield send_stream
+                finally:
+                    # The SDK generators can leave a failed or abandoned response open until they are collected.
+                    for response in opened:
+                        await response.aclose()
+
+    async def _astream_result(self, system: str, user: str, body: dict[str, object]) -> ChatResult:
+        """Collect one Developer API text stream the way the legacy stream does."""
+        from google.genai.errors import APIError as GeminiAPIError
+        from langchain_core.messages import AIMessage
+        from langchain_core.outputs import ChatGeneration, ChatResult
+
+        path = f"models/{self.model_name}:streamGenerateContent?alt=sse"
+        text: list[str] = []
+        thoughts: list[str] = []
+        finish = reported = failure = None
+        candidate_seen = event_seen = function_call_seen = opened = False
+        async with self._request_sender(path, body, stream=True) as send:
+            try:
+                try:
+                    stream = await send()
+                except httpx.ConnectError:
+                    # The legacy stream reconnected once before any response.
+                    stream = await send()
+                opened = True
+                async with aclosing(stream):
+                    async for event in stream:
+                        event_seen = True
+                        data = json.loads(event.body)
+                        if not isinstance(data, dict):
+                            raise _stream_interruption()
+                        if data.get("usageMetadata") is not None:
+                            reported = data["usageMetadata"]
+                        feedback = data.get("promptFeedback")
+                        if isinstance(feedback, dict) and "blockReason" in feedback:
+                            candidate_seen, finish = True, "SAFETY"
+                        candidates = data.get("candidates")
+                        if not candidates:
+                            continue
+                        if not isinstance(candidates, list) or not isinstance(candidate := candidates[0], dict):
+                            raise _stream_interruption()
+                        candidate_seen = True
+                        if isinstance(reason := candidate.get("finishReason"), str) and reason:
+                            finish = reason
+                        content = candidate.get("content")
+                        for part in (content.get("parts") if isinstance(content, dict) else None) or ():
+                            if not isinstance(part, dict):
+                                continue
+                            if isinstance(part.get("functionCall"), dict):
+                                function_call_seen = True
+                            if isinstance(piece := part.get("text"), str):
+                                (thoughts if part.get("thought") else text).append(piece)
+            except InterruptedStreamError as error:
+                failure = error
+            except GeminiAPIError as error:
+                failure = _status_failure(
+                    error, path=path, label="Gemini Developer API", probe=self.probe, stream=True,
+                )
+            except httpx.TransportError as error:
+                if opened:
+                    failure = _stream_interruption()
+                elif isinstance(error, httpx.TimeoutException):
+                    failure = openai.APITimeoutError(request=_redacted_request(error.request))
+                    failure.status_code = 408
+                else:
+                    failure = openai.APIConnectionError(request=_redacted_request(error.request))
+                    failure.status_code = 500
+            except Exception:
+                if not opened:
+                    raise
+                failure = _stream_interruption()
+        if failure is not None:
+            raise failure
+        # Legacy health accepts a successful response with no parsed events.
+        if not candidate_seen and (not self.probe or event_seen):
+            raise _stream_interruption()
+        visible = "".join(text)
+        reason = "tool_calls" if function_call_seen else _normalized_finish(finish)
+        usage = None if self.probe else _stream_usage(reported, system, user, visible, "".join(thoughts))
+        message = AIMessage(content=visible, usage_metadata=usage, response_metadata={"finish_reason": reason})
+        return ChatResult(generations=[ChatGeneration(message=message, generation_info={"finish_reason": reason})])
 
     async def _agenerate(self, messages: list[BaseMessage], **kwargs) -> ChatResult:
         from google.genai import types
@@ -141,6 +347,8 @@ class _GeminiChat(BaseChatModel):
             "contents": [{"role": "user", "parts": [{"text": user.content}]}],
             "generationConfig": self.generation_config,
         }
+        if self.streaming:
+            return await self._astream_result(system.content, user.content, body)
         path = f"models/{self.model_name}:generateContent"
         vertex = self.access_token is not None
         label = "Vertex AI" if vertex else "Gemini Developer API"
@@ -153,40 +361,7 @@ class _GeminiChat(BaseChatModel):
                     # The legacy POST transport reconnected once before any response.
                     response_body = await send()
             except GeminiAPIError as error:
-                upstream = error.response
-                request = (
-                    _redacted_request(upstream.request) if isinstance(upstream, httpx.Response)
-                    else httpx.Request("POST", path)
-                )
-                status = error.code
-                details = error.details.get("error") if isinstance(error.details, dict) else None
-                body_code = details.get("code") if isinstance(details, dict) else None
-                if isinstance(error.message, str) and "API key not valid." in error.message:
-                    status = 401
-                elif 500 <= status < 600 and body_code == 429:
-                    status = 429
-                elif 200 <= status < 300:
-                    status = 422
-                elif 300 <= status < 400:
-                    status = 500
-                if status in (408, 504):
-                    failure = openai.APITimeoutError(request=request)
-                    failure.status_code = status
-                elif self.probe and (300 <= error.code < 400 or status == 502):
-                    failure = openai.APIConnectionError(message=f"{label} request failed", request=request)
-                    failure.status_code = error.code
-                elif self.probe and status == 529:
-                    failure = openai.APIError(f"{label} request failed", request=request, body=None)
-                    failure.status_code = status
-                else:
-                    default = openai.BadRequestError if status < 500 else openai.APIStatusError
-                    error_type = openai.BadRequestError if status == 403 and body_code == 403 else (
-                        _STATUS_ERRORS.get(status, default)
-                    )
-                    headers = upstream.headers if isinstance(upstream, httpx.Response) else {}
-                    retry_after = {"Retry-After": headers["retry-after"]} if retry_after_seconds(headers) else {}
-                    clean = httpx.Response(status, request=request, headers=retry_after)
-                    failure = error_type(f"{label} request failed", response=clean, body=None)
+                failure = _status_failure(error, path=path, label=label, probe=self.probe)
             except httpx.TransportError as error:
                 request = _redacted_request(error.request)
                 cause = type(error)(f"{label} transport failed", request=request)
@@ -246,12 +421,7 @@ class _GeminiChat(BaseChatModel):
             metadata = generation.message.response_metadata
             info = generation.generation_info or {}
             reason = metadata.get("finish_reason") or info.get("finish_reason")
-            if reason in ("MAX_TOKENS", "CONTINUATION"):
-                normalized = "length"
-            elif reason in _CONTENT_FILTER_REASONS:
-                normalized = "content_filter"
-            else:
-                normalized = "stop"
+            normalized = _normalized_finish(reason)
             metadata["finish_reason"] = normalized
             generation.generation_info = {**info, "finish_reason": normalized}
             if not vertex and payload.usage_metadata is not None:
@@ -359,7 +529,7 @@ async def complete_gemini(
         }
     messages = request.messages or []
     if (
-        request.streaming
+        (request.streaming and vertex)
         or [message.get("role") for message in messages] != ["system", "user"]
         or any(not isinstance(message.get("content"), str) or not message["content"] for message in messages)
         or (effort is not None if probe else effort not in allowed_efforts)
@@ -369,7 +539,7 @@ async def complete_gemini(
             request.thinking_token_budget,
         ))
     ):
-        raise ValueError("Gemini requires a prepared non-streaming text request with supported reasoning")
+        raise ValueError("Gemini requires a prepared text request with supported reasoning, streamed only on Developer")
 
     config: dict[str, object] = {} if probe else {"thinkingConfig": thinking_config}
     if request.temperature is not None:
@@ -378,6 +548,12 @@ async def complete_gemini(
         config["max_output_tokens"] = request.max_tokens
 
     async def build_model(http_client):
+        if request.streaming:
+            # This request-owned client must send the captured key only to the selected first-party origin.
+            http_client.follow_redirects = False
+            http_client.auth = None
+            for name in ("authorization", "proxy-authorization", "x-goog-api-key", "x-goog-user-project"):
+                http_client.headers.pop(name, None)
         try:
             bearer = await get_adc_bearer() if get_adc_bearer is not None else auth_token
         except Exception:
@@ -398,6 +574,7 @@ async def complete_gemini(
             timeout=request.timeout,
             generation_config=config,
             probe=probe,
+            streaming=request.streaming,
         )
 
     if probe:

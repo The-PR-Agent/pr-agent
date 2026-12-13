@@ -387,7 +387,7 @@ def _capture_gemini_route(settings, models: tuple[str, ...], request_headers: Ma
         model: (name, f"{_GEMINI_ORIGIN}/{match[1] if match else _GEMINI_VERSIONS[name]}")
         for model, name in ((model, _gemini_model_name(model)) for model in models)
     })
-    return {"api_key": key, "controls": controls}
+    return {"api_key": key, "controls": controls, "api_base": base or ""}
 
 
 def _capture_gemini_controls(settings, routes: Mapping[str, tuple[str, str]]) -> dict[str, dict]:
@@ -406,6 +406,7 @@ def _capture_gemini_controls(settings, routes: Mapping[str, tuple[str, str]]) ->
         controls[model] = {
             "base_url": base_url, "effort": _GEMINI_EFFORTS[name][effort],
             "temperature": name in _GEMINI_TEMPERATURE_MODELS and not _listed(model, no_temperature),
+            "streaming": False,
         }
     return controls
 
@@ -1599,7 +1600,7 @@ class AgentAIHandler(BaseAiHandler):
             if settings.get(name, None) and not (is_azure and name in _AZURE_SETTINGS)
             and not (
                 name == "LITELLM.CUSTOM_LLM_PROVIDER"
-                and custom_provider in ("openrouter", "openai", "azure", "anthropic")
+                and custom_provider in ("openrouter", "openai", "azure", "anthropic", "gemini")
             )
         ]
         if is_azure and settings.get("CONFIG.ADDITIONAL_REASONING_EFFORT_MODELS", None):
@@ -1625,7 +1626,7 @@ class AgentAIHandler(BaseAiHandler):
             and (is_azure or any(model not in DIRECT_OPENAI_CHAT_MODELS for model in models))
         ) or (custom_provider == "azure" and not (is_azure and set(models) == {_AZURE_ROUTE_MODEL})) or (
             custom_provider == "anthropic" and not is_anthropic
-        ):
+        ) or (custom_provider == "gemini" and not is_gemini):
             raise ValueError("AgentAIHandler does not support the configured LITELLM.CUSTOM_LLM_PROVIDER")
         is_vercel = not is_azure and any(
             isinstance(model, str) and model.startswith("vercel_ai_gateway/") for model in models
@@ -1780,10 +1781,10 @@ class AgentAIHandler(BaseAiHandler):
                 if base_url.rstrip("/") != DIRECT_OPENAI_CHAT_BASE_URL:
                     raise ValueError("OpenAI Responses AgentAIHandler requires the direct OpenAI API base")
                 base_url = DIRECT_OPENAI_CHAT_BASE_URL
-        # Match the base LiteLLM uses for an explicit OpenAI, Azure or Anthropic transport, with the OpenAI default.
+        # Match the base LiteLLM uses for an explicit OpenAI, Azure, Anthropic or Gemini transport.
         stream_provider, stream_substrings = (
             capture_streaming_settings(lambda: settings, warn=lambda message: get_logger().warning(message))
-            if custom_provider in ("openai", "azure", "anthropic") else ("", [])
+            if custom_provider in ("openai", "azure", "anthropic", "gemini") else ("", [])
         )
         api_base = (
             azure["api_base"] if azure else anthropic["api_base"] if anthropic
@@ -1797,6 +1798,11 @@ class AgentAIHandler(BaseAiHandler):
             raise ValueError(
                 "Langfuse model attempts require a non-streaming first-party OpenAI Chat Completions route"
             )
+        if is_gemini and custom_provider == stream_provider == "gemini":
+            for control in gemini["controls"].values():
+                # The legacy request matches the configured endpoint, or LiteLLM's default for the model.
+                base = (gemini["api_base"] or control["base_url"]).strip().lower()
+                control["streaming"] = any(substring in base for substring in stream_substrings)
         handler = cls(
             model=(
                 "gpt-4o"
@@ -2172,7 +2178,8 @@ class AgentAIHandler(BaseAiHandler):
 
             routed, route, credentials = self._route(model)
             request = CompletionRequest(
-                model=routed, transport_model=routed, timeout=timeout, streaming=False, max_tokens=max_tokens,
+                model=routed, transport_model=routed, timeout=timeout, streaming=self._gemini[model]["streaming"],
+                max_tokens=max_tokens,
                 messages=[{"role": "system", "content": "Say ping"}, {"role": "user", "content": "."}],
             )
             await complete_gemini(
@@ -2262,7 +2269,8 @@ class AgentAIHandler(BaseAiHandler):
             routed, route, credentials = self._route(model)
             control = self._gemini[model]
             request = CompletionRequest(
-                model=routed, transport_model=routed, messages=messages, timeout=self._timeout, streaming=False,
+                model=routed, transport_model=routed, messages=messages, timeout=self._timeout,
+                streaming=control["streaming"],
                 reasoning_effort=control["effort"], temperature=temperature if control["temperature"] else None,
                 max_tokens=self._max_output_tokens or None,
             )
