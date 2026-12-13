@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from asyncio import AbstractEventLoop, CancelledError, Task, get_running_loop, shield, wrap_future
 from collections import OrderedDict
 from collections.abc import Callable, Coroutine, Hashable
@@ -16,8 +17,10 @@ from time import monotonic
 from weakref import ref
 
 import httpx
-from openai import APIError, APIStatusError, AuthenticationError, BadRequestError
+from openai import APIError, APIStatusError, APITimeoutError, AuthenticationError, BadRequestError
 from pydantic import SecretStr
+
+from pr_agent.algo.ai_handlers.completion_errors import AzureOIDCTransportError
 
 _DEFAULT_AUTHORITY = "https://login.microsoftonline.com"
 _DEFAULT_SCOPE = "https://cognitiveservices.azure.com/.default"
@@ -25,6 +28,14 @@ _ENV_SELECTOR = "oidc/env/"
 _SDK_AUTH_TTL_SECONDS = 3600
 _MAX_CACHED_TOKENS = 200
 _MAX_EXCHANGE_FLIGHTS = 128
+# Credential rejections recognized by the pinned Entra exchange.
+_ENTRA_CREDENTIAL_CODES = frozenset({
+    "50012", "50013", "50027", "50034", "50053", "50055", "50057", "50059", "50076", "50079", "50126", "50128",
+    "53003", "65001", "70001", "70002", "70011", "70021", "70025", "70052", "90002", "90094", "500011", "500014",
+    "700016", "700023", "700024", "700025", "700027", "700211", "700213", "700223", "700238", "7000112", "7000215",
+    "7000218", "7000222",
+})
+_ENTRA_ERROR_CODE = re.compile(r"\bAADSTS([0-9]{1,7})\b")
 
 
 class _AzureTokenCache:
@@ -61,12 +72,17 @@ _exchange_tokens = _AzureTokenCache()
 class _ExchangeFailure:
     request: httpx.Request
     status_code: int | None = None
+    transport_error: type[APIError] | None = None
 
     def error(self) -> APIError:
         message = "Azure OIDC token exchange failed"
+        if self.transport_error is not None:
+            return self.transport_error(request=self.request)
         if self.status_code is None:
             return APIError(message, request=self.request, body=None)
-        error_type = {401: AuthenticationError, 422: BadRequestError}.get(self.status_code, APIStatusError)
+        error_type = {400: BadRequestError, 401: AuthenticationError, 422: BadRequestError}.get(
+            self.status_code, APIStatusError,
+        )
         return error_type(message, response=httpx.Response(self.status_code, request=self.request), body=None)
 
 
@@ -226,6 +242,7 @@ class AzureOIDCExchange:
 
     async def _exchange(self, authority: str, scope: str, assertion: str) -> tuple[str, float] | _ExchangeFailure:
         request = httpx.Request("POST", f"{authority}/{self.tenant_id}/oauth2/v2.0/token")
+        error_type = None
         async with self.http_client_factory() as client:
             try:
                 response = await client.post(request.url, follow_redirects=False, data={
@@ -235,22 +252,36 @@ class AzureOIDCExchange:
                     "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
                     "client_assertion": assertion,
                 })
+            except httpx.TimeoutException:
+                response, error_type = None, APITimeoutError
+            except httpx.TransportError:
+                response, error_type = None, AzureOIDCTransportError
             except httpx.HTTPError:
                 response = None
 
         # Do not retain the transport exception, whose request includes the assertion.
         if response is None:
-            return _ExchangeFailure(request)
+            return _ExchangeFailure(request, transport_error=error_type)
 
         status_code = response.status_code
+        if status_code == 400:
+            code = _ENTRA_ERROR_CODE.search(response.text)
+            if code is not None and code[1] in _ENTRA_CREDENTIAL_CODES:
+                status_code = 401
+        if status_code == 408:
+            return _ExchangeFailure(request, transport_error=APITimeoutError)
         if status_code == 200:
             try:
                 payload = response.json()
-            except ValueError:
-                payload = None
-            if isinstance(payload, dict) and payload.get("expires_in") is not None:
+            except (ValueError, RecursionError):
+                return _ExchangeFailure(request)
+            if not isinstance(payload, dict):
+                return _ExchangeFailure(request)
+            if payload.get("expires_in") is not None:
                 token = payload.get("access_token")
-                if isinstance(token, str) and token:
+                if token is not None and not isinstance(token, str):
+                    return _ExchangeFailure(request)
+                if token:
                     try:
                         return token, float(payload["expires_in"])
                     except (ValueError, TypeError, OverflowError):

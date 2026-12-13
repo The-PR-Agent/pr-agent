@@ -12,3 +12,7 @@ class EmptyTruncatedResponseError(openai.APIError):
 
 class InterruptedStreamError(openai.APIError):
     """An opened completion stream stopped before a complete answer was received."""
+
+
+class AzureOIDCTransportError(openai.APIConnectionError):
+    """A failed Entra POST with its assertion removed from the request."""

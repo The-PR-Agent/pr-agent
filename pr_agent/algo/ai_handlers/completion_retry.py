@@ -7,7 +7,11 @@ import httpx
 import openai
 from tenacity import RetryCallState, retry, retry_if_exception, wait_random_exponential
 
-from pr_agent.algo.ai_handlers.completion_errors import EmptyTruncatedResponseError, InterruptedStreamError
+from pr_agent.algo.ai_handlers.completion_errors import (
+    AzureOIDCTransportError,
+    EmptyTruncatedResponseError,
+    InterruptedStreamError,
+)
 from pr_agent.algo.setting_utils import _as_bool_setting
 from pr_agent.log import get_logger
 
@@ -57,6 +61,8 @@ def is_rejected_request(exc: BaseException, *, response_status=_http_status) -> 
     """Recognize a rejected request that warrants a delayed replay."""
     if not isinstance(exc, openai.APIError) or isinstance(exc, (openai.APITimeoutError, InterruptedStreamError)):
         return False
+    if isinstance(exc, AzureOIDCTransportError):
+        return True
     status = response_status(exc)
     if status is not None:
         return status == 429 or status >= 500

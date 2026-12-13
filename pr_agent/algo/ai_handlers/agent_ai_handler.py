@@ -88,6 +88,10 @@ _AZURE_RESPONSES_MODEL = "azure/responses/gpt-4o"
 _AZURE_GPT4O_MODEL_INFO = dict.fromkeys(
     ("gpt-4o", "openai/gpt-4o", _AZURE_ROUTE_MODEL), {"max_input_tokens": 128_000},
 )
+# The pinned Entra exchange uses a separate HTTP timeout from the model request.
+_AZURE_OIDC_EXCHANGE_TIMEOUT = 6000.0
+_AZURE_OIDC_SELECTOR = "oidc/env/"
+_AZURE_OIDC_ENVIRONMENT = ("AZURE_CLIENT_ID", "AZURE_TENANT_ID", "AZURE_AUTHORITY_HOST", "AZURE_SCOPE")
 _AZURE_API_VERSION = re.compile(r"v1|\d{4}-\d{2}-\d{2}(?:-preview)?")
 _AZURE_DEPLOYMENT = re.compile(r"[A-Za-z0-9._-]+")
 # The direct Messages route verified for these models, with each one's standard-tariff pricing and cache floor.
@@ -227,18 +231,22 @@ def _capture_azure_route(settings, models: tuple[str, ...], attempts: int = 1) -
     key = options.get("api_key") or next(
         (value for name in PROVIDER_API_KEY_ENV_VARS["azure"] if (value := os.environ.get(name))), None,
     )
-    if not (key or token) or (token or "").startswith("oidc/"):
+    oidc = (token or "").startswith("oidc/")
+    if oidc and (responses or not token.startswith(_AZURE_OIDC_SELECTOR) or token == _AZURE_OIDC_SELECTOR):
+        raise ValueError("Configured Azure AgentAIHandler supports only an oidc/env/ selector for Chat Completions")
+    if not (key or token):
         raise ValueError("Configured Azure AgentAIHandler requires a captured API key or literal Entra token")
     environment = os.environ.get
-    if responses and not key and environment("AZURE_CLIENT_ID") and (
+    if (oidc or (responses and not key)) and environment("AZURE_CLIENT_ID") and (
         (environment("AZURE_TENANT_ID") and environment("AZURE_CLIENT_SECRET"))
         or (environment("AZURE_USERNAME") and environment("AZURE_PASSWORD"))
     ):
-        # The legacy Responses transport exchanges these credentials for the token instead.
-        raise ValueError("Azure Responses AgentAIHandler does not support automatic Entra authentication")
+        # The legacy transport exchanges these credentials for the token instead.
+        name = "Azure Responses" if responses else "Azure Chat"
+        raise ValueError(f"{name} AgentAIHandler does not support automatic Entra authentication")
     return {
         "api_base": api_base, "api_key": key or "", "api_version": api_version, "azure_ad_token": token,
-        "responses": responses,
+        "responses": responses, "oidc": {name: environment(name) for name in _AZURE_OIDC_ENVIRONMENT} if oidc else None,
     }
 
 
@@ -930,6 +938,7 @@ async def probe_prepared_chat(
     extra_headers: Mapping[str, str | openai.Omit] | None = None,
     api_version: str | None = None,
     azure_ad_token: str | None = None,
+    azure_oidc: AzureOIDCExchange | None = None,
 ) -> None:
     """Check a prepared non-streaming route with one agent step."""
     if request.bedrock_guardrail_config is not None:
@@ -937,7 +946,7 @@ async def probe_prepared_chat(
     if request.streaming or route.transport not in ("azure", "openai", "vercel_ai_gateway"):
         raise ValueError("Expected a non-streaming OpenAI, Azure, or Vercel probe route")
     if route.transport != "azure":
-        if api_version is not None or azure_ad_token is not None:
+        if any(value is not None for value in (api_version, azure_ad_token, azure_oidc)):
             raise ValueError("Azure credentials require an Azure route")
     elif (
         route.provider != "azure"
@@ -946,14 +955,15 @@ async def probe_prepared_chat(
             and request.transport_model != _AZURE_RESPONSES_MODEL
         )
         or f".{urlsplit(base_url).hostname}".endswith(".gateway.ai.cloudflare.com")
-        or (azure_ad_token or "").startswith("oidc/")
+        or ((azure_ad_token or "").startswith("oidc/") and azure_oidc is None)
     ):
-        raise ValueError("Azure probes require a chat route on a direct Azure endpoint and literal credentials")
+        raise ValueError("Azure probes require a chat route on a direct Azure endpoint and a literal token or exchange")
     async with http_client_factory() as http_client:
         chat_model = await build_openai_chat_model(
             request, route, base_url=base_url, api_key=api_key, http_async_client=http_client,
             organization=organization, project=project, default_headers=default_headers,
-            extra_headers=extra_headers, api_version=api_version, azure_ad_token=azure_ad_token, probe=True,
+            extra_headers=extra_headers, api_version=api_version, azure_ad_token=azure_ad_token,
+            azure_oidc=azure_oidc, probe=True,
         )
         await run_agent_attempt(chat_model, request.messages or [])
 
@@ -1397,6 +1407,21 @@ class AgentAIHandler(BaseAiHandler):
         credentials = {key: self._azure[key] for key in ("api_version", "azure_ad_token")}
         return routed, CompletionRoute("azure", "azure", routed if responses else deployment_id or routed), credentials
 
+    def _with_azure_oidc(self, credentials: dict) -> dict:
+        """Build the request-owned exchange from the captured Entra identity."""
+        identity = self._azure["oidc"] if self._azure else None
+        if identity is None:
+            return credentials
+        from pr_agent.algo.ai_handlers.providers.azure_oidc import AzureOIDCExchange
+
+        def exchange_client() -> httpx.AsyncClient:
+            client = self._http_client_factory()
+            client.timeout = httpx.Timeout(_AZURE_OIDC_EXCHANGE_TIMEOUT)
+            return client
+
+        exchange = AzureOIDCExchange(*(identity[name] for name in _AZURE_OIDC_ENVIRONMENT), exchange_client)
+        return {**credentials, "azure_oidc": exchange}
+
     def _request_account(self) -> dict:
         """Return the account options with the configured per-request session header."""
         if not self._send_request_session:
@@ -1510,7 +1535,8 @@ class AgentAIHandler(BaseAiHandler):
         )
         await probe_prepared_chat(
             request, route, base_url=self._base_url, api_key=self._api_key,
-            http_client_factory=self._http_client_factory, **self._request_account(), **credentials,
+            http_client_factory=self._http_client_factory, **self._request_account(),
+            **self._with_azure_oidc(credentials),
         )
 
     @retry_sdk_completion(lambda: get_settings())
@@ -1603,7 +1629,7 @@ class AgentAIHandler(BaseAiHandler):
         result, usage = await complete_prepared_chat(
             request, route, base_url=base_url or self._base_url, api_key=self._api_key,
             http_client_factory=self._http_client_factory, tracing=self._tracing, **self._request_account(),
-            **credentials,
+            **self._with_azure_oidc(credentials),
         )
         cache_tokens = dict(result.reported_cache_tokens)
         if (self._gemini or self._bedrock) and usage is not None:

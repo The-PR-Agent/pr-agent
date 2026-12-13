@@ -136,60 +136,27 @@ def test_provider_writes_structured_review(cfg, tmp_path):
     assert not other_output.exists()
 
 
-@pytest.mark.parametrize("subdir", (".", "pkg/sub"))
-def test_base_file_reconstructed_from_working_tree(cfg, tmp_path, monkeypatch, subdir):
-    """The working-tree file gives head_file and a patch-reversed base_file, even from a repo subdirectory."""
+@pytest.mark.parametrize(("name", "disk", "diff", "head", "base", "marker", "subdir"), (
+    ("foo.py", "unrelated working-tree content\n", DIFF, "", "", "+line2-changed", "."),
+    ("new.py", "hello\n", "--- /dev/null\n+++ b/new.py\n@@ -0,0 +1 @@\n+hello\n", "hello\n", "", "+hello", "."),
+    # An empty working-tree file was read successfully; it is not missing.
+    ("foo.py", "", "--- a/foo.py\n+++ b/foo.py\n@@ -1,2 +0,0 @@\n-line1\n-line2\n", "", "line1\nline2\n", "-line1",
+     "."),
+    *(("foo.py", "line1\nline2-changed\nline3\n", DIFF, "line1\nline2-changed\nline3\n", "line1\nline2\nline3\n",
+       "+line2-changed", subdir) for subdir in (".", "pkg/sub")),
+))
+def test_working_tree_context_for_patch(cfg, tmp_path, monkeypatch, name, disk, diff, head, base, marker, subdir):
     (tmp_path / ".git").mkdir()
-    (tmp_path / "foo.py").write_text("line1\nline2-changed\nline3\n", encoding="utf-8")
+    (tmp_path / name).write_text(disk, encoding="utf-8")
     (tmp_path / subdir).mkdir(parents=True, exist_ok=True)
     monkeypatch.chdir(tmp_path / subdir)
-    cfg("plain_diff.content", DIFF)
+    cfg("plain_diff.content", diff)
     cfg("plain_diff.output_path", None)
 
     file = PlainDiffGitProvider(None).get_diff_files()[0]
 
-    assert file.filename == "foo.py"
-    assert "line2-changed" in file.head_file
-    assert "line2" in file.base_file
-    assert "line2-changed" not in file.base_file
-
-
-def test_drifted_working_tree_uses_patch_only_context(cfg, tmp_path, monkeypatch):
-    (tmp_path / ".git").mkdir()
-    (tmp_path / "foo.py").write_text("unrelated working-tree content\n", encoding="utf-8")
-    monkeypatch.chdir(tmp_path)
-    cfg("plain_diff.content", DIFF)
-
-    file = PlainDiffGitProvider(None).get_diff_files()[0]
-
-    assert file.head_file == ""
-    assert file.base_file == ""
-    assert "+line2-changed" in file.patch
-
-
-def test_added_file_with_empty_base_keeps_matching_head(cfg, tmp_path, monkeypatch):
-    (tmp_path / ".git").mkdir()
-    (tmp_path / "new.py").write_text("hello\n", encoding="utf-8")
-    monkeypatch.chdir(tmp_path)
-    cfg("plain_diff.content", "--- /dev/null\n+++ b/new.py\n@@ -0,0 +1 @@\n+hello\n")
-
-    file = PlainDiffGitProvider(None).get_diff_files()[0]
-
-    assert file.head_file == "hello\n"
-    assert file.base_file == ""
-
-
-def test_emptied_working_tree_file_reconstructs_the_base(cfg, tmp_path, monkeypatch):
-    """An empty working-tree file was read successfully; do not treat it as missing."""
-    (tmp_path / ".git").mkdir()
-    (tmp_path / "foo.py").write_text("", encoding="utf-8")
-    monkeypatch.chdir(tmp_path)
-    cfg("plain_diff.content", "--- a/foo.py\n+++ b/foo.py\n@@ -1,2 +0,0 @@\n-line1\n-line2\n")
-
-    file = PlainDiffGitProvider(None).get_diff_files()[0]
-
-    assert file.head_file == ""
-    assert file.base_file == "line1\nline2\n"
+    assert (file.filename, file.head_file, file.base_file) == (name, head, base)
+    assert marker in file.patch
 
 
 @pytest.mark.asyncio
@@ -402,6 +369,39 @@ async def test_configured_agent_sends_azure_responses_text_only(monkeypatch, ver
     ]}
     for override in ({"openai.deployment_id": "blue"}, {"openai.api_base": "https://azure.invalid/other"}):
         with _local_diff_request(DIFF, {**base, **override}), pytest.raises(ValueError, match="Azure"):
+            AgentAIHandler.from_settings()
+
+
+@pytest.mark.parametrize(("version", "status"), (("2024-06-01", 200), ("v1", 200), ("v1", 400)))
+async def test_configured_agent_exchanges_azure_oidc_assertion(monkeypatch, version, status):
+    pytest.importorskip("langchain.agents")
+    pytest.importorskip("langchain_openai")
+    reply = {"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+    send = Mock(side_effect=lambda r: httpx.Response(status, json={"access_token": "entra", "expires_in": 3600})
+                if "oauth2" in r.url.path else httpx.Response(200, json={"choices": [reply]}))
+    env = {"AZURE_AD_TOKEN": "oidc/env/OIDC", "OIDC": f"assertion-{version}-{status}", "AZURE_CLIENT_ID": "client",
+           "AZURE_TENANT_ID": "tenant", "AZURE_AUTHORITY_HOST": "https://entra.invalid"}
+    [monkeypatch.setenv(name, value) for name, value in env.items()]
+    [monkeypatch.delenv(name, raising=False) for name in ("AZURE_CLIENT_SECRET", "AZURE_USERNAME", "AZURE_SCOPE")]
+    base = {"config.model": "gpt-4o", "config.model_weak": None, "config.fallback_models": [], "openai.key": None,
+            "openai.api_type": "azure", "openai.api_version": version, "openai.api_base": "https://azure.invalid"}
+    with _local_diff_request(DIFF, base):
+        handler = AgentAIHandler.from_settings(lambda: httpx.AsyncClient(transport=httpx.MockTransport(send)))
+        if status == 400:
+            with pytest.raises(openai.BadRequestError, match="Azure OIDC token exchange failed"):
+                await handler.chat_completion("gpt-4o", "system", "user", 0)
+            send.assert_called_once()
+            return
+        assert (await handler.chat_completion("gpt-4o", "system", "user", 0))[0] == "ok"
+        await handler.probe_completion("gpt-4o")
+    exchange, *models = (call.args[0] for call in send.call_args_list)
+    assert (str(exchange.url), f"assertion-{version}-{status}".encode() in exchange.content) == (
+        "https://entra.invalid/tenant/oauth2/v2.0/token", True)
+    assert [m.headers["authorization"] for m in models] == ["Bearer entra"] * 2
+    for name, value in (("AZURE_CLIENT_SECRET", "s"), ("AZURE_AD_TOKEN", "oidc/file/x"),
+                        ("AZURE_AD_TOKEN", "oidc/env/")):
+        monkeypatch.setenv(name, value)
+        with _local_diff_request(DIFF, base), pytest.raises(ValueError, match="Azure"):
             AgentAIHandler.from_settings()
 
 
