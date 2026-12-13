@@ -49,8 +49,8 @@ _ALLOWLIST = {
         "google.auth.aws.AwsSecurityCredentialsSupplier interface method, called by google-auth",
     ("pr_agent/algo/ai_handlers/providers/gemini_developer.py", "_generate"): "Required LangChain model hook.",
     ("pr_agent/algo/ai_handlers/providers/bedrock_converse.py", "_generate"): "Required LangChain model hook.",
-    ("pr_agent/algo/ai_handlers/providers/openai_text_completions.py", "_generate"):
-        "Required LangChain model hook for this async text completion adapter.",
+    ("pr_agent/algo/ai_handlers/providers/openai_text_completions.py", "_generate"): "Required LangChain model hook.",
+    ("pr_agent/algo/ai_handlers/providers/ollama_generate.py", "_generate"): "Required LangChain model hook.",
     ("pr_agent/mosaico/observability.py", "langfuse_parent"): "Staged MOSAICO parent span for model attempts.",
     ("pr_agent/telemetry/langfuse_exporter.py", "from_host_environment"):
         "Staged factory for the upcoming Langfuse model-attempt telemetry wiring.",

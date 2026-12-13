@@ -941,6 +941,57 @@ def _capture_cerebras_route(
     }
 
 
+def _configured_model_names(config, name: str) -> list[str]:
+    """Read a model-name list setting the way the legacy handler does: an unusable value names no model."""
+    names = coerce_string_list_config(config.get(name, []))
+    if not names or not all(isinstance(entry, str) and entry.strip() for entry in names):
+        return []
+    return [entry.strip() for entry in names]
+
+
+def _capture_ollama_route(settings, models: tuple[str, ...], request_headers: Mapping[str, object]) -> dict:
+    """Capture the loopback Ollama /api/generate route for the documented qwen3.8:27b model."""
+    from pr_agent.algo.ai_handlers.providers.ollama_generate import (
+        OLLAMA_DEFAULT_BASE,
+        OLLAMA_MODEL,
+        capture_ollama_headers,
+        loopback_origin,
+    )
+
+    if any(model != OLLAMA_MODEL for model in models):
+        raise ValueError(f"Configured Ollama AgentAIHandler requires the {OLLAMA_MODEL} model")
+    paths = PROVIDER_SETTING_PATHS["ollama"]
+    base = settings.get(paths["api_base"], None) or next(
+        (value for name in PROVIDER_API_BASE_ENV_VARS["ollama"] if (value := os.environ.get(name))), None,
+    )
+    key = settings.get(paths["api_key"], None) or next(
+        (value for name in PROVIDER_API_KEY_ENV_VARS["ollama"] if (value := os.environ.get(name))), None,
+    )
+    if key is not None and (not isinstance(key, str) or not _CREDENTIAL.fullmatch(key)):
+        raise ValueError("Configured Ollama AgentAIHandler requires a printable API key")
+    headers = capture_ollama_headers(request_headers)
+    config = settings.config
+    if config.get("claude_adaptive_thinking_models_override", []) or config.get(
+        "claude_extended_thinking_models_override", [],
+    ):
+        raise ValueError("Ollama AgentAIHandler does not support Claude thinking model overrides")
+    if _as_bool_setting(config.get("custom_reasoning_model", False), setting_name="CONFIG.CUSTOM_REASONING_MODEL"):
+        raise ValueError("Ollama AgentAIHandler does not support custom_reasoning_model")
+    if settings.get("HUGGINGFACE.REPETITION_PENALTY", None) is not None:
+        raise ValueError("Ollama AgentAIHandler does not support huggingface.repetition_penalty")
+    capture_cache_control_injection_points(settings.get("LITELLM.CACHE_CONTROL_INJECTION_POINTS", None))
+    no_temperature = _configured_model_names(config, "no_temperature_models")
+    reasoning = _configured_model_names(config, "additional_reasoning_effort_models")
+    return {
+        "api_key": key, "base_url": loopback_origin(base or OLLAMA_DEFAULT_BASE), "captured_base": bool(base),
+        "headers": headers,
+        "models": {
+            model: {"temperature": not _listed(model, no_temperature), "think": _listed(model, reasoning)}
+            for model in models
+        },
+    }
+
+
 def _listed(model: str, names) -> bool:
     """Whether a configured model name or its provider-suffixed form is named by a model-list setting."""
     if isinstance(names, str):
@@ -1187,6 +1238,17 @@ async def complete_prepared_chat(
             vertex_project=vertex_project, vertex_location=vertex_location,
             vertex_adc_snapshot=vertex_adc_snapshot, vertex_adc=vertex_adc,
             extra_headers=extra_headers, http_client_factory=http_client_factory,
+        )
+        assert result is not None
+        return result
+    if route.transport == "ollama":
+        from pr_agent.algo.ai_handlers.providers.ollama_generate import complete_ollama_generate
+
+        if auth_token is not None or bedrock_credentials is not None or vertex_project or vertex_location:
+            raise ValueError("Ollama generate uses an API key or no credential")
+        result = await complete_ollama_generate(
+            request, route, base_url=base_url, api_key=api_key, extra_headers=extra_headers,
+            http_client_factory=http_client_factory,
         )
         assert result is not None
         return result
@@ -1487,6 +1549,7 @@ class AgentAIHandler(BaseAiHandler):
         self._together = None
         self._fireworks = None
         self._cerebras = None
+        self._ollama = None
         self._bedrock = None
         self._mantle = None
         self._cache_points = None
@@ -1546,6 +1609,7 @@ class AgentAIHandler(BaseAiHandler):
             isinstance(model, str) and model.startswith("fireworks_ai/") for model in models
         )
         is_cerebras = not is_azure and any(isinstance(model, str) and model.startswith("cerebras/") for model in models)
+        is_ollama = not is_azure and any(isinstance(model, str) and model.startswith("ollama/") for model in models)
         is_bedrock = not is_azure and any(isinstance(model, str) and model.startswith("bedrock/") for model in models)
         is_mantle = not is_azure and any(
             isinstance(model, str) and model.startswith("bedrock_mantle/") for model in models
@@ -1560,7 +1624,7 @@ class AgentAIHandler(BaseAiHandler):
             (organization := options.get("organization"))
             and not (
                 is_azure or is_anthropic or is_gemini or is_vertex or is_openrouter or is_vercel or is_mistral
-                or is_deepseek or is_xai or is_together or is_fireworks or is_cerebras or is_bedrock
+                or is_deepseek or is_xai or is_together or is_fireworks or is_cerebras or is_ollama or is_bedrock
                 or is_mantle
             )
         ):
@@ -1582,6 +1646,7 @@ class AgentAIHandler(BaseAiHandler):
         together = _capture_together_route(settings, models, request_headers) if is_together else None
         fireworks = _capture_fireworks_route(settings, models, request_headers) if is_fireworks else None
         cerebras = _capture_cerebras_route(settings, models, request_headers, defaults) if is_cerebras else None
+        ollama = _capture_ollama_route(settings, models, request_headers) if is_ollama else None
         bedrock = _capture_bedrock_route(settings, models, request_headers) if is_bedrock else None
         mantle = _capture_mantle_route(settings, models, request_headers) if is_mantle else None
         responses = _capture_openai_responses_route(settings, models, request_headers) if is_responses else None
@@ -1613,8 +1678,8 @@ class AgentAIHandler(BaseAiHandler):
         elif any(
             route is not None
             for route in (
-                anthropic, gemini, openrouter, vercel, mistral, deepseek, xai, together, fireworks, cerebras, bedrock,
-                mantle,
+                anthropic, gemini, openrouter, vercel, mistral, deepseek, xai, together, fireworks, cerebras, ollama,
+                bedrock, mantle,
             )
         ):
             seed = configured_request_seed(
@@ -1661,6 +1726,11 @@ class AgentAIHandler(BaseAiHandler):
             base_url, secret = COMPATIBLE_CHAT_BASE_URLS["fireworks_ai"], fireworks["api_key"]
         elif cerebras:
             base_url, secret = COMPATIBLE_CHAT_BASE_URLS["cerebras"], cerebras["api_key"]
+        elif ollama:
+            # A local server may take no credential, but the constructor requires a nonempty one.
+            base_url, secret = ollama["base_url"], ollama["api_key"] or "ollama-no-credential"
+            if http_client_factory is httpx.AsyncClient:
+                http_client_factory = partial(httpx.AsyncClient, trust_env=False)
         elif bedrock:
             # SigV4 credentials travel with each model, but the constructor requires a nonempty credential.
             base_url, secret = next(iter(bedrock["models"].values()))["base_url"], "static-sigv4-credentials"
@@ -1678,7 +1748,7 @@ class AgentAIHandler(BaseAiHandler):
                 "gpt-4o"
                 if (
                     azure or anthropic or gemini or openrouter or vercel or mistral or deepseek or xai or together
-                    or fireworks or cerebras or bedrock or mantle or responses
+                    or fireworks or cerebras or ollama or bedrock or mantle or responses
                 )
                 else models[0]
             ),
@@ -1705,7 +1775,7 @@ class AgentAIHandler(BaseAiHandler):
         handler._seed_setting = settings.config.get("seed", -1)
         handler._image_input = not (
             azure or anthropic or gemini or openrouter or vercel or mistral or deepseek or xai or together
-            or fireworks or cerebras or bedrock or mantle or responses
+            or fireworks or cerebras or ollama or bedrock or mantle or responses
         )
         handler._max_output_tokens = configured_request_output_cap(
             settings.config.get("max_output_tokens", 0), warn=lambda message: get_logger().warning(message),
@@ -1762,6 +1832,11 @@ class AgentAIHandler(BaseAiHandler):
         if cerebras:
             handler._api_key, handler._cerebras = cerebras["api_key"], cerebras
             handler._account = {"extra_headers": request_headers}
+        if ollama:
+            if handler._send_request_session:
+                raise ValueError("Ollama AgentAIHandler does not support session attribution")
+            handler._api_key, handler._ollama = ollama["api_key"] or "", ollama
+            handler._account = {"extra_headers": ollama["headers"]}
         if bedrock:
             if handler._send_request_session:
                 raise ValueError("Bedrock AgentAIHandler does not support session attribution")
@@ -1801,6 +1876,9 @@ class AgentAIHandler(BaseAiHandler):
             options = {"model_info_lookup": _CEREBRAS_MODEL_INFO.get}
         if self._mantle:
             options = {"model_info_lookup": _MANTLE_MODEL_INFO.get}
+        if self._ollama:
+            # Only the built-in and custom limits apply: the legacy lookup asked the server, and this route never does.
+            options = {"model_info_lookup": lambda _: None}
         route = {}
         if self._openrouter:
             # The built-in and custom limits are the only ones available without LiteLLM or an OpenRouter lookup.
@@ -1899,6 +1977,14 @@ class AgentAIHandler(BaseAiHandler):
             if not self._cerebras["captured_base"] and os.environ.get("CEREBRAS_API_BASE"):
                 raise ValueError("Refusing live api_base environment fallback for provider cerebras")
             return model, CompletionRoute("cerebras", "cerebras", model), {}
+        if self._ollama:
+            if not self._ollama["captured_base"] and os.environ.get("OLLAMA_API_BASE"):
+                raise ValueError("Refusing live api_base environment fallback for provider ollama")
+            if self._ollama["api_key"] is None and any(
+                os.environ.get(name) for name in PROVIDER_API_KEY_ENV_VARS["ollama"]
+            ):
+                raise ValueError("Refusing live api_key environment fallback for provider ollama")
+            return model, CompletionRoute("ollama", "ollama", model), {}
         if not self._azure:
             return model, CompletionRoute("openai", "openai", model), {}
         deployment_id = self.deployment_id or None
@@ -1991,7 +2077,7 @@ class AgentAIHandler(BaseAiHandler):
         """Count input for a model selected at construction."""
         if (
             self._azure or self._openrouter or self._vercel or self._mistral or self._deepseek or self._xai
-            or self._together or self._fireworks or self._cerebras or self._bedrock or self._mantle
+            or self._together or self._fireworks or self._cerebras or self._ollama or self._bedrock or self._mantle
         ):
             return 0  # These routes use the local TokenHandler estimate.
         if model not in self._models:
@@ -2038,6 +2124,20 @@ class AgentAIHandler(BaseAiHandler):
                 request, route, base_url=self._gemini[model]["base_url"], api_key=self._api_key, auth_token=None,
                 vertex_project=credentials.get("vertex_project"), vertex_location=credentials.get("vertex_location"),
                 vertex_adc=credentials.get("vertex_adc"), vertex_adc_snapshot=None,
+                extra_headers=self._request_account().get("extra_headers"),
+                http_client_factory=self._http_client_factory, probe=True,
+            )
+            return
+        if self._ollama:
+            from pr_agent.algo.ai_handlers.providers.ollama_generate import complete_ollama_generate
+
+            routed, route, _ = self._route(model)
+            request = CompletionRequest(
+                model=routed, transport_model=routed, messages=[{"role": "system", "content": "Say ping"}],
+                timeout=timeout, streaming=False, max_tokens=max_tokens,
+            )
+            await complete_ollama_generate(
+                request, route, base_url=self._ollama["base_url"], api_key=self._api_key,
                 extra_headers=self._request_account().get("extra_headers"),
                 http_client_factory=self._http_client_factory, probe=True,
             )
@@ -2241,6 +2341,24 @@ class AgentAIHandler(BaseAiHandler):
                 temperature=temperature if self._cerebras["models"][model]["temperature"] else None,
                 max_tokens=self._max_output_tokens or None,
                 user=(request_user_field(redact_url=redact_credentials) or None) if self._send_request_user else None,
+            )
+            return await self._complete_and_record(model, request, route, credentials)
+        if self._ollama:
+            if not isinstance(temperature, (int, float)):
+                raise openai.APIError(
+                    "Temperature must be numeric", request=httpx.Request("POST", "/api/generate"), body=None,
+                )
+            routed, route, credentials = self._route(model)
+            control = self._ollama["models"][model]
+            effort = normalize_configured_reasoning_effort(
+                self._reasoning_effort, warn=lambda message: get_logger().warning(message),
+            )
+            request = CompletionRequest(
+                model=routed, transport_model=routed, timeout=get_settings().config.ai_timeout,
+                messages=[m for m in messages if m.get("role") != "system" or m.get("content")],
+                streaming=False, reasoning_effort=effort if control["think"] else None,
+                temperature=temperature if control["temperature"] else None,
+                max_tokens=self._max_output_tokens or None,
             )
             return await self._complete_and_record(model, request, route, credentials)
         if self._bedrock:
