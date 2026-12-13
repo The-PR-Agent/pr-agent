@@ -1696,8 +1696,8 @@ class AgentAIHandler(BaseAiHandler):
                 raise ValueError(
                     "Langfuse model attempts require a non-streaming first-party OpenAI Chat Completions route"
                 )
-            if custom_provider == "azure" and (azure["responses"] or azure["entra"]):
-                raise ValueError("Azure Chat requires a captured key, literal token or OIDC exchange")
+            if custom_provider == "azure" and azure["responses"]:
+                raise ValueError("Azure Chat streaming requires a Chat Completions route")
             if custom_provider == "azure" and not verified_azure_chat_stream_endpoint(
                 azure["api_base"], azure["api_version"],
             ):
@@ -2084,11 +2084,16 @@ class AgentAIHandler(BaseAiHandler):
         exchange = AzureOIDCExchange(*(identity[name] for name in _AZURE_OIDC_ENVIRONMENT), exchange_client)
         return {**credentials, "azure_oidc": exchange}
 
-    async def _with_azure_client_secret(self, credentials: dict) -> dict:
-        """Resolve the configured Azure AD client-secret token for one attempt."""
+    async def _with_azure_client_secret(
+        self, credentials: dict, request: CompletionRequest, route: CompletionRoute,
+    ) -> dict:
+        """Resolve the configured Azure AD client-secret token for one attempt, after the stream guard."""
         credential = self._azure["entra"] if self._azure else None
         if credential is None:
             return credentials
+        if request.streaming and not is_azure_chat_stream(request, route, self._base_url, credentials["api_version"]):
+            # Refuse before any Entra exchange.
+            raise ValueError("Expected a verified Azure Chat text stream with a captured Azure AD client secret")
         return {**credentials, "azure_ad_token": await resolve_azure_ad_token(credential)}
 
     def _request_account(self) -> dict:
@@ -2228,12 +2233,12 @@ class AgentAIHandler(BaseAiHandler):
                 http_client_factory=self._http_client_factory, probe=True,
             )
             return
-        credentials = await self._with_azure_client_secret(credentials)
         request = CompletionRequest(
             model=routed, transport_model=routed, messages=[{"role": "system", "content": "Say ping"}],
             timeout=timeout, streaming=self._force_streaming,
             **{output_token_limit_param(routed, route.provider): max_tokens},
         )
+        credentials = await self._with_azure_client_secret(credentials, request, route)
         await probe_prepared_chat(
             request, route, base_url=self._base_url, api_key=self._api_key,
             http_client_factory=self._http_client_factory, **self._request_account(),
@@ -2456,7 +2461,6 @@ class AgentAIHandler(BaseAiHandler):
             if not self._openai_responses:  # LiteLLM rejects unsupported Responses efforts instead of clamping them.
                 effort = clamp_gpt6_reasoning_effort(model.removeprefix("openai/"), effort)
         routed, route, credentials = self._route(model)
-        credentials = await self._with_azure_client_secret(credentials)
         seed = _request_seed(self._seed_setting, temperature, routed)
         request_user = None
         if self._send_request_user:
@@ -2480,6 +2484,7 @@ class AgentAIHandler(BaseAiHandler):
             ),
         )
 
+        credentials = await self._with_azure_client_secret(credentials, request, route)
         return await self._complete_and_record(model, request, route, credentials)
 
     async def _complete_and_record(
