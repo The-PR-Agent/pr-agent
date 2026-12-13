@@ -547,13 +547,21 @@ async def complete_gemini(
     if request.max_tokens is not None:
         config["max_output_tokens"] = request.max_tokens
 
+    direct = not vertex and base_url == "https://generativelanguage.googleapis.com/"
+
     async def build_model(http_client):
-        if request.streaming:
+        if direct or request.streaming:
             # This request-owned client must send the captured key only to the selected first-party origin.
             http_client.follow_redirects = False
             http_client.auth = None
-            for name in ("authorization", "proxy-authorization", "x-goog-api-key", "x-goog-user-project"):
-                http_client.headers.pop(name, None)
+            if direct:
+                # The SDK supplies the captured headers and query. HTTPX must not merge in another identity.
+                http_client.headers = {}
+                http_client.params = {}
+                http_client.cookies = {}
+            else:
+                for name in ("authorization", "proxy-authorization", "x-goog-api-key", "x-goog-user-project"):
+                    http_client.headers.pop(name, None)
         try:
             bearer = await get_adc_bearer() if get_adc_bearer is not None else auth_token
         except Exception:

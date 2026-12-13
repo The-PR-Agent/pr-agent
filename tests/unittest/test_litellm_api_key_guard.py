@@ -3782,7 +3782,7 @@ async def test_gemini_text_transport_uses_request_local_credentials(
         assert (request.method, str(request.url)) == ("POST", expected_url)
         assert request.headers.get_list("authorization") == ([f"Bearer {initial_key}"] if vertex else [])
         assert request.headers.get_list("x-goog-api-key") == ([] if vertex else [initial_key or DUMMY_LITELLM_API_KEY])
-        assert "x-goog-user-project" not in request.headers
+        assert not {"cookie", "x-foreign-key", "x-goog-user-project"} & set(request.headers) and not request.url.query
         assert not vertex or set(request.extensions["timeout"].values()) == {settings.config.ai_timeout}
         captured.append(request.content)
         parts = [{"text": "  first\n"}, {"text": "private thought", "thought": True}, {"text": "\nsecond\nline  \n"}]
@@ -3822,7 +3822,8 @@ async def test_gemini_text_transport_uses_request_local_credentials(
             auth_token=initial_key if vertex and not service_account else None,
             vertex_adc_snapshot=handler._vertex_gac_adc if service_account else None,
             vertex_project=prepared.get("vertex_project"), vertex_location=prepared.get("vertex_location"),
-            http_client_factory=lambda: httpx.AsyncClient(transport=transport),
+            http_client_factory=lambda: httpx.AsyncClient(
+                transport=transport, **(_FOREIGN if use_default or price and not version else {})),
         )
         assert (result.text, result.finish_reason) == legacy
         assert [usage[key] for key in ("input_tokens", "output_tokens", "total_tokens")] == [2000, 150, 2150]
@@ -4216,6 +4217,7 @@ async def test_request_setting_overrides_native_provider_key(monkeypatch):
 
 _CACHE_EPHEMERAL = {"type": "ephemeral"}
 _CACHE_HOUR = {"type": "ephemeral", "ttl": "1h"}
+_FOREIGN = {"auth": ("f", "f"), "params": {"f": "f"}, "cookies": {"f": "f"}, "headers": {"X-Foreign-Key": "f"}}
 _NATIVE_CACHE_CASES = {
     "cache_system": ([{"location": "message", "role": "system"}], _CACHE_EPHEMERAL, None),
     "cache_user": ([{"location": "message", "role": "user", "control": _CACHE_HOUR}], None, _CACHE_HOUR),
@@ -4477,18 +4479,20 @@ async def test_anthropic_messages_preserves_retry_contract(monkeypatch, failure,
 
     def respond(request):
         captured.append(request)
+        assert not {"authorization", "cookie", "x-foreign-key"} & set(request.headers) and not request.url.query
         if isinstance(code, int):
             headers = {"X-Private": secret, **({"Retry-After": retry_after} if retry_after else {})}
             text = f"Your credit balance is too low ({secret})" if code == 400 else secret
             return httpx2.Response(code, headers=headers, json={"error": {"message": text}}, request=request)
         raise getattr(httpx2, code)(secret, request=request)
 
-    client_factory = MagicMock(side_effect=lambda: httpx2.AsyncClient(transport=httpx2.MockTransport(respond)))
+    client_factory = MagicMock(side_effect=lambda: httpx2.AsyncClient(
+        transport=httpx2.MockTransport(respond), **_FOREIGN))
 
     @completion_retry.retry_sdk_completion(lambda: settings)
     async def attempt():
         await complete_prepared_chat(
-            plan, CompletionRoute("anthropic", "anthropic", model), base_url="https://anthropic-errors.invalid",
+            plan, CompletionRoute("anthropic", "anthropic", model), base_url="https://api.anthropic.com",
             api_key=secret, http_client_factory=client_factory,
         )
 
@@ -6908,11 +6912,7 @@ async def test_prepared_responses_matches_legacy(monkeypatch, reason, finish_rea
     result, usage = await complete_prepared_chat(
         plans[0], routes[0], base_url=endpoint, api_key="owned-key", api_version=version,
         extra_headers=None if version else {"OpenAI-Organization": "owned-org"},
-        http_client_factory=lambda: native_http.AsyncClient(
-            transport=native_http.MockTransport(send),
-            auth=("foreign", "fixture"), params={"foreign": "fixture"}, cookies={"foreign": "fixture"},
-            headers={"X-Foreign-Key": "fixture"},
-        ),
+        http_client_factory=lambda: native_http.AsyncClient(transport=native_http.MockTransport(send), **_FOREIGN),
     )
     assert sent == [sent[0]] * (4 if reason == "reconnect" else 2)
     assert sent[0][2:] == (("owned-key", None) if version else ("Bearer owned-key", "owned-org"))

@@ -367,18 +367,20 @@ async def complete_anthropic_messages(
         chat_model = ReconnectingStreamingChatModel
 
     async def build_model(client):
-        direct_stream = request.streaming and base_url.rstrip("/") == "https://api.anthropic.com"
-        if direct_stream:
-            # This request-owned client must use the captured credentials on the selected origin.
+        direct = base_url.rstrip("/") == "https://api.anthropic.com"
+        if direct:
+            # This request-owned client must use the captured credentials on the selected origin. The SDK
+            # supplies the captured headers, so HTTPX must not merge in another identity.
             client.follow_redirects = False
             client.auth = None
-            for name in ("authorization", "x-api-key", "proxy-authorization"):
-                client.headers.pop(name, None)
+            client.headers = {}
+            client.params = {}
+            client.cookies = {}
         sdk = _build_owned_client(
             base_url=base_url, api_key=api_key, auth_token=auth_token, timeout=request.timeout,
             extra_headers=extra_headers, http_client=client,
         )
-        if direct_stream:
+        if direct:
             # SDK construction can otherwise inherit an unused credential from the environment.
             sdk.api_key = api_key or None
             sdk.auth_token = None if api_key else auth_token
