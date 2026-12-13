@@ -401,13 +401,33 @@ class VercelProbeCompletionsClient(OpenAIProbeCompletionsClient):
 class DeepSeekChatCompletionsClient(OpenAIChatCompletionsClient):
     """Accept only text content, and count the DeepSeek cache hits the legacy usage records."""
 
+    async def _send_request(self, request: httpx.Request, *, stream: bool, **kwargs) -> httpx.Response:
+        from pr_agent.algo.ai_handlers.providers.deepseek_chat_cost import DEEPSEEK_SEND_WINDOW, utc_second
+
+        sent = utc_second()
+        response = await super()._send_request(request, stream=stream, **kwargs)
+        response.extensions[DEEPSEEK_SEND_WINDOW] = (sent, utc_second())
+        return response
+
     @staticmethod
     def _normalize_chat_completion(data: object, response: httpx.Response) -> dict:
+        from pr_agent.algo.ai_handlers.providers.deepseek_chat_cost import (
+            DEEPSEEK_SEND_WINDOW,
+            DEEPSEEK_TEXT_USAGE,
+            deepseek_text_usage,
+        )
+        from pr_agent.algo.ai_handlers.providers.openai_compatible import COMPATIBLE_CHAT_BASE_URLS
+
         parsed = OpenAIChatCompletionsClient._normalize_chat_completion(data, response)
         _validate_text_content(parsed, response, "DeepSeek")
         usage = parsed.get("usage")
-        if isinstance(usage, dict) and usage.get("cache_read_input_tokens") is None:
-            parsed["usage"] = {**usage, "cache_read_input_tokens": usage.get("prompt_cache_hit_tokens")}
+        if isinstance(usage, dict):
+            direct_url = f"{COMPATIBLE_CHAT_BASE_URLS['deepseek']}/chat/completions"
+            window = response.extensions.get(DEEPSEEK_SEND_WINDOW)
+            counts = deepseek_text_usage(parsed, window) if str(response.request.url) == direct_url else None
+            parsed["usage"] = {**usage, DEEPSEEK_TEXT_USAGE: counts}
+            if usage.get("cache_read_input_tokens") is None:
+                parsed["usage"]["cache_read_input_tokens"] = usage.get("prompt_cache_hit_tokens")
         return parsed
 
 
