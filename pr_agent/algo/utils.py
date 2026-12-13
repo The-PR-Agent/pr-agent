@@ -31,7 +31,7 @@ from yaml.tokens import (
 )
 
 import pr_agent.algo.comment_identity as _ci
-from pr_agent.algo import GPT6_MODELS_WITHOUT_NONE_EFFORT
+from pr_agent.algo import GPT6_MODELS_WITHOUT_NONE_EFFORT, GROK_REASONING_EFFORT_LEVELS
 from pr_agent.algo.deterministic_risk import render_risk_checks
 from pr_agent.algo.git_patch_processing import (
     NO_NEWLINE_AT_EOF_MARKER,
@@ -140,6 +140,32 @@ def clamp_gpt6_reasoning_effort(model: str | None, effort: str) -> str:
     ):
         return ReasoningEffort.LOW.value
     return effort
+
+
+def grok_reasoning_levels(model: str) -> set[str] | None:
+    """Return the reasoning-effort levels accepted by a registered Grok model."""
+    normalized_model = model.rsplit(":", 1)[0] if model.startswith("openrouter/") else model
+    return next(
+        (
+            levels
+            for grok_id, levels in GROK_REASONING_EFFORT_LEVELS.items()
+            if normalized_model == grok_id or normalized_model.endswith("/" + grok_id)
+        ),
+        None,
+    )
+
+
+def clamp_grok_reasoning_effort(effort: str, levels: set[str] | None) -> str:
+    """Clamp a configured reasoning effort to the closest supported Grok level."""
+    if not levels or effort in levels:
+        return effort
+    try:
+        ReasoningEffort(effort)
+    except (ValueError, TypeError):
+        return effort
+    if effort in ("max", "xhigh"):
+        return "xhigh" if "xhigh" in levels else "high"
+    return "low"
 
 
 def _expand_minute_suffix(text: str) -> str:

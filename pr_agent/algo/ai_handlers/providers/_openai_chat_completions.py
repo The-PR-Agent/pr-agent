@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     from openai._models import FinalRequestOptions
 
 _ResponseT = TypeVar("_ResponseT")
-type ChatStatusProvider = Literal["openai", "azure", "vercel_ai_gateway", "mistral", "deepseek"]
+type ChatStatusProvider = Literal["openai", "azure", "vercel_ai_gateway", "mistral", "deepseek", "xai"]
 _CANONICAL_FINISH_REASONS = {"stop", "length", "tool_calls", "function_call", "content_filter"}
 _FILTER_FINISH_REASONS = {
     "refusal", "ERROR_TOXIC", "RECITATION", "LANGUAGE", "OTHER", "BLOCKLIST", "PROHIBITED_CONTENT",
@@ -149,9 +149,9 @@ def _redacted_openai_status_error(
             return APITimeoutError(request=httpx.Request("POST", endpoint))
         if status >= 500 and not error.response.content:
             return APIError(message, request=httpx.Request("POST", endpoint), body=None)
-    if provider in ("mistral", "deepseek"):
+    if provider in ("mistral", "deepseek", "xai"):
         classified = _classify_openai_status_error(error, provider)
-        # The legacy Mistral and DeepSeek mapping considers provider text before the HTTP status.
+        # The legacy Mistral, DeepSeek and xAI mapping considers provider text before the HTTP status.
         if classified is RateLimitError:
             error_type, status = RateLimitError, 429
         elif (classified is BadRequestError and status not in (401, 404)) or status == 422:
@@ -202,7 +202,7 @@ def _redacted_openai_status_error(
 
     if isinstance(error, BadRequestError) or (
         error_type is BadRequestError
-        and (endpoint == "/responses" or provider in ("mistral", "deepseek") or status in (409, 413))
+        and (endpoint == "/responses" or provider in ("mistral", "deepseek", "xai") or status in (409, 413))
     ):
         # Preserve the fixed LangChain markers without adding a reviewer reason for a different phrase.
         if error.code == "context_length_exceeded" or "context_length_exceeded" in str(error):
@@ -233,15 +233,15 @@ class OpenAIChatCompletionsClient(AsyncOpenAI):
     _chat_status_provider: ChatStatusProvider | None = None
 
     async def _send_request(self, request: httpx.Request, *, stream: bool, **kwargs) -> httpx.Response:
-        if self._chat_status_provider in ("vercel_ai_gateway", "mistral", "deepseek"):
+        if self._chat_status_provider in ("vercel_ai_gateway", "mistral", "deepseek", "xai"):
             kwargs.update(auth=None, follow_redirects=False)
         try:
             try:
                 return await super()._send_request(request, stream=stream, **kwargs)
             except httpx.ConnectError:
-                if self._chat_status_provider not in ("mistral", "deepseek"):
+                if self._chat_status_provider not in ("mistral", "deepseek", "xai"):
                     raise
-            # The legacy Mistral and DeepSeek transports open one fresh connection before any response.
+            # The legacy Mistral, DeepSeek and xAI transports open one fresh connection before any response.
             return await super()._send_request(request, stream=stream, **kwargs)
         except (BrokenResourceError, EndOfStream):
             if stream or self._chat_status_provider is None:
@@ -393,6 +393,26 @@ class DeepSeekProbeCompletionsClient(OpenAIProbeCompletionsClient):
     def _normalize_chat_completion(data: object, response: httpx.Response) -> dict:
         parsed = OpenAIProbeCompletionsClient._normalize_chat_completion(data, response)
         _validate_text_content(parsed, response, "DeepSeek")
+        return parsed
+
+
+class XAIChatCompletionsClient(OpenAIChatCompletionsClient):
+    """Accept only text content, as the legacy xAI response handling does."""
+
+    @staticmethod
+    def _normalize_chat_completion(data: object, response: httpx.Response) -> dict:
+        parsed = OpenAIChatCompletionsClient._normalize_chat_completion(data, response)
+        _validate_text_content(parsed, response, "xAI")
+        return parsed
+
+
+class XAIProbeCompletionsClient(OpenAIProbeCompletionsClient):
+    """Apply xAI's text-only response validation to health probes."""
+
+    @staticmethod
+    def _normalize_chat_completion(data: object, response: httpx.Response) -> dict:
+        parsed = OpenAIProbeCompletionsClient._normalize_chat_completion(data, response)
+        _validate_text_content(parsed, response, "xAI")
         return parsed
 
 

@@ -8,6 +8,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
+from pr_agent.algo import GROK_REASONING_EFFORT_LEVELS
 from pr_agent.algo.run_details import read_positive_response_cost
 
 if TYPE_CHECKING:
@@ -43,6 +44,7 @@ COMPATIBLE_CHAT_BASE_URLS = {
 }
 MISTRAL_CHAT_MODELS = ("mistral-small-latest", "mistral-medium-latest")
 DEEPSEEK_CHAT_MODELS = ("deepseek-v4-pro", "deepseek-v4-flash")
+XAI_CHAT_MODELS = ("grok-4.6", "grok-4.5", "grok-4.5-latest", "grok-build-latest")
 # Reasoning efforts LiteLLM sends to DeepSeek beside thinking enabled. "none" sends only thinking disabled.
 _DEEPSEEK_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 # Direct Responses reasoning models whose legacy request is reproduced exactly.
@@ -109,6 +111,7 @@ def _build_named_compatible_chat(
 
     reasoning_effort, thinking = request.reasoning_effort, request.thinking
     deepseek = provider == "deepseek" and model in DEEPSEEK_CHAT_MODELS
+    xai = provider == "xai" and model in XAI_CHAT_MODELS
     if thinking is not None or deepseek:
         # DeepSeek thinking is enabled with an effort or disabled without one. A health probe sends neither.
         if not deepseek or (thinking, reasoning_effort) not in (
@@ -120,6 +123,7 @@ def _build_named_compatible_chat(
         if reasoning_effort not in _EFFORT_LEVELS or (
             provider != "bedrock_mantle"
             and not (provider == "mistral" and model in MISTRAL_CHAT_MODELS)
+            and not (xai and reasoning_effort in GROK_REASONING_EFFORT_LEVELS[model])
         ):
             raise ValueError("Unsupported prepared OpenAI-compatible reasoning effort")
         if provider == "mistral" and reasoning_effort != "none":
@@ -163,7 +167,7 @@ def _build_named_compatible_chat(
         organization=organization, project=project, default_headers=default_headers,
         extra_headers=extra_headers, extra_body=extra_body, mantle=provider == "bedrock_mantle", probe=probe,
         chat_status_provider=provider if (
-            ((provider == "mistral" and model in MISTRAL_CHAT_MODELS) or deepseek)
+            ((provider == "mistral" and model in MISTRAL_CHAT_MODELS) or deepseek or xai)
             and base_url == COMPATIBLE_CHAT_BASE_URLS[provider]
         ) else None,
         verify_mistral_usage=(
@@ -222,7 +226,8 @@ async def build_openai_chat_model(
         if probe and base_url.rstrip("/") != regional_base:
             raise ValueError("Bedrock Mantle probes require the captured AWS regional endpoint")
     if route.transport == "bedrock_mantle" or (
-        route.transport in COMPATIBLE_CHAT_BASE_URLS and (not probe or route.transport in ("mistral", "deepseek"))
+        route.transport in COMPATIBLE_CHAT_BASE_URLS
+        and (not probe or route.transport in ("mistral", "deepseek", "xai"))
     ):
         account = dict(organization=organization, project=project, default_headers=default_headers) if (
             route.transport == "custom_openai"
@@ -382,6 +387,8 @@ def build_openai_compatible_model(
         OpenAIProbeCompletionsClient,
         OpenAIStreamingChatModel,
         VercelProbeCompletionsClient,
+        XAIChatCompletionsClient,
+        XAIProbeCompletionsClient,
     )
 
     # Health probes retain the legacy SDK retries within one agent step, except on routes whose legacy probe has none.
@@ -389,7 +396,9 @@ def build_openai_compatible_model(
         "api_key": api_key, "admin_api_key": "", "organization": "", "project": "",
         "webhook_secret": "", "http_client": http_async_client, "timeout": timeout,
         "max_retries": (
-            2 if probe and not (use_responses_api or mantle or chat_status_provider in ("mistral", "deepseek")) else 0
+            2 if probe and not (
+                use_responses_api or mantle or chat_status_provider in ("mistral", "deepseek", "xai")
+            ) else 0
         ),
     }
     azure_responses = azure_api_version is not None and use_responses_api
@@ -403,9 +412,12 @@ def build_openai_compatible_model(
         elif probe:
             client_class = {
                 "vercel_ai_gateway": VercelProbeCompletionsClient, "deepseek": DeepSeekProbeCompletionsClient,
+                "xai": XAIProbeCompletionsClient,
             }.get(chat_status_provider, OpenAIProbeCompletionsClient)
         elif chat_status_provider == "deepseek":
             client_class = DeepSeekChatCompletionsClient
+        elif chat_status_provider == "xai":
+            client_class = XAIChatCompletionsClient
         elif verify_mistral_usage:
             client_class = MistralChatCompletionsClient
         else:
@@ -435,7 +447,7 @@ def build_openai_compatible_model(
         if azure_responses:
             client.response_probe = probe
         client.api_key = api_key if azure_ad_token is None else API_KEY_SENTINEL
-    if chat_status_provider is not None and (not probe or chat_status_provider in ("mistral", "deepseek")):
+    if chat_status_provider is not None and (not probe or chat_status_provider in ("mistral", "deepseek", "xai")):
         client._chat_status_provider = chat_status_provider
     # Classic Azure adds auth per call. Azure v1 also needs explicit auth
     # omissions in this layer for the SDK to recognize them.

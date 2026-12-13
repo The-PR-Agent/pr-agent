@@ -47,7 +47,6 @@ from pr_agent.algo import (
     GPT6_OPENROUTER_ROUTING_SUFFIXES,
     GPT6_PROVIDER_BRIDGE_MODELS,
     GPT6_SOL_TIER_MODELS,
-    GROK_REASONING_EFFORT_LEVELS,
     STREAMING_REQUIRED_MODELS,
     USER_MESSAGE_ONLY_MODELS,
     normalize_litellm_model,
@@ -188,7 +187,13 @@ from pr_agent.algo.setting_utils import _as_bool, _as_bool_setting, _as_list, no
 from pr_agent.algo.skills_loader import get_skills_context
 from pr_agent.algo.token_budget import _gpt6_budget_model
 from pr_agent.algo.url_safety import image_url_error
-from pr_agent.algo.utils import ReasoningEffort, clamp_gpt6_reasoning_effort, normalize_configured_reasoning_effort
+from pr_agent.algo.utils import (
+    ReasoningEffort,
+    clamp_gpt6_reasoning_effort,
+    clamp_grok_reasoning_effort,
+    grok_reasoning_levels,
+    normalize_configured_reasoning_effort,
+)
 from pr_agent.config_loader import get_settings, get_verbosity_level, global_settings
 from pr_agent.log import get_logger
 from pr_agent.telemetry.message_logging import message_logging_disabled
@@ -1980,15 +1985,7 @@ class LiteLLMAIHandler(BaseAiHandler):
     @staticmethod
     def _grok_reasoning_levels_for(model: str) -> set[str] | None:
         """Return the reasoning-effort levels accepted by a registered Grok model."""
-        normalized_model = model.rsplit(":", 1)[0] if model.startswith("openrouter/") else model
-        return next(
-            (
-                levels
-                for grok_id, levels in GROK_REASONING_EFFORT_LEVELS.items()
-                if normalized_model == grok_id or normalized_model.endswith("/" + grok_id)
-            ),
-            None,
-        )
+        return grok_reasoning_levels(model)
 
     @classmethod
     def _clamp_openrouter_reasoning_effort(
@@ -2056,16 +2053,7 @@ class LiteLLMAIHandler(BaseAiHandler):
     @classmethod
     def _clamp_grok_reasoning_effort(cls, model: str, reasoning_effort: str) -> str:
         """Clamp a configured reasoning effort to the closest supported Grok level."""
-        grok_levels = cls._grok_reasoning_levels_for(model)
-        if not grok_levels or reasoning_effort in grok_levels:
-            return reasoning_effort
-        try:
-            ReasoningEffort(reasoning_effort)
-        except (ValueError, TypeError):
-            return reasoning_effort
-        if reasoning_effort in ("max", "xhigh"):
-            return "xhigh" if "xhigh" in grok_levels else "high"
-        return "low"
+        return clamp_grok_reasoning_effort(reasoning_effort, cls._grok_reasoning_levels_for(model))
 
     @staticmethod
     def _validate_reasoning_effort(configured_effort) -> str:
