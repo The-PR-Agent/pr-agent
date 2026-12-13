@@ -49,6 +49,7 @@ class BitbucketServerProvider(GitProvider):
         self.pr = None
         self.pr_url = pr_url
         self.temp_comments = []
+        self._published_inline_comment_bodies = []
         self.incremental = incremental
         self.diff_files = None
         self._pr_changes = None
@@ -544,6 +545,12 @@ class BitbucketServerProvider(GitProvider):
                 f"{relevant_line_in_file}, error: {e}"
             )
             return False
+        recent_bodies = getattr(self, "_published_inline_comment_bodies", None)
+        if recent_bodies is None:
+            recent_bodies = []
+            self._published_inline_comment_bodies = recent_bodies
+        if body not in recent_bodies:
+            recent_bodies.append(body)
         return True
 
     def get_line_link(self, relevant_file: str, relevant_line_start: int, relevant_line_end: int = None) -> str:
@@ -631,6 +638,30 @@ class BitbucketServerProvider(GitProvider):
         # The activities feed has no documented ordering, so order by comment id,
         # which Bitbucket Server assigns monotonically.
         return sorted(self.get_issue_comments(), key=lambda comment: comment.id, reverse=True)
+
+    def get_persistent_comment_bodies(self) -> list[str]:
+        """Return existing Bitbucket Server comment bodies, inline included, for inline deduplication."""
+        bodies = list(getattr(self, "_published_inline_comment_bodies", []))
+        activities = self.bitbucket_client.get_pull_requests_activities(
+            self.workspace_slug,
+            self.repo_slug,
+            self.pr_num,
+            limit=100,
+        )
+        for activity in activities:
+            if not isinstance(activity, dict) or activity.get("action") != "COMMENTED":
+                continue
+            comment = activity.get("comment")
+            if not isinstance(comment, dict) or comment.get("state") == "DELETED":
+                continue
+            body = comment.get("text")
+            if isinstance(body, str) and body and body not in bodies:
+                bodies.append(body)
+        return bodies
+
+    def get_recent_inline_comment_bodies(self) -> list[str]:
+        """Return inline comment bodies published during this provider run."""
+        return list(getattr(self, "_published_inline_comment_bodies", []))
 
     def get_comment_url(self, comment) -> str:
         return f"{self._get_pr_web_url()}/overview?commentId={comment.id}"
