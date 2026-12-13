@@ -108,7 +108,8 @@ azure = [
   "azure-identity==1.27.0",
   "msrest==0.7.1",
 ]
-codecommit = ["boto3==1.43.126"]
+# The pinned LangChain AWS adapter also requires boto3 >= 1.44.4.
+codecommit = ["boto3==1.44.4"]
 gitea = ["giteapy==1.0.8"]
 google = [
   "google-cloud-aiplatform==2.7.0",
@@ -132,11 +133,14 @@ lambda = ["mangum==0.22.0"]
 # OTLP/gRPC transport for pr-agent telemetry (OTEL.OTLP_PROTOCOL = "grpc").
 # The default OTLP/HTTP transport needs no extra: its exporter is a base dependency.
 otel-grpc = ["opentelemetry-exporter-otlp-proto-grpc==1.45.2"]
-# LangChainOpenAIHandler. Install with: uv sync --extra langchain
+# Native AI handler adapters. Install with: uv sync --extra langchain
 langchain = [
-  "langchain",
-  "langchain-core",
-  "langchain-openai",
+  "langchain==1.6.0",
+  "langchain-core==1.9.4",
+  "langchain-openai==1.8.9",
+  "langchain-anthropic==1.9.1",
+  "langchain-aws==1.10.3",
+  "langchain-openrouter==0.3.0",
 ]
 
 [project.scripts]
@@ -154,8 +158,8 @@ similar-issue = [
   "lancedb==0.41.0",
   "qdrant-client==1.20.0",
 ]
-dev = [
-  { include-group = "integration-dev" },
+test-dev = [
+  "pr-agent[langchain]",
   # The Lambda webhook hand-off unit tests import the Mangum entry points.
   "pr-agent[lambda]",
   "pytest==9.2.0",
@@ -164,8 +168,26 @@ dev = [
   "httpx==0.28.1",
   "ruff==0.17.5",
 ]
+dev = [{ include-group = "integration-dev" }, { include-group = "test-dev" }]
+# Legacy Vertex SDKs require google-genai < 3. Run this group on its own:
+# uv sync --no-default-groups --group native-gemini
+native-gemini = [
+  { include-group = "test-dev" },
+  "pr-agent[github,gitlab,bitbucket,azure,codecommit,gitea,mosaico]",
+  # Exercise the same storage integration without the legacy Vertex SDK.
+  "google-cloud-storage==2.10.0; python_version < '3.13'",
+  "google-cloud-storage==3.12.0; python_version >= '3.13'",
+  "langchain-google-genai==4.6.0",
+  "google-genai==3.9.0",
+]
 
 [tool.uv]
+conflicts = [
+  [{ extra = "google" }, { group = "native-gemini" }],
+  [{ extra = "all" }, { group = "native-gemini" }],
+  [{ group = "dev" }, { group = "native-gemini" }],
+  [{ group = "integration-dev" }, { group = "native-gemini" }],
+]
 # Keep the floor aligned with the patched uv release used by Docker and CI.
 required-version = ">=0.13.10"
 
