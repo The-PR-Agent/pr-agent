@@ -514,9 +514,20 @@ class CerebrasChatCompletionsClient(OpenAIChatCompletionsClient):
 
     @staticmethod
     def _normalize_chat_completion(data: object, response: httpx.Response) -> dict:
+        from pr_agent.algo.ai_handlers.providers.cerebras_chat_cost import (
+            CEREBRAS_STANDARD_TEXT_COUNTS,
+            cerebras_standard_text_counts,
+        )
+        from pr_agent.algo.ai_handlers.providers.openai_compatible import COMPATIBLE_CHAT_BASE_URLS
+
         data = _cerebras_completion_data(data, response)
         parsed = OpenAIChatCompletionsClient._normalize_chat_completion(data, response)
         _validate_text_content(parsed, response, "Cerebras")
+        usage = parsed.get("usage")
+        if isinstance(usage, dict):
+            direct_url = f"{COMPATIBLE_CHAT_BASE_URLS['cerebras']}/chat/completions"
+            counts = cerebras_standard_text_counts(parsed) if str(response.request.url) == direct_url else None
+            parsed["usage"] = {**usage, CEREBRAS_STANDARD_TEXT_COUNTS: counts}
         return parsed
 
 
