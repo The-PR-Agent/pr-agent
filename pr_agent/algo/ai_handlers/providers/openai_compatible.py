@@ -501,7 +501,7 @@ def build_openai_compatible_model(
         XAIProbeCompletionsClient,
     )
 
-    if isolated_transport or (direct_streaming and azure_api_version is not None):
+    if isolated_transport or direct_streaming:
         # The SDK supplies the captured headers and query. HTTPX must not merge in another identity.
         http_async_client.headers = {}
         http_async_client.params = {}
