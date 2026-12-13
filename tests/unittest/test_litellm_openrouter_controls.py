@@ -1071,7 +1071,7 @@ class TestOpenRouterControls:
         assert kwargs["extra_body"]["reasoning"] == {"effort": "high"}
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("model", ["gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra"])
+    @pytest.mark.parametrize("model", ["gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra", "gpt-6.3-astra"])
     @pytest.mark.parametrize(("prefix", "custom_provider", "route"), [
         ("openrouter/openai/", "", ""),
         ("openrouter/openai/", "", ":nitro"),

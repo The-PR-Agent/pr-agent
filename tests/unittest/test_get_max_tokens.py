@@ -73,6 +73,27 @@ class TestGetMaxTokens:
             assert get_max_tokens(model, ignore_max_model_tokens=True) == expected
         assert token_budget.get_max_input_tokens(model) == input_ceiling
 
+    # https://developers.openai.com/api/docs/models/gpt-6.3-astra lists a 1,050,000-token
+    # context window and a 922,000-token input ceiling. The bundled LiteLLM map has no entry
+    # for the model, so both limits must come from PR-Agent's registry.
+    @pytest.mark.parametrize("model, provider, input_ceiling", [
+        ("gpt-6.3-astra", "", 922000),
+        ("openai/gpt-6.3-astra", "", 922000),
+        ("gpt-6.3-astra_thinking", "", 922000),
+        ("gpt-6.3-astra", "azure", 922000),
+        # A custom provider is not a native route: the context window stays registered, as
+        # for GPT-6 Astra, but the native input ceiling is not applied.
+        ("gpt-6.3-astra", "ollama", None),
+    ])
+    def test_gpt63_astra_registered_limits(self, monkeypatch, model, provider, input_ceiling):
+        for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENROUTER_API_KEY", "OR_API_KEY", "OPENROUTER_API_BASE"):
+            monkeypatch.delenv(name, raising=False)
+        self._terra_settings(monkeypatch, provider=provider)
+        monkeypatch.setattr(litellm, "get_model_info", lambda *args, **kwargs: pytest.fail("Static lookup expected"))
+
+        assert get_max_tokens(model, ignore_max_model_tokens=True) == 1050000
+        assert token_budget.get_max_input_tokens(model) == input_ceiling
+
     def test_terra_gateway_uses_exact_alias_metadata(self, monkeypatch):
         model = "openai/gpt-6.1-terra_thinking"
         self._terra_settings(monkeypatch, values={"OPENAI.API_BASE": "https://gateway.example/v1"})
@@ -150,7 +171,9 @@ class TestGetMaxTokens:
         assert get_max_tokens(model) == expected
         assert get_max_tokens(model, ignore_max_model_tokens=True) == 16000
 
-    @pytest.mark.parametrize("model", ["gpt-6-sol", "gpt-6-luna", "gpt-6-astra", "gpt-6.1-sol", "gpt-5.6"])
+    @pytest.mark.parametrize("model", [
+        "gpt-6-sol", "gpt-6-luna", "gpt-6-astra", "gpt-6.3-astra", "gpt-6.1-sol", "gpt-5.6",
+    ])
     @pytest.mark.parametrize("provider", ["", "openai", "azure", "azure_ai", "aiohttp_openai", "openrouter"])
     def test_native_registered_models_keep_registry_priority(self, monkeypatch, model, provider):
         settings = type("", (), {
@@ -161,7 +184,9 @@ class TestGetMaxTokens:
 
         assert get_max_tokens(model) == 1050000
 
-    @pytest.mark.parametrize("model", ["gpt-6-sol", "gpt-6-luna", "gpt-6-astra", "gpt-6.1-sol", "gpt-5.6"])
+    @pytest.mark.parametrize("model", [
+        "gpt-6-sol", "gpt-6-luna", "gpt-6-astra", "gpt-6.3-astra", "gpt-6.1-sol", "gpt-5.6",
+    ])
     @pytest.mark.parametrize("custom_limit", [0, -1])
     def test_custom_provider_without_override_keeps_registered_limit(self, monkeypatch, model, custom_limit):
         settings = type("", (), {
@@ -253,7 +278,7 @@ class TestGetMaxTokens:
 
         assert get_max_tokens(model) == 1050000
 
-    @pytest.mark.parametrize("model", ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol"])
+    @pytest.mark.parametrize("model", ["gpt-6-astra", "gpt-6.3-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol"])
     @pytest.mark.parametrize("prefix", [
         "", "openai/", "azure/", "azure/openai/", "openrouter/", "openrouter/openai/",
     ])
@@ -286,7 +311,7 @@ class TestGetMaxTokens:
 
         assert get_max_tokens(f"azure_ai/{model}{suffix}") == expected
 
-    @pytest.mark.parametrize("model", ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol"])
+    @pytest.mark.parametrize("model", ["gpt-6-astra", "gpt-6.3-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol"])
     @pytest.mark.parametrize("alias", [
         "openai/{}", "azure/{}", "azure/openai/{}_thinking", "{}_thinking",
         "openrouter/{}", "openrouter/openai/{}_thinking",

@@ -1045,6 +1045,18 @@ PR-Agent omits temperature for GPT-6 Astra and maps `none` or `minimal` reasonin
 Its 1,050,000-token context window remains subject to `config.max_model_tokens`.
 The existing Chat Completions path is used; access depends on your OpenAI account.
 
+To use [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra):
+
+```toml
+[config]
+model = "gpt-6.3-astra"
+reasoning_effort = "medium" # "low", "medium", "high", "xhigh", "max"
+```
+
+GPT-6.3 Astra is handled like GPT-6 Astra: no temperature, and `none` or `minimal` reasoning effort becomes `low`.
+Its 1,050,000-token context window and 922,000-token input ceiling remain subject to `config.max_model_tokens`.
+LiteLLM's bundled model map does not list it yet, so PR-Agent routes the bare id to OpenAI, sends `xhigh` through `extra_body`, and cannot price its calls; the run details report the cost as unavailable.
+
 ### Anthropic models
 
 PR-Agent registers existing Claude Sonnet 4.6, Opus 4.6, and Fable 5.2 aliases with a 1,000,000-token context window. `config.max_model_tokens` still caps the usable prompt budget unless a command explicitly bypasses that cap.

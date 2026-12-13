@@ -301,6 +301,7 @@ class TestMaxOutputTokens:
         # same failure the Grok and Gemini tests above guard against.
         ("openrouter/openai/gpt-6-astra", 4048, {"max_tokens": 2048}),
         ("openrouter/openai/gpt-6-astra:nitro", 4048, {"max_tokens": 2048}),
+        ("openrouter/openai/gpt-6.3-astra", 4048, {"max_tokens": 2048}),
         ("openrouter/openai/gpt-6.1-sol", 4048, {"max_tokens": 2048}),
         # Control: GPT-6 Sol and GPT-6 Luna accept "none", so reasoning is off and the
         # budget is deliberately not spent.
