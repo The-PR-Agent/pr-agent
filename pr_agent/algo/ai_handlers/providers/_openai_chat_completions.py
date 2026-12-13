@@ -335,9 +335,17 @@ class BedrockMantleChatCompletionsClient(OpenAIChatCompletionsClient):
         # Without this hook the SDK would send through the unsanitized request path.
         if not hasattr(AsyncOpenAI, "_send_request"):
             raise RuntimeError("The installed OpenAI SDK cannot isolate Bedrock Mantle failures")
-        if not isinstance(options.get("http_client"), httpx.AsyncClient):
+        client = options.get("http_client")
+        if not isinstance(client, httpx.AsyncClient):
             raise ValueError("Bedrock Mantle requires a request-owned HTTPX client")
         super().__init__(**options)
+        origin = self.base_url.scheme, self.base_url.netloc
+
+        async def keep_origin(request: httpx.Request) -> None:
+            if (request.url.scheme, request.url.netloc) != origin:
+                raise httpx.RequestError("Bedrock Mantle redirect leaves the configured origin", request=request)
+
+        client.event_hooks["request"].insert(0, keep_origin)
 
     async def _send_request(self, request: httpx.Request, *, stream: bool, **kwargs) -> httpx.Response:
         failure = cause = None
@@ -382,6 +390,17 @@ class BedrockMantleChatCompletionsClient(OpenAIChatCompletionsClient):
                 "Invalid Chat Completions response", request=httpx.Request("POST", "/chat/completions"), body=None,
             )
         raise failure
+
+
+class BedrockMantleProbeCompletionsClient(BedrockMantleChatCompletionsClient):
+    """Accept any successful JSON answer, as the legacy probe does, and let transport and status failures through."""
+
+    @staticmethod
+    def _normalize_chat_completion(data: object, response: httpx.Response) -> dict:
+        if not isinstance(data, dict):
+            raise _chat_response_error("Invalid Chat Completions response", response, InternalServerError)
+        message = {"role": "assistant", "content": ""}
+        return {"choices": [{"index": 0, "message": message, "finish_reason": "stop"}]}
 
 
 class AzureChatCompletionsClient(OpenAIChatCompletionsClient, AsyncAzureOpenAI):

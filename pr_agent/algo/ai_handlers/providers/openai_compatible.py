@@ -63,6 +63,7 @@ def _build_named_compatible_chat(
     request: CompletionRequest, route: CompletionRoute, *, base_url: str, api_key: str,
     http_async_client: AsyncClient, extra_headers: Mapping[str, str | Omit] | None,
     organization: str | None = None, project: str | None = None, default_headers: Mapping[str, str] | None = None,
+    probe: bool = False,
 ) -> ChatOpenAI:
     from openai import Omit
 
@@ -144,7 +145,7 @@ def _build_named_compatible_chat(
         model=model, base_url=base_url, api_key=api_key, http_async_client=http_async_client,
         timeout=request.timeout, temperature=request.temperature, reasoning_effort=reasoning_effort,
         organization=organization, project=project, default_headers=default_headers,
-        extra_headers=extra_headers, extra_body=extra_body, mantle=provider == "bedrock_mantle",
+        extra_headers=extra_headers, extra_body=extra_body, mantle=provider == "bedrock_mantle", probe=probe,
         verify_mistral_usage=(
             (provider, model) == ("mistral", "mistral-small-latest")
             and base_url == COMPATIBLE_CHAT_BASE_URLS["mistral"]
@@ -193,17 +194,20 @@ async def build_openai_chat_model(
             extra_headers=extra_headers, api_version=api_version, azure_ad_token=azure_ad_token,
             azure_oidc=azure_oidc,
         )
-    if route.transport == "bedrock_mantle" and not probe:
+    if route.transport == "bedrock_mantle":
         if request.transport_model != _MANTLE_CHAT_MODEL or not re.fullmatch(r"[a-z0-9-]{1,63}", mantle_region or ""):
             raise ValueError("Expected the prepared Bedrock Mantle Chat Completions model and captured region")
-        base_url = base_url or f"https://bedrock-mantle.{mantle_region}.api.aws/v1"
-    if (route.transport in COMPATIBLE_CHAT_BASE_URLS or route.transport == "bedrock_mantle") and not probe:
+        regional_base = f"https://bedrock-mantle.{mantle_region}.api.aws/v1"
+        base_url = base_url or regional_base
+        if probe and base_url.rstrip("/") != regional_base:
+            raise ValueError("Bedrock Mantle probes require the captured AWS regional endpoint")
+    if route.transport == "bedrock_mantle" or (route.transport in COMPATIBLE_CHAT_BASE_URLS and not probe):
         account = dict(organization=organization, project=project, default_headers=default_headers) if (
             route.transport == "custom_openai"
         ) else {}
         return _build_named_compatible_chat(
             request, route, base_url=base_url, api_key=api_key,
-            http_async_client=http_async_client, extra_headers=extra_headers, **account,
+            http_async_client=http_async_client, extra_headers=extra_headers, probe=probe, **account,
         )
     azure_api_version = None
     if route.transport == "azure":
@@ -347,6 +351,7 @@ def build_openai_compatible_model(
         AzureChatCompletionsClient,
         AzureProbeCompletionsClient,
         BedrockMantleChatCompletionsClient,
+        BedrockMantleProbeCompletionsClient,
         MistralChatCompletionsClient,
         OpenAIChatCompletionsClient,
         OpenAIProbeCompletionsClient,
@@ -357,7 +362,7 @@ def build_openai_compatible_model(
     client_options = {
         "api_key": api_key, "admin_api_key": "", "organization": "", "project": "",
         "webhook_secret": "", "http_client": http_async_client, "timeout": timeout,
-        "max_retries": 2 if probe and not use_responses_api else 0,
+        "max_retries": 2 if probe and not use_responses_api and not mantle else 0,
     }
     azure_responses = azure_api_version is not None and use_responses_api
     if not azure_responses and (azure_api_version is None or azure_api_version in _AZURE_V1_API_VERSIONS):
@@ -365,10 +370,10 @@ def build_openai_compatible_model(
             from pr_agent.algo.ai_handlers.providers.openai_responses import OpenAIResponsesClient
 
             client_class = OpenAIResponsesClient
+        elif mantle:
+            client_class = BedrockMantleProbeCompletionsClient if probe else BedrockMantleChatCompletionsClient
         elif probe:
             client_class = OpenAIProbeCompletionsClient
-        elif mantle:
-            client_class = BedrockMantleChatCompletionsClient
         elif verify_mistral_usage:
             client_class = MistralChatCompletionsClient
         else:
