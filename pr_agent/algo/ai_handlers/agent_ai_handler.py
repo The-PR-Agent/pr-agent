@@ -159,7 +159,7 @@ _OPENROUTER_TAILS = (":nitro", ":floor", ":online", ":exacto")
 _OPENROUTER_ATTRIBUTION = (("OR_SITE_URL", "https://github.com/the-pr-agent/pr-agent"), ("OR_APP_NAME", "PR-Agent"))
 # Headers the Messages request owns. LiteLLM sends an explicit value beside its own instead of replacing it.
 _ANTHROPIC_OWNED_HEADERS = ("anthropic-beta", "anthropic-version", "authorization", "x-api-key")
-# Settings that Azure mode reproduces for the verified GPT-4o Chat Completions route.
+# Settings that Azure mode reproduces for the verified GPT-4o Chat Completions and Responses routes.
 _AZURE_SETTINGS = (
     "OPENAI.API_TYPE", "OPENAI.API_VERSION", "OPENAI.DEPLOYMENT_ID", "OPENAI.FALLBACK_DEPLOYMENTS",
     "AZURE_AD.CLIENT_ID",
@@ -211,8 +211,8 @@ def _capture_azure_route(settings, models: tuple[str, ...], attempts: int = 1) -
         raise ValueError("Configured Azure AgentAIHandler requires gpt-4o models")
     responses = routes == {_AZURE_RESPONSES_MODEL}
     azure_ad = bool(settings.get("AZURE_AD.CLIENT_ID", None))
-    if azure_ad and (responses or not settings.get("AZURE_AD.API_BASE", None)):
-        raise ValueError("Azure AD AgentAIHandler requires Azure Chat Completions and an azure_ad.api_base")
+    if azure_ad and not settings.get("AZURE_AD.API_BASE", None):
+        raise ValueError("Azure AD AgentAIHandler requires an azure_ad.api_base")
     primary = settings.get("OPENAI.DEPLOYMENT_ID", None)
     fallbacks = settings.get("OPENAI.FALLBACK_DEPLOYMENTS", None)
     if fallbacks is not None and not isinstance(fallbacks, (list, str)):

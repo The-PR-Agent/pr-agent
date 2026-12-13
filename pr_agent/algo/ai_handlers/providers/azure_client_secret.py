@@ -1,4 +1,4 @@
-"""Resolve configured Azure AD client-secret tokens for a native Azure Chat route."""
+"""Resolve configured Azure AD client-secret tokens for native Azure Chat and Responses routes."""
 
 from __future__ import annotations
 
