@@ -501,9 +501,10 @@ def build_openai_compatible_model(
         XAIProbeCompletionsClient,
     )
 
-    if isolated_transport:
-        # The SDK supplies the captured headers. HTTPX must not merge in another identity.
+    if isolated_transport or (direct_streaming and azure_api_version is not None):
+        # The SDK supplies the captured headers and query. HTTPX must not merge in another identity.
         http_async_client.headers = {}
+        http_async_client.params = {}
         http_async_client.cookies = {}
 
     # Health probes retain the legacy SDK retries within one agent step, except on routes whose legacy probe has none.
