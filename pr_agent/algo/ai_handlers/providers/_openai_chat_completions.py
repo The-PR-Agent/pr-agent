@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator
 from contextlib import aclosing
 from json import JSONDecodeError
 from traceback import walk_tb
-from typing import TYPE_CHECKING, Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar
 
 import httpx
 from anyio import BrokenResourceError, EndOfStream
@@ -273,10 +273,11 @@ class OpenAIChatCompletionsClient(AsyncOpenAI):
                 failure = APITimeoutError(request=httpx.Request("POST", "/chat/completions"))
                 failure.status_code = 504
             elif (
-                self._direct_streaming and error.status_code == 500 and not error.response.content
+                self._direct_streaming and not error.response.content
+                and (error.status_code == 500 or (error.status_code > 500 and self._chat_status_provider == "azure"))
                 and retry_after_seconds(error.response.headers) is None
             ):
-                failure = _stream_interruption()
+                failure = _stream_interruption(error.status_code)
             else:
                 failure = _redacted_openai_status_error(error, self._chat_status_provider)
         # Raise outside the SDK exception context, which also holds the original HTTPX exchange.
@@ -617,6 +618,8 @@ class AzureProbeCompletionsClient(OpenAIProbeCompletionsClient, AzureChatComplet
 class OpenAIStreamingChatModel(ChatOpenAI):
     """Require a finished stream and keep the last provider usage report."""
 
+    AZURE_PROBE: ClassVar[bool] = False
+
     async def _astream(
         self,
         messages: list[BaseMessage],
@@ -627,9 +630,11 @@ class OpenAIStreamingChatModel(ChatOpenAI):
         reason = None
         usage = None
         interrupted_by = None
+        received_chunk = False
         try:
             async with aclosing(super()._astream(messages, stop, run_manager, **kwargs)) as stream:
                 async for chunk in stream:
+                    received_chunk = True
                     if chunk.generation_info and (finish := chunk.generation_info.pop("finish_reason", None)):
                         # LiteLLM preserves the upstream reason on a delta carrying text.
                         reason = finish if chunk.text else _chat_finish_reason(finish)
@@ -640,13 +645,18 @@ class OpenAIStreamingChatModel(ChatOpenAI):
         except (httpx.ReadError, httpx.ReadTimeout, httpx.RemoteProtocolError) as exc:
             if not reason or isinstance(exc, httpx.ReadTimeout):
                 interrupted_by = type(exc)
+        except APIConnectionError as exc:
+            if not self.AZURE_PROBE or (read_error := _stream_read_error(exc)) is None:
+                raise
+            if not reason or not isinstance(read_error, httpx.ReadError | httpx.RemoteProtocolError):
+                interrupted_by = type(read_error)
         if interrupted_by is not None:
             request = httpx.Request("POST", "/chat/completions")
             message = "Connection interrupted while reading the stream"
             raise InterruptedStreamError(message, request=request, body=None) from interrupted_by(
                 message, request=request,
             )
-        if not reason:
+        if not reason and (not self.AZURE_PROBE or received_chunk):
             raise InterruptedStreamError(
                 "Stream ended before a finish reason was received",
                 request=httpx.Request("POST", self.model_name),
@@ -654,8 +664,14 @@ class OpenAIStreamingChatModel(ChatOpenAI):
             )
         yield ChatGenerationChunk(
             message=AIMessageChunk(content="", usage_metadata=usage),
-            generation_info={"finish_reason": reason},
+            generation_info={"finish_reason": reason or "stop"},
         )
+
+
+class AzureStreamingProbeChatModel(OpenAIStreamingChatModel):
+    """Treat an empty successful Azure stream as healthy, matching the legacy probe."""
+
+    AZURE_PROBE: ClassVar[bool] = True
 
 
 _COUNT = TypeAdapter(int)
@@ -717,6 +733,9 @@ def _stream_read_error(exc: BaseException | None) -> httpx.TransportError | None
 class OpenAIDirectStreamingChatModel(OpenAIStreamingChatModel):
     """Report the raw provider usage and refuse a malformed stream as an interrupted one."""
 
+    # LiteLLM reports a rate-limit error event before any text as a 429 for OpenAI, and as a 500 for Azure.
+    RATE_LIMIT_EVENT_STATUS: ClassVar[int] = 429
+
     def _convert_chunk_to_generation_chunk(self, chunk, default_chunk_class, base_generation_info):
         report = chunk.get("usage")
         choices = chunk.get("choices") or []
@@ -771,7 +790,7 @@ class OpenAIDirectStreamingChatModel(OpenAIStreamingChatModel):
             raise
         except APIError as exc:
             error_code = exc.body.get("code") if isinstance(exc.body, dict) else None
-            failure = 429 if error_code in (429, "429") and not any(text) else 500
+            failure = self.RATE_LIMIT_EVENT_STATUS if error_code in (429, "429") and not any(text) else 500
         except (httpx.TransportError, TypeError, AttributeError, ValueError):
             failure = 500
         if failure:
@@ -793,3 +812,9 @@ class OpenAIDirectStreamingChatModel(OpenAIStreamingChatModel):
             ),
             generation_info={key: value for key, value in meta.items() if value is not None},
         )
+
+
+class AzureStreamingChatModel(OpenAIDirectStreamingChatModel):
+    """Stream Azure Chat Completions with the direct OpenAI parsing and Azure's LiteLLM error statuses."""
+
+    RATE_LIMIT_EVENT_STATUS: ClassVar[int] = 500

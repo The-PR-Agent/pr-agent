@@ -218,6 +218,56 @@ def is_direct_openai_chat_stream(request: CompletionRequest, route: CompletionRo
     )
 
 
+def verified_azure_chat_stream_endpoint(base_url: str, api_version: str | None) -> bool:
+    """Check the canonical Azure resource origin and the path for the selected Chat API version."""
+    if not base_url.isascii() or re.search(r"[\x00-\x20\x7f\\]", base_url):
+        return False
+    try:
+        endpoint = urlsplit(base_url)
+        port = endpoint.port
+    except ValueError:
+        return False
+    host = endpoint.hostname or ""
+    resource = re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.openai\.azure\.com", host)
+    if (
+        endpoint.scheme != "https" or resource is None or port not in (None, 443)
+        or endpoint.netloc.lower() not in (host, f"{host}:443") or endpoint.query or endpoint.fragment
+    ):
+        return False
+    path = endpoint.path.rstrip("/")
+    if api_version == "v1":
+        return path in ("", "/openai/v1")
+    if api_version is not None and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:-preview)?", api_version) is None:
+        return False
+    if not path:
+        return True
+    deployment = path.removeprefix("/openai/deployments/")
+    return (
+        path.startswith("/openai/deployments/") and deployment not in (".", "..")
+        and re.fullmatch(r"[A-Za-z0-9._-]+", deployment) is not None
+    )
+
+
+
+def is_azure_chat_stream(
+    request: CompletionRequest, route: CompletionRoute, base_url: str, api_version: str | None,
+) -> bool:
+    """Identify the verified Azure GPT-4o text stream without changing other prepared stream routes."""
+    return (
+        request.streaming and route.provider == route.transport == "azure"
+        and request.transport_model == "azure/gpt-4o"
+        and (re.fullmatch(r"[A-Za-z0-9._-]+", route.transport_model) is not None
+             or route.transport_model == "azure/gpt-4o")
+        and route.transport_model not in (".", "..")
+        and verified_azure_chat_stream_endpoint(base_url, api_version)
+        and bool(request.messages)
+        and all(
+            message.get("role") in ("system", "user") and isinstance(message.get("content"), str)
+            for message in request.messages
+        )
+    )
+
+
 async def build_openai_chat_model(
     request: CompletionRequest,
     route: CompletionRoute,
@@ -236,6 +286,10 @@ async def build_openai_chat_model(
     probe: bool = False,
 ) -> BaseChatModel:
     """Build a native Chat Completions model from a prepared request and owned credentials."""
+    azure_stream = (
+        is_azure_chat_stream(request, route, base_url, api_version)
+        and azure_oidc is None and not (azure_ad_token or "").startswith("oidc/")
+    )
     if route.transport in TEXT_COMPLETION_TRANSPORTS:
         from pr_agent.algo.ai_handlers.providers.openai_text_completions import build_openai_text_completions_model
 
@@ -301,6 +355,8 @@ async def build_openai_chat_model(
                 extra_headers=extra_headers, use_responses_api=True, probe=probe,
             )
         azure_api_version = api_version or _AZURE_DEFAULT_API_VERSION
+        if request.streaming and probe and not azure_stream:
+            raise ValueError("Expected a verified Azure Chat text stream with a captured key or literal Entra token")
         if azure_ad_token and azure_ad_token.startswith("oidc/"):
             if azure_oidc is None:
                 raise ValueError("Azure chat requires a captured API key or literal Entra token")
@@ -366,7 +422,7 @@ async def build_openai_chat_model(
         default_headers=default_headers, extra_headers=extra_headers, extra_body=extra_body or None,
         max_completion_tokens=request.max_completion_tokens, seed=request.seed, service_tier=request.service_tier,
         user=request.user, azure_api_version=azure_api_version, azure_ad_token=azure_ad_token, probe=probe,
-        direct_streaming=is_direct_openai_chat_stream(request, route, base_url),
+        direct_streaming=azure_stream or is_direct_openai_chat_stream(request, route, base_url),
         chat_status_provider=(
             route.transport if not request.streaming and route.provider == route.transport
             and (not probe or route.transport == "vercel_ai_gateway") else None
@@ -408,6 +464,8 @@ def build_openai_compatible_model(
     from pr_agent.algo.ai_handlers.providers._openai_chat_completions import (
         AzureChatCompletionsClient,
         AzureProbeCompletionsClient,
+        AzureStreamingChatModel,
+        AzureStreamingProbeChatModel,
         BedrockMantleChatCompletionsClient,
         BedrockMantleProbeCompletionsClient,
         CerebrasChatCompletionsClient,
@@ -512,15 +570,18 @@ def build_openai_compatible_model(
     if direct_streaming:
         client._direct_streaming = True
         if not probe:
-            client._chat_status_provider = "openai"
+            client._chat_status_provider = "azure" if azure_api_version is not None else "openai"
 
     # An async credential keeps ChatOpenAI from creating a separate sync client.
     async def request_api_key() -> str:
         return api_key
 
-    chat_class = (
-        OpenAIDirectStreamingChatModel if direct_streaming and not probe else OpenAIStreamingChatModel
-    ) if streaming else ChatOpenAI
+    if direct_streaming and azure_api_version is not None:
+        chat_class = AzureStreamingProbeChatModel if probe else AzureStreamingChatModel
+    elif direct_streaming and not probe:
+        chat_class = OpenAIDirectStreamingChatModel
+    else:
+        chat_class = OpenAIStreamingChatModel if streaming else ChatOpenAI
     return chat_class(
         model=model,
         base_url=base_url,

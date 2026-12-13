@@ -53,9 +53,11 @@ from pr_agent.algo.ai_handlers.providers.openai_compatible import (
     TOGETHER_CHAT_MODELS,
     XAI_CHAT_MODELS,
     build_openai_chat_model,
+    is_azure_chat_stream,
     is_direct_openai_chat_stream,
     read_xai_chat_cost,
     request_openai_input_count,
+    verified_azure_chat_stream_endpoint,
     verified_azure_responses_endpoint,
 )
 from pr_agent.algo.ai_handlers.request_attribution import attach_session_header, request_user_field
@@ -1338,10 +1340,15 @@ async def probe_prepared_chat(
     auth_token: str | None = None,
     mantle_region: str | None = None,
 ) -> None:
-    """Check a prepared route with one agent step, streaming only on the verified direct OpenAI route."""
+    """Check a prepared route with one agent step, streaming only on the verified OpenAI and Azure text routes."""
     if request.bedrock_guardrail_config is not None:
         raise ValueError("Prepared probes do not support Bedrock guardrails")
-    if (request.streaming and not is_direct_openai_chat_stream(request, route, base_url)) or route.transport not in (
+    if request.streaming and not (
+        is_direct_openai_chat_stream(request, route, base_url)
+        or is_azure_chat_stream(request, route, base_url, api_version)
+    ):
+        raise ValueError("Expected a verified first-party OpenAI or Azure Chat streaming probe")
+    if route.transport not in (
         "azure", "openai", "vercel_ai_gateway", "mistral", "deepseek", "xai", "together_ai", "fireworks_ai",
         "cerebras", "bedrock_mantle",
     ):
@@ -1590,7 +1597,7 @@ class AgentAIHandler(BaseAiHandler):
         unsupported = [
             name for name in _UNSUPPORTED_SETTINGS
             if settings.get(name, None) and not (is_azure and name in _AZURE_SETTINGS)
-            and not (name == "LITELLM.CUSTOM_LLM_PROVIDER" and custom_provider in ("openrouter", "openai"))
+            and not (name == "LITELLM.CUSTOM_LLM_PROVIDER" and custom_provider in ("openrouter", "openai", "azure"))
         ]
         if is_azure and settings.get("CONFIG.ADDITIONAL_REASONING_EFFORT_MODELS", None):
             unsupported.append("CONFIG.ADDITIONAL_REASONING_EFFORT_MODELS")
@@ -1613,7 +1620,7 @@ class AgentAIHandler(BaseAiHandler):
         if (custom_provider == "openrouter" and not is_openrouter) or (
             custom_provider == "openai"
             and (is_azure or any(model not in DIRECT_OPENAI_CHAT_MODELS for model in models))
-        ):
+        ) or (custom_provider == "azure" and not (is_azure and set(models) == {_AZURE_ROUTE_MODEL})):
             raise ValueError("AgentAIHandler does not support the configured LITELLM.CUSTOM_LLM_PROVIDER")
         is_vercel = not is_azure and any(
             isinstance(model, str) and model.startswith("vercel_ai_gateway/") for model in models
@@ -1683,6 +1690,12 @@ class AgentAIHandler(BaseAiHandler):
                 raise ValueError(
                     "Langfuse model attempts require a non-streaming first-party OpenAI Chat Completions route"
                 )
+            if custom_provider == "azure" and (azure["responses"] or azure["entra"] or azure["oidc"]):
+                raise ValueError("The configured azure provider requires a captured API key or literal Entra token")
+            if custom_provider == "azure" and not verified_azure_chat_stream_endpoint(
+                azure["api_base"], azure["api_version"],
+            ):
+                raise ValueError("The configured azure provider requires a verified first-party Azure Chat endpoint")
             if azure["responses"] and (
                 len({name.lower() for name in request_headers}) != len(request_headers)
                 or any(name.lower() == "api-key" for name in request_headers)
@@ -1762,14 +1775,14 @@ class AgentAIHandler(BaseAiHandler):
                 if base_url.rstrip("/") != DIRECT_OPENAI_CHAT_BASE_URL:
                     raise ValueError("OpenAI Responses AgentAIHandler requires the direct OpenAI API base")
                 base_url = DIRECT_OPENAI_CHAT_BASE_URL
-        # Match the base LiteLLM uses for an explicit OpenAI transport, including its default.
+        # Match the base LiteLLM uses for an explicit OpenAI or Azure transport, including the OpenAI default.
         stream_provider, stream_substrings = (
             capture_streaming_settings(lambda: settings, warn=lambda message: get_logger().warning(message))
-            if custom_provider == "openai" else ("", [])
+            if custom_provider in ("openai", "azure") else ("", [])
         )
-        api_base = options.get("api_base") or DIRECT_OPENAI_CHAT_BASE_URL
+        api_base = azure["api_base"] if azure else options.get("api_base") or DIRECT_OPENAI_CHAT_BASE_URL
         api_base = api_base.strip().lower() if isinstance(api_base, str) else ""
-        streaming = custom_provider == stream_provider == "openai" and any(
+        streaming = custom_provider == stream_provider and custom_provider in ("openai", "azure") and any(
             substring in api_base for substring in stream_substrings
         )
         if streaming and tracing is not None:
