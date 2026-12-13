@@ -2209,11 +2209,9 @@ _MISTRAL_STANDARD = ".00000135"
 @pytest.mark.parametrize(("model", "key_prefix", "base_env", "variant", "entrypoint", "with_headers",
                           "extra_usage", "costs", "served_model"), (
     *((*case, variant, "chat", True, {}, None, None) for case, variant in product((
-        _MISTRAL_CHAT,
+        _MISTRAL_CHAT, _TOGETHER_CHAT, _XAI_CHAT,
         ("deepseek/deepseek-chat", "DEEPSEEK", "DEEPSEEK_API_BASE"),
-        _TOGETHER_CHAT,
         ("fireworks_ai/accounts/fireworks/models/llama-v3p3-70b-instruct", "FIREWORKS_AI", "FIREWORKS_API_BASE"),
-        _XAI_CHAT,
         ("perplexity/sonar", "PERPLEXITYAI", "PERPLEXITY_API_BASE"),
         ("cerebras/llama-3.3-70b", "CEREBRAS", "CEREBRAS_API_BASE"),
         ("volcengine/doubao-pro-32k", "VOLCENGINE", "VOLCENGINE_API_BASE"),
@@ -2234,28 +2232,38 @@ _MISTRAL_STANDARD = ".00000135"
         (_XAI_CHAT, "cost_disabled", {"cost_in_usd_ticks": 10000}, (None, None)),
         (_TOGETHER_CHAT, "default", {"cost_in_usd_ticks": 10000, "cost": .03}, (".03", ".03")),
     )),
-    *((*_MISTRAL_CHAT, location, "chat", True, reported, expected, served)
-      for location, reported, expected, served in (
-        *((location, {"service_tier": "standard"}, (_MISTRAL_STANDARD, _MISTRAL_STANDARD), _MISTRAL_SMALL_4)
+    *((*_MISTRAL_CHAT, location, "chat", True,
+       {} if usage is None else {"service_tier": "standard", **usage}, costs, served)
+      for location, usage, costs, served in (
+        *((location, {}, (_MISTRAL_STANDARD, _MISTRAL_STANDARD), _MISTRAL_SMALL_4)
           for location in ("default", "mistral_origin", "mistral_versioned")),
-        ("default", {"service_tier": "standard"}, (_MISTRAL_STANDARD, None), None),
-        ("mistral_foreign_reply", {"service_tier": "standard"}, (_MISTRAL_STANDARD, None), _MISTRAL_SMALL_4),
-        ("mistral_tier_conflict", {"service_tier": "standard"}, (_MISTRAL_STANDARD, None), _MISTRAL_SMALL_4),
-        ("default", {"service_tier": "priority", "_mistral_standard_text_counts": [1, 2]},
-         (_MISTRAL_STANDARD, None), _MISTRAL_SMALL_4),
-        ("override", {"service_tier": "standard"}, (_MISTRAL_STANDARD, None), _MISTRAL_SMALL_4),
-        ("default", {}, (_MISTRAL_STANDARD, None), _MISTRAL_SMALL_4),
-        ("default", {"service_tier": "priority"}, (_MISTRAL_STANDARD, None), _MISTRAL_SMALL_4),
-        ("default", {"service_tier": "standard", "total_tokens": 4},
-         (_MISTRAL_STANDARD, None), _MISTRAL_SMALL_4),
-        *(("default", {"service_tier": "standard", "prompt_tokens_details": details},
-           (_MISTRAL_STANDARD, None), _MISTRAL_SMALL_4) for details in ({"audio_tokens": 1}, {"cached_tokens": False})),
-        ("default", {"service_tier": "standard", "prompt_tokens_details": {"cached_tokens": 64},
-                     "prompt_tokens": 100, "total_tokens": 102}, (".0000075600000000000005", None), _MISTRAL_SMALL_4),
-        ("default", {"service_tier": "standard", "completion_tokens_details": {"reasoning_tokens": 1}},
+        ("default", {}, (_MISTRAL_STANDARD, None), None),
+        ("default", {}, (".0000165", None), "mistral-medium-2604"),
+        *((location, {}, (_MISTRAL_STANDARD, None), _MISTRAL_SMALL_4)
+          for location in ("mistral_foreign_reply", "mistral_tier_conflict", "override")),
+        *(("default", usage, (_MISTRAL_STANDARD, None), _MISTRAL_SMALL_4) for usage in (
+            {"service_tier": "priority", "_mistral_standard_text_counts": [1, 2]}, None,
+            {"service_tier": "priority"}, {"total_tokens": 4}, {"prompt_tokens_details": {"audio_tokens": 1}},
+            {"prompt_tokens_details": {"cached_tokens": False}},
+        )),
+        ("default", {"prompt_tokens_details": {"cached_tokens": 64}, "prompt_tokens": 100, "total_tokens": 102},
+         (".0000075600000000000005", ".00000756"), _MISTRAL_SMALL_4),
+        ("default", {"completion_tokens_details": {"reasoning_tokens": 1}},
          (_MISTRAL_STANDARD, _MISTRAL_STANDARD), _MISTRAL_SMALL_4),
         ("default", {"service_tier": "priority", "cost": .03}, (".03", ".03"), _MISTRAL_SMALL_4),
-        ("cost_disabled", {"service_tier": "standard", "cost": .03}, (None, None), _MISTRAL_SMALL_4),
+        ("cost_disabled", {"cost": .03}, (None, None), _MISTRAL_SMALL_4),
+    )),
+    *(("mistral/mistral-medium-latest", *_MISTRAL_CHAT[1:], "default", "chat", True,
+       {"service_tier": "standard", "prompt_tokens": 100, "total_tokens": 102, **usage}, costs, served)
+      for usage, costs, served in (
+        *((usage, costs, served) for served, (usage, costs) in product(("mistral-medium-2604", "mistral-medium-3-5"), (
+            ({}, (".00016500000000000003", ".000165")),
+            ({"prompt_tokens_details": {"cached_tokens": 64}}, (".0000786", ".0000786")),
+        ))),
+        ({}, (".00016500000000000003", None), "mistral-medium-latest"),
+        ({}, (".000016199999999999997", None), _MISTRAL_SMALL_4),
+        ({"cache_read_input_tokens": 1}, (".00016365000000000002", None), "mistral-medium-2604"),
+        ({"prompt_tokens_details": {"cached_tokens": 101}}, (".00003015", None), "mistral-medium-2604"),
     )),
     *((f"{name}/model", name.upper(), f"{name.upper()}_API_BASE", variant, "chat", True, {}, None, None)
       for name, variant in product(
@@ -2271,18 +2279,15 @@ _MISTRAL_STANDARD = ".00000135"
 @pytest.mark.usefixtures("native_endpoint_runtime")
 async def test_named_compatible_chat_wire(monkeypatch, model, key_prefix, base_env, variant, entrypoint, with_headers,
                                           extra_usage, costs, served_model):
-    base_url = {"default": None, "cost_disabled": None, "direct": "https://api.x.ai/v1",
-                "direct_terminal": "https://api.x.ai/v1/chat/completions/",
-                "mistral_origin": "https://api.mistral.ai", "mistral_versioned": "https://api.mistral.ai/v1/",
-                "mistral_foreign_reply": None, "mistral_tier_conflict": None,
-                "full": "https://owned.invalid/relay/chat/completions/",
-                "together": "https://owned.invalid/v1", "double_slash": "https://owned.invalid/v1//"
-                }.get(variant, "https://owned.invalid/gateway/v2")
+    base_url = {**dict.fromkeys(("default", "cost_disabled", "mistral_foreign_reply", "mistral_tier_conflict")),
+        "direct": "https://api.x.ai/v1", "direct_terminal": "https://api.x.ai/v1/chat/completions/",
+        "mistral_origin": "https://api.mistral.ai", "mistral_versioned": "https://api.mistral.ai/v1/",
+        "full": "https://owned.invalid/relay/chat/completions/", "together": "https://owned.invalid/v1",
+        "double_slash": "https://owned.invalid/v1//",
+    }.get(variant, "https://owned.invalid/gateway/v2")
     custom = key_prefix == "OPENAI"
-    overrides = {
-        "LITELLM.EXTRA_HEADERS": '{"X-Request":"handler-value"}' if with_headers else None,
-        "config.output_run_cost": costs is not None and variant != "cost_disabled",
-    }
+    overrides = {"LITELLM.EXTRA_HEADERS": '{"X-Request":"handler-value"}' if with_headers else None,
+                 "config.output_run_cost": costs is not None and variant != "cost_disabled"}
     if custom:
         overrides.update({"OPENAI.API_BASE": base_url, "OPENAI.KEY": "handler-key"})
         monkeypatch.setenv("OPENAI_ORG_ID", "captured-org")
@@ -2316,17 +2321,14 @@ async def test_named_compatible_chat_wire(monkeypatch, model, key_prefix, base_e
                      [request.headers.get_list(name) for name in (
                          "authorization", "x-request", "openai-organization", "openai-project", "x-sdk", "x-foreign",
                      )]))
-        response = _sdk_chat_response(
-            request, model=served_model or model.partition("/")[2], content=" visible result ", completion_tokens=2,
-            **extra_usage,
-        )
+        response = _sdk_chat_response(request, model=served_model or model.partition("/")[2],
+                                      content=" visible result ", completion_tokens=2, **extra_usage)
         if variant == "mistral_foreign_reply" and len(sent) > 1:
             response.request = httpx.Request(request.method, request.url.copy_with(host="foreign.invalid"),
                                             headers=request.headers)
         if variant == "mistral_tier_conflict":
-            response = httpx.Response(200, request=request, json={**response.json(), "service_tier": "priority"})
+            return httpx.Response(200, request=request, json={**response.json(), "service_tier": "priority"})
         return response
-
     transport = httpx.MockTransport(respond)
     monkeypatch.setattr(httpx.AsyncClient, "send", lambda client, request, **_: transport.handle_async_request(request))
     monkeypatch.setattr(httpx.Client, "send", lambda client, request, **_: transport.handle_request(request))
@@ -2338,8 +2340,7 @@ async def test_named_compatible_chat_wire(monkeypatch, model, key_prefix, base_e
     account_headers = [["captured-org"], ["captured-project"], ["captured-sdk"]] if custom else [[], [], []]
     assert sent[0][-1] == [[f"Bearer {bearer}"], ["handler-value"] if with_headers else [], *account_headers, []]
     if variant in ("together", "mistral_origin", "mistral_versioned"):
-        host = "owned.invalid" if variant == "together" else "api.mistral.ai"
-        assert sent[0][0] == f"https://{host}/v1/chat/completions"
+        assert sent[0][0] == f"{base_url.rstrip('/').removesuffix('/v1')}/v1/chat/completions"
     if entrypoint == "probe":
         return
     assert legacy == (" visible result ", "stop")
@@ -2356,9 +2357,8 @@ async def test_named_compatible_chat_wire(monkeypatch, model, key_prefix, base_e
     )
     assert len(sent) == 2 and sent[0] == sent[1]
     assert (result.text, result.finish_reason) == legacy
-    assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (
-        extra_usage.get("prompt_tokens", 1), 2, extra_usage.get("total_tokens", 3),
-    )
+    expected_usage = (extra_usage.get("prompt_tokens", 1), 2, extra_usage.get("total_tokens", 3))
+    assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == expected_usage
     if costs is not None:
         legacy_cost, candidate_cost = (Decimal(cost) if cost is not None else None for cost in costs)
         assert (run.known_cost_call_count, run.total_cost_usd) == (bool(legacy_cost), legacy_cost or Decimal(0))

@@ -185,7 +185,7 @@ def _build_named_compatible_chat(
             and base_url == COMPATIBLE_CHAT_BASE_URLS[provider]
         ) else None,
         verify_mistral_usage=(
-            (provider, model) == ("mistral", "mistral-small-latest")
+            provider == "mistral" and model in MISTRAL_CHAT_MODELS
             and base_url == COMPATIBLE_CHAT_BASE_URLS["mistral"]
         ),
     )
