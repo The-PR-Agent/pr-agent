@@ -165,14 +165,15 @@ def test_get_tracer_lru_cache_identity(monkeypatch):
     assert tracer_module.get_tracer() is tracer_module.get_tracer()
 
 
-@pytest.mark.parametrize(("override", "expected_host", "prefix"), [
-    ("callback.invalid/prefix/", "callback.invalid", "/prefix"), ("", "root.invalid", ""),
+@pytest.mark.parametrize(("base", "override", "expected_host", "prefix"), [
+    ("", "callback.invalid/prefix/", "callback.invalid", "/prefix"), ("root.invalid", "", "root.invalid", ""),
+    ("root.invalid", "callback.invalid", "callback.invalid", ""), ("", "", "us.cloud.langfuse.com", ""),
 ])
-def test_private_langfuse_exporter_targets_only_its_host(monkeypatch, override, expected_host, prefix):
-    host = {"LANGFUSE_HOST": "root.invalid", "LANGFUSE_BASE_URL": "https://sdk.invalid", "LANGFUSE_OTEL_HOST": override,
+def test_private_langfuse_exporter_targets_only_its_host(monkeypatch, base, override, expected_host, prefix):
+    host = {"LANGFUSE_HOST": base, "LANGFUSE_BASE_URL": "https://sdk.invalid", "LANGFUSE_OTEL_HOST": override,
             "LANGFUSE_PUBLIC_KEY": "pk-fixture", "LANGFUSE_SECRET_KEY": "sk-fixture"}
     create = langfuse_exporter.LangfuseSpanExporter.from_host_environment
-    for key in ("LANGFUSE_HOST", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY"):
+    for key in ("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY"):
         assert create(host | {key: ""}, timeout=3) is None
     transport = mock.MagicMock()
     tls = mock.Mock(return_value=transport)

@@ -112,12 +112,12 @@ class LangfuseSpanExporter(_HTTPSpanExporter):
     @classmethod
     def from_host_environment(cls, environment: Mapping[str, str], *, timeout: float) -> Self | None:
         """Capture the trusted MOSAICO Langfuse configuration supplied by the host."""
-        host = environment.get("LANGFUSE_HOST")
-        public_key = environment.get("LANGFUSE_PUBLIC_KEY")
-        secret_key = environment.get("LANGFUSE_SECRET_KEY")
-        if not (host and public_key and secret_key):
+        public_key, secret_key = environment.get("LANGFUSE_PUBLIC_KEY"), environment.get("LANGFUSE_SECRET_KEY")
+        if not (public_key and secret_key):
             return None
-        return cls(environment.get("LANGFUSE_OTEL_HOST") or host, public_key, secret_key, timeout=timeout)
+        host = environment.get("LANGFUSE_OTEL_HOST") or environment.get("LANGFUSE_HOST")
+        host = host or "https://us.cloud.langfuse.com"
+        return cls(host, public_key, secret_key, timeout=timeout)
 
     def __init__(self, host: str, public_key: str, secret_key: str, *, timeout: float):
         if not (public_key and secret_key):

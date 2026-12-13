@@ -5,10 +5,11 @@ import subprocess
 import sys
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from contextvars import copy_context
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from starlette_context import context, request_cycle_context
@@ -53,11 +54,7 @@ def _run_with_result(monkeypatch, result, *, propagate_command_errors, recorded_
 
     monkeypatch.setattr(cli, "get_settings", lambda: fake_settings)
     monkeypatch.setattr(cli, "litellm_callbacks_registered", lambda: False)
-    monkeypatch.setattr(
-        cli,
-        "PRAgent",
-        lambda: SimpleNamespace(handle_request=fake_handle_request),
-    )
+    monkeypatch.setattr(cli, "PRAgent", lambda: SimpleNamespace(handle_request=fake_handle_request))
     monkeypatch.setattr(cli, "inject_artifact_context", lambda: None)
 
     return cli.run(inargs=["--pr_url=https://example.com/org/repo/pull/1", "review"])
@@ -135,46 +132,44 @@ def test_run_reads_effective_setting_after_dispatch(monkeypatch):
         return False
 
     monkeypatch.setattr(cli, "get_settings", lambda: fake_settings)
-    monkeypatch.setattr(
-        cli,
-        "PRAgent",
-        lambda: SimpleNamespace(handle_request=fake_handle_request),
-    )
+    monkeypatch.setattr(cli, "PRAgent", lambda: SimpleNamespace(handle_request=fake_handle_request))
     monkeypatch.setattr(cli, "inject_artifact_context", lambda: None)
     monkeypatch.setattr(cli, "litellm_callbacks_registered", lambda: False)
 
     assert cli.run(inargs=["--pr_url=https://example.com/org/repo/pull/1", "review"]) == 1
 
 
-def test_run_drains_callbacks_before_returning_failure_status(monkeypatch):
-    events = []
-    fake_settings = SimpleNamespace(
-        config={"propagate_command_errors": True},
-        litellm={},
-        set=MagicMock(),
-    )
+@pytest.mark.parametrize("native", [False, True])
+def test_run_drains_callbacks_before_returning_failure_status(monkeypatch, native):
+    events, tracing = [], object()
+    settings = SimpleNamespace(config={"propagate_command_errors": True}, litellm={}, set=MagicMock())
 
-    async def fake_handle_request(*_args, **_kwargs):
+    async def handle_request(*args, **kwargs):
         events.append("request")
         return False
 
-    async def fake_drain(*_args, **_kwargs):
-        events.append("drain")
+    @asynccontextmanager
+    async def owner(*args, **kwargs):
+        events.append("open")
+        try:
+            yield tracing
+        finally:
+            events.append("close")
 
-    monkeypatch.setattr(cli, "get_settings", lambda: fake_settings)
-    monkeypatch.setattr(
-        cli,
-        "PRAgent",
-        lambda: SimpleNamespace(handle_request=fake_handle_request),
-    )
+    factory = MagicMock(return_value=object()) if native else None
+    agent = MagicMock(return_value=SimpleNamespace(handle_request=handle_request))
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
+    monkeypatch.setattr(cli, "global_settings", {})
+    monkeypatch.setattr(cli, "PRAgent", agent)
     monkeypatch.setattr(cli, "inject_artifact_context", lambda: None)
     monkeypatch.setattr(cli, "litellm_callbacks_registered", lambda: True)
-    monkeypatch.setattr(cli, "drain_litellm_callbacks", fake_drain)
-
-    status = cli.run(inargs=["--pr_url=https://example.com/org/repo/pull/1", "review"])
-
-    events.append(f"status:{status}")
-    assert events == ["request", "drain", "status:1"]
+    monkeypatch.setattr(cli, "drain_litellm_callbacks", AsyncMock(side_effect=lambda *_: events.append("drain")))
+    monkeypatch.setattr("pr_agent.telemetry.attempt_tracing.host_attempt_tracing", owner)
+    assert cli.run(inargs=["--pr_url=https://example.com/org/repo/pull/1", "review"], native_handler=factory) == 1
+    assert events == (["open", "request", "close"] if native else ["request", "drain"])
+    if native:
+        factory.assert_called_once_with(tracing)
+        agent.assert_called_once_with(ai_handler=factory.return_value)
 
 
 @pytest.mark.parametrize(
@@ -322,11 +317,7 @@ def test_run_restores_propagation_setting_when_callback_drain_raises(monkeypatch
     async def failing_drain(*_args, **_kwargs):
         raise RuntimeError("controlled callback failure")
 
-    monkeypatch.setattr(
-        cli,
-        "PRAgent",
-        lambda: SimpleNamespace(handle_request=fake_handle_request),
-    )
+    monkeypatch.setattr(cli, "PRAgent", lambda: SimpleNamespace(handle_request=fake_handle_request))
     monkeypatch.setattr(cli, "inject_artifact_context", lambda: None)
     monkeypatch.setattr(cli, "litellm_callbacks_registered", lambda: True)
     monkeypatch.setattr(cli, "drain_litellm_callbacks", failing_drain)

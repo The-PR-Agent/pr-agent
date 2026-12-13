@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
+import asyncio
+from contextlib import ExitStack, asynccontextmanager, contextmanager
+from math import isfinite
+from time import monotonic
 from typing import TYPE_CHECKING
 
+from pr_agent.algo.setting_utils import normalize_setting_list
+from pr_agent.log import get_logger
 from pr_agent.telemetry.langfuse_attempt import LangfuseBinding
-from pr_agent.telemetry.langsmith_attempt import LangSmithBinding
+from pr_agent.telemetry.langfuse_exporter import LangfuseSpanExporter
+from pr_agent.telemetry.langfuse_lifecycle import LangfuseTracerOwner
+from pr_agent.telemetry.langsmith_attempt import LangSmithBinding, open_langsmith_tracing
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 
 
 class _SharedAttempt:
@@ -55,3 +62,64 @@ class TracingGroup:
 
 
 AttemptTracing = LangfuseBinding | LangSmithBinding | TracingGroup
+
+
+def _open_langfuse(environment: Mapping[str, str], host_settings, *, timeout: float):
+    """Capture the host's Langfuse destination and ``langfuse_otel`` selection as the tracer owner and binding."""
+    success, failure = (
+        "langfuse_otel" in normalize_setting_list(host_settings.get(key))
+        for key in ("LITELLM.SUCCESS_CALLBACK", "LITELLM.FAILURE_CALLBACK")
+    )
+    exporter = LangfuseSpanExporter.from_host_environment(environment, timeout=timeout) if success or failure else None
+    if exporter is None:
+        return None
+    owner = LangfuseTracerOwner(exporter)
+    try:
+        return owner, LangfuseBinding(
+            tracer=owner.tracer, environment=environment.get("LANGFUSE_TRACING_ENVIRONMENT") or None,
+            record_success=success, record_failure=failure,
+        )
+    except Exception:
+        owner.close(monotonic())
+        raise
+
+
+@asynccontextmanager
+async def host_attempt_tracing(
+    environment: Mapping[str, str], host_settings, *, run_name: str | None = None, tags: Sequence[str] = (),
+) -> AsyncIterator[TracingGroup | None]:
+    """Open the LangSmith and Langfuse destinations the host selected and close each on every exit of the block.
+
+    Only the host's environment and settings choose a destination. Each owner drains in its own worker thread against
+    one absolute deadline, so neither the event loop nor the other destination waits on a slow one. A destination that
+    cannot be opened is logged by error type and skipped, so the command result is unchanged. Nothing selected yields
+    ``None``.
+    """
+    try:
+        seconds = float(host_settings.get("LITELLM.CALLBACK_TIMEOUT_SECONDS", 30))
+    except (TypeError, ValueError, OverflowError):
+        seconds = 30.0
+    seconds = max(0.0, seconds) if isfinite(seconds) else 30.0
+    # A zero drain budget skips waiting for export, while request-time sends still need a socket timeout.
+    export_timeout = seconds or 30.0
+    owners, bindings = [], []
+    try:
+        for name, open_destination in (
+            ("LangSmith", lambda: open_langsmith_tracing(
+                environment, host_settings, timeout=export_timeout, run_name=run_name, tags=tags)),
+            ("Langfuse", lambda: _open_langfuse(environment, host_settings, timeout=export_timeout)),
+        ):
+            try:
+                if opened := open_destination():
+                    owners.append(opened[0])
+                    bindings.append(opened[1])
+            except Exception as exc:
+                get_logger().warning(f"Failed to open the {name} tracing: {type(exc).__name__}")
+        yield TracingGroup(*bindings) if bindings else None
+    finally:
+        deadline = monotonic() + seconds
+        drained = await asyncio.shield(asyncio.gather(
+            *(asyncio.to_thread(owner.close, deadline) for owner in owners), return_exceptions=True,
+        ))
+        if seconds and any(result is not True for result in drained):
+            get_logger().warning("Tracing did not finish draining before its deadline")
