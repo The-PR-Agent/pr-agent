@@ -31,6 +31,7 @@ from pr_agent.algo.ai_handlers.provider_settings import (
     capture_openai_header_defaults,
     capture_openai_request_options,
     capture_request_headers,
+    capture_streaming_settings,
     coerce_request_tokens,
     coerce_string_list_config,
     configured_request_output_cap,
@@ -566,8 +567,18 @@ def _capture_openrouter_route(settings, models: tuple[str, ...], request_headers
             "transport_model": f"openrouter/{model}" if slug in _OPENROUTER_ROUTERS else model,
             "temperature": slug in _OPENROUTER_SAMPLED and not any(_listed(c, no_temperature) for c in (model, family)),
         }
-    return {"api_key": key, "headers": _openrouter_attribution_headers(request_headers), "models": controls,
-            **_capture_openrouter_controls(settings)}
+    provider, substrings = capture_streaming_settings(
+        lambda: settings, warn=lambda message: get_logger().warning(message),
+    )
+    custom_provider = str(settings.get("LITELLM.CUSTOM_LLM_PROVIDER", None) or "").strip().lower()
+    streaming = custom_provider == provider == "openrouter" and any(
+        substring in (base or _OPENROUTER_BASE_URL) for substring in substrings
+    )
+    headers = _openrouter_attribution_headers(request_headers)
+    if custom_provider == "openrouter" and "accept" not in names:
+        headers["Accept"] = "*/*"
+    return {"api_key": key, "headers": headers, "models": controls,
+            "streaming": streaming, **_capture_openrouter_controls(settings)}
 
 
 def _bedrock_target(model: object) -> tuple[str, str | None] | None:
@@ -1574,9 +1585,11 @@ class AgentAIHandler(BaseAiHandler):
 
         settings = get_settings()
         is_azure = settings.get("OPENAI.API_TYPE", None) == "azure" or bool(settings.get("AZURE_AD.CLIENT_ID", None))
+        custom_provider = str(settings.get("LITELLM.CUSTOM_LLM_PROVIDER", None) or "").strip().lower()
         unsupported = [
             name for name in _UNSUPPORTED_SETTINGS
             if settings.get(name, None) and not (is_azure and name in _AZURE_SETTINGS)
+            and not (name == "LITELLM.CUSTOM_LLM_PROVIDER" and custom_provider == "openrouter")
         ]
         if is_azure and settings.get("CONFIG.ADDITIONAL_REASONING_EFFORT_MODELS", None):
             unsupported.append("CONFIG.ADDITIONAL_REASONING_EFFORT_MODELS")
@@ -1596,6 +1609,8 @@ class AgentAIHandler(BaseAiHandler):
         is_openrouter = not is_azure and any(
             isinstance(model, str) and model.startswith("openrouter/") for model in models
         )
+        if custom_provider == "openrouter" and not is_openrouter:
+            raise ValueError("AgentAIHandler does not support the configured LITELLM.CUSTOM_LLM_PROVIDER")
         is_vercel = not is_azure and any(
             isinstance(model, str) and model.startswith("vercel_ai_gateway/") for model in models
         )
@@ -2158,7 +2173,7 @@ class AgentAIHandler(BaseAiHandler):
 
             request = CompletionRequest(
                 model=routed, transport_model=routed, messages=[{"role": "system", "content": "Say ping"}],
-                timeout=timeout, streaming=False, max_tokens=max_tokens,
+                timeout=timeout, streaming=self._openrouter["streaming"], max_tokens=max_tokens,
             )
             await complete_openrouter_chat(
                 request, route, base_url=self._base_url, api_key=self._api_key,
@@ -2217,7 +2232,8 @@ class AgentAIHandler(BaseAiHandler):
 
             routed, route, credentials = self._route(model)
             request = CompletionRequest(
-                model=routed, transport_model=routed, messages=messages, timeout=self._timeout, streaming=False,
+                model=routed, transport_model=routed, messages=messages, timeout=self._timeout,
+                streaming=self._openrouter["streaming"],
                 temperature=temperature if self._openrouter["models"][model]["temperature"] else None,
                 max_tokens=self._openrouter_output_limit(model) or None,
                 user=(request_user_field(redact_url=redact_credentials) or None) if self._send_request_user else None,

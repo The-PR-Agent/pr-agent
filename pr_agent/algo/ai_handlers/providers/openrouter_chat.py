@@ -19,6 +19,7 @@ from openrouter import OpenRouter
 from openrouter.errors import OpenRouterError
 from openrouter.utils import RetryConfig
 from openrouter.utils.eventstreaming import EventStreamAsync, stream_events_async
+from tiktoken import get_encoding
 
 from pr_agent.algo.ai_handlers.completion_errors import InterruptedStreamError
 from pr_agent.algo.ai_handlers.completion_results import normalize_finish_reason
@@ -177,7 +178,52 @@ class _OpenRouterHTTPClient:
         await self._client.aclose()
 
 
+def _estimate_stream_usage(
+    messages: list[dict], content: list[str], reasoning: list[str],
+) -> UsageMetadata | None:
+    """Rebuild usage for a text stream that ends without provider token counts."""
+    try:
+        encoding = get_encoding("cl100k_base")
+
+        def count(text: str) -> int:
+            # Match the legacy chunk size and bound the work of BPE on long runs of one character.
+            return sum(
+                len(encoding.encode(text[start:start + 1024], disallowed_special=()))
+                for start in range(0, len(text), 1024)
+            )
+
+        input_tokens = 3 + sum(3 + count(message["role"]) + count(message["content"]) for message in messages)
+        reasoning_tokens = count("".join(reasoning))
+        output_tokens = count("".join(content)) + reasoning_tokens
+    except Exception:
+        # A missing offline tokenizer must not discard an otherwise complete answer.
+        return None
+    usage: UsageMetadata = {
+        "input_tokens": input_tokens, "output_tokens": output_tokens, "total_tokens": input_tokens + output_tokens,
+    }
+    if reasoning_tokens:
+        usage["output_token_details"] = {"reasoning": reasoning_tokens}
+    return usage
+
+
+def _merge_stream_usage(previous: dict, report: dict) -> dict:
+    """Keep previously reported counts and cost when later cumulative usage omits them."""
+    # Parse each event so a malformed count causes the same-model retry even if a later event is valid.
+    counts = _create_usage_metadata(report)
+    merged = previous | {key: value for key, value in report.items() if value is not None and key != "total_tokens"}
+    for key, alias in (("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens")):
+        count = counts[alias]
+        if report.get(key, report.get(alias)) is not None and (count > 0 or key not in previous):
+            merged[key] = count
+        elif key in previous:
+            merged[key] = previous[key]
+        merged.pop(alias, None)
+    return merged
+
+
 class _OpenRouterChatModel(ChatOpenRouter):
+    stream_probe: bool = False
+
     def _create_chat_result(self, response):
         result = super()._create_chat_result(response)
         for generation in result.generations:
@@ -195,11 +241,14 @@ class _OpenRouterChatModel(ChatOpenRouter):
             raise _stream_interruption()
 
         finish = usage = failure = None
+        saw_event = False
+        content, reasoning = [], []
         # Keep the SDK request and SSE framing. Read each event before LangChain merges
         # chunks so the latest cumulative usage and cost replace the earlier reports.
         async with sdk_stream, aclosing(stream_events_async(sdk_stream.response, json.loads)) as events:
             try:
                 async for event in events:
+                    saw_event = True
                     data = event["data"]
                     if data == "[DONE]":
                         finish = finish or "stop"
@@ -209,16 +258,26 @@ class _OpenRouterChatModel(ChatOpenRouter):
                     if error := data.get("error"):
                         raise _stream_provider_error(error)
                     if isinstance(report := data.get("usage"), dict):
-                        usage = report
+                        try:
+                            usage = _merge_stream_usage(usage or {}, report)
+                        except (AttributeError, ValueError, TypeError, OverflowError):
+                            failure = _stream_interruption()
+                            break
                     choices = data.get("choices")
                     if not choices:
                         continue
                     if not isinstance(choices, list) or not isinstance(choice := choices[0], dict):
-                        raise _response_error(400)
+                        raise _stream_interruption()
                     if isinstance(reason := choice.get("finish_reason"), str) and reason:
                         finish = reason
                     delta = choice.get("delta")
-                    if isinstance(delta, dict) and isinstance(text := delta.get("content"), str) and text:
+                    if not isinstance(delta, dict):
+                        continue
+                    if not self.stream_probe and isinstance(thought := delta.get("reasoning"), str) and thought:
+                        reasoning.append(thought)
+                    if isinstance(text := delta.get("content"), str) and text:
+                        if not self.stream_probe:
+                            content.append(text)
                         chunk = ChatGenerationChunk(message=AIMessageChunk(content=text))
                         if run_manager:
                             await run_manager.on_llm_new_token(text, chunk=chunk)
@@ -234,17 +293,17 @@ class _OpenRouterChatModel(ChatOpenRouter):
                 failure = _response_error(400)
         if failure is not None:
             raise failure
-        if not finish:
+        if not finish and (not self.stream_probe or saw_event):
             raise _stream_interruption()
         finish = normalize_finish_reason(finish)
         if finish not in ("length", "content_filter", "tool_calls", "function_call"):
             finish = "stop"
-        try:
-            normalized_usage = _create_usage_metadata(usage) if usage is not None else None
-        except (AttributeError, ValueError, TypeError, OverflowError):
-            failure = _response_error(400)
-        if failure is not None:
-            raise failure
+        if usage is not None:
+            normalized_usage = _create_usage_metadata(usage)
+        elif self.stream_probe:
+            normalized_usage = None
+        else:
+            normalized_usage = _estimate_stream_usage(message_dicts, content, reasoning)
         yield ChatGenerationChunk(
             message=AIMessageChunk(content="", usage_metadata=normalized_usage),
             generation_info={"finish_reason": finish, "token_usage": usage},
@@ -297,7 +356,7 @@ async def complete_openrouter_chat(
             )
             return _OpenRouterChatModel(
                 model=model, client=sdk, api_key=api_key, base_url=base_url, max_retries=0,
-                app_url=None, app_title=None, session_id=None, streaming=request.streaming,
+                app_url=None, app_title=None, session_id=None, streaming=request.streaming, stream_probe=probe,
                 temperature=request.temperature, max_tokens=request.max_tokens,
                 reasoning=request.openrouter_reasoning, openrouter_provider=request.openrouter_provider,
                 model_kwargs={"user": request.user} if request.user is not None else {},
