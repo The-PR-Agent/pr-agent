@@ -1,4 +1,4 @@
-"""USD tariff for prepared direct Gemini Developer API non-streaming text responses."""
+"""USD tariff for prepared direct Gemini Developer API text responses."""
 
 from __future__ import annotations
 
@@ -83,7 +83,7 @@ def estimate_gemini_developer_cost(
     if (
         billed_as is None or not isinstance(basis, dict) or not isinstance(base_url, str)
         or route.provider != "gemini" or route.transport != "gemini" or route.transport_model != request.transport_model
-        or request.streaming or request.service_tier is not None or not _is_first_party(base_url)
+        or request.service_tier is not None or not _is_first_party(base_url)
         or not basis.get("text_only") or not basis.get("standard_tier")
     ):
         return None

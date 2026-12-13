@@ -162,6 +162,22 @@ def _stream_usage(reported: object, system: str, user: str, text: str, thoughts:
     return usage
 
 
+def _stream_cost_basis(served: str | None, reported: object) -> dict[str, object] | None:
+    """Price only a settled stream with one served model; the nonstream basis and tariff apply unchanged."""
+    from google.genai import types
+    from google.genai.models import _GenerateContentResponse_from_mldev
+
+    if served is None or not isinstance(reported, dict):
+        return None
+    try:
+        payload = types.GenerateContentResponse.model_validate(
+            _GenerateContentResponse_from_mldev({"modelVersion": served, "usageMetadata": reported})
+        )
+        return None if payload.usage_metadata is None else gemini_cost_basis(payload, reported)
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
 class _GeminiChat(BaseChatModel):
     http_client: httpx.AsyncClient = Field(exclude=True, repr=False)
     api_key: SecretStr | None = Field(exclude=True)
@@ -266,8 +282,11 @@ class _GeminiChat(BaseChatModel):
         path = f"models/{self.model_name}:streamGenerateContent?alt=sse"
         text: list[str] = []
         thoughts: list[str] = []
+        served: str | None = None
+        consistent_model = True
         finish = reported = failure = None
-        candidate_seen = event_seen = function_call_seen = opened = False
+        candidate_seen = function_call_seen = opened = False
+        events = usage_at = candidate_at = 0
         async with self._request_sender(path, body, stream=True) as send:
             try:
                 try:
@@ -278,12 +297,17 @@ class _GeminiChat(BaseChatModel):
                 opened = True
                 async with aclosing(stream):
                     async for event in stream:
-                        event_seen = True
+                        events += 1
                         data = json.loads(event.body)
                         if not isinstance(data, dict):
                             raise _stream_interruption()
+                        if (version := data.get("modelVersion")) is not None:
+                            if not isinstance(version, str) or (served is not None and served != version):
+                                consistent_model = False
+                            else:
+                                served = version
                         if data.get("usageMetadata") is not None:
-                            reported = data["usageMetadata"]
+                            reported, usage_at = data["usageMetadata"], events
                         feedback = data.get("promptFeedback")
                         if isinstance(feedback, dict) and "blockReason" in feedback:
                             candidate_seen, finish = True, "SAFETY"
@@ -292,7 +316,7 @@ class _GeminiChat(BaseChatModel):
                             continue
                         if not isinstance(candidates, list) or not isinstance(candidate := candidates[0], dict):
                             raise _stream_interruption()
-                        candidate_seen = True
+                        candidate_seen, candidate_at = True, events
                         if isinstance(reason := candidate.get("finishReason"), str) and reason:
                             finish = reason
                         content = candidate.get("content")
@@ -325,12 +349,20 @@ class _GeminiChat(BaseChatModel):
         if failure is not None:
             raise failure
         # Legacy health accepts a successful response with no parsed events.
-        if not candidate_seen and (not self.probe or event_seen):
+        if not candidate_seen and (not self.probe or events):
             raise _stream_interruption()
         visible = "".join(text)
         reason = "tool_calls" if function_call_seen else _normalized_finish(finish)
         usage = None if self.probe else _stream_usage(reported, system, user, visible, "".join(thoughts))
-        message = AIMessage(content=visible, usage_metadata=usage, response_metadata={"finish_reason": reason})
+        metadata: dict[str, object] = {"finish_reason": reason}
+        # The last usage must arrive with or after the last candidate and a finish, as the provider's final count.
+        if (
+            not self.probe and consistent_model and not function_call_seen
+            and finish is not None and finish not in _BLOCKED_REASONS and usage_at >= candidate_at > 0
+        ):
+            if basis := _stream_cost_basis(served, reported):
+                metadata["gemini_cost_basis"] = basis
+        message = AIMessage(content=visible, usage_metadata=usage, response_metadata=metadata)
         return ChatResult(generations=[ChatGeneration(message=message, generation_info={"finish_reason": reason})])
 
     async def _agenerate(self, messages: list[BaseMessage], **kwargs) -> ChatResult:
