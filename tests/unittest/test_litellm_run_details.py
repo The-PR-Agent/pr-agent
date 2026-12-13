@@ -293,9 +293,9 @@ async def test_prepared_anthropic_text_cost(monkeypatch, model, usage, call, exp
     for field in ("cache_read_input_tokens", "cache_creation_input_tokens"):
         assert result.reported_cache_tokens.get(field, 0) == max(body_usage[field] or 0, 0)
     assert result.cost_usd == (Decimal(expected) if expected is not None else None)
-    assert estimate_anthropic_messages_cost(
-        replace(request, streaming=True), endpoint, "fixture-key", None, {"model_name": model, "usage": body_usage},
-    ) is None
+    assert estimate_anthropic_messages_cost(replace(request, streaming=True), endpoint,
+        options["api_key"] or options.get("auth_token", ""), options.get("extra_headers"),
+        {"model_name": served, "usage": body_usage}) == (Decimal("0.374") if "auth_token" in call else result.cost_usd)
 
 
 @pytest.mark.parametrize("response", (MockResponse("resp", "stop"), None))

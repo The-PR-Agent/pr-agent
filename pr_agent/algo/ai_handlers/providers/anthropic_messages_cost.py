@@ -1,4 +1,4 @@
-"""USD tariff for prepared direct Anthropic nonstream Messages."""
+"""USD tariff for prepared direct Anthropic Messages."""
 
 from __future__ import annotations
 
@@ -23,17 +23,17 @@ _STANDARD_RATES = {
 
 
 def estimate_anthropic_messages_cost(
-    request: CompletionRequest, base_url: str, api_key: str, extra_headers: Mapping[str, str] | None, metadata: dict,
+    request: CompletionRequest, base_url: str, credential: str, extra_headers: Mapping[str, str] | None, metadata: dict,
 ) -> Decimal | None:
     """Estimate a finalized direct Messages response from its Standard global usage."""
     model = request.transport_model.removeprefix("anthropic/")
     rates = _STANDARD_RATES.get(model)
     usage = metadata.get("usage")
     if (
-        rates is None or base_url.rstrip("/") != "https://api.anthropic.com" or request.streaming
+        rates is None or base_url.rstrip("/") != "https://api.anthropic.com"
         or metadata.get("model_name") != model or not isinstance(usage, dict)
-        # Subscription bearers and host auth or beta overrides do not prove a metered Standard API request.
-        or not api_key or api_key.startswith("sk-ant-oat")
+        # Subscription auth and host auth or beta overrides do not prove a metered Standard request.
+        or not credential or credential.startswith(("sk-ant-oat", "oidc/"))
         or {name.lower() for name in extra_headers or ()} & {"anthropic-beta", "authorization", "x-api-key"}
         # Priority, Batch, fast, and regional inference have separate tariffs.
         or usage.get("service_tier") not in (None, "standard") or usage.get("speed") not in (None, "standard")

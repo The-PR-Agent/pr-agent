@@ -354,7 +354,7 @@ def _capture_anthropic_route(settings, models: tuple[str, ...], request_headers:
         or credential.startswith(("oidc/", "sk-ant-oat"))
     ):
         raise ValueError("Configured Anthropic AgentAIHandler requires a captured API key or literal bearer")
-    return {"api_key": key or "", "auth_token": token}
+    return {"api_key": key or "", "auth_token": token, "api_base": base or ""}
 
 
 def _gemini_model_name(model: object) -> str | None:
@@ -1556,7 +1556,7 @@ class AgentAIHandler(BaseAiHandler):
         self._account = {}
         self._azure = None
         self._openai_responses = None
-        self._openai_streaming = False
+        self._force_streaming = False
         self._anthropic = None
         self._gemini = None
         self._vertex = None
@@ -1597,7 +1597,10 @@ class AgentAIHandler(BaseAiHandler):
         unsupported = [
             name for name in _UNSUPPORTED_SETTINGS
             if settings.get(name, None) and not (is_azure and name in _AZURE_SETTINGS)
-            and not (name == "LITELLM.CUSTOM_LLM_PROVIDER" and custom_provider in ("openrouter", "openai", "azure"))
+            and not (
+                name == "LITELLM.CUSTOM_LLM_PROVIDER"
+                and custom_provider in ("openrouter", "openai", "azure", "anthropic")
+            )
         ]
         if is_azure and settings.get("CONFIG.ADDITIONAL_REASONING_EFFORT_MODELS", None):
             unsupported.append("CONFIG.ADDITIONAL_REASONING_EFFORT_MODELS")
@@ -1620,7 +1623,9 @@ class AgentAIHandler(BaseAiHandler):
         if (custom_provider == "openrouter" and not is_openrouter) or (
             custom_provider == "openai"
             and (is_azure or any(model not in DIRECT_OPENAI_CHAT_MODELS for model in models))
-        ) or (custom_provider == "azure" and not (is_azure and set(models) == {_AZURE_ROUTE_MODEL})):
+        ) or (custom_provider == "azure" and not (is_azure and set(models) == {_AZURE_ROUTE_MODEL})) or (
+            custom_provider == "anthropic" and not is_anthropic
+        ):
             raise ValueError("AgentAIHandler does not support the configured LITELLM.CUSTOM_LLM_PROVIDER")
         is_vercel = not is_azure and any(
             isinstance(model, str) and model.startswith("vercel_ai_gateway/") for model in models
@@ -1775,14 +1780,17 @@ class AgentAIHandler(BaseAiHandler):
                 if base_url.rstrip("/") != DIRECT_OPENAI_CHAT_BASE_URL:
                     raise ValueError("OpenAI Responses AgentAIHandler requires the direct OpenAI API base")
                 base_url = DIRECT_OPENAI_CHAT_BASE_URL
-        # Match the base LiteLLM uses for an explicit OpenAI or Azure transport, including the OpenAI default.
+        # Match the base LiteLLM uses for an explicit OpenAI, Azure or Anthropic transport, with the OpenAI default.
         stream_provider, stream_substrings = (
             capture_streaming_settings(lambda: settings, warn=lambda message: get_logger().warning(message))
-            if custom_provider in ("openai", "azure") else ("", [])
+            if custom_provider in ("openai", "azure", "anthropic") else ("", [])
         )
-        api_base = azure["api_base"] if azure else options.get("api_base") or DIRECT_OPENAI_CHAT_BASE_URL
+        api_base = (
+            azure["api_base"] if azure else anthropic["api_base"] if anthropic
+            else options.get("api_base") or DIRECT_OPENAI_CHAT_BASE_URL
+        )
         api_base = api_base.strip().lower() if isinstance(api_base, str) else ""
-        streaming = custom_provider == stream_provider and custom_provider in ("openai", "azure") and any(
+        streaming = custom_provider == stream_provider and custom_provider in ("openai", "azure", "anthropic") and any(
             substring in api_base for substring in stream_substrings
         )
         if streaming and tracing is not None:
@@ -1804,7 +1812,7 @@ class AgentAIHandler(BaseAiHandler):
         )
         handler._models = models
         handler._tracing = tracing
-        handler._openai_streaming = streaming
+        handler._force_streaming = streaming
         if azure:
             handler._api_key, handler._azure = azure["api_key"], azure
         handler._reasoning_effort = (
@@ -2216,7 +2224,7 @@ class AgentAIHandler(BaseAiHandler):
         credentials = await self._with_azure_client_secret(credentials)
         request = CompletionRequest(
             model=routed, transport_model=routed, messages=[{"role": "system", "content": "Say ping"}],
-            timeout=timeout, streaming=self._openai_streaming,
+            timeout=timeout, streaming=self._force_streaming,
             **{output_token_limit_param(routed, route.provider): max_tokens},
         )
         await probe_prepared_chat(
@@ -2244,7 +2252,7 @@ class AgentAIHandler(BaseAiHandler):
             control = self._anthropic[model]
             request = CompletionRequest(
                 model=routed, transport_model=routed, messages=messages, timeout=get_settings().config.ai_timeout,
-                streaming=False,
+                streaming=self._force_streaming,
                 temperature=temperature if control["temperature"] == "caller" else control["temperature"],
                 max_tokens=control["max_tokens"], thinking=control["thinking"], output_config=control["output_config"],
                 cache_control_injection_points=self._cache_points,
@@ -2455,7 +2463,7 @@ class AgentAIHandler(BaseAiHandler):
             request_temperature = temperature
         request = CompletionRequest(
             model=routed, transport_model=routed, messages=messages, timeout=self._timeout,
-            streaming=self._openai_streaming, reasoning_effort=effort, temperature=request_temperature,
+            streaming=self._force_streaming, reasoning_effort=effort, temperature=request_temperature,
             service_tier=self._service_tier, seed=seed,
             user=request_user,
             **(

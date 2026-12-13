@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import aclosing
 from functools import partial
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit, urlunsplit
@@ -22,6 +23,7 @@ from openai import (
     RateLimitError,
 )
 
+from pr_agent.algo.ai_handlers.completion_errors import InterruptedStreamError
 from pr_agent.algo.ai_handlers.completion_retry import retry_after_seconds
 from pr_agent.algo.ai_handlers.providers.anthropic_messages_cost import estimate_anthropic_messages_cost
 from pr_agent.log import get_logger
@@ -310,27 +312,89 @@ async def complete_anthropic_messages(
             raise failure from cause
 
     chat_model = ReconnectingAnthropicChatModel
+    opened = False
     if request.streaming:
-        from pr_agent.algo.ai_handlers.providers._anthropic_streaming import AnthropicStreamingChatModel
+        from pr_agent.algo.ai_handlers.providers._anthropic_streaming import (
+            AnthropicStreamingChatModel,
+            estimate_missing_anthropic_stream_usage,
+        )
 
-        chat_model = AnthropicStreamingChatModel
+        class ReconnectingStreamingChatModel(AnthropicStreamingChatModel):
+            async def _acreate(self, payload):
+                nonlocal opened
+                raw = await super()._acreate(payload)
+                opened = True
+                return raw
+
+            async def _astream(self, *args, **kwargs):
+                nonlocal opened
+                for reconnect in (True, False):
+                    opened = False
+                    response_parts: list[str] = []
+                    try:
+                        async with aclosing(super()._astream(*args, **kwargs)) as stream:
+                            async for chunk in stream:
+                                response_parts.append(chunk.text)
+                                if self._received_delta and not chunk.message.response_metadata.get("usage"):
+                                    usage = estimate_missing_anthropic_stream_usage(
+                                        messages, "".join(response_parts), self._unmetered_reasoning,
+                                    )
+                                    if usage is not None:
+                                        chunk.message.response_metadata["usage"] = usage
+                                        chunk.message.usage_metadata = {
+                                            **usage, "total_tokens": usage["input_tokens"] + usage["output_tokens"],
+                                        }
+                                yield chunk
+                        return
+                    except InterruptedStreamError:
+                        raise
+                    except Exception as error:
+                        if opened:
+                            # An opened stream that fails is an interrupted one, whatever the cause.
+                            failure = InterruptedStreamError(
+                                "Anthropic stream interrupted",
+                                request=httpx.Request("POST", "/v1/messages"), body=None,
+                            )
+                            cause = None
+                        elif isinstance(error, anthropic.APIStatusError | anthropic.APIConnectionError):
+                            failure, cause = _translate_sdk_error(error)
+                        else:
+                            raise
+                    if not (reconnect and isinstance(cause, httpx.ConnectError)):
+                        break
+                raise failure from cause
+
+        chat_model = ReconnectingStreamingChatModel
 
     async def build_model(client):
+        direct_stream = request.streaming and base_url.rstrip("/") == "https://api.anthropic.com"
+        if direct_stream:
+            # This request-owned client must use the captured credentials on the selected origin.
+            client.follow_redirects = False
+            client.auth = None
+            for name in ("authorization", "x-api-key", "proxy-authorization"):
+                client.headers.pop(name, None)
         sdk = _build_owned_client(
             base_url=base_url, api_key=api_key, auth_token=auth_token, timeout=request.timeout,
             extra_headers=extra_headers, http_client=client,
         )
+        if direct_stream:
+            # SDK construction can otherwise inherit an unused credential from the environment.
+            sdk.api_key = api_key or None
+            sdk.auth_token = None if api_key else auth_token
         return chat_model(
             model=model, max_tokens=max_tokens, temperature=request.temperature,
             thinking=request.thinking, output_config=request.output_config,
             async_client=sdk, api_key="", auth_token=None, max_retries=0, anthropic_proxy=None,
-            **({"streaming": True} if request.streaming else {}),
+            # The client timeout alone bounds a silent stream, as in the legacy request.
+            **({"streaming": True, "stream_chunk_timeout": None} if request.streaming else {}),
         )
 
+    credential = api_key or (auth_token or "" if request.streaming else "")
     try:
         return await complete_agent_attempt(
             request.model, messages, http_client_factory=http_client_factory, build_model=build_model,
-            estimate_cost=partial(estimate_anthropic_messages_cost, request, base_url, api_key, extra_headers),
+            estimate_cost=partial(estimate_anthropic_messages_cost, request, base_url, credential, extra_headers),
             cache_usage_key="usage",
         )
     except (anthropic.AuthenticationError, anthropic.RateLimitError) as error:
