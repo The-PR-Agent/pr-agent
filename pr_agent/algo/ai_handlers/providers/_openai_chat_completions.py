@@ -6,6 +6,7 @@ import re
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from json import JSONDecodeError
+from traceback import walk_tb
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 import httpx
@@ -14,6 +15,7 @@ from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
 from langchain_core.messages import AIMessageChunk, BaseMessage
 from langchain_core.outputs import ChatGenerationChunk
 from langchain_openai import ChatOpenAI
+from langchain_openai.chat_models.base import _create_usage_metadata
 from openai import (
     APIConnectionError,
     APIError,
@@ -30,6 +32,8 @@ from openai import (
 )
 from openai._legacy_response import LegacyAPIResponse
 from openai.types.chat import ChatCompletion
+from pydantic import TypeAdapter
+from tiktoken import get_encoding
 
 from pr_agent.algo.ai_handlers.completion_errors import InterruptedStreamError
 from pr_agent.algo.ai_handlers.completion_results import normalize_finish_reason
@@ -237,9 +241,10 @@ class OpenAIChatCompletionsClient(AsyncOpenAI):
     """Inspect complete Chat Completions before LangChain converts the choices."""
 
     _chat_status_provider: ChatStatusProvider | None = None
+    _direct_streaming = False
 
     async def _send_request(self, request: httpx.Request, *, stream: bool, **kwargs) -> httpx.Response:
-        if self._chat_status_provider in (
+        if self._direct_streaming or self._chat_status_provider in (
             "vercel_ai_gateway", "mistral", "deepseek", "xai", "together_ai", "fireworks_ai", "cerebras",
         ):
             kwargs.update(auth=None, follow_redirects=False)
@@ -252,7 +257,7 @@ class OpenAIChatCompletionsClient(AsyncOpenAI):
             # The legacy Mistral, DeepSeek, xAI, Together and Fireworks transports open one fresh connection first.
             return await super()._send_request(request, stream=stream, **kwargs)
         except (BrokenResourceError, EndOfStream):
-            if stream or self._chat_status_provider is None:
+            if self._chat_status_provider is None or (stream and not self._direct_streaming):
                 raise
         raise APIConnectionError(request=httpx.Request("POST", "/chat/completions"))
 
@@ -260,10 +265,20 @@ class OpenAIChatCompletionsClient(AsyncOpenAI):
         try:
             return await super().request(cast_to, options, stream=stream, stream_cls=stream_cls)
         except APIStatusError as error:
-            if (self._chat_status_provider is None or stream or error.response.is_success
-                    or not self._is_chat_completion(cast_to, error.response)):
+            if (self._chat_status_provider is None or error.response.is_success
+                    or (stream and not self._direct_streaming)
+                    or not self._is_chat_completion(ChatCompletion if stream else cast_to, error.response)):
                 raise
-            failure = _redacted_openai_status_error(error, self._chat_status_provider)
+            if self._direct_streaming and error.status_code == 504:
+                failure = APITimeoutError(request=httpx.Request("POST", "/chat/completions"))
+                failure.status_code = 504
+            elif (
+                self._direct_streaming and error.status_code == 500 and not error.response.content
+                and retry_after_seconds(error.response.headers) is None
+            ):
+                failure = _stream_interruption()
+            else:
+                failure = _redacted_openai_status_error(error, self._chat_status_provider)
         # Raise outside the SDK exception context, which also holds the original HTTPX exchange.
         raise failure
 
@@ -640,4 +655,141 @@ class OpenAIStreamingChatModel(ChatOpenAI):
         yield ChatGenerationChunk(
             message=AIMessageChunk(content="", usage_metadata=usage),
             generation_info={"finish_reason": reason},
+        )
+
+
+_COUNT = TypeAdapter(int)
+
+
+def _stream_interruption(status: int = 500) -> InterruptedStreamError:
+    failure = InterruptedStreamError(
+        "Stream did not complete", request=httpx.Request("POST", "/chat/completions"), body=None,
+    )
+    failure.status_code = status
+    return failure
+
+
+def _merge_stream_usage(previous: dict, report: dict) -> dict:
+    """Keep earlier counts and cost when a later cumulative report omits them."""
+    merged = previous | {
+        key: value for key, value in report.items()
+        if value is not None and key not in ("total_tokens", "cost", "response_cost")
+    }
+    if type(cost := report.get("cost")) in (int, float) and 0 <= cost < float("inf"):
+        merged["cost"] = cost
+    for key in ("prompt_tokens", "completion_tokens"):
+        count = _COUNT.validate_python(report.get(key)) if report.get(key) is not None else None
+        if count is not None and (count > 0 or key not in previous):
+            merged[key] = count
+        elif key in previous:
+            merged[key] = previous[key]
+    return merged
+
+
+def _estimate_stream_usage(messages: list[dict], text: str) -> dict | None:
+    """Rebuild usage for a stream that ends without provider token counts."""
+    try:
+        encoding = get_encoding("o200k_base")
+
+        def count(value: str) -> int:
+            return sum(
+                len(encoding.encode(value[start:start + 1024], disallowed_special=()))
+                for start in range(0, len(value), 1024)
+            )
+
+        prompt = 3 + sum(3 + count(message["role"]) + count(message["content"]) for message in messages)
+        completion = count(text)
+    except Exception:
+        return None
+    return {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion}
+
+
+def _stream_read_error(exc: BaseException | None) -> httpx.TransportError | None:
+    """Find the HTTPX error the SDK wrapped while reading an already open stream."""
+    while exc is not None:
+        if isinstance(exc, httpx.TransportError):
+            frames = (frame.f_code.co_name for frame, _ in walk_tb(exc.__traceback__))
+            return exc if "_iter_events" in frames else None
+        exc = exc.__cause__
+    return None
+
+
+class OpenAIDirectStreamingChatModel(OpenAIStreamingChatModel):
+    """Report the raw provider usage and refuse a malformed stream as an interrupted one."""
+
+    def _convert_chunk_to_generation_chunk(self, chunk, default_chunk_class, base_generation_info):
+        report = chunk.get("usage")
+        choices = chunk.get("choices") or []
+        if choices and isinstance(choice := choices[0], dict):
+            delta = choice.get("delta")
+            if isinstance(delta, dict) and isinstance(delta.get("content"), list):
+                raise _stream_interruption()
+            if delta is None and isinstance(report, dict):
+                chunk = {**chunk, "choices": [{**choice, "delta": {}}, *choices[1:]]}
+        generation = super()._convert_chunk_to_generation_chunk({**chunk, "usage": None}, default_chunk_class, None)
+        if generation is not None:
+            seen = {key: chunk.get(key) for key in ("usage", "model") if chunk.get(key) is not None}
+            if reason := (generation.generation_info or {}).get("finish_reason"):
+                seen["finish"] = reason if generation.text else _chat_finish_reason(reason)
+            generation.generation_info = {**(generation.generation_info or {}), "_seen": seen}
+        return generation
+
+    async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+        usage: dict | None = None
+        seen: dict = {}
+        text: list[str] = []
+        pending = None
+        failure = 0
+        cut = False
+        try:
+            async with aclosing(super()._astream(messages, stop, run_manager, **kwargs)) as stream:
+                async for chunk in stream:
+                    info = chunk.generation_info or {}
+                    report = info.pop("_seen", None) or {}
+                    seen = {key: value for key, value in report.items() if key != "usage"} | seen
+                    if isinstance(report.get("usage"), dict):
+                        usage = _merge_stream_usage(usage or {}, report["usage"])
+                        _create_usage_metadata(usage)
+                    info.pop("model_name", None)
+                    info.pop("service_tier", None)
+                    text.append(chunk.text)
+                    if pending is not None:
+                        yield pending
+                    pending = chunk
+        except InterruptedStreamError as exc:
+            # LiteLLM reports an interrupted stream as a retryable 500, or 408 for a read timeout.
+            exc.status_code = 408 if isinstance(exc.__cause__, httpx.ReadTimeout) else 500
+            raise
+        except APIConnectionError as exc:
+            # The SDK wraps a read failure of an open stream, which the base adapter only sees as raw HTTPX errors.
+            if (read_error := _stream_read_error(exc)) is None:
+                raise
+            tolerated = seen.get("finish") and isinstance(read_error, httpx.ReadError | httpx.RemoteProtocolError)
+            failure = 408 if isinstance(read_error, httpx.ReadTimeout) else 0 if tolerated else 500
+            cut = True
+        except APIStatusError:
+            raise
+        except APIError as exc:
+            error_code = exc.body.get("code") if isinstance(exc.body, dict) else None
+            failure = 429 if error_code in (429, "429") and not any(text) else 500
+        except (httpx.TransportError, TypeError, AttributeError, ValueError):
+            failure = 500
+        if failure:
+            raise _stream_interruption(failure)
+        if cut and pending is not None:
+            yield pending
+        if usage is not None:
+            usage = {"prompt_tokens": 0, "completion_tokens": 0} | usage
+            usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
+        else:
+            usage = _estimate_stream_usage(self._get_request_payload(messages, stop=stop)["messages"], "".join(text))
+        meta = {"finish_reason": seen.get("finish") if cut else (pending.generation_info or {}).get("finish_reason")}
+        meta["model_name"] = seen.get("model")
+        if usage:
+            meta["token_usage"] = usage
+        yield ChatGenerationChunk(
+            message=AIMessageChunk(
+                content="", usage_metadata=_create_usage_metadata(usage) if usage else None,
+            ),
+            generation_info={key: value for key, value in meta.items() if value is not None},
         )

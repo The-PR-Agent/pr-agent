@@ -5,6 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
+from pr_agent.algo.ai_handlers.providers.openai_compatible import is_direct_openai_chat_stream
 from pr_agent.algo.run_details import _as_decimal_cost, read_positive_response_cost
 
 if TYPE_CHECKING:
@@ -86,7 +87,8 @@ def estimate_openai_chat_cost(
     if (
         rates is None or route.provider != "openai" or route.transport != "openai"
         or route.transport_model != request.transport_model or base_url.rstrip("/") != "https://api.openai.com/v1"
-        or request.streaming or metadata.get("model_name") != model
+        or (request.streaming and not is_direct_openai_chat_stream(request, route, base_url))
+        or metadata.get("model_name") != model
         or not request.messages
         or any(
             not isinstance(message.get("content"), str) and not (price_image and _image_question(message))
@@ -96,7 +98,9 @@ def estimate_openai_chat_cost(
         return None
 
     usage = metadata.get("openai_responses_cost_usage" if responses else "token_usage")
-    if not isinstance(usage, dict) or (responses and ("cost" in usage or "response_cost" in usage)):
+    if not isinstance(usage, dict) or (
+        (responses or request.streaming) and ("cost" in usage or "response_cost" in usage)
+    ):
         return None
     served_tier = metadata.get("service_tier")
     if not isinstance(served_tier, str):

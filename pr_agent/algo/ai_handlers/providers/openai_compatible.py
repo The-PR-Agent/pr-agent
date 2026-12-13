@@ -42,6 +42,8 @@ COMPATIBLE_CHAT_BASE_URLS = {
     "llamafile": "http://127.0.0.1:8080/v1",
     "docker_model_runner": "http://localhost:22088/engines/llama.cpp",
 }
+DIRECT_OPENAI_CHAT_MODELS = ("gpt-6.1-sol", "gpt-6-luna")
+DIRECT_OPENAI_CHAT_BASE_URL = "https://api.openai.com/v1"
 MISTRAL_CHAT_MODELS = ("mistral-small-latest", "mistral-medium-latest")
 DEEPSEEK_CHAT_MODELS = ("deepseek-v4-pro", "deepseek-v4-flash")
 XAI_CHAT_MODELS = ("grok-4.6", "grok-4.5", "grok-4.5-latest", "grok-build-latest")
@@ -201,6 +203,21 @@ def verified_azure_responses_endpoint(base_url: str, api_version: str | None) ->
     )
 
 
+def is_direct_openai_chat_stream(request: CompletionRequest, route: CompletionRoute, base_url: str) -> bool:
+    """Identify the configured first-party text stream that has verified parsing and usage parity."""
+    return (
+        request.streaming and route.provider == route.transport == "openai"
+        and request.transport_model == route.transport_model
+        and request.transport_model in DIRECT_OPENAI_CHAT_MODELS
+        and base_url.rstrip("/") == DIRECT_OPENAI_CHAT_BASE_URL
+        and bool(request.messages)
+        and all(
+            message.get("role") in ("system", "user") and isinstance(message.get("content"), str)
+            for message in request.messages
+        )
+    )
+
+
 async def build_openai_chat_model(
     request: CompletionRequest,
     route: CompletionRoute,
@@ -349,9 +366,9 @@ async def build_openai_chat_model(
         default_headers=default_headers, extra_headers=extra_headers, extra_body=extra_body or None,
         max_completion_tokens=request.max_completion_tokens, seed=request.seed, service_tier=request.service_tier,
         user=request.user, azure_api_version=azure_api_version, azure_ad_token=azure_ad_token, probe=probe,
+        direct_streaming=is_direct_openai_chat_stream(request, route, base_url),
         chat_status_provider=(
-            route.transport
-            if not request.streaming and route.provider == route.transport
+            route.transport if not request.streaming and route.provider == route.transport
             and (not probe or route.transport == "vercel_ai_gateway") else None
         ),
     )
@@ -377,6 +394,7 @@ def build_openai_compatible_model(
     default_headers: Mapping[str, str] | None = None,
     extra_headers: Mapping[str, str | Omit] | None = None,
     streaming: bool = False,
+    direct_streaming: bool = False,
     azure_api_version: str | None = None,
     azure_ad_token: str | None = None,
     use_responses_api: bool = False,
@@ -400,6 +418,7 @@ def build_openai_compatible_model(
         FireworksProbeCompletionsClient,
         MistralChatCompletionsClient,
         OpenAIChatCompletionsClient,
+        OpenAIDirectStreamingChatModel,
         OpenAIProbeCompletionsClient,
         OpenAIStreamingChatModel,
         TogetherChatCompletionsClient,
@@ -490,11 +509,18 @@ def build_openai_compatible_model(
             sdk_names.get(name.lower(), name.lower()): value for name, value in extra_headers.items()
         }
 
+    if direct_streaming:
+        client._direct_streaming = True
+        if not probe:
+            client._chat_status_provider = "openai"
+
     # An async credential keeps ChatOpenAI from creating a separate sync client.
     async def request_api_key() -> str:
         return api_key
 
-    chat_class = OpenAIStreamingChatModel if streaming else ChatOpenAI
+    chat_class = (
+        OpenAIDirectStreamingChatModel if direct_streaming and not probe else OpenAIStreamingChatModel
+    ) if streaming else ChatOpenAI
     return chat_class(
         model=model,
         base_url=base_url,

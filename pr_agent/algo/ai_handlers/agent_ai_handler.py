@@ -46,11 +46,14 @@ from pr_agent.algo.ai_handlers.providers.openai_compatible import (
     CEREBRAS_CHAT_MODELS,
     COMPATIBLE_CHAT_BASE_URLS,
     DEEPSEEK_CHAT_MODELS,
+    DIRECT_OPENAI_CHAT_BASE_URL,
+    DIRECT_OPENAI_CHAT_MODELS,
     FIREWORKS_CHAT_MODELS,
     MISTRAL_CHAT_MODELS,
     TOGETHER_CHAT_MODELS,
     XAI_CHAT_MODELS,
     build_openai_chat_model,
+    is_direct_openai_chat_stream,
     read_xai_chat_cost,
     request_openai_input_count,
     verified_azure_responses_endpoint,
@@ -85,8 +88,6 @@ if TYPE_CHECKING:
     from pr_agent.algo.ai_handlers.providers.vertex_adc import VertexAuthorizedUserADC
     from pr_agent.telemetry.langfuse_attempt import LangfuseBinding
 
-_PROGRAMMATIC_OPENAI_REASONING_MODELS = ("gpt-6.1-sol", "gpt-6-luna")
-_DIRECT_OPENAI_CHAT_BASE_URL = "https://api.openai.com/v1"
 _OPENAI_RESPONSES_PREFIX = "openai/responses/"
 _ORGANIZATION = "openai-organization"
 _AZURE_ROUTE_MODEL = "azure/gpt-4o"
@@ -296,7 +297,7 @@ def _capture_azure_route(settings, models: tuple[str, ...], attempts: int = 1) -
 
 def _openai_responses_name(model: object) -> str | None:
     name = model.removeprefix(_OPENAI_RESPONSES_PREFIX) if isinstance(model, str) else ""
-    return name if model != name and name in _PROGRAMMATIC_OPENAI_REASONING_MODELS else None
+    return name if model != name and name in DIRECT_OPENAI_CHAT_MODELS else None
 
 
 def _capture_openai_responses_route(settings, models: tuple[str, ...], request_headers: Mapping) -> dict:
@@ -1210,8 +1211,8 @@ async def complete_prepared_chat(
     """Run the prepared route with request-owned endpoint and authentication."""
     if tracing is not None and not (
         route.provider == route.transport == "openai" and not request.streaming
-        and base_url.rstrip("/") == _DIRECT_OPENAI_CHAT_BASE_URL
-        and request.transport_model.removeprefix("openai/") in _PROGRAMMATIC_OPENAI_REASONING_MODELS
+        and base_url.rstrip("/") == DIRECT_OPENAI_CHAT_BASE_URL
+        and request.transport_model.removeprefix("openai/") in DIRECT_OPENAI_CHAT_MODELS
     ):
         raise ValueError("Langfuse model attempts require a non-streaming first-party OpenAI Chat Completions route")
     if (vertex_adc_snapshot is not None or vertex_adc is not None) and route.transport != "vertex_ai":
@@ -1295,7 +1296,6 @@ async def complete_prepared_chat(
         raise ValueError(
             "Expected a prepared OpenAI, Azure, Vercel, Anthropic, Gemini, Bedrock Converse, or OpenRouter route"
         )
-
     async def build_model(http_client):
         return await build_openai_chat_model(
             request, route, base_url=base_url, api_key=api_key, http_async_client=http_client,
@@ -1338,10 +1338,10 @@ async def probe_prepared_chat(
     auth_token: str | None = None,
     mantle_region: str | None = None,
 ) -> None:
-    """Check a prepared non-streaming route with one agent step."""
+    """Check a prepared route with one agent step, streaming only on the verified direct OpenAI route."""
     if request.bedrock_guardrail_config is not None:
         raise ValueError("Prepared probes do not support Bedrock guardrails")
-    if request.streaming or route.transport not in (
+    if (request.streaming and not is_direct_openai_chat_stream(request, route, base_url)) or route.transport not in (
         "azure", "openai", "vercel_ai_gateway", "mistral", "deepseek", "xai", "together_ai", "fireworks_ai",
         "cerebras", "bedrock_mantle",
     ):
@@ -1527,7 +1527,7 @@ class AgentAIHandler(BaseAiHandler):
         http_client_factory: Callable[[], httpx.AsyncClient] = httpx.AsyncClient,
     ):
         model_name = model.removeprefix("openai/") if isinstance(model, str) else None
-        reasoning_model = model_name in _PROGRAMMATIC_OPENAI_REASONING_MODELS
+        reasoning_model = model_name in DIRECT_OPENAI_CHAT_MODELS
         if model_name != "gpt-4o" and not reasoning_model:
             raise ValueError("AgentAIHandler requires gpt-4o, gpt-6.1-sol, or gpt-6-luna, with optional openai/ prefix")
         if not base_url or not base_url.strip() or not api_key or not api_key.strip():
@@ -1535,9 +1535,9 @@ class AgentAIHandler(BaseAiHandler):
         if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not isfinite(timeout) or timeout <= 0:
             raise ValueError("AgentAIHandler timeout must be a positive finite number of seconds")
         if reasoning_model:
-            if base_url.rstrip("/") != _DIRECT_OPENAI_CHAT_BASE_URL:
+            if base_url.rstrip("/") != DIRECT_OPENAI_CHAT_BASE_URL:
                 raise ValueError("AgentAIHandler requires the direct OpenAI API base for GPT-6 models")
-            base_url = _DIRECT_OPENAI_CHAT_BASE_URL
+            base_url = DIRECT_OPENAI_CHAT_BASE_URL
         self._models = (model,)
         self._reasoning_effort = "medium" if reasoning_model else None
         self._max_output_tokens = 0
@@ -1549,6 +1549,7 @@ class AgentAIHandler(BaseAiHandler):
         self._account = {}
         self._azure = None
         self._openai_responses = None
+        self._openai_streaming = False
         self._anthropic = None
         self._gemini = None
         self._vertex = None
@@ -1589,7 +1590,7 @@ class AgentAIHandler(BaseAiHandler):
         unsupported = [
             name for name in _UNSUPPORTED_SETTINGS
             if settings.get(name, None) and not (is_azure and name in _AZURE_SETTINGS)
-            and not (name == "LITELLM.CUSTOM_LLM_PROVIDER" and custom_provider == "openrouter")
+            and not (name == "LITELLM.CUSTOM_LLM_PROVIDER" and custom_provider in ("openrouter", "openai"))
         ]
         if is_azure and settings.get("CONFIG.ADDITIONAL_REASONING_EFFORT_MODELS", None):
             unsupported.append("CONFIG.ADDITIONAL_REASONING_EFFORT_MODELS")
@@ -1609,7 +1610,10 @@ class AgentAIHandler(BaseAiHandler):
         is_openrouter = not is_azure and any(
             isinstance(model, str) and model.startswith("openrouter/") for model in models
         )
-        if custom_provider == "openrouter" and not is_openrouter:
+        if (custom_provider == "openrouter" and not is_openrouter) or (
+            custom_provider == "openai"
+            and (is_azure or any(model not in DIRECT_OPENAI_CHAT_MODELS for model in models))
+        ):
             raise ValueError("AgentAIHandler does not support the configured LITELLM.CUSTOM_LLM_PROVIDER")
         is_vercel = not is_azure and any(
             isinstance(model, str) and model.startswith("vercel_ai_gateway/") for model in models
@@ -1703,7 +1707,7 @@ class AgentAIHandler(BaseAiHandler):
             if service_tier is not None or tracing is not None or seed >= 0:
                 raise ValueError("This AgentAIHandler route does not support service_tier, a fixed seed or tracing")
         elif any(
-            not isinstance(model, str) or model.removeprefix("openai/") not in _PROGRAMMATIC_OPENAI_REASONING_MODELS
+            not isinstance(model, str) or model.removeprefix("openai/") not in DIRECT_OPENAI_CHAT_MODELS
             for model in models
         ):
             raise ValueError("Configured AgentAIHandler requires direct GPT-6.1 Sol or GPT-6 Luna models")
@@ -1752,12 +1756,26 @@ class AgentAIHandler(BaseAiHandler):
         elif mantle:
             base_url, secret = mantle["base_url"], mantle["api_key"]
         else:
-            base_url = options.get("api_base") or _DIRECT_OPENAI_CHAT_BASE_URL
+            base_url = options.get("api_base") or DIRECT_OPENAI_CHAT_BASE_URL
             secret = options.get("api_key") or os.environ.get("OPENAI_API_KEY") or ""
             if responses:
-                if base_url.rstrip("/") != _DIRECT_OPENAI_CHAT_BASE_URL:
+                if base_url.rstrip("/") != DIRECT_OPENAI_CHAT_BASE_URL:
                     raise ValueError("OpenAI Responses AgentAIHandler requires the direct OpenAI API base")
-                base_url = _DIRECT_OPENAI_CHAT_BASE_URL
+                base_url = DIRECT_OPENAI_CHAT_BASE_URL
+        # Match the base LiteLLM uses for an explicit OpenAI transport, including its default.
+        stream_provider, stream_substrings = (
+            capture_streaming_settings(lambda: settings, warn=lambda message: get_logger().warning(message))
+            if custom_provider == "openai" else ("", [])
+        )
+        api_base = options.get("api_base") or DIRECT_OPENAI_CHAT_BASE_URL
+        api_base = api_base.strip().lower() if isinstance(api_base, str) else ""
+        streaming = custom_provider == stream_provider == "openai" and any(
+            substring in api_base for substring in stream_substrings
+        )
+        if streaming and tracing is not None:
+            raise ValueError(
+                "Langfuse model attempts require a non-streaming first-party OpenAI Chat Completions route"
+            )
         handler = cls(
             model=(
                 "gpt-4o"
@@ -1773,6 +1791,7 @@ class AgentAIHandler(BaseAiHandler):
         )
         handler._models = models
         handler._tracing = tracing
+        handler._openai_streaming = streaming
         if azure:
             handler._api_key, handler._azure = azure["api_key"], azure
         handler._reasoning_effort = (
@@ -1790,7 +1809,7 @@ class AgentAIHandler(BaseAiHandler):
         handler._seed_setting = settings.config.get("seed", -1)
         handler._image_input = not (
             azure or anthropic or gemini or openrouter or vercel or mistral or deepseek or xai or together
-            or fireworks or cerebras or ollama or bedrock or mantle or responses
+            or fireworks or cerebras or ollama or bedrock or mantle or responses or streaming
         )
         handler._max_output_tokens = configured_request_output_cap(
             settings.config.get("max_output_tokens", 0), warn=lambda message: get_logger().warning(message),
@@ -2184,7 +2203,7 @@ class AgentAIHandler(BaseAiHandler):
         credentials = await self._with_azure_client_secret(credentials)
         request = CompletionRequest(
             model=routed, transport_model=routed, messages=[{"role": "system", "content": "Say ping"}],
-            timeout=timeout, streaming=False,
+            timeout=timeout, streaming=self._openai_streaming,
             **{output_token_limit_param(routed, route.provider): max_tokens},
         )
         await probe_prepared_chat(
@@ -2423,7 +2442,7 @@ class AgentAIHandler(BaseAiHandler):
             request_temperature = temperature
         request = CompletionRequest(
             model=routed, transport_model=routed, messages=messages, timeout=self._timeout,
-            streaming=False, reasoning_effort=effort, temperature=request_temperature,
+            streaming=self._openai_streaming, reasoning_effort=effort, temperature=request_temperature,
             service_tier=self._service_tier, seed=seed,
             user=request_user,
             **(
