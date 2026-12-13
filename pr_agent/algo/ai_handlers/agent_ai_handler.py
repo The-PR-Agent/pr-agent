@@ -37,6 +37,7 @@ from pr_agent.algo.ai_handlers.provider_settings import (
     configured_request_seed,
     experimental_openai_raw_http_enabled,
 )
+from pr_agent.algo.ai_handlers.providers.azure_client_secret import create_azure_ad_credential, resolve_azure_ad_token
 from pr_agent.algo.ai_handlers.providers.bedrock_mantle_cost import estimate_mantle_chat_cost
 from pr_agent.algo.ai_handlers.providers.mistral_chat_cost import estimate_mistral_chat_cost
 from pr_agent.algo.ai_handlers.providers.openai_chat_cost import estimate_openai_chat_cost
@@ -159,11 +160,13 @@ _OPENROUTER_ATTRIBUTION = (("OR_SITE_URL", "https://github.com/the-pr-agent/pr-a
 # Headers the Messages request owns. LiteLLM sends an explicit value beside its own instead of replacing it.
 _ANTHROPIC_OWNED_HEADERS = ("anthropic-beta", "anthropic-version", "authorization", "x-api-key")
 # Settings that Azure mode reproduces for the verified GPT-4o Chat Completions route.
-_AZURE_SETTINGS = ("OPENAI.API_TYPE", "OPENAI.API_VERSION", "OPENAI.DEPLOYMENT_ID", "OPENAI.FALLBACK_DEPLOYMENTS")
+_AZURE_SETTINGS = (
+    "OPENAI.API_TYPE", "OPENAI.API_VERSION", "OPENAI.DEPLOYMENT_ID", "OPENAI.FALLBACK_DEPLOYMENTS",
+    "AZURE_AD.CLIENT_ID",
+)
 # Settings whose LiteLLM request or routing effects this route does not reproduce.
 _UNSUPPORTED_SETTINGS = (
     *_AZURE_SETTINGS,
-    "AZURE_AD.CLIENT_ID",
     "LITELLM.CUSTOM_LLM_PROVIDER", "CONFIG.CUSTOM_REASONING_MODEL", "HUGGINGFACE.REPETITION_PENALTY",
     "MODEL_ROUTING.ENABLE",
 )
@@ -199,7 +202,7 @@ def _request_seed(setting: object, temperature: float, model: str) -> int | None
 
 
 def _capture_azure_route(settings, models: tuple[str, ...], attempts: int = 1) -> dict:
-    """Capture the Azure GPT-4o Chat or Responses route with a captured key, literal Entra token or OIDC selector."""
+    """Capture the Azure GPT-4o route with a key, literal Entra token, OIDC selector or Azure AD client secret."""
     routes = {
         route_azure_model(model, None, provider_aliases=PROVIDER_SETTING_ALIASES) if isinstance(model, str) else None
         for model in models
@@ -207,6 +210,9 @@ def _capture_azure_route(settings, models: tuple[str, ...], attempts: int = 1) -
     if routes not in ({_AZURE_ROUTE_MODEL}, {_AZURE_RESPONSES_MODEL}):
         raise ValueError("Configured Azure AgentAIHandler requires gpt-4o models")
     responses = routes == {_AZURE_RESPONSES_MODEL}
+    azure_ad = bool(settings.get("AZURE_AD.CLIENT_ID", None))
+    if azure_ad and (responses or not settings.get("AZURE_AD.API_BASE", None)):
+        raise ValueError("Azure AD AgentAIHandler requires Azure Chat Completions and an azure_ad.api_base")
     primary = settings.get("OPENAI.DEPLOYMENT_ID", None)
     fallbacks = settings.get("OPENAI.FALLBACK_DEPLOYMENTS", None)
     if fallbacks is not None and not isinstance(fallbacks, (list, str)):
@@ -217,7 +223,7 @@ def _capture_azure_route(settings, models: tuple[str, ...], attempts: int = 1) -
     if responses and any(deployments[:attempts]):
         # A configured deployment sends the legacy request to Chat Completions instead.
         raise ValueError("Azure Responses AgentAIHandler does not support deployment names")
-    options, _ = capture_azure_request_options(settings, os.environ, azure_ad=False, openai_api_base_is_azure=True)
+    options, _ = capture_azure_request_options(settings, os.environ, azure_ad=azure_ad, openai_api_base_is_azure=True)
     api_base, api_version, token = (options.get(name) for name in ("api_base", "api_version", "azure_ad_token"))
     endpoint = urlsplit(api_base if isinstance(api_base, str) else "")
     path = endpoint.path.rstrip("/")
@@ -241,22 +247,32 @@ def _capture_azure_route(settings, models: tuple[str, ...], attempts: int = 1) -
     key = options.get("api_key") or next(
         (value for name in PROVIDER_API_KEY_ENV_VARS["azure"] if (value := os.environ.get(name))), None,
     )
+    if azure_ad:
+        # The legacy request replaces any key, literal token or OIDC selector with the client-secret token.
+        key = token = None
     oidc = (token or "").startswith("oidc/")
     if oidc and (not token.startswith(_AZURE_OIDC_SELECTOR) or token == _AZURE_OIDC_SELECTOR):
         raise ValueError("Configured Azure AgentAIHandler supports only an oidc/env/ selector")
-    if not (key or token):
+    if not (key or token or azure_ad):
         raise ValueError("Configured Azure AgentAIHandler requires a captured API key or literal Entra token")
     environment = os.environ.get
-    if (oidc or (responses and not key)) and environment("AZURE_CLIENT_ID") and (
+    if (azure_ad or oidc or (responses and not key)) and environment("AZURE_CLIENT_ID") and (
         (environment("AZURE_TENANT_ID") and environment("AZURE_CLIENT_SECRET"))
         or (environment("AZURE_USERNAME") and environment("AZURE_PASSWORD"))
     ):
         # The legacy transport exchanges these credentials for the token instead.
         name = "Azure Responses" if responses else "Azure Chat"
         raise ValueError(f"{name} AgentAIHandler does not support automatic Entra authentication")
+    entra = None
+    if azure_ad:
+        identity = [settings.get(f"AZURE_AD.{name}", None) for name in ("TENANT_ID", "CLIENT_ID", "CLIENT_SECRET")]
+        if not all(isinstance(value, str) and value for value in identity):
+            raise ValueError("Azure AD AgentAIHandler requires string azure_ad tenant_id, client_id and client_secret")
+        entra = create_azure_ad_credential(*identity)
     return {
         "api_base": api_base, "api_key": key or "", "api_version": api_version, "azure_ad_token": token,
-        "responses": responses, "oidc": {name: environment(name) for name in _AZURE_OIDC_ENVIRONMENT} if oidc else None,
+        "responses": responses, "entra": entra,
+        "oidc": {name: environment(name) for name in _AZURE_OIDC_ENVIRONMENT} if oidc else None,
     }
 
 
@@ -1207,7 +1223,7 @@ class AgentAIHandler(BaseAiHandler):
         from pr_agent.algo.utils import ModelType
 
         settings = get_settings()
-        is_azure = settings.get("OPENAI.API_TYPE", None) == "azure"
+        is_azure = settings.get("OPENAI.API_TYPE", None) == "azure" or bool(settings.get("AZURE_AD.CLIENT_ID", None))
         unsupported = [
             name for name in _UNSUPPORTED_SETTINGS
             if settings.get(name, None) and not (is_azure and name in _AZURE_SETTINGS)
@@ -1300,7 +1316,9 @@ class AgentAIHandler(BaseAiHandler):
             raise ValueError("AgentAIHandler supports the ultrafast service_tier only for GPT-6.1 Sol models")
         effort = getattr(settings.config, "reasoning_effort", None)
         if azure:
-            base_url, secret = azure["api_base"], azure["api_key"] or azure["azure_ad_token"]
+            # A client-secret token is resolved per attempt, but the constructor requires a nonempty credential.
+            secret = azure["api_key"] or azure["azure_ad_token"] or "azure-ad-client-secret"
+            base_url = azure["api_base"]
         elif anthropic:
             base_url, secret = _ANTHROPIC_BASE_URL, anthropic["api_key"] or anthropic["auth_token"]
             if http_client_factory is httpx.AsyncClient:
@@ -1518,6 +1536,13 @@ class AgentAIHandler(BaseAiHandler):
         exchange = AzureOIDCExchange(*(identity[name] for name in _AZURE_OIDC_ENVIRONMENT), exchange_client)
         return {**credentials, "azure_oidc": exchange}
 
+    async def _with_azure_client_secret(self, credentials: dict) -> dict:
+        """Resolve the configured Azure AD client-secret token for one attempt."""
+        credential = self._azure["entra"] if self._azure else None
+        if credential is None:
+            return credentials
+        return {**credentials, "azure_ad_token": await resolve_azure_ad_token(credential)}
+
     def _request_account(self) -> dict:
         """Return the account options with the configured per-request session header."""
         if not self._send_request_session:
@@ -1634,6 +1659,7 @@ class AgentAIHandler(BaseAiHandler):
                 http_client_factory=self._http_client_factory, probe=True,
             )
             return
+        credentials = await self._with_azure_client_secret(credentials)
         request = CompletionRequest(
             model=routed, transport_model=routed, messages=[{"role": "system", "content": "Say ping"}],
             timeout=timeout, streaming=False,
@@ -1717,6 +1743,7 @@ class AgentAIHandler(BaseAiHandler):
             if not self._openai_responses:  # LiteLLM rejects unsupported Responses efforts instead of clamping them.
                 effort = clamp_gpt6_reasoning_effort(model.removeprefix("openai/"), effort)
         routed, route, credentials = self._route(model)
+        credentials = await self._with_azure_client_secret(credentials)
         seed = _request_seed(self._seed_setting, temperature, routed)
         request_user = None
         if self._send_request_user:
