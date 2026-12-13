@@ -1,5 +1,10 @@
 """Own the private tracer and terminal drain for one Langfuse or LangSmith exporter."""
 
+import asyncio
+from collections.abc import Sequence
+from concurrent.futures import Future, wait
+from contextlib import suppress
+from functools import partial
 from threading import Lock, Thread
 from time import monotonic
 
@@ -30,28 +35,31 @@ class LangfuseTracerOwner:
         self.tracer = self._provider.get_tracer("pr_agent.langfuse")
         self._lock = Lock()
         self._deadline: float | None = None
-        self._closer: Thread | None = None
         self._completed_at: float | None = None
+        self._finished: Future[None] = Future()
 
-    def close(self, deadline: float) -> bool:
-        """Return whether SDK shutdown finished by the first close's deadline."""
+    def begin_close(self, deadline: float) -> Future[None]:
+        """Start the one close on its daemon thread without waiting; the future resolves when it ends."""
         with self._lock:
             if self._deadline is None:
                 self._deadline = deadline
                 self._exporter.stop_after(deadline)
-                closer = Thread(target=self._shutdown, name=f"pr-agent-{self._service.lower()}-close", daemon=True)
                 try:
-                    closer.start()
+                    Thread(target=self._shutdown, name=f"pr-agent-{self._service.lower()}-close", daemon=True).start()
                 except RuntimeError as exc:
                     self._exporter.shutdown()
                     get_logger().warning(f"Failed to start {self._service} tracer shutdown: {type(exc).__name__}")
-                else:
-                    self._closer = closer
-            deadline, closer = self._deadline, self._closer
-        if closer is None:
-            return False
-        closer.join(max(0.0, deadline - monotonic()))
-        return self._completed_at is not None and self._completed_at <= deadline
+                    self._finished.set_result(None)
+        return self._finished
+
+    def close(self, deadline: float) -> bool:
+        """Return whether SDK shutdown finished by the first close's deadline."""
+        wait([self.begin_close(deadline)], max(0.0, self._deadline - monotonic()))
+        return self.finished_in_time
+
+    @property
+    def finished_in_time(self) -> bool:
+        return self._completed_at is not None and self._completed_at <= self._deadline
 
     def _shutdown(self) -> None:
         try:
@@ -61,3 +69,36 @@ class LangfuseTracerOwner:
             get_logger().warning(f"Failed to shut down the {self._service} tracer: {type(exc).__name__}")
         else:
             self._completed_at = monotonic()
+        finally:
+            self._finished.set_result(None)
+
+
+def _resolve(loop: asyncio.AbstractEventLoop, waiter: asyncio.Future, _finished: Future) -> None:
+    with suppress(RuntimeError):  # the loop may have closed once the deadline passed
+        loop.call_soon_threadsafe(waiter.set_result, None)
+
+
+async def drain_owners(owners: Sequence[LangfuseTracerOwner], deadline: float) -> None:
+    """Close every owner on its own thread and wait on the loop until all end or the deadline passes.
+
+    A cancellation arriving meanwhile is deferred to that point, then raised. A spent budget returns at once.
+    """
+    loop, pending, cancelled = asyncio.get_running_loop(), {}, None
+    for owner in owners:
+        finished = owner.begin_close(deadline)
+        until = min(deadline, owner._deadline)  # begin_close preserves the first caller's deadline.
+        if not finished.done() and until > monotonic():
+            waiter = loop.create_future()
+            finished.add_done_callback(partial(_resolve, loop, waiter))
+            pending[waiter] = until
+    while pending:
+        now = monotonic()
+        pending = {waiter: until for waiter, until in pending.items() if not waiter.done() and until > now}
+        if not pending:
+            break
+        try:
+            await asyncio.wait(pending, timeout=min(pending.values()) - now)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    if cancelled is not None:
+        raise cancelled
