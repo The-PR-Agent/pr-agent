@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from openai._models import FinalRequestOptions
 
 _ResponseT = TypeVar("_ResponseT")
+type ChatStatusProvider = Literal["openai", "azure", "vercel_ai_gateway"]
 _CANONICAL_FINISH_REASONS = {"stop", "length", "tool_calls", "function_call", "content_filter"}
 _FILTER_FINISH_REASONS = {
     "refusal", "ERROR_TOXIC", "RECITATION", "LANGUAGE", "OTHER", "BLOCKLIST", "PROHIBITED_CONTENT",
@@ -70,7 +71,7 @@ def _chat_response_error(
     return status_error(message, response=clean_response, body=None)
 
 
-def _classify_openai_status_error(error: APIStatusError, provider: Literal["openai", "azure"]) -> type[APIStatusError]:
+def _classify_openai_status_error(error: APIStatusError, provider: ChatStatusProvider) -> type[APIStatusError]:
     body = error.body if isinstance(error.body, dict) else {}
     nested = body.get("error")
     payload = nested if isinstance(nested, dict) else body
@@ -136,13 +137,18 @@ def _classify_openai_status_error(error: APIStatusError, provider: Literal["open
 
 
 def _redacted_openai_status_error(
-    error: APIStatusError, provider: Literal["openai", "azure"], *,
+    error: APIStatusError, provider: ChatStatusProvider, *,
     endpoint: Literal["/chat/completions", "/responses"] = "/chat/completions",
-) -> APIStatusError:
+) -> APIError:
     message = "OpenAI Responses request failed" if endpoint == "/responses" else "Chat Completions request failed"
     detail = error.message.casefold()
     status = error.status_code
     error_type = type(error)
+    if provider == "vercel_ai_gateway":
+        if status in (408, 504):
+            return APITimeoutError(request=httpx.Request("POST", endpoint))
+        if status >= 500 and not error.response.content:
+            return APIError(message, request=httpx.Request("POST", endpoint), body=None)
     if status == 403:
         error_type = _classify_openai_status_error(error, provider)
         if error_type is RateLimitError:
@@ -166,11 +172,15 @@ def _redacted_openai_status_error(
     ):
         # A validation envelope is terminal for this model even if its HTTP status is normally retryable.
         error_type = BadRequestError
-    elif provider == "openai" and status in (400, 409, 413):
+    elif provider in ("openai", "vercel_ai_gateway") and status in (400, 409, 413):
         # Some validation envelopes are rate limits, including capacity and size messages.
         classified = _classify_openai_status_error(error, provider)
         if classified is RateLimitError:
             error_type, status = RateLimitError, 429
+        elif provider == "vercel_ai_gateway" and status == 413:
+            if classified is not BadRequestError and error.code != "context_length_exceeded":
+                return APIError(message, request=httpx.Request("POST", endpoint), body=None)
+            error_type = BadRequestError
         elif classified is BadRequestError and "Request too large" in f"{error.message} {error.body!r}":
             # A terminal invalid request or context-limit marker takes precedence over a size message.
             error_type = BadRequestError
@@ -208,9 +218,11 @@ def _redacted_openai_status_error(
 class OpenAIChatCompletionsClient(AsyncOpenAI):
     """Inspect complete Chat Completions before LangChain converts the choices."""
 
-    _chat_status_provider: Literal["openai", "azure"] | None = None
+    _chat_status_provider: ChatStatusProvider | None = None
 
     async def _send_request(self, request: httpx.Request, *, stream: bool, **kwargs) -> httpx.Response:
+        if self._chat_status_provider == "vercel_ai_gateway":
+            kwargs.update(auth=None, follow_redirects=False)
         try:
             return await super()._send_request(request, stream=stream, **kwargs)
         except (BrokenResourceError, EndOfStream):
@@ -263,6 +275,8 @@ class OpenAIChatCompletionsClient(AsyncOpenAI):
         # Streaming uses the SDK's ChatCompletionChunk type.
         if self._is_chat_completion(cast_to, response):
             data = self._normalize_chat_completion(data, response)
+            if self._chat_status_provider == "vercel_ai_gateway":
+                _validate_vercel_content(data, response)
         return super()._process_response_data(data=data, cast_to=cast_to, response=response)
 
     @staticmethod
@@ -324,6 +338,21 @@ class OpenAIProbeCompletionsClient(OpenAIChatCompletionsClient):
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}],
             }
         return OpenAIChatCompletionsClient._normalize_chat_completion(data, response)
+
+
+def _validate_vercel_content(data: dict, response: httpx.Response) -> None:
+    if isinstance(data["choices"][0]["message"].get("content"), list):
+        raise _chat_response_error("Invalid Vercel chat message content", response)
+
+
+class VercelProbeCompletionsClient(OpenAIProbeCompletionsClient):
+    """Apply Vercel's text-only response validation to health probes."""
+
+    @staticmethod
+    def _normalize_chat_completion(data: object, response: httpx.Response) -> dict:
+        parsed = OpenAIProbeCompletionsClient._normalize_chat_completion(data, response)
+        _validate_vercel_content(parsed, response)
+        return parsed
 
 
 class BedrockMantleChatCompletionsClient(OpenAIChatCompletionsClient):

@@ -157,6 +157,11 @@ _OPENROUTER_ADAPTIVE = tuple(f"anthropic/claude-{name}" for name in (
 _OPENROUTER_FINISH = ("stop", "length", "tool_calls", "content_filter", "function_call")
 _OPENROUTER_TAILS = (":nitro", ":floor", ":online", ":exacto")
 _OPENROUTER_ATTRIBUTION = (("OR_SITE_URL", "https://github.com/the-pr-agent/pr-agent"), ("OR_APP_NAME", "PR-Agent"))
+# The canonical Vercel AI Gateway Chat Completions endpoint and the two GPT-4o spellings verified for this route.
+# The openai/gpt-4o spelling has pinned metadata. The bare spelling needs a custom context limit.
+_VERCEL_BASE_URL = "https://ai-gateway.vercel.sh/v1"
+_VERCEL_MODEL_INFO = {"vercel_ai_gateway/openai/gpt-4o": {"max_input_tokens": 128_000}}
+_VERCEL_MODELS = ("vercel_ai_gateway/gpt-4o", *_VERCEL_MODEL_INFO)
 # Headers the Messages request owns. LiteLLM sends an explicit value beside its own instead of replacing it.
 _ANTHROPIC_OWNED_HEADERS = ("anthropic-beta", "anthropic-version", "authorization", "x-api-key")
 # Settings that Azure mode reproduces for the verified GPT-4o Chat Completions and Responses routes.
@@ -691,6 +696,41 @@ def _capture_mantle_route(settings, models: tuple[str, ...], request_headers: Ma
     }
 
 
+def _capture_vercel_route(settings, models: tuple[str, ...], request_headers: Mapping[str, object]) -> dict:
+    """Capture the canonical Vercel AI Gateway Chat Completions route verified for GPT-4o with a captured bearer."""
+    if any(model not in _VERCEL_MODELS for model in models):
+        raise ValueError("Configured Vercel AI Gateway AgentAIHandler requires verified GPT-4o models")
+    base = next(
+        (value for name in PROVIDER_API_BASE_ENV_VARS["vercel_ai_gateway"] if (value := os.environ.get(name))), None,
+    )
+    if base is not None and base not in (_VERCEL_BASE_URL, _VERCEL_BASE_URL + "/"):
+        raise ValueError(f"Configured Vercel AI Gateway AgentAIHandler requires the {_VERCEL_BASE_URL} endpoint")
+    key = next(
+        (value for name in PROVIDER_API_KEY_ENV_VARS["vercel_ai_gateway"] if (value := os.environ.get(name))), None,
+    )
+    if not isinstance(key, str) or not _CREDENTIAL.fullmatch(key):
+        raise ValueError("Configured Vercel AI Gateway AgentAIHandler requires a captured printable bearer token")
+    names = [name.lower() for name in request_headers]
+    if (
+        len(set(names)) != len(names) or not all(isinstance(value, str) for value in request_headers.values())
+        or any(name in ("authorization", "api-key", "x-api-key") for name in names)
+    ):
+        raise ValueError("Configured Vercel AgentAIHandler requires unique string headers and no credentials")
+    config = settings.config
+    additional = coerce_string_list_config(config.get("additional_reasoning_effort_models", None))
+    if additional is None or not all(isinstance(entry, str) and entry.strip() for entry in additional):
+        raise ValueError("Vercel AI Gateway AgentAIHandler requires a list of additional_reasoning_effort_models names")
+    if capture_cache_control_injection_points(settings.get("LITELLM.CACHE_CONTROL_INJECTION_POINTS", None)):
+        raise ValueError("Vercel AI Gateway AgentAIHandler does not support prompt cache injection points")
+    no_temperature = _capture_no_temperature_models(config)
+    if any(_listed(model, additional) for model in models):
+        raise ValueError("Vercel AI Gateway AgentAIHandler does not support additional_reasoning_effort_models")
+    return {
+        "api_key": key, "captured_base": base,
+        "models": {model: {"temperature": not _listed(model, no_temperature)} for model in models},
+    }
+
+
 def _listed(model: str, names) -> bool:
     """Whether a configured model name or its provider-suffixed form is named by a model-list setting."""
     if isinstance(names, str):
@@ -1162,7 +1202,7 @@ def _normalize_openrouter_prompts(model: str, system_prompt: str, user_prompt: s
 
 
 class AgentAIHandler(BaseAiHandler):
-    """Programmatic text chat for GPT-4o and GPT-6, or configured Azure, Claude, Gemini, Vertex, OpenRouter, Bedrock."""
+    """Run text chat for explicit GPT models or a supported route captured from settings."""
 
     def __init__(
         self,
@@ -1200,6 +1240,7 @@ class AgentAIHandler(BaseAiHandler):
         self._gemini = None
         self._vertex = None
         self._openrouter = None
+        self._vercel = None
         self._bedrock = None
         self._mantle = None
         self._cache_points = None
@@ -1246,6 +1287,9 @@ class AgentAIHandler(BaseAiHandler):
         is_openrouter = not is_azure and any(
             isinstance(model, str) and model.startswith("openrouter/") for model in models
         )
+        is_vercel = not is_azure and any(
+            isinstance(model, str) and model.startswith("vercel_ai_gateway/") for model in models
+        )
         is_bedrock = not is_azure and any(isinstance(model, str) and model.startswith("bedrock/") for model in models)
         is_mantle = not is_azure and any(
             isinstance(model, str) and model.startswith("bedrock_mantle/") for model in models
@@ -1258,7 +1302,10 @@ class AgentAIHandler(BaseAiHandler):
         defaults = capture_openai_header_defaults(os.environ, request_headers)
         if (
             (organization := options.get("organization"))
-            and not (is_azure or is_anthropic or is_gemini or is_vertex or is_openrouter or is_bedrock or is_mantle)
+            and not (
+                is_azure or is_anthropic or is_gemini or is_vertex or is_openrouter or is_vercel or is_bedrock
+                or is_mantle
+            )
         ):
             request_headers = {name: value for name, value in request_headers.items() if name.lower() != _ORGANIZATION}
             request_headers["OpenAI-Organization"] = organization
@@ -1271,6 +1318,7 @@ class AgentAIHandler(BaseAiHandler):
         # The Vertex route shares the Gemini controls and request path, so it travels as that route's captured form.
         gemini = _capture_gemini_route(settings, models, request_headers) if is_gemini else vertex
         openrouter = _capture_openrouter_route(settings, models, request_headers) if is_openrouter else None
+        vercel = _capture_vercel_route(settings, models, request_headers) if is_vercel else None
         bedrock = _capture_bedrock_route(settings, models, request_headers) if is_bedrock else None
         mantle = _capture_mantle_route(settings, models, request_headers) if is_mantle else None
         responses = _capture_openai_responses_route(settings, models, request_headers) if is_responses else None
@@ -1299,7 +1347,7 @@ class AgentAIHandler(BaseAiHandler):
                 raise ValueError(
                     "Langfuse model attempts require a non-streaming first-party OpenAI Chat Completions route"
                 )
-        elif any(route is not None for route in (anthropic, gemini, openrouter, bedrock, mantle)):
+        elif any(route is not None for route in (anthropic, gemini, openrouter, vercel, bedrock, mantle)):
             seed = configured_request_seed(
                 settings.config.get("seed", -1), warn=lambda message: get_logger().warning(message),
             )
@@ -1330,6 +1378,8 @@ class AgentAIHandler(BaseAiHandler):
             base_url, secret = _GEMINI_ORIGIN, gemini["api_key"] or "application-default-credentials"
         elif openrouter:
             base_url, secret = _OPENROUTER_BASE_URL, openrouter["api_key"]
+        elif vercel:
+            base_url, secret = _VERCEL_BASE_URL, vercel["api_key"]
         elif bedrock:
             # SigV4 credentials travel with each model, but the constructor requires a nonempty credential.
             base_url, secret = next(iter(bedrock["models"].values()))["base_url"], "static-sigv4-credentials"
@@ -1344,7 +1394,7 @@ class AgentAIHandler(BaseAiHandler):
                 base_url = _DIRECT_OPENAI_CHAT_BASE_URL
         handler = cls(
             model=(
-                "gpt-4o" if azure or anthropic or gemini or openrouter or bedrock or mantle or responses
+                "gpt-4o" if azure or anthropic or gemini or openrouter or vercel or bedrock or mantle or responses
                 else models[0]
             ),
             base_url=base_url,
@@ -1356,7 +1406,8 @@ class AgentAIHandler(BaseAiHandler):
         if azure:
             handler._api_key, handler._azure = azure["api_key"], azure
         handler._reasoning_effort = (
-            None if azure or anthropic or gemini or openrouter or bedrock else "medium" if effort is None else effort
+            None if azure or anthropic or gemini or openrouter or vercel or bedrock
+            else "medium" if effort is None else effort
         )
         handler._service_tier = service_tier
         handler._send_request_user = _as_bool_setting(
@@ -1367,7 +1418,9 @@ class AgentAIHandler(BaseAiHandler):
             setting_name="LITELLM.ADD_SESSION_ID_TO_REQUESTS",
         )
         handler._seed_setting = settings.config.get("seed", -1)
-        handler._image_input = not (azure or anthropic or gemini or openrouter or bedrock or mantle or responses)
+        handler._image_input = not (
+            azure or anthropic or gemini or openrouter or vercel or bedrock or mantle or responses
+        )
         handler._max_output_tokens = configured_request_output_cap(
             settings.config.get("max_output_tokens", 0), warn=lambda message: get_logger().warning(message),
         )
@@ -1403,6 +1456,8 @@ class AgentAIHandler(BaseAiHandler):
             handler._account = {"extra_headers": openrouter["headers"]}
             handler.get_output_token_limit = handler._openrouter_output_limit
             handler.normalize_request_prompts = _normalize_openrouter_prompts
+        if vercel:
+            handler._api_key, handler._vercel = vercel["api_key"], vercel
         if bedrock:
             if handler._send_request_session:
                 raise ValueError("Bedrock AgentAIHandler does not support session attribution")
@@ -1426,6 +1481,8 @@ class AgentAIHandler(BaseAiHandler):
             options = {"model_info_lookup": lambda _: None}
         if self._bedrock:
             options = {"model_info_lookup": _bedrock_model_info}
+        if self._vercel:
+            options = {"model_info_lookup": _VERCEL_MODEL_INFO.get}
         if self._mantle:
             options = {"model_info_lookup": _MANTLE_MODEL_INFO.get}
         route = {}
@@ -1498,6 +1555,10 @@ class AgentAIHandler(BaseAiHandler):
         if self._openrouter:
             routed = self._openrouter["models"][model]["transport_model"]
             return routed, CompletionRoute("openrouter", "openrouter", routed), {}
+        if self._vercel:
+            if not self._vercel["captured_base"] and os.environ.get("VERCEL_AI_GATEWAY_API_BASE"):
+                raise ValueError("Refusing live api_base environment fallback for provider vercel_ai_gateway")
+            return model, CompletionRoute("vercel_ai_gateway", "vercel_ai_gateway", model), {}
         if not self._azure:
             return model, CompletionRoute("openai", "openai", model), {}
         deployment_id = self.deployment_id or None
@@ -1585,7 +1646,7 @@ class AgentAIHandler(BaseAiHandler):
 
     async def count_input_tokens(self, model: str, patch: str) -> int | None:
         """Count input for a model selected at construction."""
-        if self._azure or self._openrouter or self._bedrock or self._mantle:
+        if self._azure or self._openrouter or self._vercel or self._bedrock or self._mantle:
             return 0  # These routes use the local TokenHandler estimate.
         if model not in self._models:
             return None
@@ -1710,6 +1771,23 @@ class AgentAIHandler(BaseAiHandler):
                 max_tokens=self._openrouter_output_limit(model) or None,
                 user=(request_user_field(redact_url=redact_credentials) or None) if self._send_request_user else None,
                 openrouter_reasoning=self._openrouter["reasoning"], openrouter_provider=self._openrouter["provider"],
+            )
+            return await self._complete_and_record(model, request, route, credentials)
+        if self._vercel:
+            from pr_agent.git_providers.git_provider import redact_credentials
+
+            if not isinstance(temperature, (int, float)):
+                raise openai.APIError(
+                    "Temperature must be numeric", request=httpx.Request("POST", "/chat/completions"), body=None,
+                )
+            routed, route, credentials = self._route(model)
+            request = CompletionRequest(
+                model=routed, transport_model=routed, messages=messages, timeout=self._timeout, streaming=False,
+                temperature=temperature if self._vercel["models"][model]["temperature"] else None,
+                max_tokens=self._max_output_tokens or None,
+                # LiteLLM drops "user" for the openai/ spelling, so only the bare one carries it.
+                user=(request_user_field(redact_url=redact_credentials) or None)
+                if self._send_request_user and model == _VERCEL_MODELS[0] else None,
             )
             return await self._complete_and_record(model, request, route, credentials)
         if self._bedrock:

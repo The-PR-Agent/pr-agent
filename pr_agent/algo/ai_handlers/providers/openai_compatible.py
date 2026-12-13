@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from langchain_openai import ChatOpenAI
     from openai import AsyncOpenAI, Omit
 
+    from pr_agent.algo.ai_handlers.providers._openai_chat_completions import ChatStatusProvider
     from pr_agent.algo.ai_handlers.providers.azure_oidc import AzureOIDCExchange
     from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
 
@@ -310,9 +311,10 @@ async def build_openai_chat_model(
         default_headers=default_headers, extra_headers=extra_headers, extra_body=extra_body or None,
         max_completion_tokens=request.max_completion_tokens, seed=request.seed, service_tier=request.service_tier,
         user=request.user, azure_api_version=azure_api_version, azure_ad_token=azure_ad_token, probe=probe,
-        redact_status_errors=(
-            not probe and not request.streaming and route.provider == route.transport
-            and route.transport in ("openai", "azure")
+        chat_status_provider=(
+            route.transport
+            if not request.streaming and route.provider == route.transport
+            and (not probe or route.transport == "vercel_ai_gateway") else None
         ),
     )
 
@@ -342,7 +344,7 @@ def build_openai_compatible_model(
     use_responses_api: bool = False,
     mantle: bool = False,
     verify_mistral_usage: bool = False,
-    redact_status_errors: bool = False,
+    chat_status_provider: ChatStatusProvider | None = None,
 ) -> ChatOpenAI:
     """Use Chat Completions with the caller's request-scoped HTTP client."""
     from langchain_openai import ChatOpenAI
@@ -356,6 +358,7 @@ def build_openai_compatible_model(
         OpenAIChatCompletionsClient,
         OpenAIProbeCompletionsClient,
         OpenAIStreamingChatModel,
+        VercelProbeCompletionsClient,
     )
 
     # Health probes retain the legacy SDK retries within one agent step.
@@ -373,7 +376,10 @@ def build_openai_compatible_model(
         elif mantle:
             client_class = BedrockMantleProbeCompletionsClient if probe else BedrockMantleChatCompletionsClient
         elif probe:
-            client_class = OpenAIProbeCompletionsClient
+            client_class = (
+                VercelProbeCompletionsClient if chat_status_provider == "vercel_ai_gateway"
+                else OpenAIProbeCompletionsClient
+            )
         elif verify_mistral_usage:
             client_class = MistralChatCompletionsClient
         else:
@@ -403,8 +409,8 @@ def build_openai_compatible_model(
         if azure_responses:
             client.response_probe = probe
         client.api_key = api_key if azure_ad_token is None else API_KEY_SENTINEL
-    if redact_status_errors:
-        client._chat_status_provider = "azure" if azure_api_version is not None else "openai"
+    if chat_status_provider is not None and not probe:
+        client._chat_status_provider = chat_status_provider
     # Classic Azure adds auth per call. Azure v1 also needs explicit auth
     # omissions in this layer for the SDK to recognize them.
     layers = (default_headers or {},) if azure_api_version is not None else (default_headers or {}, extra_headers or {})
