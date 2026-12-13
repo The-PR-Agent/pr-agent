@@ -7,7 +7,7 @@ import os
 import re
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import ExitStack
-from functools import partial
+from functools import cache, partial
 from math import isfinite
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -79,7 +79,7 @@ from pr_agent.algo.setting_utils import _as_bool, _as_bool_setting, _as_list, no
 from pr_agent.algo.url_safety import image_url_error
 from pr_agent.config_loader import get_settings
 from pr_agent.log import get_logger
-from pr_agent.telemetry.model_attempt import model_attempt
+from pr_agent.telemetry.model_attempt import model_attempt, record_attempt_metrics
 
 if TYPE_CHECKING:
     from decimal import Decimal
@@ -1076,7 +1076,7 @@ def _capture_anthropic_controls(settings, models: tuple[str, ...], cap: int) -> 
 
 
 async def run_agent_attempt(
-    model: BaseChatModel, messages: list[dict], *, max_model_iterations: int = 1,
+    model: BaseChatModel, messages: list[dict], *, max_model_iterations: int = 1, middleware: list | None = None,
 ) -> list[AnyMessage]:
     """Run a tool-free agent with an explicit per-attempt model-call limit."""
     from langchain.agents import create_agent
@@ -1087,7 +1087,9 @@ async def run_agent_attempt(
         agent = create_agent(
             model,
             tools=[],
-            middleware=[ModelCallLimitMiddleware(run_limit=max_model_iterations, exit_behavior="error")],
+            middleware=[
+                ModelCallLimitMiddleware(run_limit=max_model_iterations, exit_behavior="error"), *(middleware or ()),
+            ],
         )
         state = await agent.ainvoke({"messages": messages})
     return state["messages"]
@@ -1138,12 +1140,13 @@ async def complete_agent_attempt[ClientT: "httpx.AsyncClient | AsyncClient2"](
     tracing: LangfuseBinding | None = None,
     temperature: float | None = None,
     cache_usage_key: str = "token_usage",
+    metrics: bool = False,
 ) -> tuple[CompletionResult, UsageMetadata | None]:
     """Run one attempt and return its validated result and reported usage.
 
     A provider name allows an explicitly configured model-attempt span for the verified route. A host-owned binding
     also records one Langfuse generation for the answer or failure of the model call; the validation and cost of an
-    answered attempt follow the provider outcome and never change it.
+    answered attempt follow the provider outcome and never change it. A route verified for metrics records them too.
     """
     if tracing is not None and provider is None:
         raise ValueError("Langfuse model attempts require a provider")
@@ -1161,32 +1164,34 @@ async def complete_agent_attempt[ClientT: "httpx.AsyncClient | AsyncClient2"](
                 observation = trace_scope.enter_context(
                     tracing.model_attempt(provider, model.removeprefix("openai/"), messages, temperature=temperature)
                 )
-            with model_attempt(provider, chat_model, messages) as attempt:
-                states = await run_agent_attempt(chat_model, messages, max_model_iterations=max_model_iterations)
+            with model_attempt(provider, chat_model, messages, metrics=metrics) as attempt:
+                states = await run_agent_attempt(
+                    chat_model, messages, max_model_iterations=max_model_iterations, **attempt.run_options,
+                )
                 response = attempt.response = states[-1]
                 if observation is not None:
                     observation.response = response
 
         metadata = response.response_metadata
         trace_cost = observation is not None and tracing.record_success
+        cost = cache(partial(_response_cost, metadata, estimate_cost, read_reported_cost))
         try:
             result = _completion_result(model, response, cache_usage_key)
         except openai.APIError:
             if trace_cost:
-                observation.cost_usd = _response_cost(metadata, estimate_cost, read_reported_cost)
+                observation.cost_usd = cost()
             raise
         else:
             report_cost = ("token_usage" in metadata or estimate_cost is not None) and get_settings().get(
                 "config.output_run_cost", False,
             )
-            if trace_cost or report_cost:
-                cost = _response_cost(metadata, estimate_cost, read_reported_cost)
-                if trace_cost:
-                    observation.cost_usd = cost
-                if report_cost:
-                    result.cost_usd = cost
+            if trace_cost:
+                observation.cost_usd = cost()
+            if report_cost:
+                result.cost_usd = cost()
         finally:
             # The provider answered. Local response validation cannot make that generation fail.
+            record_attempt_metrics(provider, chat_model, attempt, cost)
             trace_scope.close()
     return result, response.usage_metadata
 
@@ -1215,11 +1220,12 @@ async def complete_prepared_chat(
     tracing: LangfuseBinding | None = None,
 ) -> tuple[CompletionResult, UsageMetadata | None]:
     """Run the prepared route with request-owned endpoint and authentication."""
-    if tracing is not None and not (
+    direct_openai_chat = (
         route.provider == route.transport == "openai" and not request.streaming
         and base_url.rstrip("/") == DIRECT_OPENAI_CHAT_BASE_URL
         and request.transport_model.removeprefix("openai/") in DIRECT_OPENAI_CHAT_MODELS
-    ):
+    )
+    if tracing is not None and not direct_openai_chat:
         raise ValueError("Langfuse model attempts require a non-streaming first-party OpenAI Chat Completions route")
     if (vertex_adc_snapshot is not None or vertex_adc is not None) and route.transport != "vertex_ai":
         raise ValueError("A captured Vertex ADC source requires a Vertex AI route")
@@ -1326,7 +1332,7 @@ async def complete_prepared_chat(
         request.model, request.messages or [], http_client_factory=http_client_factory, build_model=build_model,
         estimate_cost=estimate_cost, read_reported_cost=read_xai_chat_cost if direct_xai else None,
         provider=route.provider if route.transport in ("openai", "vercel_ai_gateway") else None,
-        tracing=tracing, temperature=request.temperature,
+        tracing=tracing, temperature=request.temperature, metrics=direct_openai_chat,
     )
 
 

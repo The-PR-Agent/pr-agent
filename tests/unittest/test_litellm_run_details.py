@@ -15,7 +15,9 @@ from pr_agent.algo.ai_handlers.providers.anthropic_messages_cost import estimate
 from pr_agent.algo.ai_handlers.providers.openai_chat_cost import estimate_openai_chat_cost
 from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
 from pr_agent.algo.run_details import get_run_details, init_run_details
+from pr_agent.telemetry import model_attempt
 from pr_agent.telemetry.langfuse_attempt import LangfuseBinding
+from tests.unittest._telemetry_helpers import build_in_memory_meter
 
 
 @dataclass(eq=False)
@@ -68,10 +70,8 @@ def test_record_completion_metadata_prices_routed_model(monkeypatch, model, disp
     usage = _Usage(100, 10, 110)
     _set_cost_collection(monkeypatch, True, {model: base_model} if base_model else None)
     details = init_run_details()
-    with patch(
-        "pr_agent.algo.ai_handlers.litellm_ai_handler.litellm.completion_cost",
-        return_value=0.0842,
-    ) as completion_cost:
+    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.litellm.completion_cost",
+               return_value=0.0842) as completion_cost:
         LiteLLMAIHandler._record_completion_metadata(_Response(usage), model=model, display_model=display_model)
 
     assert details.total_cost_usd == Decimal("0.0842")
@@ -174,6 +174,11 @@ async def test_prepared_openai_text_cost(monkeypatch, model, tier, requested, pr
     pytest.importorskip("langchain.agents")
     pytest.importorskip("langchain_openai")
     _set_cost_collection(monkeypatch, report_cost)
+    (meter, reader), price = build_in_memory_meter(), Mock(wraps=agent_ai_handler.estimate_openai_chat_cost)
+    monkeypatch.setattr(agent_ai_handler, "estimate_openai_chat_cost", price)
+    monkeypatch.setattr(model_attempt, "get_meter", lambda: meter)
+    monkeypatch.setattr(model_attempt, "global_settings", {"LITELLM.SUCCESS_CALLBACK": ["otel"]})
+    monkeypatch.setenv(model_attempt.METRICS_ENV, str(report_cost).lower())  # host opt-in, read as LiteLLM did
     endpoint = "https://api.openai.com/v1" if direct else "https://pricing-gateway.invalid/v1"
     responses = model.startswith("responses/")
     transport_model = f"openai/{model}" if responses else model
@@ -217,6 +222,17 @@ async def test_prepared_openai_text_cost(monkeypatch, model, tier, requested, pr
     assert result.cost_usd == (Decimal(expected) if report_cost and expected is not None else None)
     costs = [call.kwargs["attributes"].get("llm.cost.total") for call in tracer.start_span.call_args_list]
     assert costs == ([float(expected) if expected is not None else None] if tracing else [])
+    data = reader.get_metrics_data()  # only the direct Sol/Luna route meters, once per answer, with one shared price
+    points = [(m.name, p) for r in (data.resource_metrics if data else ()) for s in r.scope_metrics
+              for m in s.metrics for p in m.data.data_points]
+    sums = {(name, p.attributes.get("gen_ai.token.type")): p.sum for name, p in points}
+    labels = {"gen_ai.operation.name": "chat", "gen_ai.system": "openai", "gen_ai.request.model": model,
+              "gen_ai.framework": "litellm"}  # bounded labels only
+    assert all({k: v for k, v in p.attributes.items() if k != "gen_ai.token.type"} == labels for _, p in points)
+    assert price.call_count <= 1 and len(sums) == bool(tracing and report_cost) * (4 + (expected is not None))
+    assert not sums or (sums["gen_ai.client.token.usage", "input"], sums.get(("gen_ai.usage.cost", None))) == (
+        prompt, expected and float(expected))
+    assert not sums or sums["gen_ai.client.response.duration", None] < sums["gen_ai.client.operation.duration", None]
 
 
 _IMAGE_QUESTION = [{"type": "text", "text": "q"}, {"type": "image_url", "image_url": {"url": "https://image.test/q"}}]
@@ -249,22 +265,18 @@ _ANTHROPIC_USAGE = {
     ("claude-opus-4-8", {}, {}, "0.935"),
     ("claude-sonnet-5", {"cache_read_input_tokens": None, "cache_creation_input_tokens": None,
                          "cache_creation": None, "output_tokens_details": None}, {}, "0.3"),
-    ("claude-sonnet-5", {"cache_creation": None}, {}, None),
-    ("claude-sonnet-5", {"cache_creation_input_tokens": 25000}, {}, None),
-    ("claude-sonnet-5", {"cache_creation_input_tokens": None}, {}, None),
-    ("claude-sonnet-5", {"service_tier": "priority"}, {}, None),
-    ("claude-opus-4-8", {"speed": "fast"}, {}, None),
-    ("claude-opus-4-8", {"inference_geo": "us"}, {}, None),
-    ("claude-sonnet-5", {}, {"served": "claude-sonnet-5-5"}, None),
-    ("claude-sonnet-5", {}, {"endpoint": "https://pricing-gateway.invalid"}, None),
-    ("claude-sonnet-5", {}, {"api_key": "sk-ant-oat-fixture"}, None),
-    ("claude-sonnet-5", {}, {"api_key": "", "auth_token": "fixture-bearer"}, None),
+    *(("claude-sonnet-5", {field: value}, {}, None) for field, value in (
+        ("cache_creation", None), ("cache_creation_input_tokens", 25000), ("cache_creation_input_tokens", None),
+        ("service_tier", "priority"), ("cache_read_input_tokens", -1), ("input_tokens", True),
+    )),
+    *(("claude-opus-4-8", usage, {}, None) for usage in ({"speed": "fast"}, {"inference_geo": "us"})),
+    *(("claude-sonnet-5", {}, call, None) for call in (
+        {"served": "claude-sonnet-5-5"}, {"endpoint": "https://pricing-gateway.invalid"},
+        {"api_key": "sk-ant-oat-fixture"}, {"api_key": "", "auth_token": "fixture-bearer"},
+    )),
     *(("claude-sonnet-5", {}, {"extra_headers": {name: "fixture"}}, None)
       for name in ("Anthropic-Beta", "Authorization", "X-Api-Key")),
-    ("claude-sonnet-5", {"cache_read_input_tokens": -1}, {}, None),
-    ("claude-sonnet-5", {"input_tokens": True}, {}, None),
-    ("claude-sonnet-4", {}, {}, None),
-    ("claude-sonnet-4-5", {}, {}, None),
+    *((model, {}, {}, None) for model in ("claude-sonnet-4", "claude-sonnet-4-5")),
 ))
 async def test_prepared_anthropic_text_cost(monkeypatch, model, usage, call, expected):
     pytest.importorskip("langchain.agents")
@@ -273,22 +285,22 @@ async def test_prepared_anthropic_text_cost(monkeypatch, model, usage, call, exp
     _set_cost_collection(monkeypatch, True)
     options = {"api_key": "fixture-key", **call}
     endpoint, served = options.pop("endpoint", "https://api.anthropic.com"), options.pop("served", model)
-    body_usage, sent = {**_ANTHROPIC_USAGE, **usage}, []
+    body_usage = _ANTHROPIC_USAGE | usage
+
     def send(request):
-        sent.append(request)
         assert str(request.url) == f"{endpoint}/v1/messages"
         return httpx2.Response(200, request=request, json={
             "id": "cost-fixture", "type": "message", "role": "assistant", "model": served,
             "content": [{"type": "text", "text": "  answer  "}], "stop_reason": "end_turn", "stop_sequence": None,
             "usage": body_usage,
         })
-    name = f"anthropic/{model}"
+    respond, name = Mock(side_effect=send), f"anthropic/{model}"
     request = CompletionRequest(name, name, [{"role": "user", "content": "usr"}], 5, False, max_tokens=4096)
     result, reported = await agent_ai_handler.complete_prepared_chat(
         request, CompletionRoute("anthropic", "anthropic", name), base_url=endpoint,
-        http_client_factory=lambda: httpx2.AsyncClient(transport=httpx2.MockTransport(send)), **options,
+        http_client_factory=lambda: httpx2.AsyncClient(transport=httpx2.MockTransport(respond)), **options,
     )
-    assert len(sent) == 1 and (result.text, result.finish_reason) == ("  answer  ", "stop")
+    assert respond.call_count == 1 and (result.text, result.finish_reason) == ("  answer  ", "stop")
     assert reported["output_tokens"] == 10000
     for field in ("cache_read_input_tokens", "cache_creation_input_tokens"):
         assert result.reported_cache_tokens.get(field, 0) == max(body_usage[field] or 0, 0)
@@ -309,15 +321,12 @@ def test_record_completion_metadata_counts_calls_without_tokens(response):
 def _bare_handler():
     """Build a handler without __init__, which would demand real provider credentials."""
     handler = LiteLLMAIHandler.__new__(LiteLLMAIHandler)
-    handler.azure = False
-    handler.api_base = None
-    handler.repetition_penalty = None
-    handler.add_litellm_callbacks = False
-    handler.claude_extended_thinking_models = []
-    handler.claude_adaptive_thinking_models_override = []
-    handler.no_temperature_models = []
-    handler.additional_reasoning_effort_models = []
-    handler.user_message_only_models = []
+    switches = ("azure", "add_litellm_callbacks", "_aws_imds_mode", "_aws_imds_fell_back")
+    vars(handler).update(dict.fromkeys(switches, False))
+    vars(handler).update(dict.fromkeys(("api_base", "repetition_penalty", "_aws_static_creds", "_aws_bedrock_lock")))
+    for field in ("claude_extended_thinking_models", "claude_adaptive_thinking_models_override",
+                  "no_temperature_models", "additional_reasoning_effort_models", "user_message_only_models"):
+        setattr(handler, field, [])
     handler._claude_thinking_controls = {
         "enable_claude_adaptive_thinking": False,
         "enable_claude_extended_thinking": False,
@@ -325,20 +334,7 @@ def _bare_handler():
         "extended_thinking_max_output_tokens": 4096,
     }
     handler._custom_llm_provider = ""
-    handler._aws_imds_mode = False
-    handler._aws_imds_fell_back = False
-    handler._aws_static_creds = None
     handler._aws_active_creds = {}
-    handler._aws_bedrock_lock = None
-    return handler
-
-
-def _streaming_handler():
-    handler = LiteLLMAIHandler.__new__(LiteLLMAIHandler)
-    handler._sdk_header_defaults = {"organization": None, "project": None, "custom_headers": {}}
-    handler.streaming_required_models = ["streaming-model"]
-    handler.force_streaming_provider = ""
-    handler.force_streaming_api_base_substrings = []
     return handler
 
 
@@ -362,7 +358,11 @@ async def test_streamed_completion_preserves_finalized_usage_and_prices_only_kno
         usage=None,
     )
     chunks = (content_chunk, SimpleNamespace(choices=[], usage=usage)) if usage else (content_chunk,)
-    handler = _streaming_handler()
+    handler = LiteLLMAIHandler.__new__(LiteLLMAIHandler)
+    handler._sdk_header_defaults = {"organization": None, "project": None, "custom_headers": {}}
+    handler.streaming_required_models = ["streaming-model"]
+    handler.force_streaming_provider = ""
+    handler.force_streaming_api_base_substrings = []
     _set_cost_collection(monkeypatch, True)
 
     with patch(

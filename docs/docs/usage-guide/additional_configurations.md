@@ -461,6 +461,14 @@ OTEL_SERVICE_NAME=pr-agent
 LITELLM_OTEL_INTEGRATION_ENABLE_METRICS=true   # metrics are off by default
 ```
 
+The native LangChain handler exports metrics for direct, non-streaming OpenAI Sol and Luna Chat through
+[PR-Agent's OpenTelemetry exporter](#built-in-opentelemetry-command-telemetry). Set `OTEL__IS_ENABLED=true`
+and use the OTLP exporter for Grafana. The host's `[litellm]` success callback and metrics opt-in above
+still select these metrics during the cutover. They use the `pr_agent` meter scope and the service name
+from PR-Agent's `[otel]` configuration. The histograms retain their `gen_ai.*` names and
+`gen_ai.framework=litellm` label. Provider metadata and hidden parameters are omitted from labels.
+PR-Agent's Prometheus exporter skips these histograms.
+
 Pending callbacks are flushed before the CLI and the GitHub Action runner exit, bounded by `callback_timeout_seconds` (see [Custom callbacks](#custom-callbacks)).
 
 ### Custom callbacks

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from contextlib import contextmanager
+from math import isfinite
 
 from opentelemetry.trace import Status, StatusCode
 
@@ -13,17 +15,34 @@ from pr_agent.algo.setting_utils import normalize_setting_list
 from pr_agent.config_loader import get_settings, global_settings
 from pr_agent.log import get_logger
 from pr_agent.telemetry.message_logging import message_logging_disabled
+from pr_agent.telemetry.meter import get_meter
 from pr_agent.telemetry.tracer import get_tracer
 
 # The names LiteLLM's "otel" callback exported, kept so existing dashboards keep matching.
 SPAN_NAME = "litellm_request"
 CALL_TYPE = "acompletion"
+# Its metrics keep their names, units and framework label too.
+METRICS_ENV = "LITELLM_OTEL_INTEGRATION_ENABLE_METRICS"
+FRAMEWORK = "litellm"
+_OPERATION = ("gen_ai.client.operation.duration", "s", "GenAI operation duration")
+_TOKENS = ("gen_ai.client.token.usage", "{token}", "GenAI token usage")
+_COST = ("gen_ai.usage.cost", "USD", "GenAI request cost")
+_RESPONSE = ("gen_ai.client.response.duration", "s", "Total LLM API generation time (excludes LiteLLM overhead)")
+_monotonic = time.perf_counter
 
 
 class ModelAttempt:
     """The response a model attempt produced, set by the caller before the attempt ends."""
 
     response = None
+    seconds = None  # elapsed time until the provider answered, measured when the attempt ends
+    timer = None  # times the model call inside the graph run, present only while the metrics are selected
+    call_seconds = None  # what the timer measured: absent when the call was never timed
+
+    @property
+    def run_options(self) -> dict:
+        """What the graph run needs to time the model call: nothing unless the metrics are selected."""
+        return {} if self.timer is None else {"middleware": [self.timer]}
 
 
 def _content_exportable() -> bool:
@@ -85,6 +104,65 @@ def _export(provider, chat_model, messages, started_ns, ended_ns, response, erro
         span.end(end_time=ended_ns)
 
 
+def metrics_selected() -> bool:
+    """The host chose the "otel" callback and its metrics; repository settings cannot."""
+    try:
+        return (
+            "otel" in normalize_setting_list(global_settings.get("LITELLM.SUCCESS_CALLBACK"))
+            and os.environ.get(METRICS_ENV, "false").lower() == "true"
+        )
+    except Exception:
+        return False
+
+
+def _start_timer(attempt):
+    try:
+        from langchain.agents.middleware import wrap_model_call
+    except Exception:
+        return None  # an unavailable timer leaves the model-call slice unmeasured, never invented
+
+    @wrap_model_call
+    async def time_model_call(request, handler):
+        started = _monotonic()
+        response = await handler(request)
+        attempt.call_seconds = (attempt.call_seconds or 0.0) + _monotonic() - started
+        return response
+
+    return time_model_call
+
+
+def _histogram(meter, spec):
+    name, unit, description = spec
+    return meter.create_histogram(name, unit=unit, description=description)
+
+
+def record_attempt_metrics(provider, chat_model, attempt, cost) -> None:
+    """Record an answered attempt's metrics; a failure never changes its outcome. ``cost`` resolves once, lazily."""
+    if attempt.timer is None or attempt.response is None:
+        return
+    try:
+        meter = get_meter()
+        # Only bounded labels: never content, credentials, headers, provider metadata or repository names.
+        labels = {
+            "gen_ai.operation.name": "chat", "gen_ai.system": provider,
+            "gen_ai.request.model": getattr(chat_model, "model_name", None), "gen_ai.framework": FRAMEWORK,
+        }
+        labels = {name: value for name, value in labels.items() if isinstance(value, str)}
+        if attempt.seconds is not None:
+            _histogram(meter, _OPERATION).record(attempt.seconds, labels)
+        usage = getattr(attempt.response, "usage_metadata", None) or {}
+        for kind, field in (("input", "input_tokens"), ("output", "output_tokens")):
+            count = usage.get(field)
+            if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+                _histogram(meter, _TOKENS).record(count, labels | {"gen_ai.token.type": kind})
+        if (amount := cost()) is not None and isfinite(amount := float(amount)) and amount > 0:
+            _histogram(meter, _COST).record(amount, labels)
+        if attempt.call_seconds is not None and attempt.call_seconds > 0:
+            _histogram(meter, _RESPONSE).record(attempt.call_seconds, labels)
+    except Exception as exc:
+        get_logger().warning(f"Failed to record the model attempt metrics: {type(exc).__name__}")
+
+
 def _report(provider, chat_model, messages, started_ns, attempt, error) -> None:
     if provider is None:
         return
@@ -97,13 +175,16 @@ def _report(provider, chat_model, messages, started_ns, attempt, error) -> None:
 
 
 @contextmanager
-def model_attempt(provider, chat_model, messages):
-    """Export one span for the model call in the block; a telemetry failure never changes its outcome."""
-    attempt, started_ns = ModelAttempt(), time.time_ns()
+def model_attempt(provider, chat_model, messages, *, metrics=False):
+    """Export one span for the model call in the block and time it; telemetry never changes the outcome."""
+    attempt, started_ns, started = ModelAttempt(), time.time_ns(), _monotonic()
+    if metrics and provider is not None and metrics_selected():
+        attempt.timer = _start_timer(attempt)
     try:
         yield attempt
     except Exception as error:
         _report(provider, chat_model, messages, started_ns, attempt, error)
         raise
     else:
+        attempt.seconds = _monotonic() - started
         _report(provider, chat_model, messages, started_ns, attempt, None)
