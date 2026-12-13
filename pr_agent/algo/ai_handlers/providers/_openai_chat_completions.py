@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     from openai._models import FinalRequestOptions
 
 _ResponseT = TypeVar("_ResponseT")
-type ChatStatusProvider = Literal["openai", "azure", "vercel_ai_gateway", "mistral"]
+type ChatStatusProvider = Literal["openai", "azure", "vercel_ai_gateway", "mistral", "deepseek"]
 _CANONICAL_FINISH_REASONS = {"stop", "length", "tool_calls", "function_call", "content_filter"}
 _FILTER_FINISH_REASONS = {
     "refusal", "ERROR_TOXIC", "RECITATION", "LANGUAGE", "OTHER", "BLOCKLIST", "PROHIBITED_CONTENT",
@@ -149,9 +149,9 @@ def _redacted_openai_status_error(
             return APITimeoutError(request=httpx.Request("POST", endpoint))
         if status >= 500 and not error.response.content:
             return APIError(message, request=httpx.Request("POST", endpoint), body=None)
-    if provider == "mistral":
+    if provider in ("mistral", "deepseek"):
         classified = _classify_openai_status_error(error, provider)
-        # The legacy Mistral mapping considers provider text before the HTTP status.
+        # The legacy Mistral and DeepSeek mapping considers provider text before the HTTP status.
         if classified is RateLimitError:
             error_type, status = RateLimitError, 429
         elif (classified is BadRequestError and status not in (401, 404)) or status == 422:
@@ -201,7 +201,8 @@ def _redacted_openai_status_error(
         message += ": insufficient_quota"
 
     if isinstance(error, BadRequestError) or (
-        error_type is BadRequestError and (endpoint == "/responses" or provider == "mistral" or status in (409, 413))
+        error_type is BadRequestError
+        and (endpoint == "/responses" or provider in ("mistral", "deepseek") or status in (409, 413))
     ):
         # Preserve the fixed LangChain markers without adding a reviewer reason for a different phrase.
         if error.code == "context_length_exceeded" or "context_length_exceeded" in str(error):
@@ -232,15 +233,15 @@ class OpenAIChatCompletionsClient(AsyncOpenAI):
     _chat_status_provider: ChatStatusProvider | None = None
 
     async def _send_request(self, request: httpx.Request, *, stream: bool, **kwargs) -> httpx.Response:
-        if self._chat_status_provider in ("vercel_ai_gateway", "mistral"):
+        if self._chat_status_provider in ("vercel_ai_gateway", "mistral", "deepseek"):
             kwargs.update(auth=None, follow_redirects=False)
         try:
             try:
                 return await super()._send_request(request, stream=stream, **kwargs)
             except httpx.ConnectError:
-                if self._chat_status_provider != "mistral":
+                if self._chat_status_provider not in ("mistral", "deepseek"):
                     raise
-            # The legacy Mistral transport opens one fresh connection before any response.
+            # The legacy Mistral and DeepSeek transports open one fresh connection before any response.
             return await super()._send_request(request, stream=stream, **kwargs)
         except (BrokenResourceError, EndOfStream):
             if stream or self._chat_status_provider is None:
@@ -293,7 +294,7 @@ class OpenAIChatCompletionsClient(AsyncOpenAI):
         if self._is_chat_completion(cast_to, response):
             data = self._normalize_chat_completion(data, response)
             if self._chat_status_provider == "vercel_ai_gateway":
-                _validate_vercel_content(data, response)
+                _validate_text_content(data, response, "Vercel")
         return super()._process_response_data(data=data, cast_to=cast_to, response=response)
 
     @staticmethod
@@ -357,9 +358,9 @@ class OpenAIProbeCompletionsClient(OpenAIChatCompletionsClient):
         return OpenAIChatCompletionsClient._normalize_chat_completion(data, response)
 
 
-def _validate_vercel_content(data: dict, response: httpx.Response) -> None:
+def _validate_text_content(data: dict, response: httpx.Response, provider: str) -> None:
     if isinstance(data["choices"][0]["message"].get("content"), list):
-        raise _chat_response_error("Invalid Vercel chat message content", response)
+        raise _chat_response_error(f"Invalid {provider} chat message content", response)
 
 
 class VercelProbeCompletionsClient(OpenAIProbeCompletionsClient):
@@ -368,7 +369,30 @@ class VercelProbeCompletionsClient(OpenAIProbeCompletionsClient):
     @staticmethod
     def _normalize_chat_completion(data: object, response: httpx.Response) -> dict:
         parsed = OpenAIProbeCompletionsClient._normalize_chat_completion(data, response)
-        _validate_vercel_content(parsed, response)
+        _validate_text_content(parsed, response, "Vercel")
+        return parsed
+
+
+class DeepSeekChatCompletionsClient(OpenAIChatCompletionsClient):
+    """Accept only text content, and count the DeepSeek cache hits the legacy usage records."""
+
+    @staticmethod
+    def _normalize_chat_completion(data: object, response: httpx.Response) -> dict:
+        parsed = OpenAIChatCompletionsClient._normalize_chat_completion(data, response)
+        _validate_text_content(parsed, response, "DeepSeek")
+        usage = parsed.get("usage")
+        if isinstance(usage, dict) and usage.get("cache_read_input_tokens") is None:
+            parsed["usage"] = {**usage, "cache_read_input_tokens": usage.get("prompt_cache_hit_tokens")}
+        return parsed
+
+
+class DeepSeekProbeCompletionsClient(OpenAIProbeCompletionsClient):
+    """Apply DeepSeek's text-only response validation to health probes."""
+
+    @staticmethod
+    def _normalize_chat_completion(data: object, response: httpx.Response) -> dict:
+        parsed = OpenAIProbeCompletionsClient._normalize_chat_completion(data, response)
+        _validate_text_content(parsed, response, "DeepSeek")
         return parsed
 
 

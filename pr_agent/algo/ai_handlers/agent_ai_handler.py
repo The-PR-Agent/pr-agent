@@ -43,6 +43,7 @@ from pr_agent.algo.ai_handlers.providers.mistral_chat_cost import estimate_mistr
 from pr_agent.algo.ai_handlers.providers.openai_chat_cost import estimate_openai_chat_cost
 from pr_agent.algo.ai_handlers.providers.openai_compatible import (
     COMPATIBLE_CHAT_BASE_URLS,
+    DEEPSEEK_CHAT_MODELS,
     MISTRAL_CHAT_MODELS,
     build_openai_chat_model,
     read_xai_chat_cost,
@@ -164,6 +165,7 @@ _VERCEL_BASE_URL = "https://ai-gateway.vercel.sh/v1"
 _VERCEL_MODEL_INFO = {"vercel_ai_gateway/openai/gpt-4o": {"max_input_tokens": 128_000}}
 _VERCEL_MODELS = ("vercel_ai_gateway/gpt-4o", *_VERCEL_MODEL_INFO)
 _MISTRAL_MODEL_INFO = {f"mistral/{model}": {"max_input_tokens": 262_144} for model in MISTRAL_CHAT_MODELS}
+_DEEPSEEK_MODEL_INFO = {f"deepseek/{model}": {"max_input_tokens": 1_000_000} for model in DEEPSEEK_CHAT_MODELS}
 # Headers the Messages request owns. LiteLLM sends an explicit value beside its own instead of replacing it.
 _ANTHROPIC_OWNED_HEADERS = ("anthropic-beta", "anthropic-version", "authorization", "x-api-key")
 # Settings that Azure mode reproduces for the verified GPT-4o Chat Completions and Responses routes.
@@ -765,6 +767,38 @@ def _capture_mistral_route(settings, models: tuple[str, ...], request_headers: M
     }
 
 
+def _capture_deepseek_route(settings, models: tuple[str, ...], request_headers: Mapping[str, object]) -> dict:
+    """Capture the canonical DeepSeek beta Chat Completions route for a verified V4 Pro or Flash chain."""
+    if any(not isinstance(model, str) or model not in _DEEPSEEK_MODEL_INFO for model in models):
+        raise ValueError("Configured DeepSeek AgentAIHandler requires DeepSeek V4 Pro or Flash models")
+    origin = COMPATIBLE_CHAT_BASE_URLS["deepseek"]
+    base = next((value for name in PROVIDER_API_BASE_ENV_VARS["deepseek"] if (value := os.environ.get(name))), None)
+    if base is not None and base not in (origin, origin + "/"):
+        raise ValueError(f"Configured DeepSeek AgentAIHandler requires the {origin} endpoint")
+    key = settings.get(PROVIDER_SETTING_PATHS["deepseek"]["api_key"], None) or next(
+        (value for name in PROVIDER_API_KEY_ENV_VARS["deepseek"] if (value := os.environ.get(name))), None,
+    )
+    if not isinstance(key, str) or not _CREDENTIAL.fullmatch(key):
+        raise ValueError("Configured DeepSeek AgentAIHandler requires a captured printable API key")
+    names = [name.lower() for name in request_headers]
+    if (
+        len(set(names)) != len(names) or not all(isinstance(value, str) for value in request_headers.values())
+        or any(name in ("authorization", "api-key", "x-api-key") for name in names)
+    ):
+        raise ValueError("Configured DeepSeek AgentAIHandler requires unique string headers and no credentials")
+    config = settings.config
+    if config.get("claude_adaptive_thinking_models_override", []) or config.get(
+        "claude_extended_thinking_models_override", [],
+    ):
+        raise ValueError("DeepSeek AgentAIHandler does not support Claude thinking model overrides")
+    capture_cache_control_injection_points(settings.get("LITELLM.CACHE_CONTROL_INJECTION_POINTS", None))
+    no_temperature = _capture_no_temperature_models(config)
+    return {
+        "api_key": key, "captured_base": base,
+        "models": {model: {"temperature": not _listed(model, no_temperature)} for model in models},
+    }
+
+
 def _listed(model: str, names) -> bool:
     """Whether a configured model name or its provider-suffixed form is named by a model-list setting."""
     if isinstance(names, str):
@@ -1093,15 +1127,21 @@ async def probe_prepared_chat(
     if request.bedrock_guardrail_config is not None:
         raise ValueError("Prepared probes do not support Bedrock guardrails")
     if request.streaming or route.transport not in (
-        "azure", "openai", "vercel_ai_gateway", "mistral", "bedrock_mantle",
+        "azure", "openai", "vercel_ai_gateway", "mistral", "deepseek", "bedrock_mantle",
     ):
-        raise ValueError("Expected a non-streaming OpenAI, Azure, Vercel, Mistral, or Bedrock Mantle probe route")
+        raise ValueError(
+            "Expected a non-streaming OpenAI, Azure, Vercel, Mistral, DeepSeek, or Bedrock Mantle probe route"
+        )
     if (auth_token is not None or mantle_region is not None) and route.transport != "bedrock_mantle":
         raise ValueError("A captured Mantle bearer token and region require a Bedrock Mantle route")
     if route.transport == "mistral" and (
         request.transport_model not in _MISTRAL_MODEL_INFO or base_url != COMPATIBLE_CHAT_BASE_URLS["mistral"]
     ):
         raise ValueError("Expected a verified Mistral model and canonical endpoint")
+    if route.transport == "deepseek" and (
+        request.transport_model not in _DEEPSEEK_MODEL_INFO or base_url != COMPATIBLE_CHAT_BASE_URLS["deepseek"]
+    ):
+        raise ValueError("Expected a verified DeepSeek model and canonical endpoint")
     if route.transport == "bedrock_mantle":
         if not auth_token or api_key or any(value is not None for value in (api_version, azure_ad_token, azure_oidc)):
             raise ValueError("Bedrock Mantle probes require a captured bearer token")
@@ -1282,6 +1322,7 @@ class AgentAIHandler(BaseAiHandler):
         self._openrouter = None
         self._vercel = None
         self._mistral = None
+        self._deepseek = None
         self._bedrock = None
         self._mantle = None
         self._cache_points = None
@@ -1332,6 +1373,7 @@ class AgentAIHandler(BaseAiHandler):
             isinstance(model, str) and model.startswith("vercel_ai_gateway/") for model in models
         )
         is_mistral = not is_azure and any(isinstance(model, str) and model.startswith("mistral/") for model in models)
+        is_deepseek = not is_azure and any(isinstance(model, str) and model.startswith("deepseek/") for model in models)
         is_bedrock = not is_azure and any(isinstance(model, str) and model.startswith("bedrock/") for model in models)
         is_mantle = not is_azure and any(
             isinstance(model, str) and model.startswith("bedrock_mantle/") for model in models
@@ -1346,7 +1388,7 @@ class AgentAIHandler(BaseAiHandler):
             (organization := options.get("organization"))
             and not (
                 is_azure or is_anthropic or is_gemini or is_vertex or is_openrouter or is_vercel or is_mistral
-                or is_bedrock or is_mantle
+                or is_deepseek or is_bedrock or is_mantle
             )
         ):
             request_headers = {name: value for name, value in request_headers.items() if name.lower() != _ORGANIZATION}
@@ -1362,6 +1404,7 @@ class AgentAIHandler(BaseAiHandler):
         openrouter = _capture_openrouter_route(settings, models, request_headers) if is_openrouter else None
         vercel = _capture_vercel_route(settings, models, request_headers) if is_vercel else None
         mistral = _capture_mistral_route(settings, models, request_headers) if is_mistral else None
+        deepseek = _capture_deepseek_route(settings, models, request_headers) if is_deepseek else None
         bedrock = _capture_bedrock_route(settings, models, request_headers) if is_bedrock else None
         mantle = _capture_mantle_route(settings, models, request_headers) if is_mantle else None
         responses = _capture_openai_responses_route(settings, models, request_headers) if is_responses else None
@@ -1390,7 +1433,9 @@ class AgentAIHandler(BaseAiHandler):
                 raise ValueError(
                     "Langfuse model attempts require a non-streaming first-party OpenAI Chat Completions route"
                 )
-        elif any(route is not None for route in (anthropic, gemini, openrouter, vercel, mistral, bedrock, mantle)):
+        elif any(
+            route is not None for route in (anthropic, gemini, openrouter, vercel, mistral, deepseek, bedrock, mantle)
+        ):
             seed = configured_request_seed(
                 settings.config.get("seed", -1), warn=lambda message: get_logger().warning(message),
             )
@@ -1425,6 +1470,8 @@ class AgentAIHandler(BaseAiHandler):
             base_url, secret = _VERCEL_BASE_URL, vercel["api_key"]
         elif mistral:
             base_url, secret = COMPATIBLE_CHAT_BASE_URLS["mistral"], mistral["api_key"]
+        elif deepseek:
+            base_url, secret = COMPATIBLE_CHAT_BASE_URLS["deepseek"], deepseek["api_key"]
         elif bedrock:
             # SigV4 credentials travel with each model, but the constructor requires a nonempty credential.
             base_url, secret = next(iter(bedrock["models"].values()))["base_url"], "static-sigv4-credentials"
@@ -1440,7 +1487,10 @@ class AgentAIHandler(BaseAiHandler):
         handler = cls(
             model=(
                 "gpt-4o"
-                if azure or anthropic or gemini or openrouter or vercel or mistral or bedrock or mantle or responses
+                if (
+                    azure or anthropic or gemini or openrouter or vercel or mistral or deepseek or bedrock or mantle
+                    or responses
+                )
                 else models[0]
             ),
             base_url=base_url,
@@ -1465,7 +1515,8 @@ class AgentAIHandler(BaseAiHandler):
         )
         handler._seed_setting = settings.config.get("seed", -1)
         handler._image_input = not (
-            azure or anthropic or gemini or openrouter or vercel or mistral or bedrock or mantle or responses
+            azure or anthropic or gemini or openrouter or vercel or mistral or deepseek or bedrock or mantle
+            or responses
         )
         handler._max_output_tokens = configured_request_output_cap(
             settings.config.get("max_output_tokens", 0), warn=lambda message: get_logger().warning(message),
@@ -1507,6 +1558,9 @@ class AgentAIHandler(BaseAiHandler):
         if mistral:
             handler._api_key, handler._mistral = mistral["api_key"], mistral
             handler._account = {"extra_headers": request_headers}
+        if deepseek:
+            handler._api_key, handler._deepseek = deepseek["api_key"], deepseek
+            handler._account = {"extra_headers": request_headers}
         if bedrock:
             if handler._send_request_session:
                 raise ValueError("Bedrock AgentAIHandler does not support session attribution")
@@ -1534,6 +1588,8 @@ class AgentAIHandler(BaseAiHandler):
             options = {"model_info_lookup": _VERCEL_MODEL_INFO.get}
         if self._mistral:
             options = {"model_info_lookup": _MISTRAL_MODEL_INFO.get}
+        if self._deepseek:
+            options = {"model_info_lookup": _DEEPSEEK_MODEL_INFO.get}
         if self._mantle:
             options = {"model_info_lookup": _MANTLE_MODEL_INFO.get}
         route = {}
@@ -1614,6 +1670,10 @@ class AgentAIHandler(BaseAiHandler):
             if not self._mistral["captured_base"] and os.environ.get("MISTRAL_AZURE_API_BASE"):
                 raise ValueError("Refusing live api_base environment fallback for provider mistral")
             return model, CompletionRoute("mistral", "mistral", model), {}
+        if self._deepseek:
+            if not self._deepseek["captured_base"] and os.environ.get("DEEPSEEK_API_BASE"):
+                raise ValueError("Refusing live api_base environment fallback for provider deepseek")
+            return model, CompletionRoute("deepseek", "deepseek", model), {}
         if not self._azure:
             return model, CompletionRoute("openai", "openai", model), {}
         deployment_id = self.deployment_id or None
@@ -1701,7 +1761,10 @@ class AgentAIHandler(BaseAiHandler):
 
     async def count_input_tokens(self, model: str, patch: str) -> int | None:
         """Count input for a model selected at construction."""
-        if self._azure or self._openrouter or self._vercel or self._mistral or self._bedrock or self._mantle:
+        if (
+            self._azure or self._openrouter or self._vercel or self._mistral or self._deepseek or self._bedrock
+            or self._mantle
+        ):
             return 0  # These routes use the local TokenHandler estimate.
         if model not in self._models:
             return None
@@ -1859,6 +1922,23 @@ class AgentAIHandler(BaseAiHandler):
                 messages=[m for m in messages if m.get("role") != "system" or m.get("content")],
                 streaming=False, reasoning_effort=effort,
                 temperature=temperature if self._mistral["models"][model]["temperature"] else None,
+                max_tokens=self._max_output_tokens or None,
+            )
+            return await self._complete_and_record(model, request, route, credentials)
+        if self._deepseek:
+            if not isinstance(temperature, (int, float)):
+                raise openai.APIError(
+                    "Temperature must be numeric", request=httpx.Request("POST", "/chat/completions"), body=None,
+                )
+            routed, route, credentials = self._route(model)
+            effort = normalize_configured_reasoning_effort(
+                self._reasoning_effort, warn=lambda message: get_logger().warning(message),
+            )
+            request = CompletionRequest(
+                model=routed, transport_model=routed, timeout=get_settings().config.ai_timeout,
+                messages=messages, streaming=False, reasoning_effort=None if effort == "none" else effort,
+                thinking={"type": "disabled" if effort == "none" else "enabled"},
+                temperature=temperature if self._deepseek["models"][model]["temperature"] else None,
                 max_tokens=self._max_output_tokens or None,
             )
             return await self._complete_and_record(model, request, route, credentials)
