@@ -42,6 +42,7 @@ from pr_agent.algo.ai_handlers.providers.bedrock_mantle_cost import estimate_man
 from pr_agent.algo.ai_handlers.providers.mistral_chat_cost import estimate_mistral_chat_cost
 from pr_agent.algo.ai_handlers.providers.openai_chat_cost import estimate_openai_chat_cost
 from pr_agent.algo.ai_handlers.providers.openai_compatible import (
+    CEREBRAS_CHAT_MODELS,
     COMPATIBLE_CHAT_BASE_URLS,
     DEEPSEEK_CHAT_MODELS,
     FIREWORKS_CHAT_MODELS,
@@ -172,6 +173,7 @@ _DEEPSEEK_MODEL_INFO = {f"deepseek/{model}": {"max_input_tokens": 1_000_000} for
 _XAI_MODEL_INFO = {f"xai/{model}": {"max_input_tokens": 500_000} for model in XAI_CHAT_MODELS}
 _TOGETHER_MODEL_INFO = {f"together_ai/{model}": {"max_input_tokens": 131_072} for model in TOGETHER_CHAT_MODELS}
 _FIREWORKS_MODEL_INFO = {f"fireworks_ai/{model}": {"max_input_tokens": 131_072} for model in FIREWORKS_CHAT_MODELS}
+_CEREBRAS_MODEL_INFO = {f"cerebras/{model}": {"max_input_tokens": 131_072} for model in CEREBRAS_CHAT_MODELS}
 # Headers the Messages request owns. LiteLLM sends an explicit value beside its own instead of replacing it.
 _ANTHROPIC_OWNED_HEADERS = ("anthropic-beta", "anthropic-version", "authorization", "x-api-key")
 # Settings that Azure mode reproduces for the verified GPT-4o Chat Completions and Responses routes.
@@ -904,6 +906,41 @@ def _capture_fireworks_route(settings, models: tuple[str, ...], request_headers:
     }
 
 
+def _capture_cerebras_route(
+    settings, models: tuple[str, ...], request_headers: Mapping[str, object], defaults: Mapping[str, object],
+) -> dict:
+    """Capture the canonical Cerebras Chat Completions route for the verified direct GPT-OSS 120B model."""
+    if any(not isinstance(model, str) or model not in _CEREBRAS_MODEL_INFO for model in models):
+        raise ValueError("Configured Cerebras AgentAIHandler requires the GPT-OSS 120B model")
+    origin = COMPATIBLE_CHAT_BASE_URLS["cerebras"]
+    base = next((value for name in PROVIDER_API_BASE_ENV_VARS["cerebras"] if (value := os.environ.get(name))), None)
+    if base is not None and base not in (origin, origin + "/"):
+        raise ValueError(f"Configured Cerebras AgentAIHandler requires the {origin} endpoint")
+    key = next((value for name in PROVIDER_API_KEY_ENV_VARS["cerebras"] if (value := os.environ.get(name))), None)
+    if not isinstance(key, str) or not _CREDENTIAL.fullmatch(key):
+        raise ValueError("Configured Cerebras AgentAIHandler requires a captured printable API key")
+    names = [name.lower() for name in request_headers]
+    if (
+        len(set(names)) != len(names) or not all(isinstance(value, str) for value in request_headers.values())
+        or any(name in ("authorization", "api-key", "x-api-key") for name in names)
+    ):
+        raise ValueError("Configured Cerebras AgentAIHandler requires unique string headers and no credentials")
+    if any(defaults.values()):
+        # The legacy SDK transport forwards these OpenAI values, and a custom Authorization header replaces the key.
+        raise ValueError("Cerebras AgentAIHandler does not support OpenAI organization, project or custom headers")
+    config = settings.config
+    if config.get("claude_adaptive_thinking_models_override", []) or config.get(
+        "claude_extended_thinking_models_override", [],
+    ):
+        raise ValueError("Cerebras AgentAIHandler does not support Claude thinking model overrides")
+    capture_cache_control_injection_points(settings.get("LITELLM.CACHE_CONTROL_INJECTION_POINTS", None))
+    no_temperature = _capture_no_temperature_models(config)
+    return {
+        "api_key": key, "captured_base": base,
+        "models": {model: {"temperature": not _listed(model, no_temperature)} for model in models},
+    }
+
+
 def _listed(model: str, names) -> bool:
     """Whether a configured model name or its provider-suffixed form is named by a model-list setting."""
     if isinstance(names, str):
@@ -1233,11 +1270,11 @@ async def probe_prepared_chat(
         raise ValueError("Prepared probes do not support Bedrock guardrails")
     if request.streaming or route.transport not in (
         "azure", "openai", "vercel_ai_gateway", "mistral", "deepseek", "xai", "together_ai", "fireworks_ai",
-        "bedrock_mantle",
+        "cerebras", "bedrock_mantle",
     ):
         raise ValueError(
             "Expected a non-streaming OpenAI, Azure, Vercel, Mistral, DeepSeek, xAI, Together AI, "
-            "Fireworks AI, or Bedrock Mantle probe route"
+            "Fireworks AI, Cerebras, or Bedrock Mantle probe route"
         )
     if (auth_token is not None or mantle_region is not None) and route.transport != "bedrock_mantle":
         raise ValueError("A captured Mantle bearer token and region require a Bedrock Mantle route")
@@ -1261,6 +1298,10 @@ async def probe_prepared_chat(
         request.transport_model not in _FIREWORKS_MODEL_INFO or base_url != COMPATIBLE_CHAT_BASE_URLS["fireworks_ai"]
     ):
         raise ValueError("Expected a verified Fireworks AI model and canonical endpoint")
+    if route.transport == "cerebras" and (
+        request.transport_model not in _CEREBRAS_MODEL_INFO or base_url != COMPATIBLE_CHAT_BASE_URLS["cerebras"]
+    ):
+        raise ValueError("Expected a verified Cerebras model and canonical endpoint")
     if route.transport == "bedrock_mantle":
         if not auth_token or api_key or any(value is not None for value in (api_version, azure_ad_token, azure_oidc)):
             raise ValueError("Bedrock Mantle probes require a captured bearer token")
@@ -1445,6 +1486,7 @@ class AgentAIHandler(BaseAiHandler):
         self._xai = None
         self._together = None
         self._fireworks = None
+        self._cerebras = None
         self._bedrock = None
         self._mantle = None
         self._cache_points = None
@@ -1503,6 +1545,7 @@ class AgentAIHandler(BaseAiHandler):
         is_fireworks = not is_azure and any(
             isinstance(model, str) and model.startswith("fireworks_ai/") for model in models
         )
+        is_cerebras = not is_azure and any(isinstance(model, str) and model.startswith("cerebras/") for model in models)
         is_bedrock = not is_azure and any(isinstance(model, str) and model.startswith("bedrock/") for model in models)
         is_mantle = not is_azure and any(
             isinstance(model, str) and model.startswith("bedrock_mantle/") for model in models
@@ -1517,7 +1560,8 @@ class AgentAIHandler(BaseAiHandler):
             (organization := options.get("organization"))
             and not (
                 is_azure or is_anthropic or is_gemini or is_vertex or is_openrouter or is_vercel or is_mistral
-                or is_deepseek or is_xai or is_together or is_fireworks or is_bedrock or is_mantle
+                or is_deepseek or is_xai or is_together or is_fireworks or is_cerebras or is_bedrock
+                or is_mantle
             )
         ):
             request_headers = {name: value for name, value in request_headers.items() if name.lower() != _ORGANIZATION}
@@ -1537,6 +1581,7 @@ class AgentAIHandler(BaseAiHandler):
         xai = _capture_xai_route(settings, models, request_headers) if is_xai else None
         together = _capture_together_route(settings, models, request_headers) if is_together else None
         fireworks = _capture_fireworks_route(settings, models, request_headers) if is_fireworks else None
+        cerebras = _capture_cerebras_route(settings, models, request_headers, defaults) if is_cerebras else None
         bedrock = _capture_bedrock_route(settings, models, request_headers) if is_bedrock else None
         mantle = _capture_mantle_route(settings, models, request_headers) if is_mantle else None
         responses = _capture_openai_responses_route(settings, models, request_headers) if is_responses else None
@@ -1568,7 +1613,8 @@ class AgentAIHandler(BaseAiHandler):
         elif any(
             route is not None
             for route in (
-                anthropic, gemini, openrouter, vercel, mistral, deepseek, xai, together, fireworks, bedrock, mantle,
+                anthropic, gemini, openrouter, vercel, mistral, deepseek, xai, together, fireworks, cerebras, bedrock,
+                mantle,
             )
         ):
             seed = configured_request_seed(
@@ -1613,6 +1659,8 @@ class AgentAIHandler(BaseAiHandler):
             base_url, secret = COMPATIBLE_CHAT_BASE_URLS["together_ai"], together["api_key"]
         elif fireworks:
             base_url, secret = COMPATIBLE_CHAT_BASE_URLS["fireworks_ai"], fireworks["api_key"]
+        elif cerebras:
+            base_url, secret = COMPATIBLE_CHAT_BASE_URLS["cerebras"], cerebras["api_key"]
         elif bedrock:
             # SigV4 credentials travel with each model, but the constructor requires a nonempty credential.
             base_url, secret = next(iter(bedrock["models"].values()))["base_url"], "static-sigv4-credentials"
@@ -1630,7 +1678,7 @@ class AgentAIHandler(BaseAiHandler):
                 "gpt-4o"
                 if (
                     azure or anthropic or gemini or openrouter or vercel or mistral or deepseek or xai or together
-                    or fireworks or bedrock or mantle or responses
+                    or fireworks or cerebras or bedrock or mantle or responses
                 )
                 else models[0]
             ),
@@ -1657,7 +1705,7 @@ class AgentAIHandler(BaseAiHandler):
         handler._seed_setting = settings.config.get("seed", -1)
         handler._image_input = not (
             azure or anthropic or gemini or openrouter or vercel or mistral or deepseek or xai or together
-            or fireworks or bedrock or mantle or responses
+            or fireworks or cerebras or bedrock or mantle or responses
         )
         handler._max_output_tokens = configured_request_output_cap(
             settings.config.get("max_output_tokens", 0), warn=lambda message: get_logger().warning(message),
@@ -1711,6 +1759,9 @@ class AgentAIHandler(BaseAiHandler):
         if fireworks:
             handler._api_key, handler._fireworks = fireworks["api_key"], fireworks
             handler._account = {"extra_headers": request_headers}
+        if cerebras:
+            handler._api_key, handler._cerebras = cerebras["api_key"], cerebras
+            handler._account = {"extra_headers": request_headers}
         if bedrock:
             if handler._send_request_session:
                 raise ValueError("Bedrock AgentAIHandler does not support session attribution")
@@ -1746,6 +1797,8 @@ class AgentAIHandler(BaseAiHandler):
             options = {"model_info_lookup": _TOGETHER_MODEL_INFO.get}
         if self._fireworks:
             options = {"model_info_lookup": _FIREWORKS_MODEL_INFO.get}
+        if self._cerebras:
+            options = {"model_info_lookup": _CEREBRAS_MODEL_INFO.get}
         if self._mantle:
             options = {"model_info_lookup": _MANTLE_MODEL_INFO.get}
         route = {}
@@ -1842,6 +1895,10 @@ class AgentAIHandler(BaseAiHandler):
             if not self._fireworks["captured_base"] and os.environ.get("FIREWORKS_API_BASE"):
                 raise ValueError("Refusing live api_base environment fallback for provider fireworks_ai")
             return model, CompletionRoute("fireworks_ai", "fireworks_ai", model), {}
+        if self._cerebras:
+            if not self._cerebras["captured_base"] and os.environ.get("CEREBRAS_API_BASE"):
+                raise ValueError("Refusing live api_base environment fallback for provider cerebras")
+            return model, CompletionRoute("cerebras", "cerebras", model), {}
         if not self._azure:
             return model, CompletionRoute("openai", "openai", model), {}
         deployment_id = self.deployment_id or None
@@ -1934,7 +1991,7 @@ class AgentAIHandler(BaseAiHandler):
         """Count input for a model selected at construction."""
         if (
             self._azure or self._openrouter or self._vercel or self._mistral or self._deepseek or self._xai
-            or self._together or self._fireworks or self._bedrock or self._mantle
+            or self._together or self._fireworks or self._cerebras or self._bedrock or self._mantle
         ):
             return 0  # These routes use the local TokenHandler estimate.
         if model not in self._models:
@@ -2163,6 +2220,25 @@ class AgentAIHandler(BaseAiHandler):
                 model=routed, transport_model=routed, timeout=get_settings().config.ai_timeout,
                 messages=messages, streaming=False, reasoning_effort=effort,
                 temperature=temperature if self._fireworks["models"][model]["temperature"] else None,
+                max_tokens=self._max_output_tokens or None,
+                user=(request_user_field(redact_url=redact_credentials) or None) if self._send_request_user else None,
+            )
+            return await self._complete_and_record(model, request, route, credentials)
+        if self._cerebras:
+            from pr_agent.git_providers.git_provider import redact_credentials
+
+            if not isinstance(temperature, (int, float)):
+                raise openai.APIError(
+                    "Temperature must be numeric", request=httpx.Request("POST", "/chat/completions"), body=None,
+                )
+            routed, route, credentials = self._route(model)
+            effort = normalize_configured_reasoning_effort(
+                self._reasoning_effort, warn=lambda message: get_logger().warning(message),
+            )
+            request = CompletionRequest(
+                model=routed, transport_model=routed, timeout=get_settings().config.ai_timeout,
+                messages=messages, streaming=False, reasoning_effort=effort,
+                temperature=temperature if self._cerebras["models"][model]["temperature"] else None,
                 max_tokens=self._max_output_tokens or None,
                 user=(request_user_field(redact_url=redact_credentials) or None) if self._send_request_user else None,
             )

@@ -47,6 +47,7 @@ DEEPSEEK_CHAT_MODELS = ("deepseek-v4-pro", "deepseek-v4-flash")
 XAI_CHAT_MODELS = ("grok-4.6", "grok-4.5", "grok-4.5-latest", "grok-build-latest")
 TOGETHER_CHAT_MODELS = ("meta-models/Muse-Glimmer-30B",)
 FIREWORKS_CHAT_MODELS = ("accounts/fireworks/models/gpt-oss-120b",)
+CEREBRAS_CHAT_MODELS = ("gpt-oss-120b",)
 # Reasoning efforts LiteLLM sends to DeepSeek beside thinking enabled. "none" sends only thinking disabled.
 _DEEPSEEK_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 # Direct Responses reasoning models whose legacy request is reproduced exactly.
@@ -80,6 +81,7 @@ def _build_named_compatible_chat(
     model = request.transport_model.removeprefix(f"{provider}/")
     api_key = api_key or _KEYLESS_API_KEYS.get(provider, api_key)
     fireworks = provider == "fireworks_ai" and model in FIREWORKS_CHAT_MODELS
+    cerebras = provider == "cerebras" and model in CEREBRAS_CHAT_MODELS
     if (
         provider != route.provider or route.transport_model != request.transport_model
         or (provider != "custom_openai" and model == request.transport_model)
@@ -102,7 +104,7 @@ def _build_named_compatible_chat(
             name.lower() in ("authorization", "api-key", "x-api-key")
             for headers in (default_headers, extra_headers) for name in headers or {}
         )
-        or (request.user is not None and not fireworks)
+        or (request.user is not None and not (fireworks or cerebras))
         or any(value is not None for value in (
             request.max_completion_tokens, request.seed, request.service_tier, request.extra_body_reasoning_effort,
             request.repetition_penalty, request.processing_mode, request.chat_template_kwargs,
@@ -129,7 +131,7 @@ def _build_named_compatible_chat(
             provider != "bedrock_mantle"
             and not (provider == "mistral" and model in MISTRAL_CHAT_MODELS)
             and not (xai and reasoning_effort in GROK_REASONING_EFFORT_LEVELS[model])
-            and not fireworks
+            and not (fireworks or cerebras)
         ):
             raise ValueError("Unsupported prepared OpenAI-compatible reasoning effort")
         if provider == "mistral" and reasoning_effort != "none":
@@ -174,7 +176,10 @@ def _build_named_compatible_chat(
         extra_headers=extra_headers, extra_body=extra_body, mantle=provider == "bedrock_mantle", probe=probe,
         user=request.user,
         chat_status_provider=provider if (
-            ((provider == "mistral" and model in MISTRAL_CHAT_MODELS) or deepseek or xai or together or fireworks)
+            (
+                (provider == "mistral" and model in MISTRAL_CHAT_MODELS)
+                or deepseek or xai or together or fireworks or cerebras
+            )
             and base_url == COMPATIBLE_CHAT_BASE_URLS[provider]
         ) else None,
         verify_mistral_usage=(
@@ -234,7 +239,7 @@ async def build_openai_chat_model(
             raise ValueError("Bedrock Mantle probes require the captured AWS regional endpoint")
     if route.transport == "bedrock_mantle" or (
         route.transport in COMPATIBLE_CHAT_BASE_URLS
-        and (not probe or route.transport in ("mistral", "deepseek", "xai", "together_ai", "fireworks_ai"))
+        and (not probe or route.transport in ("mistral", "deepseek", "xai", "together_ai", "fireworks_ai", "cerebras"))
     ):
         account = dict(organization=organization, project=project, default_headers=default_headers) if (
             route.transport == "custom_openai"
@@ -387,6 +392,8 @@ def build_openai_compatible_model(
         AzureProbeCompletionsClient,
         BedrockMantleChatCompletionsClient,
         BedrockMantleProbeCompletionsClient,
+        CerebrasChatCompletionsClient,
+        CerebrasProbeCompletionsClient,
         DeepSeekChatCompletionsClient,
         DeepSeekProbeCompletionsClient,
         FireworksChatCompletionsClient,
@@ -425,7 +432,7 @@ def build_openai_compatible_model(
             client_class = {
                 "vercel_ai_gateway": VercelProbeCompletionsClient, "deepseek": DeepSeekProbeCompletionsClient,
                 "xai": XAIProbeCompletionsClient, "together_ai": TogetherProbeCompletionsClient,
-                "fireworks_ai": FireworksProbeCompletionsClient,
+                "fireworks_ai": FireworksProbeCompletionsClient, "cerebras": CerebrasProbeCompletionsClient,
             }.get(chat_status_provider, OpenAIProbeCompletionsClient)
         elif chat_status_provider == "deepseek":
             client_class = DeepSeekChatCompletionsClient
@@ -435,6 +442,8 @@ def build_openai_compatible_model(
             client_class = TogetherChatCompletionsClient
         elif chat_status_provider == "fireworks_ai":
             client_class = FireworksChatCompletionsClient
+        elif chat_status_provider == "cerebras":
+            client_class = CerebrasChatCompletionsClient
         elif verify_mistral_usage:
             client_class = MistralChatCompletionsClient
         else:
@@ -465,7 +474,7 @@ def build_openai_compatible_model(
             client.response_probe = probe
         client.api_key = api_key if azure_ad_token is None else API_KEY_SENTINEL
     if chat_status_provider is not None and (
-        not probe or chat_status_provider in ("mistral", "deepseek", "xai", "together_ai", "fireworks_ai")
+        not probe or chat_status_provider in ("mistral", "deepseek", "xai", "together_ai", "fireworks_ai", "cerebras")
     ):
         client._chat_status_provider = chat_status_provider
     # Classic Azure adds auth per call. Azure v1 also needs explicit auth

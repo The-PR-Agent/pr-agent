@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 
 _ResponseT = TypeVar("_ResponseT")
 type ChatStatusProvider = Literal[
-    "openai", "azure", "vercel_ai_gateway", "mistral", "deepseek", "xai", "together_ai", "fireworks_ai",
+    "openai", "azure", "vercel_ai_gateway", "mistral", "deepseek", "xai", "together_ai", "fireworks_ai", "cerebras",
 ]
 _CANONICAL_FINISH_REASONS = {"stop", "length", "tool_calls", "function_call", "content_filter"}
 _FILTER_FINISH_REASONS = {
@@ -151,10 +151,10 @@ def _redacted_openai_status_error(
             return APITimeoutError(request=httpx.Request("POST", endpoint))
         if status >= 500 and not error.response.content:
             return APIError(message, request=httpx.Request("POST", endpoint), body=None)
-    if provider in ("mistral", "deepseek", "xai", "together_ai", "fireworks_ai"):
+    if provider in ("mistral", "deepseek", "xai", "together_ai", "fireworks_ai", "cerebras"):
         classified = _classify_openai_status_error(error, provider)
         # The legacy mapping for these providers considers provider text before the HTTP status.
-        if classified is RateLimitError:
+        if classified is RateLimitError or (provider == "cerebras" and status == 429):
             error_type, status = RateLimitError, 429
         elif (classified is BadRequestError and status not in (401, 404)) or status == 422:
             error_type = BadRequestError
@@ -206,7 +206,7 @@ def _redacted_openai_status_error(
         error_type is BadRequestError
         and (
             endpoint == "/responses"
-            or provider in ("mistral", "deepseek", "xai", "together_ai", "fireworks_ai")
+            or provider in ("mistral", "deepseek", "xai", "together_ai", "fireworks_ai", "cerebras")
             or status in (409, 413)
         )
     ):
@@ -240,7 +240,7 @@ class OpenAIChatCompletionsClient(AsyncOpenAI):
 
     async def _send_request(self, request: httpx.Request, *, stream: bool, **kwargs) -> httpx.Response:
         if self._chat_status_provider in (
-            "vercel_ai_gateway", "mistral", "deepseek", "xai", "together_ai", "fireworks_ai",
+            "vercel_ai_gateway", "mistral", "deepseek", "xai", "together_ai", "fireworks_ai", "cerebras",
         ):
             kwargs.update(auth=None, follow_redirects=False)
         try:
@@ -472,6 +472,45 @@ class FireworksProbeCompletionsClient(OpenAIProbeCompletionsClient):
             data = {**data, "choices": []}
         parsed = OpenAIProbeCompletionsClient._normalize_chat_completion(data, response)
         _validate_text_content(parsed, response, "Fireworks AI")
+        return parsed
+
+
+def _cerebras_completion_data(data: object, response: httpx.Response) -> object:
+    # The legacy transport raises a reply's error object, classified by its code, even under a successful status.
+    error = data.get("error") if response.is_success and isinstance(data, dict) else None
+    if isinstance(error, dict) and (error.get("message") or error.get("code") is not None):
+        code = error.get("code")
+        number = type(code) in (int, float)
+        if (number and code == 429) or re.search(r"rate[\s_-]*limit", str(error.get("message")), re.IGNORECASE):
+            reply = httpx.Response(429, request=httpx.Request("POST", "/chat/completions"))
+            raise RateLimitError("Error in Chat Completions response", response=reply, body=None)
+        if number and code in (408, 504):
+            raise APITimeoutError(request=httpx.Request("POST", "/chat/completions"))
+        terminal = code is None or (number and code in (400, 401, 422))
+        status_error = BadRequestError if terminal else InternalServerError
+        raise _chat_response_error("Error in Chat Completions response", response, status_error)
+    return data
+
+
+class CerebrasChatCompletionsClient(OpenAIChatCompletionsClient):
+    """Accept only text content, as the legacy Cerebras response handling does."""
+
+    @staticmethod
+    def _normalize_chat_completion(data: object, response: httpx.Response) -> dict:
+        data = _cerebras_completion_data(data, response)
+        parsed = OpenAIChatCompletionsClient._normalize_chat_completion(data, response)
+        _validate_text_content(parsed, response, "Cerebras")
+        return parsed
+
+
+class CerebrasProbeCompletionsClient(OpenAIProbeCompletionsClient):
+    """Apply Cerebras's text-only response validation to health probes."""
+
+    @staticmethod
+    def _normalize_chat_completion(data: object, response: httpx.Response) -> dict:
+        data = _cerebras_completion_data(data, response)
+        parsed = OpenAIProbeCompletionsClient._normalize_chat_completion(data, response)
+        _validate_text_content(parsed, response, "Cerebras")
         return parsed
 
 
