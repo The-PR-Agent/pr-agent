@@ -286,10 +286,10 @@ async def build_openai_chat_model(
     probe: bool = False,
 ) -> BaseChatModel:
     """Build a native Chat Completions model from a prepared request and owned credentials."""
-    azure_stream = (
-        is_azure_chat_stream(request, route, base_url, api_version)
-        and azure_oidc is None and not (azure_ad_token or "").startswith("oidc/")
-    )
+    oidc_selector = (azure_ad_token or "").startswith("oidc/")
+    # An OIDC selector streams only with its captured exchange. An exchange without a selector never applies.
+    has_oidc_exchange = azure_oidc is not None
+    azure_stream = is_azure_chat_stream(request, route, base_url, api_version) and oidc_selector == has_oidc_exchange
     if route.transport in TEXT_COMPLETION_TRANSPORTS:
         from pr_agent.algo.ai_handlers.providers.openai_text_completions import build_openai_text_completions_model
 
@@ -355,9 +355,10 @@ async def build_openai_chat_model(
                 extra_headers=extra_headers, use_responses_api=True, probe=probe,
             )
         azure_api_version = api_version or _AZURE_DEFAULT_API_VERSION
-        if request.streaming and probe and not azure_stream:
-            raise ValueError("Expected a verified Azure Chat text stream with a captured key or literal Entra token")
-        if azure_ad_token and azure_ad_token.startswith("oidc/"):
+        if request.streaming and (probe or oidc_selector) and not azure_stream:
+            # Refuse before any Entra exchange.
+            raise ValueError("Expected a verified Azure Chat text stream with a captured key, token or OIDC exchange")
+        if oidc_selector:
             if azure_oidc is None:
                 raise ValueError("Azure chat requires a captured API key or literal Entra token")
             azure_ad_token = await azure_oidc.resolve_for_sdk(

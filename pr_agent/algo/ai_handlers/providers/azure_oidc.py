@@ -247,13 +247,16 @@ class AzureOIDCExchange:
         error_type = None
         async with self.http_client_factory() as client:
             try:
-                response = await client.post(request.url, follow_redirects=False, data={
+                exchange_request = client.build_request("POST", request.url, data={
                     "client_id": self.client_id,
                     "grant_type": "client_credentials",
                     "scope": scope,
                     "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
                     "client_assertion": assertion,
                 })
+                for name in ("authorization", "proxy-authorization", "api-key", "cookie"):
+                    exchange_request.headers.pop(name, None)
+                response = await client.send(exchange_request, auth=None, follow_redirects=False)
             except httpx.TimeoutException:
                 response, error_type = None, APITimeoutError
             except httpx.TransportError:

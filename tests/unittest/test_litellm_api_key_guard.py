@@ -1038,9 +1038,9 @@ async def test_native_azure_oidc_fail_closed(monkeypatch, native_azure_oidc, fai
     assert len(state.exchanged) == (1 if failure == "exchange" else 0) and not state.sent
     if failure == "network":
         exchange.assert_called_once()
-        client = AsyncMock()
+        client = httpx.AsyncClient()
         request = httpx.Request("POST", "https://entra.invalid", content=b"owned-assertion")
-        client.__aenter__.return_value.post.side_effect = httpx.ConnectError("network", request=request)
+        monkeypatch.setattr(client, "send", AsyncMock(side_effect=httpx.ConnectError("network", request=request)))
         with pytest.raises(openai.APIError) as raised:
             await AzureOIDCExchange("test", "tenant", None, None, lambda: client).resolve(os.environ["AZURE_AD_TOKEN"])
         assert raised.value.__context__ is None and raised.value.request.content == b""

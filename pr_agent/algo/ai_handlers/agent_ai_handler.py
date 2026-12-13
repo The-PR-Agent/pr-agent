@@ -1696,8 +1696,8 @@ class AgentAIHandler(BaseAiHandler):
                 raise ValueError(
                     "Langfuse model attempts require a non-streaming first-party OpenAI Chat Completions route"
                 )
-            if custom_provider == "azure" and (azure["responses"] or azure["entra"] or azure["oidc"]):
-                raise ValueError("The configured azure provider requires a captured API key or literal Entra token")
+            if custom_provider == "azure" and (azure["responses"] or azure["entra"]):
+                raise ValueError("Azure Chat requires a captured key, literal token or OIDC exchange")
             if custom_provider == "azure" and not verified_azure_chat_stream_endpoint(
                 azure["api_base"], azure["api_version"],
             ):
