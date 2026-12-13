@@ -242,9 +242,10 @@ class OpenAIChatCompletionsClient(AsyncOpenAI):
 
     _chat_status_provider: ChatStatusProvider | None = None
     _direct_streaming = False
+    _isolated_transport = False
 
     async def _send_request(self, request: httpx.Request, *, stream: bool, **kwargs) -> httpx.Response:
-        if self._direct_streaming or self._chat_status_provider in (
+        if self._direct_streaming or self._isolated_transport or self._chat_status_provider in (
             "vercel_ai_gateway", "mistral", "deepseek", "xai", "together_ai", "fireworks_ai", "cerebras",
         ):
             kwargs.update(auth=None, follow_redirects=False)

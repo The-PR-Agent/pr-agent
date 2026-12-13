@@ -268,6 +268,17 @@ def is_azure_chat_stream(
     )
 
 
+def is_azure_chat_isolated(
+    request: CompletionRequest, route: CompletionRoute, base_url: str, api_version: str | None,
+) -> bool:
+    """Identify the verified first-party Azure GPT-4o non-stream Chat route whose SDK owns auth and redirects."""
+    return (
+        not request.streaming and route.provider == route.transport == "azure"
+        and request.transport_model == "azure/gpt-4o"
+        and verified_azure_chat_stream_endpoint(base_url, api_version)
+    )
+
+
 async def build_openai_chat_model(
     request: CompletionRequest,
     route: CompletionRoute,
@@ -290,6 +301,7 @@ async def build_openai_chat_model(
     # An OIDC selector streams only with its captured exchange. An exchange without a selector never applies.
     has_oidc_exchange = azure_oidc is not None
     azure_stream = is_azure_chat_stream(request, route, base_url, api_version) and oidc_selector == has_oidc_exchange
+    azure_isolated = is_azure_chat_isolated(request, route, base_url, api_version)
     if route.transport in TEXT_COMPLETION_TRANSPORTS:
         from pr_agent.algo.ai_handlers.providers.openai_text_completions import build_openai_text_completions_model
 
@@ -424,6 +436,7 @@ async def build_openai_chat_model(
         max_completion_tokens=request.max_completion_tokens, seed=request.seed, service_tier=request.service_tier,
         user=request.user, azure_api_version=azure_api_version, azure_ad_token=azure_ad_token, probe=probe,
         direct_streaming=azure_stream or is_direct_openai_chat_stream(request, route, base_url),
+        isolated_transport=azure_isolated,
         chat_status_provider=(
             route.transport if not request.streaming and route.provider == route.transport
             and (not probe or route.transport == "vercel_ai_gateway") else None
@@ -452,6 +465,7 @@ def build_openai_compatible_model(
     extra_headers: Mapping[str, str | Omit] | None = None,
     streaming: bool = False,
     direct_streaming: bool = False,
+    isolated_transport: bool = False,
     azure_api_version: str | None = None,
     azure_ad_token: str | None = None,
     use_responses_api: bool = False,
@@ -486,6 +500,11 @@ def build_openai_compatible_model(
         XAIChatCompletionsClient,
         XAIProbeCompletionsClient,
     )
+
+    if isolated_transport:
+        # The SDK supplies the captured headers. HTTPX must not merge in another identity.
+        http_async_client.headers = {}
+        http_async_client.cookies = {}
 
     # Health probes retain the legacy SDK retries within one agent step, except on routes whose legacy probe has none.
     client_options = {
@@ -568,6 +587,8 @@ def build_openai_compatible_model(
             sdk_names.get(name.lower(), name.lower()): value for name, value in extra_headers.items()
         }
 
+    if isolated_transport:
+        client._isolated_transport = True
     if direct_streaming:
         client._direct_streaming = True
         if not probe:
