@@ -6,6 +6,7 @@ with no exception escaping.
 
 asyncio_mode=auto."""
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, Mock, call
 
 import aiohttp
@@ -199,7 +200,12 @@ class TestPathPrUrl:
 
         async def fake_handle_request(self, pr_url, request, notify=None):
             captured.update(pr_url=pr_url, request=request)
-            assert self.ai_handler is (handler or PRAgent().ai_handler)
+            if handler is not None:
+                assert self.ai_handler is handler
+            else:
+                expected = PRAgent().ai_handler
+                assert self.ai_handler.func == expected.func
+                assert self.ai_handler.keywords == expected.keywords
             _set_artifact("REVIEW MARKDOWN")
             return True
 
@@ -551,20 +557,19 @@ class TestDefensiveCapture:
     async def test_legacy_callers_unaffected_when_flag_off(self, monkeypatch, restore_settings):
         """Blast-radius guard for CLI/webhook callers, which pass no propagate_command_errors
         arg: a command failing internally must still swallow and still return True, unchanged."""
-        import pr_agent.algo.ai_handlers.litellm_ai_handler as litellm_mod
         import pr_agent.mosaico.provider_registration  # noqa: F401
         from pr_agent.agent.pr_agent import PRAgent
         from pr_agent.mosaico.diff_provider import parse_unified_diff
 
-        async def failing_chat_completion(self, model, system, user, temperature=0.2, **kwargs):
+        async def failing_chat_completion(model, system, user, temperature=0.2, **kwargs):
             raise RuntimeError("provider unavailable")
 
-        monkeypatch.setattr(litellm_mod.LiteLLMAIHandler, "chat_completion", failing_chat_completion)
+        handler = SimpleNamespace(chat_completion=failing_chat_completion)
         global_settings.set("MOSAICO.INPUT", {"files": parse_unified_diff(SAMPLE_RAW_DIFF),
                                               "languages": {"py": 1}, "title": "Supplied diff"})
         global_settings.set("CONFIG.GIT_PROVIDER", "mosaico_diff")
 
-        ok = await PRAgent().handle_request("mosaico://supplied-diff",
+        ok = await PRAgent(ai_handler=lambda: handler).handle_request("mosaico://supplied-diff",
                                             ["/review", "--config.publish_output=false"])
         assert ok is True, "flag off must preserve the pre-existing swallow-and-succeed behaviour"
 
@@ -593,17 +598,19 @@ class TestDefensiveCapture:
         """Runs the real arg-parsing path: the flag must be live at the command run, and gone after.
         Contextless, get_settings() is global_settings, so without the restore one dispatch call
         would leave re-raising on for every later caller."""
-        import pr_agent.algo.ai_handlers.litellm_ai_handler as litellm_mod
         import pr_agent.mosaico.provider_registration  # noqa: F401
         from pr_agent.mosaico.diff_provider import parse_unified_diff
 
         seen = {}
 
-        async def failing_chat_completion(self, model, system, user, temperature=0.2, **kwargs):
+        async def failing_chat_completion(model, system, user, temperature=0.2, **kwargs):
             seen["during"] = get_settings().config.get("propagate_command_errors")
             raise RuntimeError("provider unavailable")
 
-        monkeypatch.setattr(litellm_mod.LiteLLMAIHandler, "chat_completion", failing_chat_completion)
+        from pr_agent.agent import pr_agent as agent_module
+
+        monkeypatch.setattr(agent_module, "native_handler_factory",
+                            lambda _tracing: lambda: SimpleNamespace(chat_completion=failing_chat_completion))
         global_settings.set("MOSAICO.INPUT", {"files": parse_unified_diff(SAMPLE_RAW_DIFF),
                                               "languages": {"py": 1}, "title": "Supplied diff"})
         global_settings.set("CONFIG.GIT_PROVIDER", "mosaico_diff")

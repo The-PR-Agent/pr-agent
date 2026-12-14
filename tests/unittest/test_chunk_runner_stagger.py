@@ -5,8 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
-from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
+from pr_agent.algo.ai_handlers.agent_ai_handler import AgentAIHandler
 from pr_agent.algo.chunk_runner import run_chunk_batch
 
 
@@ -103,65 +102,33 @@ async def test_stagger_outer_cancellation_stops_even_if_reporter_fails():
     ("claude-sonnet-5", [{"location": "message", "role": "user"}, {"location": "message", "role": "system"}],
      5000, True),
 ))
-def test_prompt_cache_active_requires_a_shared_prefix(monkeypatch, model, points, prompt_tokens, expected):
-    monkeypatch.setattr(LiteLLMAIHandler, "_resolve_cache_control_injection_points", staticmethod(lambda: points))
-    assert LiteLLMAIHandler().prompt_cache_active(model, prompt_tokens=prompt_tokens) is expected
+def test_prompt_cache_active_requires_a_shared_prefix(model, points, prompt_tokens, expected):
+    handler = AgentAIHandler(model="gpt-4o", base_url="https://api.openai.com/v1", api_key="fixture-key", timeout=10)
+    handler._cache_points = points
+    assert handler.prompt_cache_active(model, prompt_tokens=prompt_tokens) is expected
 
 
 @pytest.mark.parametrize(("model", "minimum"), (
-    ("claude-haiku-5-5", 512), ("anthropic/claude-sonnet-5", 1024),
-    ("claude-opus-4-7", 2048), ("claude-haiku-4-5-20251001", 4096),
+    ("claude-sonnet-5", 1024), ("anthropic/claude-opus-4-6", 4096), ("claude-opus-4-8", 1024),
 ))
-def test_prompt_cache_active_uses_documented_minimum(monkeypatch, model, minimum):
-    handler = LiteLLMAIHandler()
-    points = [{"location": "message", "role": "system"}]
-    monkeypatch.setattr(LiteLLMAIHandler, "_resolve_cache_control_injection_points", staticmethod(lambda: points))
-    monkeypatch.setattr(
-        "pr_agent.algo.ai_handlers.litellm_ai_handler.litellm.get_model_info",
-        lambda model: pytest.fail("Documented minimum should not query LiteLLM"),
-    )
+def test_prompt_cache_active_uses_documented_minimum(model, minimum):
+    handler = AgentAIHandler(model="gpt-4o", base_url="https://api.openai.com/v1", api_key="fixture-key", timeout=10)
+    handler._cache_points = [{"location": "message", "role": "system"}]
     assert handler.prompt_cache_active(model, prompt_tokens=minimum - 1) is False
     assert handler.prompt_cache_active(model, prompt_tokens=minimum) is True
     assert handler.prompt_cache_active(model, prompt_tokens=5000) is True
 
 
 def test_prompt_cache_active_skips_the_length_check_without_metadata_or_tokens(monkeypatch):
-    handler = LiteLLMAIHandler()
-    points = [{"location": "message", "role": "system"}]
-    monkeypatch.setattr(
-        LiteLLMAIHandler, "_resolve_cache_control_injection_points", staticmethod(lambda: points)
-    )
-
-    model = "claude-configured-unknown"
+    handler = AgentAIHandler(model="gpt-4o", base_url="https://api.openai.com/v1", api_key="fixture-key", timeout=10)
+    handler._cache_points = [{"location": "message", "role": "system"}]
+    model = "claude-sonnet-5"
     lookups = []
 
-    def explode(model):
-        lookups.append(model)
-        raise KeyError(model)
+    def unavailable_metadata(candidate):
+        lookups.append(candidate)
 
-    with monkeypatch.context() as missing_metadata:
-        missing_metadata.setattr("pr_agent.algo.ai_handlers.litellm_ai_handler.litellm.get_model_info", explode)
-        assert handler.prompt_cache_active(model) is True
-        assert handler.prompt_cache_active(model, prompt_tokens=500) is True
-        assert handler.prompt_cache_active("claude-fable-5-2", prompt_tokens=500) is True
-    assert lookups == [model, "claude-fable-5-2"]
-
-
-def test_prompt_cache_active_defaults_to_false_on_a_plain_base_handler():
-    # OpenAIHandler and LangChainOpenAIHandler only inherit the interface, so the
-    # /review and /improve call sites must not AttributeError on them; the default
-    # keeps their chunk dispatch on the plain parallel path.
-    class PlainHandler(BaseAiHandler):
-        def __init__(self):
-            pass
-
-        @property
-        def deployment_id(self):
-            return None
-
-        async def chat_completion(self, model, system, user, temperature=0.2, img_path=None):
-            raise AssertionError("not called")
-
-    handler = PlainHandler()
-    assert handler.prompt_cache_active("gpt-4o") is False
-    assert handler.prompt_cache_active("claude-sonnet-5", prompt_tokens=5000) is False
+    monkeypatch.setattr("pr_agent.algo.ai_handlers.agent_ai_handler.prompt_cache_min_tokens", unavailable_metadata)
+    assert handler.prompt_cache_active(model) is True
+    assert handler.prompt_cache_active(model, prompt_tokens=500) is True
+    assert lookups == [model]

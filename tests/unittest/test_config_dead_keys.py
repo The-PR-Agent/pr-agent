@@ -56,18 +56,30 @@ _ALLOWLIST = {
     (
         "config",
         "enable_claude_extended_thinking",
-    ): "settings.config.get(key, default) in the thinking-controls loop in "
-    "pr_agent/algo/ai_handlers/litellm_ai_handler.py",
+    ): "config.get(name) in _capture_anthropic_controls in "
+    "pr_agent/algo/ai_handlers/agent_ai_handler.py",
     (
         "config",
         "extended_thinking_budget_tokens",
-    ): "settings.config.get(key, default) in the thinking-controls loop in "
-    "pr_agent/algo/ai_handlers/litellm_ai_handler.py",
+    ): "config.get(name) in _capture_anthropic_controls in "
+    "pr_agent/algo/ai_handlers/agent_ai_handler.py",
     (
         "config",
         "extended_thinking_max_output_tokens",
-    ): "settings.config.get(key, default) in the thinking-controls loop in "
-    "pr_agent/algo/ai_handlers/litellm_ai_handler.py",
+    ): "config.get(name) in _capture_anthropic_controls in "
+    "pr_agent/algo/ai_handlers/agent_ai_handler.py",
+    **dict.fromkeys(
+        (("bedrock", "guardrail_identifier"), ("bedrock", "guardrail_version")),
+        "_capture_bedrock_guardrail reads both keys in pr_agent/algo/ai_handlers/agent_ai_handler.py",
+    ),
+    **dict.fromkeys(
+        (
+            ("config", "claude_adaptive_thinking_models_override"),
+            ("config", "claude_extended_thinking_models_override"),
+            ("config", "enable_claude_adaptive_thinking"),
+        ),
+        "_capture_anthropic_controls reads these keys in pr_agent/algo/ai_handlers/agent_ai_handler.py",
+    ),
     # [bitbucket_app] commands_conf is passed in as "push_commands" and read with get_settings().get(commands_conf)
     (
         "bitbucket_app",
@@ -95,27 +107,27 @@ _ALLOWLIST = {
     (
         "openrouter",
         "provider_only",
-    ): "openrouter_settings.get('provider_only', []) in pr_agent/algo/ai_handlers/litellm_ai_handler.py",
+    ): "openrouter_settings.get('provider_only', []) in pr_agent/algo/ai_handlers/agent_ai_handler.py",
     (
         "openrouter",
         "provider_order",
-    ): "openrouter_settings.get('provider_order', []) in pr_agent/algo/ai_handlers/litellm_ai_handler.py",
+    ): "openrouter_settings.get('provider_order', []) in pr_agent/algo/ai_handlers/agent_ai_handler.py",
     (
         "openrouter",
         "allow_fallbacks",
-    ): "openrouter_settings.get('allow_fallbacks', True) in pr_agent/algo/ai_handlers/litellm_ai_handler.py",
+    ): "openrouter_settings.get('allow_fallbacks', True) in pr_agent/algo/ai_handlers/agent_ai_handler.py",
     (
         "openrouter",
         "reasoning_effort",
-    ): "openrouter_settings.get('reasoning_effort', '') in pr_agent/algo/ai_handlers/litellm_ai_handler.py",
+    ): "openrouter_settings.get('reasoning_effort', '') in pr_agent/algo/ai_handlers/agent_ai_handler.py",
     (
         "openrouter",
         "reasoning_max_tokens",
-    ): "openrouter_settings.get('reasoning_max_tokens', 0) in pr_agent/algo/ai_handlers/litellm_ai_handler.py",
+    ): "openrouter_settings.get('reasoning_max_tokens', 0) in pr_agent/algo/ai_handlers/agent_ai_handler.py",
     (
         "openrouter",
         "max_tokens",
-    ): "openrouter_settings.get('max_tokens', 0) in pr_agent/algo/ai_handlers/litellm_ai_handler.py",
+    ): "openrouter_settings.get('max_tokens', 0) in pr_agent/algo/ai_handlers/agent_ai_handler.py",
     (
         "pr_description",
         "pr_diagram_direction",

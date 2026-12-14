@@ -1,6 +1,5 @@
 from types import SimpleNamespace
 
-import litellm
 import pytest
 
 from pr_agent.algo import (
@@ -13,16 +12,67 @@ from pr_agent.algo import (
 )
 from pr_agent.algo.token_budget import get_max_tokens
 
+# Historical input-token windows for explicit metadata lookup fixtures.
+# Captured offline from the pinned pre-cutover model map.
+_MODEL_LIMIT_FIXTURES = {
+    "codestral/codestral-2405": 32000,
+    "codestral/codestral-latest": 32000,
+    "cohere/command-r-plus-08-2024": 128000,
+    "deepinfra/deepseek-ai/DeepSeek-R1": 163840,
+    "deepseek/deepseek-reasoner": 131072,
+    "gemini/gemini-3-flash-preview": 1048576,
+    "gemini/gemini-3.1-flash-lite": 1048576,
+    "gemini/gemini-3.1-flash-lite-preview": 1048576,
+    "gemini/gemini-3.1-pro-preview": 1048576,
+    "gemini/gemini-3.5-flash": 1048576,
+    "gemini/gemini-3.5-flash-lite": 1048576,
+    "gemini/gemini-3.6-flash": 1048576,
+    "gemini/gemini-3.7-flash": 1048576,
+    "github_copilot/gpt-5.3-codex": 128000,
+    "gpt-4.1": 1047576,
+    "gpt-4o": 128000,
+    "gpt-5": 272000,
+    "gpt-5-2025-08-07": 272000,
+    "gpt-5-mini": 272000,
+    "gpt-5-nano": 272000,
+    "gpt-5.1": 272000,
+    "gpt-5.1-2025-11-13": 272000,
+    "gpt-5.1-codex": 400000,
+    "gpt-5.1-codex-mini": 400000,
+    "gpt-5.2-codex": 272000,
+    "gpt-5.3-codex": 272000,
+    "gpt-5.5": 1050000,
+    "gpt-5.5-2026-04-23": 1050000,
+    "mistral/codestral-latest": 128000,
+    "mistral/mistral-large-latest": 262144,
+    "mistral/mistral-medium-latest": 262144,
+    "mistral/mistral-small-latest": 262144,
+    "moonshot/kimi-k3": 1048576,
+    "ollama/llama3": 8192,
+    "opencode_go/deepseek-v4.1-flash": 1000000,
+    "vertex_ai/gemini-3-flash-preview": 1048576,
+    "vertex_ai/gemini-3-pro-preview": 1048576,
+    "vertex_ai/gemini-3.1-flash-lite": 1048576,
+    "vertex_ai/gemini-3.1-flash-lite-preview": 1048576,
+    "vertex_ai/gemini-3.1-pro-preview": 1048576,
+    "vertex_ai/gemini-3.5-flash": 1048576,
+    "vertex_ai/gemini-3.5-flash-lite": 1048576,
+    "vertex_ai/gemini-3.6-flash": 1048576,
+    "vertex_ai/gemini-3.7-flash": 1048576,
+    "watsonx/mistralai/mistral-large": 131072,
+    "xai/grok-4.5": 500000,
+    "xai/grok-4.5-latest": 500000,
+    "xai/grok-4.6": 500000,
+}
+
+
+def _fixture_model_info(model):
+    limit = _MODEL_LIMIT_FIXTURES.get(model)
+    return {"max_input_tokens": limit} if limit is not None else None
+
 
 def _expected_max_tokens(model: str) -> int:
-    """Resolve a model's expected max tokens the same way get_max_tokens() does:
-    prefer the static MAX_TOKENS registry, else fall back to LiteLLM (issue #3196).
-    Used so tests keep working for models that were intentionally removed from
-    MAX_TOKENS because LiteLLM's fallback already resolves them correctly.
-    """
-    if model in MAX_TOKENS:
-        return MAX_TOKENS[model]
-    return int(litellm.get_model_info(model)["max_input_tokens"])
+    return MAX_TOKENS.get(model) or _MODEL_LIMIT_FIXTURES[model]
 
 
 class TestGetMaxTokens:
@@ -30,7 +80,7 @@ class TestGetMaxTokens:
     def _terra_settings(monkeypatch, *, limit=0, provider="", values=None):
         settings = SimpleNamespace(
             config=SimpleNamespace(custom_model_max_tokens=limit, max_model_tokens=0),
-            litellm=SimpleNamespace(custom_llm_provider=provider),
+            ai=SimpleNamespace(custom_llm_provider=provider),
             get=(values or {}).get,
         )
         monkeypatch.setattr(token_budget, "get_settings", lambda: settings)
@@ -63,39 +113,35 @@ class TestGetMaxTokens:
         for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENROUTER_API_KEY", "OR_API_KEY", "OPENROUTER_API_BASE"):
             monkeypatch.delenv(name, raising=False)
         self._terra_settings(monkeypatch, provider=provider, limit=limit, values=values)
-        if provider == "ollama" and limit == 0:
-            monkeypatch.setitem(litellm.model_cost, "ollama/gpt-6.1-terra", {"max_input_tokens": 32768})
-        monkeypatch.setattr(litellm, "get_model_info", lambda _: {"max_input_tokens": 32768})
+        def metadata_lookup(candidate):
+            return {'max_input_tokens': 32768 if candidate == 'ollama/gpt-6.1-terra' else None}
         if expected is None:
             with pytest.raises(Exception, match="custom_model_max_tokens"):
-                get_max_tokens(model, ignore_max_model_tokens=True)
+                get_max_tokens(model, ignore_max_model_tokens=True, model_info_lookup=metadata_lookup)
         else:
-            assert get_max_tokens(model, ignore_max_model_tokens=True) == expected
+            assert get_max_tokens(model, ignore_max_model_tokens=True, model_info_lookup=metadata_lookup) == expected
         assert token_budget.get_max_input_tokens(model) == input_ceiling
 
     def test_terra_gateway_uses_exact_alias_metadata(self, monkeypatch):
         model = "openai/gpt-6.1-terra_thinking"
         self._terra_settings(monkeypatch, values={"OPENAI.API_BASE": "https://gateway.example/v1"})
-        monkeypatch.setitem(litellm.model_cost, model, {"max_input_tokens": 28000})
-        monkeypatch.setattr(litellm, "get_model_info", lambda candidate: {
-            "max_input_tokens": 28000 if candidate == model else 922000,
-        })
-        assert get_max_tokens(model, ignore_max_model_tokens=True) == 28000
+        def metadata_lookup(candidate):
+            return {'max_input_tokens': 28000 if candidate == model else 922000}
+        assert get_max_tokens(model, ignore_max_model_tokens=True, model_info_lookup=metadata_lookup) == 28000
         assert token_budget.get_max_input_tokens(model) is None
 
     def test_terra_openai_like_namespace_uses_exact_context_metadata(self, monkeypatch):
         model = "openai/gpt-6.1-terra_thinking"
         self._terra_settings(monkeypatch, provider="openai_like")
         exact = f"openai_like/{model}"
-        monkeypatch.setitem(litellm.model_cost, exact, {"max_input_tokens": 16000})
         lookups = []
 
         def get_model_info(candidate):
             lookups.append(candidate)
             return {"max_input_tokens": 16000 if candidate == exact else 922000}
 
-        monkeypatch.setattr(litellm, "get_model_info", get_model_info)
-        assert get_max_tokens(model, ignore_max_model_tokens=True) == 16000
+        metadata_lookup = get_model_info
+        assert get_max_tokens(model, ignore_max_model_tokens=True, model_info_lookup=metadata_lookup) == 16000
         assert lookups == [exact]
 
     @pytest.mark.parametrize("exact_entry", [None, {"input_cost_per_token": 0.0}])
@@ -103,18 +149,12 @@ class TestGetMaxTokens:
         model = "openai/gpt-6.1-terra_thinking"
         self._terra_settings(monkeypatch, provider="openai_like")
         exact = f"openai_like/{model}"
-        if exact_entry is None:
-            monkeypatch.delitem(litellm.model_cost, exact, raising=False)
-        else:
-            monkeypatch.setitem(litellm.model_cost, exact, exact_entry)
-        monkeypatch.setitem(
-            litellm.model_cost, "openai_like/gpt-6.1-terra_thinking", {"max_input_tokens": 922000}
-        )
-        monkeypatch.setattr(litellm, "get_model_info", lambda _: {"max_input_tokens": 922000})
+        entries = {exact: exact_entry, "openai_like/gpt-6.1-terra_thinking": {"max_input_tokens": 922000}}
+        metadata_lookup = entries.get
         with pytest.raises(Exception, match="custom_model_max_tokens"):
-            get_max_tokens(model, ignore_max_model_tokens=True)
+            get_max_tokens(model, ignore_max_model_tokens=True, model_info_lookup=metadata_lookup)
 
-    def test_terra_gateway_budget_without_litellm_settings_section(self, monkeypatch):
+    def test_terra_gateway_budget_without_ai_settings_section(self, monkeypatch):
         settings = SimpleNamespace(config=SimpleNamespace(custom_model_max_tokens=16000, max_model_tokens=0))
         monkeypatch.setattr(token_budget, "get_settings", lambda: settings)
         assert get_max_tokens(
@@ -142,20 +182,21 @@ class TestGetMaxTokens:
             "config": type("", (), {
                 "custom_model_max_tokens": custom_limit, "max_model_tokens": global_limit,
             })(),
-            "litellm": type("", (), {"custom_llm_provider": provider})(),
+            "ai": type("", (), {"custom_llm_provider": provider})(),
         })()
         monkeypatch.setattr(token_budget, "get_settings", lambda: settings)
-        monkeypatch.setattr(litellm, "get_model_info", lambda *args: pytest.fail("Explicit limit expected"))
+        def metadata_lookup(*args):
+            return pytest.fail('Explicit limit expected')
 
-        assert get_max_tokens(model) == expected
-        assert get_max_tokens(model, ignore_max_model_tokens=True) == 16000
+        assert get_max_tokens(model, model_info_lookup=metadata_lookup) == expected
+        assert get_max_tokens(model, ignore_max_model_tokens=True, model_info_lookup=metadata_lookup) == 16000
 
     @pytest.mark.parametrize("model", ["gpt-6-sol", "gpt-6-luna", "gpt-6-astra", "gpt-6.1-sol", "gpt-5.6"])
     @pytest.mark.parametrize("provider", ["", "openai", "azure", "azure_ai", "aiohttp_openai", "openrouter"])
     def test_native_registered_models_keep_registry_priority(self, monkeypatch, model, provider):
         settings = type("", (), {
             "config": type("", (), {"custom_model_max_tokens": 16000, "max_model_tokens": 0})(),
-            "litellm": type("", (), {"custom_llm_provider": provider})(),
+            "ai": type("", (), {"custom_llm_provider": provider})(),
         })()
         monkeypatch.setattr(token_budget, "get_settings", lambda: settings)
 
@@ -166,7 +207,7 @@ class TestGetMaxTokens:
     def test_custom_provider_without_override_keeps_registered_limit(self, monkeypatch, model, custom_limit):
         settings = type("", (), {
             "config": type("", (), {"custom_model_max_tokens": custom_limit, "max_model_tokens": 0})(),
-            "litellm": type("", (), {"custom_llm_provider": "ollama"})(),
+            "ai": type("", (), {"custom_llm_provider": "ollama"})(),
         })()
         monkeypatch.setattr(token_budget, "get_settings", lambda: settings)
 
@@ -238,7 +279,7 @@ class TestGetMaxTokens:
 
         monkeypatch.setattr(token_budget, "get_settings", lambda: fake_settings)
 
-        assert get_max_tokens(model) == 1050000
+        assert get_max_tokens(model, model_info_lookup=_fixture_model_info) == 1050000
 
     @pytest.mark.parametrize("model", ["gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"])
     def test_gpt56_model_max_tokens(self, monkeypatch, model):
@@ -267,9 +308,10 @@ class TestGetMaxTokens:
             })()
         })()
         monkeypatch.setattr(token_budget, "get_settings", lambda: fake_settings)
-        monkeypatch.setattr(litellm, "get_model_info", lambda *args, **kwargs: pytest.fail("Static lookup expected"))
+        def metadata_lookup(*args, **kwargs):
+            return pytest.fail('Static lookup expected')
 
-        assert get_max_tokens(f"{prefix}{model}{suffix}") == (cap or 1050000)
+        assert get_max_tokens(f"{prefix}{model}{suffix}", model_info_lookup=metadata_lookup) == (cap or 1050000)
 
     @pytest.mark.parametrize("model", ["gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol"])
     @pytest.mark.parametrize("suffix", ["", "_thinking"])
@@ -282,9 +324,10 @@ class TestGetMaxTokens:
             })()
         })()
         monkeypatch.setattr(token_budget, "get_settings", lambda: fake_settings)
-        monkeypatch.setattr(litellm, "get_model_info", lambda *args, **kwargs: pytest.fail("Static lookup expected"))
+        def metadata_lookup(*args, **kwargs):
+            return pytest.fail('Static lookup expected')
 
-        assert get_max_tokens(f"azure_ai/{model}{suffix}") == expected
+        assert get_max_tokens(f"azure_ai/{model}{suffix}", model_info_lookup=metadata_lookup) == expected
 
     @pytest.mark.parametrize("model", ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol"])
     @pytest.mark.parametrize("alias", [
@@ -313,14 +356,15 @@ class TestGetMaxTokens:
                 "custom_model_max_tokens": custom_limit,
                 "max_model_tokens": 0,
             })(),
-            "litellm": type("", (), {
+            "ai": type("", (), {
                 "custom_llm_provider": "" if prefix.startswith("openrouter/") else "openrouter",
             })(),
         })()
         monkeypatch.setattr(token_budget, "get_settings", lambda: fake_settings)
-        monkeypatch.setattr(litellm, "get_model_info", lambda *args, **kwargs: pytest.fail("Static lookup expected"))
+        def metadata_lookup(*args, **kwargs):
+            return pytest.fail('Static lookup expected')
 
-        assert get_max_tokens(f"{prefix}{model}_thinking{route}") == expected
+        assert get_max_tokens(f"{prefix}{model}_thinking{route}", model_info_lookup=metadata_lookup) == expected
 
     @pytest.mark.parametrize("model", ["gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol"])
     @pytest.mark.parametrize(("prefix", "custom_provider"), [
@@ -336,7 +380,7 @@ class TestGetMaxTokens:
                 "custom_model_max_tokens": custom_limit,
                 "max_model_tokens": 0,
             })(),
-            "litellm": type("", (), {"custom_llm_provider": custom_provider})(),
+            "ai": type("", (), {"custom_llm_provider": custom_provider})(),
         })()
         monkeypatch.setattr(token_budget, "get_settings", lambda: fake_settings)
         lookup_models = []
@@ -345,10 +389,10 @@ class TestGetMaxTokens:
             lookup_models.append(lookup_model)
             return {"max_input_tokens": 32768}
 
-        monkeypatch.setattr(litellm, "get_model_info", model_info)
+        metadata_lookup = model_info
         variant = f"{prefix}{model}{route}"
 
-        assert get_max_tokens(variant) == expected
+        assert get_max_tokens(variant, model_info_lookup=metadata_lookup) == expected
         assert lookup_models == ([variant] if custom_limit == 0 else [])
 
     @pytest.mark.parametrize("model", ["gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol"])
@@ -361,10 +405,11 @@ class TestGetMaxTokens:
             })()
         })()
         monkeypatch.setattr(token_budget, "get_settings", lambda: fake_settings)
-        monkeypatch.setattr(litellm, "get_model_info", lambda *args, **kwargs: None)
+        def metadata_lookup(*args, **kwargs):
+            return None
 
         with pytest.raises(Exception, match="Unable to resolve a positive input-token limit"):
-            get_max_tokens(f"openrouter/openai/{model}_thinking{route}")
+            get_max_tokens(f"openrouter/openai/{model}_thinking{route}", model_info_lookup=metadata_lookup)
 
     @pytest.mark.parametrize("model", ["gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol"])
     @pytest.mark.parametrize("custom_provider", ["ollama", "openai_like", "azure_text", "text-completion-openai"])
@@ -378,7 +423,7 @@ class TestGetMaxTokens:
     ):
         fake_settings = type("", (), {
             "config": type("", (), {"custom_model_max_tokens": custom_limit, "max_model_tokens": 0})(),
-            "litellm": type("", (), {"custom_llm_provider": custom_provider})(),
+            "ai": type("", (), {"custom_llm_provider": custom_provider})(),
         })()
         monkeypatch.setattr(token_budget, "get_settings", lambda: fake_settings)
         lookup_models = []
@@ -387,10 +432,10 @@ class TestGetMaxTokens:
             lookup_models.append(lookup_model)
             return {"max_input_tokens": 32768}
 
-        monkeypatch.setattr(litellm, "get_model_info", model_info)
+        metadata_lookup = model_info
         variant = alias.format(model)
 
-        assert get_max_tokens(variant) == expected
+        assert get_max_tokens(variant, model_info_lookup=metadata_lookup) == expected
         assert lookup_models == ([variant] if custom_limit == 0 else [])
 
     @pytest.mark.parametrize("model", ["gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol"])
@@ -399,12 +444,13 @@ class TestGetMaxTokens:
     def test_native_provider_gpt6_alias_preserves_registered_limit(self, monkeypatch, model, custom_provider, alias):
         fake_settings = type("", (), {
             "config": type("", (), {"custom_model_max_tokens": 0, "max_model_tokens": 0})(),
-            "litellm": type("", (), {"custom_llm_provider": custom_provider})(),
+            "ai": type("", (), {"custom_llm_provider": custom_provider})(),
         })()
         monkeypatch.setattr(token_budget, "get_settings", lambda: fake_settings)
-        monkeypatch.setattr(litellm, "get_model_info", lambda *args: pytest.fail("Static lookup expected"))
+        def metadata_lookup(*args):
+            return pytest.fail('Static lookup expected')
 
-        assert get_max_tokens(alias.format(model)) == 1050000
+        assert get_max_tokens(alias.format(model), model_info_lookup=metadata_lookup) == 1050000
 
     @pytest.mark.parametrize("model", [
         "gpt-5_thinking",
@@ -424,7 +470,7 @@ class TestGetMaxTokens:
         })()
         monkeypatch.setattr(token_budget, "get_settings", lambda: fake_settings)
         expected = _expected_max_tokens(model.removesuffix("_thinking"))
-        assert get_max_tokens(model) == expected
+        assert get_max_tokens(model, model_info_lookup=_fixture_model_info) == expected
 
     @pytest.mark.parametrize("model", [
         "gpt-5.6_thinking",
@@ -481,7 +527,7 @@ class TestGetMaxTokens:
             tmp = tmp.removeprefix("openai/").removeprefix("azure/")
         base = tmp.removesuffix("_thinking")
         expected = _expected_max_tokens(base)
-        assert get_max_tokens(model) == expected
+        assert get_max_tokens(model, model_info_lookup=_fixture_model_info) == expected
 
     def test_non_gpt5_thinking_model_max_tokens_not_stripped(self, monkeypatch):
         fake_settings = type("", (), {
@@ -510,12 +556,12 @@ class TestGetMaxTokens:
             lookups.append(candidate)
             return {"max_input_tokens": "65536" if raw_resolves and candidate == model else invalid_limit}
 
-        monkeypatch.setattr(litellm, "get_model_info", get_model_info)
+        metadata_lookup = get_model_info
         if raw_resolves:
-            assert get_max_tokens(model) == 32000
+            assert get_max_tokens(model, model_info_lookup=metadata_lookup) == 32000
         else:
             with pytest.raises(Exception, match="Unable to resolve a positive input-token limit"):
-                get_max_tokens(model)
+                get_max_tokens(model, model_info_lookup=metadata_lookup)
         assert lookups == ["openai/gpt-5.9", "gpt-5.9", model]
 
     @pytest.mark.parametrize(
@@ -571,7 +617,7 @@ class TestGetMaxTokens:
             ),
         ],
     )
-    def test_gpt5_thinking_litellm_fallback(
+    def test_gpt5_thinking_metadata_fallback(
         self,
         monkeypatch,
         model,
@@ -596,8 +642,8 @@ class TestGetMaxTokens:
                 return {"max_input_tokens": 123456}
             raise Exception("not found")
 
-        monkeypatch.setattr(litellm, "get_model_info", mock_get_model_info)
-        assert get_max_tokens(model) == 123456
+        metadata_lookup = mock_get_model_info
+        assert get_max_tokens(model, model_info_lookup=metadata_lookup) == 123456
         assert lookups == expected_lookups
 
     @pytest.mark.parametrize(
@@ -621,9 +667,10 @@ class TestGetMaxTokens:
 
         monkeypatch.setattr(token_budget, "get_settings", lambda: fake_settings)
 
-        monkeypatch.setattr(litellm, "get_model_info", lambda *_: pytest.fail("Registry limit expected"))
-        assert get_max_tokens(model) == (min(expected, cap) if cap else expected)
-        assert get_max_tokens(model, ignore_max_model_tokens=True) == expected
+        def metadata_lookup(*_):
+            return pytest.fail('Registry limit expected')
+        assert get_max_tokens(model, model_info_lookup=metadata_lookup) == (min(expected, cap) if cap else expected)
+        assert get_max_tokens(model, ignore_max_model_tokens=True, model_info_lookup=metadata_lookup) == expected
 
     @pytest.mark.parametrize("model, input_limit", [
         ("openrouter/deepseek/deepseek-chat", 163840),
@@ -685,7 +732,13 @@ class TestGetMaxTokens:
 
         expected = _expected_max_tokens(model)
 
-        assert get_max_tokens(model) == expected
+        assert get_max_tokens(model, model_info_lookup=_fixture_model_info) == expected
+
+    @pytest.mark.parametrize("model", ["gpt-4o", "openai/gpt-4o", "gpt-4o-mini", "openai/gpt-4o-mini"])
+    @pytest.mark.parametrize(("custom_limit", "expected"), [(0, 128000), (8000, 8000)])
+    def test_verified_gpt4o_context_preserves_custom_precedence(self, monkeypatch, model, custom_limit, expected):
+        self._terra_settings(monkeypatch, limit=custom_limit)
+        assert get_max_tokens(model, ignore_max_model_tokens=True) == expected
 
     def test_model_not_max_tokens_and_not_has_custom(self, monkeypatch):
         fake_settings = type('', (), {
@@ -752,7 +805,7 @@ class TestGetMaxTokens:
             })()
         })()
         monkeypatch.setattr(token_budget, "get_settings", lambda: fake_settings)
-        assert get_max_tokens(model) == 1048576
+        assert get_max_tokens(model, model_info_lookup=_fixture_model_info) == 1048576
 
     @pytest.mark.parametrize("model", [
         "gemini/gemini-4-argon",
@@ -824,7 +877,7 @@ class TestGetMaxTokens:
 
         monkeypatch.setattr(token_budget, "get_settings", lambda: fake_settings)
 
-        assert get_max_tokens(model) == 500000
+        assert get_max_tokens(model, model_info_lookup=_fixture_model_info) == 500000
 
     @pytest.mark.parametrize(
         "model",
@@ -1096,7 +1149,7 @@ class TestGetMaxTokens:
         monkeypatch.setattr(token_budget, "get_settings", lambda: fake_settings)
 
         # 1M per LiteLLM (issue #3196): moonshot/kimi-k3 was understated at 262144.
-        assert get_max_tokens(model) == 1048576
+        assert get_max_tokens(model, model_info_lookup=_fixture_model_info) == 1048576
 
     @pytest.mark.parametrize(
         "model",
@@ -1118,7 +1171,7 @@ class TestGetMaxTokens:
 
 
 
-    def test_opencode_go_model_max_tokens_from_litellm(self, monkeypatch):
+    def test_opencode_go_model_max_tokens_from_metadata(self, monkeypatch):
         fake_settings = type("", (), {
             "config": type("", (), {
                 "custom_model_max_tokens": 0,
@@ -1128,7 +1181,7 @@ class TestGetMaxTokens:
 
         monkeypatch.setattr(token_budget, "get_settings", lambda: fake_settings)
 
-        assert get_max_tokens("opencode_go/deepseek-v4.1-flash") == 1000000
+        assert get_max_tokens("opencode_go/deepseek-v4.1-flash", model_info_lookup=_fixture_model_info) == 1000000
 
     @pytest.mark.parametrize(
         "model",
@@ -1166,10 +1219,10 @@ class TestGetMaxTokens:
 
         assert get_max_tokens(model) == 1048576
 
-    # --- LiteLLM fallback tests (issue #2957) ---
+    # --- Explicit metadata fallback tests (issue #2957) ---
 
-    def test_max_tokens_takes_precedence_over_litellm(self, monkeypatch):
-        """MAX_TOKENS lookup must not consult LiteLLM."""
+    def test_max_tokens_takes_precedence_over_provider_metadata(self, monkeypatch):
+        """MAX_TOKENS lookup must not consult provider metadata."""
         fake_settings = type('', (), {
             'config': type('', (), {
                 'custom_model_max_tokens': 0,
@@ -1179,15 +1232,15 @@ class TestGetMaxTokens:
         monkeypatch.setattr(token_budget, "get_settings", lambda: fake_settings)
 
         def fail_if_called(*args, **kwargs):
-            raise AssertionError("litellm.get_model_info should not be called")
+            raise AssertionError("metadata lookup should not be called")
 
-        monkeypatch.setattr(litellm, "get_model_info", fail_if_called)
+        metadata_lookup = fail_if_called
 
         model = "gpt-3.5-turbo"
-        assert get_max_tokens(model) == MAX_TOKENS[model]
+        assert get_max_tokens(model, model_info_lookup=metadata_lookup) == MAX_TOKENS[model]
 
-    def test_custom_model_max_tokens_takes_precedence_over_litellm(self, monkeypatch):
-        """Positive custom_model_max_tokens must not consult LiteLLM."""
+    def test_custom_model_max_tokens_takes_precedence_over_provider_metadata(self, monkeypatch):
+        """Positive custom_model_max_tokens must not consult provider metadata."""
         fake_settings = type('', (), {
             'config': type('', (), {
                 'custom_model_max_tokens': 7000,
@@ -1197,14 +1250,14 @@ class TestGetMaxTokens:
         monkeypatch.setattr(token_budget, "get_settings", lambda: fake_settings)
 
         def fail_if_called(*args, **kwargs):
-            raise AssertionError("litellm.get_model_info should not be called")
+            raise AssertionError("metadata lookup should not be called")
 
-        monkeypatch.setattr(litellm, "get_model_info", fail_if_called)
+        metadata_lookup = fail_if_called
 
-        assert get_max_tokens("fake-provider/fake-model-xyz") == 7000
+        assert get_max_tokens("fake-provider/fake-model-xyz", model_info_lookup=metadata_lookup) == 7000
 
-    def test_litellm_fallback_returns_max_input_tokens(self, monkeypatch):
-        """Unknown model resolved via litellm.get_model_info max_input_tokens."""
+    def test_explicit_metadata_returns_max_input_tokens(self, monkeypatch):
+        """Unknown model resolved via metadata lookup max_input_tokens."""
         fake_settings = type('', (), {
             'config': type('', (), {
                 'custom_model_max_tokens': 0,
@@ -1212,12 +1265,12 @@ class TestGetMaxTokens:
             })()
         })()
         monkeypatch.setattr(token_budget, "get_settings", lambda: fake_settings)
-        monkeypatch.setattr(litellm, "get_model_info",
-                            lambda model: {"max_input_tokens": 65536})
+        def metadata_lookup(model):
+            return {'max_input_tokens': 65536}
 
-        assert get_max_tokens("fake-provider/fake-model-xyz") == 65536
+        assert get_max_tokens("fake-provider/fake-model-xyz", model_info_lookup=metadata_lookup) == 65536
 
-    def test_litellm_fallback_uses_max_input_tokens_not_max_tokens(self, monkeypatch):
+    def test_explicit_metadata_uses_max_input_tokens_not_max_tokens(self, monkeypatch):
         """Must use max_input_tokens, not max_tokens from litellm metadata."""
         fake_settings = type('', (), {
             'config': type('', (), {
@@ -1226,17 +1279,15 @@ class TestGetMaxTokens:
             })()
         })()
         monkeypatch.setattr(token_budget, "get_settings", lambda: fake_settings)
-        monkeypatch.setattr(litellm, "get_model_info", lambda model: {
-            "max_input_tokens": 32000,
-            "max_tokens": 99999,
-        })
+        def metadata_lookup(model):
+            return {'max_input_tokens': 32000, 'max_tokens': 99999}
 
-        assert get_max_tokens("fake-provider/fake-model-xyz") == 32000
+        assert get_max_tokens("fake-provider/fake-model-xyz", model_info_lookup=metadata_lookup) == 32000
 
     @pytest.mark.parametrize("metadata", [None, {}, {"max_input_tokens": None},
                                          {"max_input_tokens": 0}, {"max_input_tokens": -1},
                                          {"max_input_tokens": "invalid"}, ValueError("private endpoint details")])
-    def test_litellm_fallback_failure_explains_input_limit(self, monkeypatch, metadata):
+    def test_explicit_metadata_failure_explains_input_limit(self, monkeypatch, metadata):
         """Explain failed resolution without leaking the underlying exception text."""
         fake_settings = type('', (), {
             'config': type('', (), {
@@ -1251,19 +1302,19 @@ class TestGetMaxTokens:
                 raise metadata
             return metadata
 
-        monkeypatch.setattr(litellm, "get_model_info", raise_for_unknown)
+        metadata_lookup = raise_for_unknown
 
         with pytest.raises(Exception, match="Unable to resolve a positive input-token limit") as error:
-            get_max_tokens("fake-provider/fake-unknown-model")
+            get_max_tokens("fake-provider/fake-unknown-model", model_info_lookup=metadata_lookup)
         message = str(error.value)
         assert "fake-provider/fake-unknown-model" in message
-        assert "built-in limits or LiteLLM metadata" in message
+        assert "built-in limits or verified provider metadata" in message
         assert "config.custom_model_max_tokens to a verified positive input-token limit" in message
         assert "config.max_model_tokens only caps a resolved limit" in message
         assert "private endpoint details" not in message
 
-    def test_litellm_fallback_respects_max_model_tokens_cap(self, monkeypatch):
-        """max_model_tokens cap applies to LiteLLM-resolved values."""
+    def test_explicit_metadata_respects_max_model_tokens_cap(self, monkeypatch):
+        """max_model_tokens cap applies to metadata-resolved values."""
         fake_settings = type('', (), {
             'config': type('', (), {
                 'custom_model_max_tokens': 0,
@@ -1271,21 +1322,21 @@ class TestGetMaxTokens:
             })()
         })()
         monkeypatch.setattr(token_budget, "get_settings", lambda: fake_settings)
-        monkeypatch.setattr(litellm, "get_model_info",
-                            lambda model: {"max_input_tokens": 65536})
+        def metadata_lookup(model):
+            return {'max_input_tokens': 65536}
 
-        assert get_max_tokens("fake-provider/fake-model-xyz") == 8000
+        assert get_max_tokens("fake-provider/fake-model-xyz", model_info_lookup=metadata_lookup) == 8000
 
     @pytest.mark.parametrize("model", [
         "cohere/command-r-plus-08-2024",
         "github_copilot/gpt-5.3-codex",
     ])
-    def test_litellm_fallback_uses_real_registry(self, monkeypatch, model):
-        """Verify fallback to real LiteLLM registry metadata for unlisted models."""
+    def test_explicit_metadata_uses_real_registry(self, monkeypatch, model):
+        """Verify fallback to explicit metadata for unlisted models."""
 
         assert model not in MAX_TOKENS
 
-        model_info = litellm.get_model_info(model)
+        model_info = _fixture_model_info(model)
         expected_max_input_tokens = model_info["max_input_tokens"]
 
         assert isinstance(expected_max_input_tokens, int)
@@ -1299,7 +1350,7 @@ class TestGetMaxTokens:
         })()
         monkeypatch.setattr(token_budget, "get_settings", lambda: fake_settings)
 
-        assert get_max_tokens(model) == expected_max_input_tokens
+        assert get_max_tokens(model, model_info_lookup=_fixture_model_info) == expected_max_input_tokens
 
     def test_claude_opus_4_8_family_expansion_and_capabilities(self):
         """Independent verification of Opus 4.8 generated aliases and capabilities."""
@@ -1525,10 +1576,10 @@ class TestGetMaxTokens:
             ("gpt-4.1", 1047576),
         ],
     )
-    def test_ignore_max_model_tokens_returns_unreduced_litellm_value(self, monkeypatch, model, expected):
+    def test_ignore_max_model_tokens_returns_unreduced_metadata_value(self, monkeypatch, model, expected):
         """Sites that bypass the max_model_tokens clamp (pr_help_message, pr_help_docs,
         pr_code_suggestions) must still get the raw model context even after the exact
-        LiteLLM duplicates left the registry: the value now resolves from LiteLLM, while
+        LiteLLM duplicates left the registry: the fixture lookup supplies the value, while
         the default path keeps clamping to config.max_model_tokens."""
         fake_settings = type('', (), {
             'config': type('', (), {
@@ -1540,8 +1591,8 @@ class TestGetMaxTokens:
         monkeypatch.setattr(token_budget, "get_settings", lambda: fake_settings)
         monkeypatch.setattr(token_budget, "MAX_TOKENS", {})  # simulate deletion of the entry
 
-        assert get_max_tokens(model) == 32000
-        assert get_max_tokens(model, ignore_max_model_tokens=True) == expected
+        assert get_max_tokens(model, model_info_lookup=_fixture_model_info) == 32000
+        assert get_max_tokens(model, ignore_max_model_tokens=True, model_info_lookup=_fixture_model_info) == expected
 
     def test_shipped_default_max_model_tokens_clamps_large_windows(self, monkeypatch):
         """Issue #4948: the shipped config.max_model_tokens default is 256000, so a
@@ -1588,41 +1639,7 @@ class TestCorrectedClaudeWindows:
         assert get_max_tokens(model, ignore_max_model_tokens=True) == window
 
 
-class TestNoLiteLLMDuplicates:
-
-    # Keep existing static limits until model registry cleanup is handled separately.
-    # LiteLLM now has matching metadata; removing these pins would change custom-limit precedence.
-    PRESERVED_MODEL_LIMITS = {
-        "vertex_ai/claude-sonnet-4@20250514",
-        "bedrock/moonshotai.kimi-k3",
-        "bedrock/us.moonshotai.kimi-k3",
-        "bedrock/global.moonshotai.kimi-k3",
-        "bedrock/converse/moonshotai.kimi-k3",
-        "bedrock/converse/us.moonshotai.kimi-k3",
-        "bedrock/converse/global.moonshotai.kimi-k3",
-    }
-
-    # Models pinned in MAX_TOKENS because LiteLLM's bundled backup cost map (used
-    # when the import-time fetch fails, and under LITELLM_LOCAL_MODEL_COST_MAP=true)
-    # does not carry them, so the get_max_tokens() fallback cannot resolve them.
-    # They are exempt from the no-duplicates guard by design.
-    LITELLM_BUNDLED_MAP_UNKNOWN = {
-        "gemini/gemini-3.8-flash",
-        "vertex_ai/gemini-3.8-flash",
-        "gemini/gemini-4-argon",
-        "vertex_ai/gemini-4-argon",
-        "gemini/gemini-4-carbon",
-        "vertex_ai/gemini-4-carbon",
-        "gemini/gemini-4-hydrogen",
-        "vertex_ai/gemini-4-hydrogen",
-        "gemini/gemini-4-neon",
-        "vertex_ai/gemini-4-neon",
-        "openrouter/x-ai/grok-4.5",
-        "openrouter/x-ai/grok-4.6",
-        "openrouter/deepseek/deepseek-chat",
-        "xai/grok-build-latest",
-        "zai/glm-5.2",
-    }
+class TestModelLimitBaseline:
 
     # The models issue #3196 found pinned more than 10% below LiteLLM's reported
     # context window. zai/glm-5.2 is covered by test_zai_glm_5_2_model_max_tokens
@@ -1654,10 +1671,8 @@ class TestNoLiteLLMDuplicates:
     def test_previously_understated_models_now_resolve_correctly(self, monkeypatch, model):
         """Regression guard for issue #3196.
 
-        A static MAX_TOKENS entry takes precedence over the LiteLLM fallback, so a
-        pin below LiteLLM's max_input_tokens silently shrinks the usable context.
-        Compare against LiteLLM live rather than a copied number, so a LiteLLM
-        upgrade that raises a window does not fail this test.
+        A static MAX_TOKENS entry takes precedence over provider metadata, so a
+        pin below the recorded input limit silently shrinks the usable context.
         """
         fake_settings = type("", (), {
             "config": type("", (), {
@@ -1667,33 +1682,5 @@ class TestNoLiteLLMDuplicates:
         })()
         monkeypatch.setattr(token_budget, "get_settings", lambda: fake_settings)
 
-        litellm_max = int(litellm.get_model_info(model)["max_input_tokens"])
-        assert get_max_tokens(model) >= litellm_max
-
-    def test_static_max_tokens_has_no_exact_litellm_duplicates(self):
-        """Hardcoded MAX_TOKENS entries must not just mirror LiteLLM.
-
-        get_max_tokens() already falls back to litellm.get_model_info(), so a
-        static entry that reports the identical value is dead duplication.
-        Generator-expanded Claude families are excluded: they also drive the
-        extended-thinking registry, and their 1M-context handling is a separate,
-        deliberate judgement (issue #3196). Entries in
-        LITELLM_BUNDLED_MAP_UNKNOWN are pinned because the bundled cost map does
-        not carry them, so the fallback could not resolve them.
-        """
-        generated = set(_generate_claude_registries()[0])
-        static = {
-            k: v
-            for k, v in MAX_TOKENS.items()
-            if k not in generated and k not in self.LITELLM_BUNDLED_MAP_UNKNOWN
-            and k not in self.PRESERVED_MODEL_LIMITS
-        }
-        dups = []
-        for model, ours in static.items():
-            try:
-                theirs = int(litellm.get_model_info(model).get("max_input_tokens"))
-            except Exception:
-                continue
-            if theirs == ours:
-                dups.append((model, ours))
-        assert not dups, f"MAX_TOKENS entries that exactly duplicate LiteLLM: {sorted(dups)}"
+        historical_max = int(_fixture_model_info(model)["max_input_tokens"])
+        assert get_max_tokens(model, model_info_lookup=_fixture_model_info) >= historical_max

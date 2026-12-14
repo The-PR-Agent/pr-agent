@@ -31,13 +31,6 @@ def _settings(model="primary-model", estimate_factor=0, openai_key=None, anthrop
     return SimpleNamespace(config=SimpleNamespace(model=model), get=values.get)
 
 
-def _patch_acount_tokens(monkeypatch, mock):
-    import litellm
-
-    monkeypatch.setattr(litellm, "acount_tokens", mock)
-    return mock
-
-
 def _handler(model, tokens=10):
     handler = token_handler.TokenHandler.__new__(token_handler.TokenHandler)
     handler.model, handler.encoder = model, MagicMock()
@@ -148,42 +141,22 @@ def test_concurrent_model_swap_after_unlock_does_not_replace_returned_encoder(mo
     assert token_handler.TokenEncoder.get_token_encoder("model-a") is encoders["model-a"]
 
 
-@pytest.mark.parametrize("model,configured_model,key_setting,azure_deployment,routed_model,kind,count", (
-    ("gpt-4o", "claude-sonnet-4-6", "openai_key", None, "gpt-4o", "openai_api", 42),
-    ("gpt-4o", "gpt-4o", "openai_key", None, "azure/gpt-4o", "azure_tokenizer", 42),
-    ("gpt-4o", "gpt-4o", "openai_key", "my-deployment", "azure/my-deployment", "azure_tokenizer", 42),
-    ("claude-opus-4-8", "claude-opus-4-8", "anthropic_key", None, "claude-opus-4-8", "anthropic_api", 99),
-    ("gemini/gemini-2.5-pro", "gemini/gemini-2.5-pro", "gemini_key", None,
-     "gemini/gemini-2.5-pro", "gemini_tokenizer", 77),
+@pytest.mark.parametrize(("model", "configured_model", "count"), (
+    ("gpt-4o", "claude-sonnet-4-6", 42),
+    ("azure/gpt-4o", "gpt-4o", 42),
+    ("claude-opus-4-8", "claude-opus-4-8", 99),
+    ("gemini/gemini-2.5-pro", "gemini/gemini-2.5-pro", 77),
 ))
-def test_force_accurate_routes_to_litellm_acount_tokens(
-    monkeypatch, model, configured_model, key_setting, azure_deployment, routed_model, kind, count,
-):
-    api_base = "https://acme.openai.azure.com/" if routed_model.startswith("azure/") else None
-    key = ("azure" if api_base else key_setting.removesuffix("_key")) + "-settings-key"
-    settings = _settings(model=configured_model, estimate_factor=0.3, openai_api_base=api_base,
-                         azure_api_type="azure" if api_base else None, deployment_id=azure_deployment,
-                         **{key_setting: key})
-    monkeypatch.setattr(token_handler, "get_settings", lambda use_context=True: settings)
-    for name in ("AZURE_API_BASE", "AZURE_OPENAI_ENDPOINT", "OPENAI_BASE_URL", "OPENAI_API_BASE"):
-        monkeypatch.delenv(name, raising=False)
-    response = SimpleNamespace(tokenizer_type=kind, total_tokens=count)
-    mock = _patch_acount_tokens(monkeypatch, AsyncMock(return_value=response))
+def test_force_accurate_counts_the_selected_model(monkeypatch, model, configured_model, count):
+    monkeypatch.setattr(token_handler, "get_settings", lambda: _settings(model=configured_model, ai_timeout=5))
+
+    class Counter:
+        count_input_tokens = AsyncMock(return_value=count)
+
     handler = _handler(model)
-    count_args = {"model": routed_model, "messages": [{"role": "user", "content": "patch"}],
-                  "system": "system", "api_key": key, "api_base": api_base}
+    handler.ai_handler = Counter()
     assert handler.count_tokens("patch", force_accurate=True) == count
-    mock.assert_awaited_once_with(**count_args)
-    if api_base or model != "gpt-4o":
-        mock.reset_mock()
-        factory = MagicMock(side_effect=AssertionError("unexpected direct OpenAI client"))
-        handler.ai_handler = AgentAIHandler(
-            model="gpt-4o", base_url="https://openai-count.invalid/v1", api_key="owned-key",
-            timeout=2, http_client_factory=factory,
-        )
-        assert handler.count_tokens("patch", force_accurate=True) == count
-        mock.assert_awaited_once_with(**count_args)
-        factory.assert_not_called()
+    Counter.count_input_tokens.assert_awaited_once_with(handler.ai_handler, model, "patch")
 
 
 @pytest.mark.parametrize(("model", "outcome"), [
@@ -210,10 +183,8 @@ def test_force_accurate_routes_to_litellm_acount_tokens(
     *((f"bedrock/{sku}", outcome) for sku in ("anthropic.claude-sonnet-4-6", "us.anthropic.claude-sonnet-4-6")
       for outcome in (200, "pair", 307, 400, 404, 401, 403, 408, 429, 500, "reconnect", "read-timeout", "deadline")),
 ])
-def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatch, model, outcome):
+def test_prepared_native_token_count_preserves_wire_and_fallback(monkeypatch, model, outcome):
     import httpx2
-    import litellm
-    from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 
     provider, _, sku = model.partition("/")
     if not sku:
@@ -240,10 +211,8 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
                          ai_timeout=(0.25 if bedrock else 0.05) if outcome == "deadline" else 10,
                          **({} if vertex or foundry or bedrock else {f"{provider}_key": key}))
     monkeypatch.setattr(token_handler, "get_settings", lambda: settings)
-    monkeypatch.setattr(litellm, "request_timeout", timeout)
     requests, clients, canceled, outbound_headers = [], [], [], []
     sends = 2 if outcome == "reconnect" else 1
-    redirect = outcome == 307 and (vertex or foundry or bedrock)
     response_key = "inputTokens" if bedrock else "input_tokens"
     project, location = "fixture-project", outcome if outcome in ("eu", "global") else "us-east5"
     checked_headers = ("authorization", "content-type", "openai-organization", "openai-project", "x-foreign",
@@ -265,9 +234,8 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
             raise http.ConnectError("synthetic first connection failed", request=request)
         if outcome == "read-timeout":
             raise http.ReadTimeout("synthetic read timeout", request=request)
-        followed_redirect = redirect and request.url.host == "foreign.invalid"
-        status = outcome if isinstance(outcome, int) and not followed_redirect else 200
-        headers = {"location": "https://foreign.invalid/count"} if status == 307 and (redirect or clients) else {}
+        status = outcome if isinstance(outcome, int) else 200
+        headers = {"location": "https://foreign.invalid/count"} if status == 307 else {}
         if outcome in ("bad-json", "no-content-type"):
             content = b"malformed" if outcome == "bad-json" else json.dumps({response_key: 42}).encode()
             return http.Response(200, content=content)
@@ -285,46 +253,16 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
         clients.append(http.AsyncClient(transport=http.MockTransport(partial(send, http=http)), **options))
         return clients[-1]
 
-    access_token = AsyncMock(return_value=(bearer, project))
     moment, ticks = datetime(2026, 12, 12, 12, 34, tzinfo=UTC), iter(range(56, 60))
-    monkeypatch.setattr("botocore.auth.get_current_datetime", lambda: moment.replace(second=56))
     monkeypatch.setattr(bedrock_sigv4, "get_current_datetime", lambda: moment.replace(second=next(ticks)))
-    with monkeypatch.context() as legacy:
-        legacy.setattr(httpx.AsyncClient, "_transport_for_url", lambda client, url: httpx.MockTransport(send))
-        environment = {}
-        if foundry or provider == "anthropic":
-            legacy.setattr(litellm, "api_key", None)
-            if foundry:
-                environment = {"AZURE_AI_API_BASE": base, "AZURE_AI_API_KEY": key,
-                               "AZURE_AD_TOKEN": bearer if outcome in ("bearer", "dual-auth") else ""}
-            else:
-                legacy.setattr(litellm, "anthropic_key", None)
-                environment = {"ANTHROPIC_API_BASE": base, "ANTHROPIC_AUTH_TOKEN": bearer,
-                               "ANTHROPIC_API_KEY": "foreign-key" if key else ""}
-        elif bedrock:
-            environment = {"AWS_REGION_NAME": region, "AWS_BEARER_TOKEN_BEDROCK": bearer}
-            if sigv4:
-                environment = {"AWS_REGION_NAME": region, "AWS_ACCESS_KEY_ID": "owned-access",
-                               "AWS_SECRET_ACCESS_KEY": "owned-secret", "AWS_SESSION_TOKEN": session,
-                               "AWS_CONFIG_FILE": "/dev/null", "AWS_SHARED_CREDENTIALS_FILE": "/dev/null"}
-        elif vertex:
-            legacy.setattr(VertexBase, "_ensure_access_token_async", access_token)
-            if publisher:
-                legacy.setattr(litellm, "token_counter", lambda **_: 123)
-            environment = {"VERTEXAI_PROJECT": project, "VERTEXAI_LOCATION": location}
-        for name, value in environment.items():
-            if value is not None:
-                legacy.setenv(name, value)
-        handler = token_handler.TokenHandler(model=model)
-        fallback = ceil(handler.count_tokens(patch) * (1 if provider == "openai" else 1.3))
-        exact = (200, "no-content-type", "reconnect", "bearer", "oauth-key", "oauth-bearer", "empty", "eu", "global",
-                 "versioned", "messages-base", "dual-auth", "pair")
-        exact += (201, "decimal") if google else ("decimal", "string") if bedrock or publisher else ()
-        expected = 42 if outcome in exact else fallback
-        if (foundry or bedrock or publisher) and outcome == "boolean":
-            expected = 1
-        assert handler.count_tokens(patch, force_accurate=True) == (42 if redirect else expected)
-    assert access_token.await_count == int(vertex)
+    handler = token_handler.TokenHandler(model=model)
+    fallback = ceil(handler.count_tokens(patch) * (1 if provider == "openai" else 1.3))
+    exact = (200, "no-content-type", "reconnect", "bearer", "oauth-key", "oauth-bearer", "empty", "eu", "global",
+             "versioned", "messages-base", "dual-auth", "pair")
+    exact += (201, "decimal") if google else ("decimal", "string") if bedrock or publisher else ()
+    expected = 42 if outcome in exact else fallback
+    if (foundry or bedrock or publisher) and outcome == "boolean":
+        expected = 1
 
     env_prefix = "VERTEXAI" if vertex else provider.upper()
     for name, value in {"API_KEY": "foreign-key", "BASE_URL": "https://foreign.invalid/v1",
@@ -339,7 +277,6 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
             "AWS_ACCESS_KEY_ID": "foreign", "AWS_SECRET_ACCESS_KEY": "foreign", "AWS_SESSION_TOKEN": "foreign",
             "AWS_BEDROCK_RUNTIME_ENDPOINT": "https://foreign.invalid"} if bedrock else {}).items():
         monkeypatch.setenv(name, value)
-    unused = _patch_acount_tokens(monkeypatch, AsyncMock(side_effect=AssertionError("unexpected legacy count")))
     messages = [{"role": "user", "content": patch}]
     if provider == "openai":
         handler.ai_handler = AgentAIHandler(
@@ -384,6 +321,7 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{sku}:countTokens"
         payload = {"generateContentRequest": {"model": f"models/{sku}", **payload}}
         auth_headers = {"x-goog-api-key": key}
+    assert handler.count_tokens(patch, force_accurate=True) == expected
     if bedrock:
         url = f"{endpoint}/model/{sku.removeprefix('us.').replace(':', '%3A')}/count-tokens"
         auth_headers = {"authorization": f"Bearer {bearer}"}
@@ -397,19 +335,12 @@ def test_prepared_native_token_count_matches_legacy_wire_and_fallback(monkeypatc
             "messages": [{"role": "user", "content": [{"text": patch}]}], "system": [{"text": "system"}],
         }}}
     phase_timeouts = httpx.Timeout(wire_timeout, connect=5 if google else wire_timeout).as_dict()
-    assert handler.count_tokens(patch, force_accurate=True) == expected
-    unused.assert_not_awaited()
     assert len(clients) == sends and all(client.is_closed for client in clients)
     wire = (url, phase_timeouts, payload, {"content-type": "application/json", **auth_headers})
-    if redirect:
-        redirected_headers = {name: value for name, value in wire[3].items() if foundry or name != "authorization"}
-        assert requests.pop(1) == ("https://foreign.invalid/count", phase_timeouts, payload, redirected_headers)
-    if sigv4 and outcome in (400, 404):  # The legacy Mantle fallback is excluded from the prepared route.
-        assert requests.pop(1)[0] == "https://bedrock-mantle.us-east-1.api.aws/anthropic/v1/messages/count_tokens"
-    assert requests == [wire] * (2 * sends)
+    assert requests == [wire] * sends
     if foundry or bedrock:
         assert outbound_headers == [set(wire[3]) | {"host", "content-length"}] * sends
-    assert len(canceled) == (2 if outcome == "deadline" else 0)
+    assert len(canceled) == (1 if outcome == "deadline" else 0)
 
 
 @pytest.mark.parametrize(("model", "region", "kwargs"), (
@@ -439,7 +370,7 @@ def test_bedrock_count_refuses_unverified_models_regions_and_auth(model, region,
 
 
 @pytest.mark.parametrize("outcome", ["local", "azure", "failure", "timeout", "oversized"])
-def test_force_accurate_retains_legacy_fallback_policy(monkeypatch, outcome):
+def test_force_accurate_falls_back_to_local_count(monkeypatch, outcome):
     model = {"azure": "gpt-4o", "oversized": "claude-sonnet-4-6"}.get(outcome, "claude-opus-4-8")
     settings = _settings(
         model=model, estimate_factor=0.3, ai_timeout=0.01 if outcome == "timeout" else None,
@@ -448,16 +379,20 @@ def test_force_accurate_retains_legacy_fallback_policy(monkeypatch, outcome):
     )
     monkeypatch.setattr(token_handler, "get_settings", lambda use_context=True: settings)
 
-    async def count(**_kwargs):
+    async def count(*_args):
         if outcome == "failure":
             raise RuntimeError("boom")
         if outcome == "timeout":
             await asyncio.sleep(1)
-            return SimpleNamespace(tokenizer_type="anthropic_api", total_tokens=99)
-        return SimpleNamespace(tokenizer_type="local_tokenizer", total_tokens=999)
+            return 99
+        return 0 if outcome == "azure" else None
 
-    mock = _patch_acount_tokens(monkeypatch, AsyncMock(side_effect=count))
+    class Counter:
+        count_input_tokens = AsyncMock(side_effect=count)
+
+    mock = Counter.count_input_tokens
     handler = _handler(model)
+    handler.ai_handler = Counter()
     if outcome == "oversized":
         handler.CLAUDE_MAX_CONTENT_SIZE = 3
     patch = "abcd" if outcome == "oversized" else "patch"

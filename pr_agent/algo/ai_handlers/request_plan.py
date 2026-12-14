@@ -3,7 +3,6 @@
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Self
 
 from pr_agent.algo import GPT6_MODELS, GPT6_PROVIDER_BRIDGE_MODELS
 
@@ -46,32 +45,6 @@ class CompletionRequest:
     openrouter_reasoning: dict[str, object] | None = None
     openrouter_provider: dict[str, object] | None = None
     bedrock_guardrail_config: dict[str, str] | None = None
-
-    @classmethod
-    def from_prepared_options(cls, model: str, options: dict, *, streaming: bool) -> Self:
-        """Copy wire options into a request without retaining endpoint or credential fields."""
-        extra_body = options.get("extra_body")
-        return cls(
-            model=model, transport_model=options["model"], messages=options.get("messages"),
-            bedrock_model_id=options.get("model_id"),
-            bedrock_guardrail_config=options.get("guardrailConfig"),
-            bedrock_nontext_options=tuple(
-                name for name in ("guardrailConfig", "cache_control_injection_points") if options.get(name) is not None
-            ),
-            timeout=options.get("timeout"), streaming=streaming, temperature=options.get("temperature"),
-            reasoning_effort=options.get("reasoning_effort"), max_tokens=options.get("max_tokens"),
-            max_completion_tokens=options.get("max_completion_tokens"), seed=options.get("seed"),
-            service_tier=options.get("service_tier"),
-            extra_body_reasoning_effort=extra_body.get("reasoning_effort") if isinstance(extra_body, dict) else None,
-            user=options.get("user", extra_body.get("user") if isinstance(extra_body, dict) else None),
-            repetition_penalty=options.get("repetition_penalty"),
-            processing_mode=options.get("processing_mode"), chat_template_kwargs=options.get("chat_template_kwargs"),
-            thinking_token_budget=options.get("thinking_token_budget"), thinking=options.get("thinking"),
-            output_config=options.get("output_config"),
-            cache_control_injection_points=options.get("cache_control_injection_points"),
-            openrouter_reasoning=extra_body.get("reasoning") if isinstance(extra_body, dict) else None,
-            openrouter_provider=extra_body.get("provider") if isinstance(extra_body, dict) else None,
-        )
 
 
 def strip_openai_azure_prefixes(model: str) -> str:
@@ -182,17 +155,17 @@ def merge_extra_body_options(kwargs: dict, extra_body: str | bytes | bytearray |
         try:
             options = json.loads(extra_body)
             if not isinstance(options, dict):
-                raise ValueError("LITELLM.EXTRA_BODY must be a JSON object")
+                raise ValueError("AI.EXTRA_BODY must be a JSON object")
             unsupported_keys = set(options.keys()) - allowed_extra_body_keys
             if unsupported_keys:
                 raise ValueError(
-                f"LITELLM.EXTRA_BODY contains unsupported keys: {', '.join(unsupported_keys)}. "
+                f"AI.EXTRA_BODY contains unsupported keys: {', '.join(unsupported_keys)}. "
                 f"Allowed keys: {', '.join(allowed_extra_body_keys)}"
             )
             colliding_keys = kwargs.keys() & options.keys()
             if colliding_keys:
-                raise ValueError(f"LITELLM.EXTRA_BODY cannot override existing parameters: {', '.join(colliding_keys)}")
+                raise ValueError(f"AI.EXTRA_BODY cannot override existing parameters: {', '.join(colliding_keys)}")
             kwargs.update(options)
         except json.JSONDecodeError as e:
-            raise ValueError(f"LITELLM.EXTRA_BODY contains invalid JSON: {str(e)}") from e
+            raise ValueError(f"AI.EXTRA_BODY contains invalid JSON: {str(e)}") from e
     return kwargs

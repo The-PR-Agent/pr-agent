@@ -26,7 +26,14 @@ _AZURE_V1_API_VERSIONS = {"preview", "latest", "v1"}
 TEXT_COMPLETION_TRANSPORTS = ("text-completion-openai", "azure_text")
 _MANTLE_CHAT_MODEL = "bedrock_mantle/openai.gpt-oss-120b"
 _EFFORT_LEVELS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+STANDARD_CHAT_BASE_URLS = {
+    "groq": "https://api.groq.com/openai/v1",
+    "sambanova": "https://api.sambanova.ai/v1",
+    "deepinfra": "https://api.deepinfra.com/v1/openai",
+    "databricks": "",
+}
 COMPATIBLE_CHAT_BASE_URLS = {
+    **STANDARD_CHAT_BASE_URLS,
     "mistral": "https://api.mistral.ai/v1",
     "deepseek": "https://api.deepseek.com/beta",
     "together_ai": "https://api.together.ai/v1",
@@ -176,8 +183,8 @@ def _build_named_compatible_chat(
         timeout=request.timeout, temperature=request.temperature, reasoning_effort=reasoning_effort,
         organization=organization, project=project, default_headers=default_headers,
         extra_headers=extra_headers, extra_body=extra_body, mantle=provider == "bedrock_mantle", probe=probe,
-        user=request.user,
-        chat_status_provider=provider if (
+        user=request.user, isolated_transport=provider in STANDARD_CHAT_BASE_URLS,
+        chat_status_provider="openai" if provider in STANDARD_CHAT_BASE_URLS else provider if (
             (
                 (provider == "mistral" and model in MISTRAL_CHAT_MODELS)
                 or deepseek or xai or together or fireworks or cerebras
@@ -322,7 +329,9 @@ async def build_openai_chat_model(
             raise ValueError("Bedrock Mantle probes require the captured AWS regional endpoint")
     if route.transport == "bedrock_mantle" or (
         route.transport in COMPATIBLE_CHAT_BASE_URLS
-        and (not probe or route.transport in ("mistral", "deepseek", "xai", "together_ai", "fireworks_ai", "cerebras"))
+        and (not probe or route.transport in (
+            "mistral", "deepseek", "xai", "together_ai", "fireworks_ai", "cerebras", *STANDARD_CHAT_BASE_URLS,
+        ))
     ):
         account = dict(organization=organization, project=project, default_headers=default_headers) if (
             route.transport == "custom_openai"
@@ -436,7 +445,9 @@ async def build_openai_chat_model(
         max_completion_tokens=request.max_completion_tokens, seed=request.seed, service_tier=request.service_tier,
         user=request.user, azure_api_version=azure_api_version, azure_ad_token=azure_ad_token, probe=probe,
         direct_streaming=azure_stream or is_direct_openai_chat_stream(request, route, base_url),
-        isolated_transport=azure_isolated,
+        isolated_transport=azure_isolated or (
+            route.provider == route.transport == "openai" and base_url.rstrip("/") != DIRECT_OPENAI_CHAT_BASE_URL
+        ),
         chat_status_provider=(
             route.transport if not request.streaming and route.provider == route.transport
             and (not probe or route.transport == "vercel_ai_gateway") else None

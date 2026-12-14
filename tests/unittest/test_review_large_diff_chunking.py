@@ -72,7 +72,7 @@ def _make_reviewer():
 
 
 def _make_file_notice_reviewer(source_count, patchless, user_template="{{ diff }}", include_notices=True):
-    from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
+    from pr_agent.algo.ai_handlers.agent_ai_handler import AgentAIHandler
 
     files = []
     for index in range(source_count):
@@ -92,7 +92,9 @@ def _make_file_notice_reviewer(source_count, patchless, user_template="{{ diff }
     reviewer.vars = {"diff": ""}
     reviewer._raw_prompt_vars = reviewer.vars.copy()
     reviewer.token_handler = TokenHandler(None, reviewer.vars, "Review.", user_template, model="gpt-4o")
-    reviewer.ai_handler = LiteLLMAIHandler()
+    reviewer.ai_handler = AgentAIHandler(
+        model="gpt-4o", base_url="https://api.openai.com/v1", api_key="fixture-key", timeout=5,
+    )
     reviewer.ai_handler.chat_completion = AsyncMock(return_value=(CHUNK_A, "stop"))
     return reviewer
 

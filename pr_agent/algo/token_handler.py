@@ -1,7 +1,5 @@
 import asyncio
 import contextvars
-import importlib.util
-import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 from math import ceil
@@ -11,32 +9,9 @@ from jinja2 import StrictUndefined
 from jinja2.sandbox import SandboxedEnvironment
 from tiktoken import encoding_for_model, get_encoding
 
-from pr_agent.algo.ai_handlers.provider_settings import PROVIDER_SETTING_PATHS
 from pr_agent.algo.instruction_context import append_protected_system_instructions
 from pr_agent.config_loader import get_settings
 from pr_agent.log import get_logger
-
-
-def _use_bundled_tiktoken_files() -> None:
-    """Point tiktoken at LiteLLM's bundled encoding files unless the host chose a cache directory.
-
-    LiteLLM only does this once its encoding module is imported, so tiktoken could otherwise download.
-    """
-    if "TIKTOKEN_CACHE_DIR" in os.environ or "DATA_GYM_CACHE_DIR" in os.environ:
-        return
-    custom_dir = os.environ.get("CUSTOM_TIKTOKEN_CACHE_DIR")
-    if custom_dir:
-        os.environ["TIKTOKEN_CACHE_DIR"] = custom_dir
-        return
-    spec = importlib.util.find_spec("litellm")
-    if spec is None or not spec.submodule_search_locations:
-        return
-    bundled_dir = os.path.join(spec.submodule_search_locations[0], "litellm_core_utils", "tokenizers")
-    if os.path.isdir(bundled_dir):
-        os.environ["TIKTOKEN_CACHE_DIR"] = bundled_dir
-
-
-_use_bundled_tiktoken_files()
 
 
 def _await_coroutine(coro):
@@ -181,91 +156,10 @@ class TokenHandler:
             get_logger().error(f"Error in _get_system_user_tokens: {e}")
             return 0
 
-    def _azure_mode(self) -> bool:
-        """Return whether the configured OpenAI endpoint is Azure OpenAI."""
-        return get_settings().get("OPENAI.API_TYPE", None) == "azure"
-
-    def _provider_from_model(self) -> str | None:
-        """Return the litellm provider key for the configured model, when inferable.
-
-        Mirrors how ``litellm.acount_tokens`` itself resolves the provider from
-        the model string: an explicit ``provider/`` prefix wins, then well-known
-        bare model names. Bare OpenAI models in Azure mode route to ``azure``,
-        matching how ``LiteLLMAIHandler`` routes regular requests. Cloud
-        providers such as bedrock or vertex rely on ambient credentials (set up
-        by PR-Agent for its own requests) and do not need a settings key here.
-        """
-        if "/" in self.model:
-            provider = self.model.split("/", 1)[0].lower()
-            if provider == "openai" and self._azure_mode():
-                return "azure"
-            return provider
-        model_lower = self.model.lower()
-        if "claude" in model_lower:
-            return "anthropic"
-        if ModelTypeValidator.is_openai_model(model_lower):
-            return "azure" if self._azure_mode() else "openai"
-        return None
-
-    def _token_count_api_params(self) -> tuple[str | None, str | None]:
-        """Return the request-local (api_key, api_base) for the configured model.
-
-        Reuses the same provider-to-settings mapping that LiteLLMAIHandler uses for
-        normal requests, so settings-only keys (which litellm cannot see via process
-        environment) reach the provider's token counter.
-        """
-        provider = self._provider_from_model()
-        if provider is None:
-            return None, None
-        settings = get_settings()
-        setting_paths = PROVIDER_SETTING_PATHS.get(provider)
-        api_key = settings.get(setting_paths.get("api_key"), None) if setting_paths else None
-        api_base = settings.get(setting_paths.get("api_base"), None) if setting_paths else None
-        if provider == "openai":
-            api_key = api_key or settings.get("OPENAI.KEY", None)
-            api_base = (
-                api_base
-                or settings.get("OPENAI.API_BASE", None)
-                or os.environ.get("OPENAI_BASE_URL")
-                or os.environ.get("OPENAI_API_BASE")
-            )
-        elif provider == "azure":
-            api_key = settings.get("OPENAI.KEY", None)
-            api_base = (
-                settings.get("OPENAI.API_BASE", None)
-                or os.environ.get("AZURE_API_BASE")
-                or os.environ.get("AZURE_OPENAI_ENDPOINT")
-                or os.environ.get("OPENAI_BASE_URL")
-                or os.environ.get("OPENAI_API_BASE")
-            )
-        return api_key, api_base
-
-    def _routed_count_model(self) -> str:
-        """Return the model string to pass to ``litellm.acount_tokens``.
-
-        Azure counts need the ``azure/`` deployment-style routing that regular
-        requests get from ``LiteLLMAIHandler``, otherwise a bare OpenAI model is
-        counted as plain OpenAI and the deployment/base/version are lost.
-        """
-        if not self._azure_mode():
-            return self.model
-        if self.model.startswith("azure_text/"):
-            return self.model
-        provider = self.model.split("/", 1)[0].lower() if "/" in self.model else None
-        if provider not in (None, "openai", "azure"):
-            return self.model
-        deployment_id = get_settings().get("openai.deployment_id", None)
-        model_name = self.model.split("/", 1)[1] if "/" in self.model else self.model
-        if deployment_id:
-            return f"azure/{deployment_id}"
-        return f"azure/{model_name}"
-
     async def _acount_tokens(self, patch: str) -> int:
         """Count through a native operation for the configured model, if available.
 
-        The injected handler can supply the count. Other routes use the legacy
-        provider counter. Return 0 on failure or local-only estimates so the
-        caller can apply its existing fallback policy.
+        Return 0 if no provider count is available so the caller uses its local estimate.
         """
         if len(patch.encode('utf-8')) > self.CLAUDE_MAX_CONTENT_SIZE:
             get_logger().warning(
@@ -278,7 +172,7 @@ class TokenHandler:
         if callable(count_input_tokens):
             try:
                 count = await asyncio.wait_for(
-                    count_input_tokens(ai_handler, self._routed_count_model(), patch),
+                    count_input_tokens(ai_handler, self.model, patch),
                     timeout=get_settings().get("config.ai_timeout", 120),
                 )
             except Exception:
@@ -287,34 +181,7 @@ class TokenHandler:
             if count is not None:
                 return count
 
-        try:
-            import litellm
-
-            api_key, api_base = self._token_count_api_params()
-            response = await asyncio.wait_for(
-                litellm.acount_tokens(
-                    model=self._routed_count_model(),
-                    messages=[{
-                        "role": "user",
-                        "content": patch
-                    }],
-                    system="system",
-                    api_key=api_key,
-                    api_base=api_base,
-                ),
-                timeout=get_settings().get("config.ai_timeout", 120),
-            )
-        except Exception as e:
-            get_logger().error(f"Error in LiteLLM token counting: {e}")
-            return 0
-
-        if getattr(response, "tokenizer_type", "local_tokenizer") == "local_tokenizer":
-            get_logger().debug(
-                f"litellm produced a local token estimate for {self.model}; "
-                "applying model_token_count_estimate_factor"
-            )
-            return 0
-        return response.total_tokens
+        return 0
 
     def _apply_estimation_factor(self, model_name: str, default_estimate: int) -> int:
         raw_factor = get_settings().get("config.model_token_count_estimate_factor", 0)

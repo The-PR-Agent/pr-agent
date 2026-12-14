@@ -3,6 +3,8 @@ import sys
 
 import pytest
 
+_NATIVE_HANDLER_MODULE = "pr_agent.algo.ai_handlers.agent_ai_handler"
+
 _PROVIDER_MODULES = {
     "azure": "pr_agent.git_providers.azuredevops_provider",
     "bitbucket": "pr_agent.git_providers.bitbucket_provider",
@@ -48,10 +50,10 @@ def test_package_level_provider_import_stays_compatible_and_lazy():
     )
 
 
-def test_injected_ai_factory_does_not_import_the_shipping_handler():
+def test_injected_ai_factory_does_not_import_the_default_handler_before_preflight():
     _assert_loaded(
-        "from pr_agent import cli\nfrom pr_agent.servers import github_action_runner as a, github_polling as p\n"
-        "cli.PRAgent(ai_handler=object)\nassert not any(m.litellm_callbacks_registered() for m in (cli, a, p))\n"
+        "from pr_agent import cli\nfrom pr_agent.servers import github_action_runner as a\n"
+        "cli.PRAgent(ai_handler=object)\nassert 'pr_agent.algo.ai_handlers.agent_ai_handler' not in sys.modules\n"
         "import os\nfrom pr_agent.config_loader import get_settings\nos.environ.pop('OPENAI_API_KEY', None)\n"
         "for k, v in {'OPENAI.KEY': '', 'config.model': 'gpt-6.1-sol', 'config.model_weak': None,\n"
         "             'config.fallback_models': []}.items(): get_settings().set(k, v)\n"
@@ -65,12 +67,14 @@ def test_polling_main_preloads_the_default_handler_before_it_starts():
         "import asyncio, multiprocessing as mp, runpy\nasyncio.run = lambda coro: coro.close()\n"
         "calls = []\nmp.get_all_start_methods = lambda: ['forkserver']\nmp.set_forkserver_preload = calls.append\n"
         "runpy.run_path('pr_agent/servers/github_polling.py', run_name='__main__')\n"
-        "assert calls == [['__main__', 'pr_agent.algo.ai_handlers.litellm_ai_handler']]",
-        ["litellm"], modules=("litellm",),
+        "assert calls == [['__main__', 'pr_agent.algo.ai_handlers.agent_ai_handler']]",
+        [_NATIVE_HANDLER_MODULE], modules=("litellm", _NATIVE_HANDLER_MODULE),
     )
 
 
 @pytest.mark.parametrize("server", ("github_app", "gitlab_webhook", "bitbucket_server_webhook", "gitea_app",
                                     "bitbucket_app", "azuredevops_server_webhook", "gerrit_server"))
 def test_shipping_webhook_servers_preload_the_default_handler(server):
-    _assert_loaded(f"import pr_agent.servers.{server}", ["litellm"], modules=("litellm",))
+    _assert_loaded(
+        f"import pr_agent.servers.{server}", [_NATIVE_HANDLER_MODULE], modules=("litellm", _NATIVE_HANDLER_MODULE),
+    )

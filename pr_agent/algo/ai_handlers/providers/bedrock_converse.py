@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
     from pr_agent.algo.ai_handlers.completion_results import CompletionResult
     from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
+    from pr_agent.telemetry.attempt_tracing import AttemptTracing
 
 _LOADER = Loader(extra_search_paths=[Loader.BUILTIN_DATA_PATH], include_default_search_paths=False)
 _SERVICE = ServiceModel(_LOADER.load_service_model("bedrock-runtime", "service-2"))
@@ -172,24 +173,35 @@ class _BedrockConverseChatModel(BaseChatModel):
         operation = _CONVERSE_STREAM if self.streaming else _CONVERSE
         serialized = create_serializer(_SERVICE.metadata["protocol"]).serialize_to_request(params, operation)
         url = self.base_url.rstrip("/") + serialized["url_path"]
-        signed = AWSRequest(
-            method=serialized["method"], url=url, data=serialized["body"], headers=serialized["headers"],
-        )
-        _sign_converse_request(signed, self.credentials)
-        http_request = self.http_client.build_request(
-            serialized["method"], url, content=serialized["body"], headers=dict(signed.headers), timeout=self.timeout,
-        )
-        failure = cause = None
-        try:
+
+        async def send(credentials: BedrockSigV4Credentials) -> httpx.Response:
+            signed = AWSRequest(
+                method=serialized["method"], url=url, data=serialized["body"], headers=serialized["headers"],
+            )
+            _sign_converse_request(signed, credentials)
+            http_request = self.http_client.build_request(
+                serialized["method"], url, content=serialized["body"], headers=dict(signed.headers),
+                timeout=self.timeout,
+            )
             try:
-                response = await self.http_client.send(
+                return await self.http_client.send(
                     http_request, stream=self.streaming, auth=None, follow_redirects=False,
                 )
             except httpx.ConnectError:
                 # Match the legacy immediate reconnect before any response has arrived.
-                response = await self.http_client.send(
+                return await self.http_client.send(
                     http_request, stream=self.streaming, auth=None, follow_redirects=False,
                 )
+
+        failure = cause = None
+        try:
+            identity = await self.credentials.for_attempt()
+            response = await send(identity)
+            if response.status_code in (401, 403):
+                fallback = self.credentials.fallback_after_rejection(identity)
+                if fallback is not None:
+                    await response.aclose()
+                    response = await send(fallback)
         except httpx.TransportError as error:
             request = httpx.Request("POST", "/converse")
             cause = type(error)("Bedrock Converse transport failed", request=request)
@@ -249,6 +261,7 @@ async def complete_bedrock_converse(
     base_url: str,
     credentials: BedrockSigV4Credentials,
     http_client_factory: Callable[[], httpx.AsyncClient],
+    tracing: AttemptTracing | None = None,
 ) -> tuple[CompletionResult, UsageMetadata | None]:
     """Run the prepared Claude text route without constructing AWS session clients."""
     from pr_agent.algo.ai_handlers.agent_ai_handler import complete_agent_attempt
@@ -258,7 +271,9 @@ async def complete_bedrock_converse(
         request.transport_model.startswith(prefix) and base_url
     ):
         raise ValueError("Expected a resolved Bedrock Runtime Converse route")
-    if not all((credentials.region, credentials.access_key_id, credentials.secret_access_key)):
+    if not credentials.region or (
+        credentials.role is None and not (credentials.access_key_id and credentials.secret_access_key)
+    ):
         raise ValueError("Bedrock Converse requires a captured region, access key, and secret key")
     if not request.messages or any(
         message.get("role") not in ("system", "user") or not isinstance(message.get("content"), str)
@@ -300,6 +315,8 @@ async def complete_bedrock_converse(
 
     result, usage = await complete_agent_attempt(
         request.model, request.messages, http_client_factory=http_client_factory, build_model=build_model,
+        provider=route.provider if tracing is not None else None, tracing=tracing,
+        temperature=request.temperature, streaming=request.streaming,
     )
     if guardrail is not None and result.finish_reason == "content_filter":
         raise ValueError(

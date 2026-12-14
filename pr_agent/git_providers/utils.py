@@ -31,7 +31,7 @@ from pr_agent.git_providers.git_provider import get_config_branch
 from pr_agent.log import get_logger
 from pr_agent.telemetry.message_logging import (
     HOST_MESSAGE_LOGGING_DISABLED_CONTEXT_KEY,
-    MESSAGE_LOGGING_DISABLED_SETTING,
+    MESSAGE_LOGGING_DISABLED_SETTINGS,
 )
 
 _MAX_EXTRA_CONFIG_BYTES = 1 * 1024 * 1024  # 1 MB cap for a remote .toml
@@ -369,17 +369,18 @@ def _apply_frozen_host_settings(payload: bytes):
     return trusted_settings
 
 
-def _extra_config_disables_message_logging(contents: dict | None) -> bool:
-    """Check the trusted extra config, not the mutable request settings."""
-    if not contents:
-        return False
-    disabled = False
-    for section, values in contents.items():
-        if section.lower() == "litellm" and isinstance(values, dict):
-            for key, value in values.items():
-                if key.lower() == "turn_off_message_logging":
-                    disabled = _as_bool_setting(value, setting_name=MESSAGE_LOGGING_DISABLED_SETTING)
-    return disabled
+def _extra_config_disables_message_logging(contents: dict | None, settings) -> bool:
+    """Check that an effective opt-out originated in the trusted extra config."""
+    configured = {
+        f"{section.upper()}.{key.upper()}": value
+        for section, values in (contents or {}).items() if isinstance(values, dict)
+        for key, value in values.items()
+    }
+    return any(
+        _as_bool_setting(configured.get(key, False), setting_name=key)
+        and _as_bool_setting(settings.get(key, False), setting_name=key)
+        for key in MESSAGE_LOGGING_DISABLED_SETTINGS
+    )
 
 
 def apply_host_settings():
@@ -413,12 +414,7 @@ def apply_host_settings():
                         except Exception as error:
                             get_logger().error(f"Failed to remove temp extra config {extra_path}: {error}")
             # Only elevate an effective opt-out that originated in trusted host TOML.
-            key = MESSAGE_LOGGING_DISABLED_SETTING
-            if (
-                context.exists()
-                and _extra_config_disables_message_logging(trusted_settings)
-                and _as_bool_setting(get_settings().get(key, False), setting_name=key)
-            ):
+            if context.exists() and _extra_config_disables_message_logging(trusted_settings, get_settings()):
                 context[HOST_MESSAGE_LOGGING_DISABLED_CONTEXT_KEY] = True
         elif extra_source is not None and not isinstance(extra_source, str):
             get_logger().warning(f"Ignoring CONFIG.EXTRA_CONFIG_URL: expected str, got {type(extra_source).__name__}")

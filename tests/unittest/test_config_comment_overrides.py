@@ -84,8 +84,8 @@ COMMENT_OVERRIDABLE_KEYS = {
     "linear": frozenset({
         "request_timeout",
     }),
-    "litellm": frozenset({
-        "base_models", "cache_control_injection_points",
+    "ai": frozenset({
+        "cache_control_injection_points",
         "callback_timeout_seconds", "custom_llm_provider", "enable_callbacks",
         "force_streaming_api_base_substrings", "force_streaming_custom_llm_provider",
     }),

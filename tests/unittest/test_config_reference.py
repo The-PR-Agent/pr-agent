@@ -46,10 +46,10 @@ LONG_DESCRIPTION_ALLOWLIST = {
     ("gerrit", "command_timeout_seconds"),
     ("jira", "jira_requirements_field"),
     ("jira", "project_keys"),
-    ("litellm", "custom_llm_provider"),
-    ("litellm", "force_streaming_custom_llm_provider"),
-    ("litellm", "base_models"),
-    ("litellm", "cache_control_injection_points"),
+    ("ai", "custom_llm_provider"),
+    ("ai", "force_streaming_custom_llm_provider"),
+    ("ai", "base_models"),
+    ("ai", "cache_control_injection_points"),
     ("openrouter", "reasoning_effort"),
     ("openrouter", "reasoning_max_tokens"),
     ("otel", "otlp_timeout"),
@@ -75,7 +75,7 @@ def _documented_keys(text: str) -> Counter:
 
 def test_config_reference_covers_every_active_key():
     keys = _toml_keys(CONFIG_TOML.read_text(encoding="utf-8"))
-    assert sum(keys.values()) == 306
+    assert sum(keys.values()) == 305
 
     assert {
         "model",

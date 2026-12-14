@@ -162,7 +162,7 @@ class TestExecute:
         enabled = mode == "labelled"
         if mode in ("labelled", "unlabelled"):
             native._tracing = MagicMock(langfuse=None, with_deferred_labels=MagicMock(return_value=(None, None)))
-            monkeypatch.setattr("pr_agent.mosaico.native.global_settings", {"LITELLM.ENABLE_CALLBACKS": enabled})
+            monkeypatch.setattr("pr_agent.mosaico.native.global_settings", {"AI.ENABLE_CALLBACKS": enabled})
         with request_cycle_context({}):
             await PRAgentExecutor(native=native).execute(_FakeRequestContext("review this"), _RecordingEventQueue())
         handler = route.await_args.kwargs.get("ai_handler")

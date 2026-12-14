@@ -17,7 +17,7 @@ TaskStatusUpdateEvent), then failed().  The first event to the ActiveTask MUST b
 TaskArtifactUpdateEvent (not a TaskStatusUpdateEvent), otherwise the SDK raises
 "Agent should enqueue Task before TaskStatusUpdateEvent event".
 
-health_check issues a single, NON-retry-wrapped litellm probe."""
+health_check issues a single native probe."""
 import asyncio
 import contextlib
 import copy
@@ -187,20 +187,18 @@ class PRAgentExecutor(AgentExecutor):
 
 async def health_check(ai_handler=None) -> str:
     """LLM-connectivity probe for /health. Bypasses pr-agent's retry-wrapped chat_completion and issues a single
-    isolated completion after applying the MOSAICO LLM settings. ``ai_handler`` is the staged native factory."""
+    isolated completion after applying the MOSAICO LLM settings. ``ai_handler`` supplies the app's untraced handler."""
     try:
-        # Construct the handler to snapshot request-local provider credentials and
-        # routing without using its retry-wrapped chat_completion.
-        from pr_agent.agent.pr_agent import PRAgent
-
-        handler = (PRAgent() if ai_handler is None else PRAgent(ai_handler=ai_handler)).ai_handler()
-
         model = get_settings().get("CONFIG.MODEL", None)
         if not model:
             return "Unhealthy: no model configured"
         timeout = get_settings().get("MOSAICO.HEALTH_TIMEOUT_SECONDS", 10)
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not isfinite(timeout) or timeout <= 0:
+        if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not isfinite(timeout) or timeout <= 0:
             raise ValueError("MOSAICO health timeout must be a finite positive number")
+        # Capture credentials and routing without using the retry-wrapped completion.
+        from pr_agent.agent.pr_agent import PRAgent
+
+        handler = (PRAgent() if ai_handler is None else PRAgent(ai_handler=ai_handler)).ai_handler()
         # Bound cooperative waits, including request preparation, not just HTTP I/O.
         # Synchronous handler construction and blocking SDK work cannot be interrupted.
         async with asyncio.timeout(timeout):

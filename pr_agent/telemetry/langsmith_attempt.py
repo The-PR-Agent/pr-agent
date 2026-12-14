@@ -165,7 +165,7 @@ def open_langsmith_tracing(
     """
     success, failure = (
         CALLBACK in normalize_setting_list(host_settings.get(key))
-        for key in ("LITELLM.SUCCESS_CALLBACK", "LITELLM.FAILURE_CALLBACK")
+        for key in ("AI.SUCCESS_CALLBACK", "AI.FAILURE_CALLBACK")
     )
     if not (success or failure) or not environment.get("LANGSMITH_API_KEY") or _never_sampled(environment):
         return None

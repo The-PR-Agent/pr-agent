@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from pr_agent import git_providers
-from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
+from pr_agent.algo.ai_handlers.agent_ai_handler import AgentAIHandler
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 PYPROJECT = REPOSITORY_ROOT / "pyproject.toml"
@@ -107,29 +107,15 @@ def test_provider_context_error_keeps_optional_dependency_install_hint(monkeypat
     assert exc_info.value.__cause__ is not None
 
 
-@pytest.fixture
-def without_google_extra(monkeypatch):
-    monkeypatch.delenv("VERTEXAI_CREDENTIALS", raising=False)
-    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
-    # A None entry makes `from google.auth import ...` raise ModuleNotFoundError.
-    monkeypatch.setitem(sys.modules, "google.auth", None)
+def test_verified_native_adapters_are_base_dependencies():
+    dependencies = _project_metadata()["dependencies"]
+    installed_names = {requirement.split("==", 1)[0] for requirement in dependencies}
+    assert "litellm" not in installed_names
+    assert {"langchain-openai", "langchain-anthropic", "langchain-aws",
+            "langchain-google-genai", "langchain-openrouter"} <= installed_names
 
 
-def test_litellm_handler_initializes_without_google_extra(without_google_extra):
-    handler = LiteLLMAIHandler()
-
-    assert handler._vertex_credentials is None
-    assert handler._vertex_default_adc is None
-
-
-def test_litellm_handler_snapshots_google_credentials_file_without_google_extra(
-    without_google_extra, monkeypatch, tmp_path
-):
-    credentials_path = tmp_path / "credentials.json"
-    credentials_path.write_text('{"type": "service_account"}')
-    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(credentials_path))
-
-    handler = LiteLLMAIHandler()
-
-    assert handler._vertex_credentials == '{"type": "service_account"}'
-    assert handler._vertex_default_adc is None
+def test_direct_openai_handler_is_independent_of_google_storage(monkeypatch):
+    monkeypatch.setitem(sys.modules, "google.cloud.storage", None)
+    handler = AgentAIHandler(model="gpt-4o", base_url="https://api.openai.com/v1", api_key="fixture-key", timeout=5)
+    assert handler.get_model_token_limits("gpt-4o") == (128000, None)

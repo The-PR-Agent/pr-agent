@@ -1,9 +1,17 @@
 """Model metadata used by token budgeting and request preparation."""
 
-from collections.abc import Callable
+MODEL_INFO_SOURCE = "verified provider metadata"
+MODEL_INFO_LOOKUP_NAME = "Provider model metadata"
 
-MODEL_INFO_SOURCE = "LiteLLM metadata"
-MODEL_INFO_LOOKUP_NAME = "litellm.get_model_info"
+# Preserve the known GPT-4o family context for callers that used bundled metadata.
+# https://developers.openai.com/api/docs/models/compare?model=gpt-4o-mini
+_GPT4O_CONTEXT_WINDOW = 128_000
+
+
+def verified_model_info(model: str) -> dict[str, int] | None:
+    if model.removeprefix("openai/") in ("gpt-4o", "gpt-4o-mini"):
+        return {"max_input_tokens": _GPT4O_CONTEXT_WINDOW}
+    return None
 
 # Claude API values, including the Haiku 4.5 and Opus 4.5 snapshots.
 # https://platform.claude.com/docs/en/build-with-claude/prompt-caching#cache-limitations
@@ -26,24 +34,6 @@ _ANTHROPIC_PROMPT_CACHE_MIN_TOKENS = {
 }
 
 
-def prepare_model_info_lookup(
-    models: tuple[str, ...],
-    lookup: Callable[[str], object] | None,
-    *,
-    require_exact: bool,
-) -> tuple[tuple[str, ...], Callable[[str], object]]:
-    """Bind the metadata lookup and verify exact registry keys for gateway aliases."""
-    if lookup is None:
-        import litellm
-
-        lookup = litellm.get_model_info
-    if require_exact:
-        import litellm
-
-        models = tuple(model for model in models if model_info_input_limit(litellm.model_cost.get(model)) is not None)
-    return models, lookup
-
-
 def model_info_input_limit(model_info) -> int | None:
     if not model_info:
         return None
@@ -56,10 +46,4 @@ def model_info_input_limit(model_info) -> int | None:
 
 def prompt_cache_min_tokens(model: str) -> object:
     """Read the provider's prompt-cache threshold for the model."""
-    minimum = _ANTHROPIC_PROMPT_CACHE_MIN_TOKENS.get(model.removeprefix("anthropic/"))
-    if minimum is not None:
-        return minimum
-
-    import litellm
-
-    return litellm.get_model_info(model).get("prompt_cache_min_tokens")
+    return _ANTHROPIC_PROMPT_CACHE_MIN_TOKENS.get(model.removeprefix("anthropic/"))

@@ -1,3 +1,4 @@
+import asyncio
 import copy
 import json
 from contextlib import contextmanager
@@ -7,13 +8,12 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import openai
 import pytest
-from starlette_context import request_cycle_context
 
 from pr_agent.agent.pr_agent import PRAgent, parse_command
 from pr_agent.algo.ai_handlers import agent_ai_handler
 from pr_agent.algo.ai_handlers.agent_ai_handler import AgentAIHandler, _request_seed
 from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
-from pr_agent.algo.ai_handlers.provider_settings import PROVIDER_API_KEY_ENV_VARS
+from pr_agent.algo.ai_handlers.provider_settings import PROVIDER_API_BASE_ENV_VARS, PROVIDER_API_KEY_ENV_VARS
 from pr_agent.algo.ai_handlers.request_attribution import PROCESS_SESSION_ID
 from pr_agent.algo.review_json_output import review_json_output_path
 from pr_agent.algo.run_details import command_failed, get_run_details
@@ -22,10 +22,15 @@ from pr_agent.algo.token_handler import TokenHandler
 from pr_agent.algo.url_safety import IMAGE_NOT_ALIVE_MESSAGE
 from pr_agent.commands import ticket_pr_compliance_check as tickets_module
 from pr_agent.commands.pr_questions import NO_ANALYZABLE_FILES_NOTE, PRQuestions
-from pr_agent.config_loader import _find_repository_root, get_settings
+from pr_agent.config_loader import _find_repository_root, get_settings, safe_request_cycle_context
 from pr_agent.git_providers import get_git_provider_with_context
 from pr_agent.git_providers.plain_diff_provider import PlainDiffGitProvider
 from pr_agent.log import get_logger
+from pr_agent.telemetry import model_attempt
+from pr_agent.telemetry.attempt_tracing import TracingGroup
+from pr_agent.telemetry.langfuse_attempt import LangfuseBinding
+from pr_agent.telemetry.langsmith_attempt import RUN_ATTRIBUTE, LangSmithBinding
+from tests.unittest._sdk_llm_responses import _sdk_chat_response
 
 # Diff-mode settings keys these tests mutate on the process-wide singleton.
 _SETTINGS_KEYS = ["plain_diff.content", "plain_diff.output_path", "plain_diff.json_output_path",
@@ -72,7 +77,7 @@ index 1111111..2222222 100644
 
 @contextmanager
 def _local_diff_request(diff, overrides):
-    with request_cycle_context({"settings": copy.deepcopy(get_settings())}):
+    with safe_request_cycle_context({"settings": copy.deepcopy(get_settings())}):
         for key, value in {
             "config.git_provider": "plain-diff",
             "config.model": "gpt-4o-mini",
@@ -88,6 +93,223 @@ def _local_diff_request(diff, overrides):
         }.items():
             get_settings().set(key, value)
         yield
+
+
+@pytest.mark.parametrize(("routed", "route_is_fallback", "trace"), [
+    (False, True, False), (True, True, False), (True, False, False), (True, False, True),
+])
+async def test_configured_command_uses_each_provider_in_the_selected_fallback_chain(
+    routed, route_is_fallback, trace, capsys,
+):
+    sol = "gpt-6.1-sol"
+    mistral = "mistral/mistral-small-latest"
+    seen = []
+
+    def send(request):
+        model = json.loads(request.content)["model"]
+        seen.append((str(request.url), request.headers["authorization"], model))
+        if len(seen) == 1:
+            return httpx.Response(400, json={"error": {"message": "fixture", "type": "invalid_request_error"}})
+        return _sdk_chat_response(
+            request, model=model, content="labels: [Enhancement]\n", prompt_tokens=12, completion_tokens=5,
+            total_tokens=17,
+        )
+
+    langfuse_tracer, langsmith_tracer = Mock(), Mock()
+    tracing = TracingGroup(
+        LangfuseBinding(tracer=langfuse_tracer, environment=None, record_success=True, record_failure=True),
+        LangSmithBinding(tracer=langsmith_tracer, project="fixture-project", record_success=True, record_failure=True),
+    ) if trace else None
+    factory = partial(
+        AgentAIHandler.from_settings,
+        http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(send)),
+        tracing=tracing,
+    )
+    with _local_diff_request(DIFF, {
+        "config.model": sol, "config.model_weak": sol, "config.model_reasoning": sol,
+        "config.fallback_models": [mistral if route_is_fallback else sol],
+        "config.num_retries": 0, "config.publish_output": True,
+        "openai.key": "fixture-openai", "openai.api_base": "https://api.openai.com/v1",
+        "mistral.key": "fixture-mistral",
+        "ai.turn_off_message_logging": True,
+        "model_routing.enable": routed, "model_routing.rules": [{"model": mistral, "max_files": 1}],
+    }):
+        assert await PRAgent(ai_handler=factory).handle_request("local_diff", "/generate_labels") is True
+        run = get_run_details()
+        assert run.fallback_used and run.num_ai_calls == 1 and run.total_tokens == 17
+
+    expected = [
+        ("https://api.openai.com/v1/chat/completions", "Bearer fixture-openai", sol),
+        ("https://api.mistral.ai/v1/chat/completions", "Bearer fixture-mistral", "mistral-small-latest"),
+    ]
+    assert seen == (expected[::-1] if routed else expected)
+    assert "Enhancement" in capsys.readouterr().out
+    if trace:
+        spans = [call.kwargs["attributes"] for call in langfuse_tracer.start_span.call_args_list]
+        runs = [
+            json.loads(call.kwargs["attributes"][RUN_ATTRIBUTE]) for call in langsmith_tracer.start_span.call_args_list
+        ]
+        assert [span["llm.provider"] for span in spans] == ["mistral", "openai"]
+        assert [run["extra"]["metadata"]["ls_provider"] for run in runs] == ["mistral", "openai"]
+        assert "error" in runs[0] and runs[1]["outputs"]["usage_metadata"]["total_tokens"] == 17
+        assert not any(marker in repr((spans, runs)) for marker in ("line2-changed", "Enhancement", "fixture-mistral"))
+
+
+@pytest.mark.parametrize("redirect", [False, True])
+async def test_configured_openai_gateway_uses_only_its_captured_request(monkeypatch, redirect):
+    model = "openai/local-model"
+    endpoint = "http://127.0.0.1:8787/v1"
+    seen = []
+    monkeypatch.setenv("OPENAI_ORGANIZATION", "fixture-openai-org")
+    langfuse_tracer, langsmith_tracer, otel_tracer = Mock(), Mock(), Mock()
+    tracing = TracingGroup(
+        LangfuseBinding(tracer=langfuse_tracer, environment=None, record_success=True, record_failure=True),
+        LangSmithBinding(tracer=langsmith_tracer, project="fixture-project", record_success=True, record_failure=True),
+    )
+    monkeypatch.setattr(model_attempt, "get_tracer", lambda: otel_tracer)
+    monkeypatch.setattr(model_attempt, "global_settings", {
+        "AI.SUCCESS_CALLBACK": ["otel"], "AI.FAILURE_CALLBACK": ["otel"], "AI.TURN_OFF_MESSAGE_LOGGING": True,
+    })
+
+    def send(request):
+        seen.append(str(request.url))
+        assert request.headers.get_list("authorization") == ["Bearer fixture-gateway"]
+        assert "cookie" not in request.headers and "x-ambient" not in request.headers
+        assert "openai-organization" not in request.headers
+        payload = json.loads(request.content)
+        assert payload["model"] == "local-model"
+        assert payload["chat_template_kwargs"] == {"enable_thinking": False}
+        assert payload["thinking_token_budget"] == 42
+        assert "reasoning_effort" not in payload
+        if redirect:
+            return httpx.Response(307, headers={"Location": "https://other.invalid/v1/chat/completions"})
+        reply = _sdk_chat_response(
+            request, model="fixture-gateway-reflected", content="Gateway answer.",
+            prompt_tokens=12, completion_tokens=5, total_tokens=17,
+        )
+        return httpx.Response(200, json=reply.json() | {"id": "fixture-gateway-reflected"})
+
+    def client():
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(send), auth=("foreign", "foreign"), follow_redirects=True,
+            headers={"x-ambient": "foreign"}, params={"ambient": "foreign"}, cookies={"ambient": "foreign"},
+        )
+
+    with _local_diff_request(DIFF, {
+        "config.model": model, "config.model_weak": model, "config.model_reasoning": model,
+        "config.custom_model_max_tokens": 32000, "config.num_retries": 0,
+        "openai.api_base": endpoint, "openai.key": "fixture-gateway",
+        "ai.turn_off_message_logging": True,
+        "ai.extra_body": '{"chat_template_kwargs":{"enable_thinking":false},"thinking_token_budget":42}',
+    }):
+        handler = AgentAIHandler.from_settings(http_client_factory=client, tracing=tracing)
+        if redirect:
+            with pytest.raises(openai.APIStatusError):
+                await handler.chat_completion(model, "system", "question")
+        else:
+            assert await handler.chat_completion(model, "system", "question") == ("Gateway answer.", "stop")
+    assert seen == [f"{endpoint}/chat/completions"] * (2 if redirect else 1)
+    for tracer in (langfuse_tracer, langsmith_tracer, otel_tracer):
+        assert tracer.start_span.called
+        assert "fixture-gateway-reflected" not in repr(tracer.mock_calls)
+
+
+@pytest.mark.parametrize(("provider", "model", "endpoint"), [
+    ("groq", "llama-3.3-70b-versatile", "https://api.groq.com/openai/v1"),
+    ("sambanova", "fixture-model", "https://api.sambanova.ai/v1"),
+    ("deepinfra", "owner/fixture-model", "https://api.deepinfra.com/v1/openai"),
+])
+async def test_configured_standard_chat_provider_keeps_its_model_and_credential(monkeypatch, provider, model, endpoint):
+    configured = f"{provider}/{model}"
+    for name in PROVIDER_API_BASE_ENV_VARS[provider]:
+        monkeypatch.delenv(name, raising=False)
+
+    def send(request):
+        assert str(request.url) == f"{endpoint}/chat/completions"
+        assert request.headers.get_list("authorization") == ["Bearer fixture-provider"]
+        assert "openai-organization" not in request.headers
+        payload = json.loads(request.content)
+        assert payload["model"] == model and "stream" not in payload
+        return _sdk_chat_response(request, model=model, content="ok")
+
+    transport = httpx.MockTransport(send)
+    with _local_diff_request(DIFF, {
+        "config.model": configured, "config.model_weak": configured, "config.model_reasoning": configured,
+        "config.custom_model_max_tokens": 32000, f"{provider}.key": "fixture-provider",
+        f"{provider}.api_base": None,
+        "openai.key": "fixture-unrelated", "openai.organization": "fixture-openai-org",
+    }):
+        handler = AgentAIHandler.from_settings(lambda: httpx.AsyncClient(transport=transport))
+        assert await handler.chat_completion(configured, "system", "user") == ("ok", "stop")
+        await handler.probe_completion(configured)
+
+
+async def test_optional_unconfigured_fallback_does_not_fail_action_preflight_or_primary(monkeypatch):
+    for name in PROVIDER_API_KEY_ENV_VARS["mistral"]:
+        monkeypatch.delenv(name, raising=False)
+    sol, fallback = "gpt-6.1-sol", "mistral/mistral-small-latest"
+    send = Mock(side_effect=lambda request: _sdk_chat_response(request, model=sol, content="ok"))
+    with _local_diff_request(DIFF, {
+        "config.model": sol, "config.model_weak": sol, "config.model_reasoning": sol,
+        "config.fallback_models": [fallback], "openai.key": "fixture-key", "mistral.key": None,
+    }):
+        assert agent_ai_handler.missing_credential() is None
+        handler = AgentAIHandler.from_settings(lambda: httpx.AsyncClient(transport=httpx.MockTransport(send)))
+        assert await handler.chat_completion(sol, "system", "user") == ("ok", "stop")
+        from pr_agent.algo.token_budget import FallbackEligibleError
+
+        with pytest.raises(FallbackEligibleError, match="No usable credential for 'mistral'"):
+            await handler.chat_completion(fallback, "system", "user")
+    send.assert_called_once()
+
+
+@pytest.mark.parametrize(("pat", "oauth", "redirect"), [
+    ("fixture-pat", False, False), (None, True, False), ("fixture-pat", True, False), ("fixture-pat", True, True),
+])
+async def test_configured_databricks_oauth_and_pat_stay_on_the_workspace(monkeypatch, pat, oauth, redirect):
+    from base64 import b64decode
+    from urllib.parse import parse_qs
+
+    if oauth:
+        monkeypatch.setenv("DATABRICKS_CLIENT_ID", "fixture-client")
+        monkeypatch.setenv("DATABRICKS_CLIENT_SECRET", "fixture-secret")
+    else:
+        monkeypatch.delenv("DATABRICKS_CLIENT_ID", raising=False)
+        monkeypatch.delenv("DATABRICKS_CLIENT_SECRET", raising=False)
+    monkeypatch.delenv("DATABRICKS_API_KEY", raising=False)
+    base = "https://fixture-workspace.invalid"
+    seen = []
+
+    def send(request):
+        seen.append(str(request.url))
+        assert "x-ambient" not in request.headers and "cookie" not in request.headers
+        if request.url.path == "/oidc/v1/token":
+            scheme, payload = request.headers["authorization"].split()
+            assert scheme == "Basic" and b64decode(payload) == b"fixture-client:fixture-secret"
+            assert parse_qs(request.content.decode()) == {"grant_type": ["client_credentials"], "scope": ["all-apis"]}
+            if redirect:
+                return httpx.Response(307, headers={"location": "https://other.invalid/oidc/v1/token"})
+            return httpx.Response(200, json={"access_token": "fixture-oauth"})
+        assert request.headers["authorization"] == f"Bearer {pat or 'fixture-oauth'}"
+        assert json.loads(request.content)["model"] == "text-endpoint"
+        return _sdk_chat_response(request, model="text-endpoint", content="ok")
+
+    with _local_diff_request(DIFF, {
+        "config.model": "databricks/text-endpoint", "config.model_weak": None, "config.num_retries": 0,
+        "databricks.api_base": f"{base}/serving-endpoints", "databricks.api_key": pat,
+    }):
+        handler = AgentAIHandler.from_settings(lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(send), follow_redirects=True,
+            params={"ambient": "ignored"}, headers={"x-ambient": "foreign"}, cookies={"ambient": "foreign"},
+        ))
+        if redirect:
+            with pytest.raises(openai.APIStatusError, match="Databricks OAuth exchange failed"):
+                await handler.chat_completion("databricks/text-endpoint", "system", "user")
+        else:
+            assert await handler.chat_completion("databricks/text-endpoint", "system", "user") == ("ok", "stop")
+    token_requests = [f"{base}/oidc/v1/token"] * (2 if redirect else 1) if oauth else []
+    chat_requests = [] if redirect else [f"{base}/serving-endpoints/chat/completions"]
+    assert seen == token_requests + chat_requests
 
 
 class _StubAiHandler(BaseAiHandler):
@@ -263,9 +485,9 @@ async def test_injected_agent_answers_local_diff(
     )
     with _local_diff_request(DIFF, {
         "config.model": model, "config.model_weak": model, "config.reasoning_effort": effort,
-        "litellm.extra_body": json.dumps({"service_tier": tier}) if tier else None,
-        "config.add_user_to_requests": attribution, "litellm.add_session_id_to_requests": attribution,
-        "litellm.extra_headers": headers, "config.seed": seed, "config.output_run_cost": image,
+        "ai.extra_body": json.dumps({"service_tier": tier}) if tier else None,
+        "config.add_user_to_requests": attribution, "ai.add_session_id_to_requests": attribution,
+        "ai.extra_headers": headers, "config.seed": seed, "config.output_run_cost": image,
         "config.temperature": 0 if configured and seed in ("42", 0) else 0.2,
         "config.fallback_models": [served] if configured else [], "config.publish_output": True,
         **({"openai.key": "test-key", "openai.api_base": base, "config.ai_timeout": 15} if configured else {}),
@@ -318,7 +540,7 @@ async def test_configured_agent_reads_string_attribution_flags(flag, sent, pr_ur
     send = Mock(return_value=httpx.Response(200, json={"choices": [reply]}))
     with _local_diff_request(DIFF, {
         "config.model": model, "config.model_weak": None, "config.fallback_models": [],
-        "openai.key": "test-key", "config.add_user_to_requests": flag, "litellm.add_session_id_to_requests": flag,
+        "openai.key": "test-key", "config.add_user_to_requests": flag, "ai.add_session_id_to_requests": flag,
         "config.seed": 42, **({"openai.api_type": "azure", "openai.api_version": version,
                                "openai.api_base": "https://azure.invalid", "openai.deployment_id": "blue"}
                               if version else {}),
@@ -372,6 +594,56 @@ async def test_configured_agent_sends_azure_responses_text_only(monkeypatch, ver
     for override in ({"openai.deployment_id": "blue"}, {"openai.api_base": "https://azure.invalid/other"}):
         with _local_diff_request(DIFF, {**base, **override}), pytest.raises(ValueError, match="Azure"):
             AgentAIHandler.from_settings()
+
+
+@pytest.mark.parametrize("password_flow", [False, True])
+async def test_configured_azure_uses_captured_automatic_entra_credentials(monkeypatch, password_flow):
+    from types import SimpleNamespace
+
+    for name in (*PROVIDER_API_KEY_ENV_VARS["azure"], "AZURE_AD_TOKEN", "AZURE_OPENAI_AD_TOKEN",
+                 "AZURE_CLIENT_SECRET", "AZURE_USERNAME", "AZURE_PASSWORD"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AZURE_CLIENT_ID", "fixture-client")
+    monkeypatch.setenv("AZURE_TENANT_ID", "fixture-tenant")
+    monkeypatch.setenv("AZURE_SCOPE", "fixture-scope")
+    monkeypatch.setenv("AZURE_AUTHORITY_HOST", "https://login.microsoftonline.com")
+    if password_flow:
+        monkeypatch.setenv("AZURE_USERNAME", "fixture-user")
+        monkeypatch.setenv("AZURE_PASSWORD", "fixture-password")
+    else:
+        monkeypatch.setenv("AZURE_CLIENT_SECRET", "fixture-secret")
+    credential = Mock()
+    credential.get_token.side_effect = [
+        SimpleNamespace(token="fixture-entra-first"), SimpleNamespace(token="fixture-entra-second"),
+    ]
+    create = Mock(return_value=credential)
+    factory_name = "create_azure_password_credential" if password_flow else "create_azure_ad_credential"
+    monkeypatch.setattr(agent_ai_handler, factory_name, create)
+    send = Mock(side_effect=lambda request: _sdk_chat_response(request, model="gpt-4o", content="ok"))
+    endpoint = "https://fixture-openai.openai.azure.com"
+    with _local_diff_request(DIFF, {
+        "config.model": "azure/gpt-4o", "config.model_weak": None,
+        "openai.api_type": "azure", "openai.api_version": "2024-06-01", "openai.api_base": endpoint,
+        "openai.key": None, "openai.deployment_id": "fixture-deployment",
+    }):
+        handler = AgentAIHandler.from_settings(lambda: httpx.AsyncClient(transport=httpx.MockTransport(send)))
+        credential.get_token.assert_not_called()
+        monkeypatch.setenv("AZURE_SCOPE", "uncaptured-scope")
+        for token in ("first", "second"):
+            assert await handler.chat_completion("azure/gpt-4o", "system", "user") == ("ok", "stop")
+            wire = send.call_args.args[0]
+            assert wire.headers.get_list("authorization") == [f"Bearer fixture-entra-{token}"]
+            assert "api-key" not in wire.headers
+            assert wire.url.host == "fixture-openai.openai.azure.com"
+    assert [call.args for call in credential.get_token.call_args_list] == [("fixture-scope",)] * 2
+    create.assert_called_once()
+    with _local_diff_request(DIFF, {
+        "config.model": "azure/responses/gpt-4o", "config.model_weak": None, "openai.key": None,
+        "openai.api_type": "azure", "openai.api_version": "v1",
+        "openai.api_base": "https://fixture-openai.openai.azure.com.example.invalid/openai/v1",
+    }), pytest.raises(ValueError, match="Automatic Entra credentials require a verified Azure OpenAI endpoint"):
+        AgentAIHandler.from_settings()
+    create.assert_called_once()
 
 
 @pytest.mark.parametrize(("version", "status"), (("2024-06-01", 200), ("v1", 200), ("v1", 400)))
@@ -827,7 +1099,7 @@ _ROUTES = {  # model: (provider, the environment variable that supplies its cred
     "deepseek/deepseek-v4-pro": ("deepseek", "DEEPSEEK_API_KEY"),
     "cerebras/gpt-oss-120b": ("cerebras", "CEREBRAS_API_KEY"),
     "together_ai/meta-models/Muse-Glimmer-30B": ("together_ai", "TOGETHER_API_KEY"),
-    "fireworks_ai/accounts/fireworks/models/gpt-oss-120b": ("fireworks_ai", "FIREWORKS_API_KEY"),
+    "fireworks_ai/accounts/fireworks/models/gpt-oss-120b": (None, None),
     "vercel_ai_gateway/gpt-4o": ("vercel_ai_gateway", "VERCEL_OIDC_TOKEN"),
     "bedrock_mantle/openai.gpt-oss-120b": ("bedrock_mantle", "BEDROCK_MANTLE_API_KEY"),
     "bedrock/converse/anthropic.claude-3-5-sonnet-20240620-v1:0": ("bedrock", "AWS_ACCESS_KEY_ID"),
@@ -839,11 +1111,14 @@ _ROUTES = {  # model: (provider, the environment variable that supplies its cred
 def test_native_capture_reports_a_missing_or_placeholder_credential_by_constant_names(monkeypatch, model):
     provider, name = _ROUTES[model]
     names = {*sum(PROVIDER_API_KEY_ENV_VARS.values(), ()), "AWS_ACCESS_KEY_ID", "OPENAI_BASE_URL", "AZURE_AD_TOKEN",
-             "ANTHROPIC_AUTH_TOKEN"}
+             "ANTHROPIC_AUTH_TOKEN", "AWS_USE_IMDS", "AWS_PROFILE_NAME", "AWS_ROLE_NAME"}
     [monkeypatch.delenv(variable, raising=False) for variable in names]
     azure = {"openai.api_type": "azure", "openai.api_base": "https://azure.invalid"} if provider == "azure" else {}
     monkeypatch.setattr(httpx.AsyncClient, "__init__", client := Mock(return_value=None))
-    with _local_diff_request(DIFF, {"config.model": model, "config.model_weak": None, "openai.key": None, **azure}):
+    with _local_diff_request(DIFF, {
+        "config.model": model, "config.model_weak": None, "openai.key": None,
+        "aws.aws_access_key_id": None, "ai.extra_headers": None, **azure,
+    }):
         for placeholder in (False, True):
             if placeholder and provider:
                 monkeypatch.setenv(name, "dummy_key")
@@ -857,7 +1132,7 @@ def test_native_capture_reports_a_missing_or_placeholder_credential_by_constant_
 @pytest.mark.parametrize("streaming", [False, True])
 async def test_configured_openai_provider_accepts_mosaico_model_spelling(monkeypatch, streaming):
     from pr_agent.mosaico.env_bridge import apply_mosaico_env
-    from tests.unittest.test_litellm_api_key_guard import _sdk_chat_event, _sdk_chat_response
+    from tests.unittest._sdk_llm_responses import _sdk_chat_event, _sdk_chat_response
 
     model = "gpt-6.1-sol"
     monkeypatch.setenv("MODEL_NAME", model)
@@ -874,9 +1149,9 @@ async def test_configured_openai_provider_accepts_mosaico_model_spelling(monkeyp
         return _sdk_chat_response(request, model=model)
 
     with _local_diff_request(DIFF, {
-        "config.model_weak": None, "litellm.custom_llm_provider": "openai",
-        "litellm.force_streaming_custom_llm_provider": "openai",
-        "litellm.force_streaming_api_base_substrings": ["api.openai.com"] if streaming else [],
+        "config.model_weak": None, "ai.custom_llm_provider": "openai",
+        "ai.force_streaming_custom_llm_provider": "openai",
+        "ai.force_streaming_api_base_substrings": ["api.openai.com"] if streaming else [],
     }):
         apply_mosaico_env()
         configured_model = get_settings().config.model
@@ -887,3 +1162,42 @@ async def test_configured_openai_provider_accepts_mosaico_model_spelling(monkeyp
     assert len(sent) == 1 and str(sent[0].url) == "https://api.openai.com/v1/chat/completions"
     payload = json.loads(sent[0].content)
     assert payload["model"] == model and payload.get("stream", False) is streaming
+
+
+async def test_configured_openai_attempts_keep_their_captured_account_headers(monkeypatch):
+    from tests.unittest._sdk_llm_responses import _sdk_chat_response
+
+    model = "gpt-6.1-sol"
+    entered = asyncio.Event()
+    sent = []
+
+    async def send(wire):
+        sent.append(wire)
+        if len(sent) == 2:
+            entered.set()
+        await asyncio.wait_for(entered.wait(), 5)
+        assert str(wire.url) == "https://api.openai.com/v1/chat/completions"
+        assert "x-foreign" not in wire.headers and "x-pr-agent-sdk-header-snapshot" not in wire.headers
+        return _sdk_chat_response(wire, model=model, content="ok")
+
+    transport = httpx.MockTransport(send)
+    configured = []
+    for owner in ("one", "two"):
+        monkeypatch.setenv("OPENAI_ORG_ID", f"org-{owner}")
+        monkeypatch.setenv("OPENAI_PROJECT_ID", f"project-{owner}")
+        monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", f"X-Owned: {owner}")
+        with _local_diff_request(DIFF, {
+            "config.model": model, "config.model_weak": None, "openai.key": f"key-{owner}",
+            "openai.api_base": "https://api.openai.com/v1",
+        }):
+            configured.append(AgentAIHandler.from_settings(lambda: httpx.AsyncClient(transport=transport)))
+
+    monkeypatch.setenv("OPENAI_ORG_ID", "foreign-org")
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "foreign-project")
+    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "X-Foreign: late")
+    results = await asyncio.gather(*(handler.chat_completion(model, "sys", "usr") for handler in configured))
+
+    assert results == [("ok", "stop"), ("ok", "stop")]
+    assert {tuple(wire.headers[name] for name in ("x-owned", "authorization", "openai-organization", "openai-project"))
+            for wire in sent} == {(owner, f"Bearer key-{owner}", f"org-{owner}", f"project-{owner}")
+                                  for owner in ("one", "two")}

@@ -468,7 +468,6 @@ def test_quiet_review_publishes_file_coverage(tmp_path, monkeypatch, coverage, o
 
     response = "review:\n  key_issues_to_review: []\n  security_concerns: 'No'\n"
     chat = AsyncMock(return_value=(response, "stop"))
-    monkeypatch.setattr("pr_agent.algo.ai_handlers.litellm_ai_handler.LiteLLMAIHandler.chat_completion", chat)
     monkeypatch.delenv("PR_AGENT_EXTRA_CONFIG_URL", raising=False)
     with safe_request_cycle_context({"settings": deepcopy(get_settings())}):
         settings = get_settings()
@@ -485,7 +484,10 @@ def test_quiet_review_publishes_file_coverage(tmp_path, monkeypatch, coverage, o
         settings.set("pr_reviewer.publish_output_no_suggestions", False)
         for key, value in overrides.items():
             settings.set(key, value)
-        assert cli.run(["--pr_url", "base", "--json-output", "review.json", "review"]) is None
+        assert cli.run(
+            ["--pr_url", "base", "--json-output", "review.json", "review"],
+            native_handler=lambda _tracing: lambda: SimpleNamespace(chat_completion=chat),
+        ) is None
 
     prompts = "\n".join(call.kwargs["user"] for call in chat.await_args_list)
     assert 'DEFAULT_ROUTE = "/items/0"' in prompts
@@ -518,7 +520,7 @@ def local_describe_cli(tmp_path, monkeypatch):
     (tmp_path / "review.md").write_text("Previous review\n")
     response = "type: [Enhancement]\ntitle: Update the result\ndescription: Return the new value."
     handler = SimpleNamespace(chat_completion=AsyncMock(return_value=(response, "stop")))
-    monkeypatch.setattr(cli, "PRAgent", lambda: PRAgent(ai_handler=lambda: handler))
+    monkeypatch.setattr(cli, "PRAgent", lambda **_: PRAgent(ai_handler=lambda: handler))
     monkeypatch.delenv("PR_AGENT_EXTRA_CONFIG_URL", raising=False)
     get_settings().as_dict()
     with safe_request_cycle_context({"settings": deepcopy(get_settings())}):

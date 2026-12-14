@@ -420,9 +420,9 @@ def capture_cache_control_injection_points(value) -> list | None:
         try:
             value = json.loads(value)
         except json.JSONDecodeError as e:
-            raise ValueError(f"LITELLM.CACHE_CONTROL_INJECTION_POINTS contains invalid JSON: {str(e)}") from e
+            raise ValueError(f"AI.CACHE_CONTROL_INJECTION_POINTS contains invalid JSON: {str(e)}") from e
     if not isinstance(value, list):
-        raise ValueError("LITELLM.CACHE_CONTROL_INJECTION_POINTS must be a JSON/TOML array")
+        raise ValueError("AI.CACHE_CONTROL_INJECTION_POINTS must be a JSON/TOML array")
     return value
 
 
@@ -430,26 +430,26 @@ def capture_streaming_settings(
     get_settings: Callable, *, warn: Callable[[str], None],
 ) -> tuple[str, list[str]]:
     """Capture the provider and endpoint fragments that require streaming."""
-    provider = str(getattr(get_settings().litellm, "force_streaming_custom_llm_provider", "") or "").strip().lower()
-    raw = getattr(get_settings().litellm, "force_streaming_api_base_substrings", [])
+    provider = str(getattr(get_settings().ai, "force_streaming_custom_llm_provider", "") or "").strip().lower()
+    raw = getattr(get_settings().ai, "force_streaming_api_base_substrings", [])
     if isinstance(raw, (list, tuple, set)):
         return provider, [str(value).strip().lower() for value in raw if value is not None and str(value).strip()]
     if raw:
-        warn("LITELLM.FORCE_STREAMING_API_BASE_SUBSTRINGS must be a list, tuple, or set. Ignoring invalid value.")
+        warn("AI.FORCE_STREAMING_API_BASE_SUBSTRINGS must be a list, tuple, or set. Ignoring invalid value.")
     return provider, []
 
 
 def capture_request_headers(settings) -> dict:
     """Capture explicitly configured headers for every request from this handler."""
-    raw_headers = settings.get("LITELLM.EXTRA_HEADERS", None)
+    raw_headers = settings.get("AI.EXTRA_HEADERS", None)
     if not raw_headers:
         return {}
     try:
         request_headers = json.loads(raw_headers)
     except (json.JSONDecodeError, TypeError) as e:
-        raise ValueError(f"LITELLM.EXTRA_HEADERS contains invalid JSON: {str(e)}") from e
+        raise ValueError(f"AI.EXTRA_HEADERS contains invalid JSON: {str(e)}") from e
     if not isinstance(request_headers, dict):
-        raise ValueError("LITELLM.EXTRA_HEADERS must be a JSON object")
+        raise ValueError("AI.EXTRA_HEADERS must be a JSON object")
     return request_headers
 
 

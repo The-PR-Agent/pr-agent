@@ -174,8 +174,9 @@ def non_openai_question_settings():
     restore_settings(snapshot)
 
 
+@pytest.mark.parametrize("has_pr_url", [True, False], ids=["hosted", "plain-diff"])
 async def test_question_reaches_configured_handler_without_openai_key(
-    published_output, non_openai_question_settings, tmp_path, monkeypatch
+    published_output, non_openai_question_settings, tmp_path, monkeypatch, has_pr_url
 ):
     handler = StubAiHandler(
         response=(
@@ -186,6 +187,8 @@ async def test_question_reaches_configured_handler_without_openai_key(
         )
     )
     command = build_question_command(tmp_path, monkeypatch, handler)
+    if not has_pr_url:
+        del command.git_provider.pr_url
 
     await command.run()
 

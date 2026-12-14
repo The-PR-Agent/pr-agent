@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 import httpx
 import openai
+from starlette_context import context
 
 from pr_agent.algo import run_details
 from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
@@ -39,9 +40,15 @@ from pr_agent.algo.ai_handlers.provider_settings import (
     configured_request_seed,
     experimental_openai_raw_http_enabled,
 )
-from pr_agent.algo.ai_handlers.providers.azure_client_secret import create_azure_ad_credential, resolve_azure_ad_token
+from pr_agent.algo.ai_handlers.providers.azure_client_secret import (
+    AZURE_OPENAI_SCOPE,
+    create_azure_ad_credential,
+    create_azure_password_credential,
+    resolve_azure_ad_token,
+)
 from pr_agent.algo.ai_handlers.providers.bedrock_mantle_cost import estimate_mantle_chat_cost
 from pr_agent.algo.ai_handlers.providers.cerebras_chat_cost import estimate_cerebras_chat_cost
+from pr_agent.algo.ai_handlers.providers.databricks_auth import DatabricksOAuth
 from pr_agent.algo.ai_handlers.providers.deepseek_chat_cost import estimate_deepseek_chat_cost
 from pr_agent.algo.ai_handlers.providers.mistral_chat_cost import estimate_mistral_chat_cost
 from pr_agent.algo.ai_handlers.providers.openai_chat_cost import estimate_openai_chat_cost
@@ -54,6 +61,7 @@ from pr_agent.algo.ai_handlers.providers.openai_compatible import (
     DIRECT_OPENAI_CHAT_MODELS,
     FIREWORKS_CHAT_MODELS,
     MISTRAL_CHAT_MODELS,
+    STANDARD_CHAT_BASE_URLS,
     TOGETHER_CHAT_MODELS,
     XAI_CHAT_MODELS,
     build_openai_chat_model,
@@ -76,11 +84,13 @@ from pr_agent.algo.ai_handlers.request_plan import (
     split_system_prompt_for_skills_cache,
 )
 from pr_agent.algo.instruction_context import append_protected_system_instructions
+from pr_agent.algo.model_routing import configured_model_routing_rules
 from pr_agent.algo.run_details import read_positive_response_cost, record_ai_call
 from pr_agent.algo.setting_utils import _as_bool, _as_bool_setting, _as_list, normalize_setting_list
 from pr_agent.algo.url_safety import image_url_error
-from pr_agent.config_loader import get_settings
+from pr_agent.config_loader import get_settings, get_verbosity_level, global_settings
 from pr_agent.log import get_logger
+from pr_agent.telemetry.message_logging import message_logging_disabled
 from pr_agent.telemetry.model_attempt import model_attempt, record_attempt_metrics
 
 if TYPE_CHECKING:
@@ -129,6 +139,10 @@ _GEMINI_API_BASE = re.compile(re.escape(_GEMINI_ORIGIN) + r"/(v1|v1alpha|v1beta)
 # The Vertex AI model verified for this route, with the ADC file types it accepts.
 _VERTEX_MODEL = "vertex_ai/gemini-2.5-pro"
 _VERTEX_ADC_TYPES = ("service_account", "authorized_user")
+_RETIRED_CONFIGURED_MODELS = (
+    _VERTEX_MODEL,
+    "fireworks_ai/accounts/fireworks/models/gpt-oss-120b",
+)
 # The Bedrock Runtime Converse model verified for this route, as a plain id or a same-region inference profile.
 _BEDROCK_PREFIX = "bedrock/converse/"
 _BEDROCK_MODEL = "anthropic.claude-3-5-sonnet-20240620-v1:0"
@@ -193,8 +207,8 @@ _AZURE_SETTINGS = (
 # Settings whose LiteLLM request or routing effects this route does not reproduce.
 _UNSUPPORTED_SETTINGS = (
     *_AZURE_SETTINGS,
-    "LITELLM.CUSTOM_LLM_PROVIDER", "CONFIG.CUSTOM_REASONING_MODEL", "HUGGINGFACE.REPETITION_PENALTY",
-    "MODEL_ROUTING.ENABLE",
+    "AI.CUSTOM_LLM_PROVIDER", "CONFIG.CUSTOM_REASONING_MODEL", "HUGGINGFACE.REPETITION_PENALTY",
+    "AI.BASE_MODELS", "AI.SERVICE_CALLBACK",
 )
 
 
@@ -211,18 +225,67 @@ def _require_credential(value: object, provider: str, sources: tuple[str, ...]):
         raise MissingCredentialError(provider, sources, placeholder)
 
 
-def _capture_service_tier(extra_body: object) -> str | None:
-    """Capture the one LITELLM.EXTRA_BODY control this route reproduces, using the shared body-option policy."""
+def _capture_openai_body_options(extra_body: object, *, gateway: bool) -> tuple[str | None, dict]:
+    """Validate structured gateway options without permitting request-owned field overrides."""
     try:
         options = merge_extra_body_options({}, extra_body)
     except (TypeError, ValueError, RecursionError):
         options = None
     if options is None:
-        raise ValueError("Invalid or unsupported configured LITELLM.EXTRA_BODY")
+        raise ValueError("Invalid or unsupported configured AI.EXTRA_BODY")
     tier = options.pop("service_tier", None)
-    if options or not (tier is None or isinstance(tier, str)):
-        raise ValueError("AgentAIHandler supports only a string LITELLM.EXTRA_BODY service_tier")
-    return tier
+    if (options and not gateway) or not (tier is None or isinstance(tier, str)):
+        raise ValueError("AgentAIHandler supports only a string AI.EXTRA_BODY service_tier")
+    budget = options.get("thinking_token_budget")
+    if (
+        ("processing_mode" in options and not isinstance(options["processing_mode"], str))
+        or ("chat_template_kwargs" in options and not isinstance(options["chat_template_kwargs"], dict))
+        or ("thinking_token_budget" in options and (type(budget) is not int or budget < 0))
+    ):
+        raise ValueError("AgentAIHandler received invalid gateway options in AI.EXTRA_BODY")
+    return tier, options
+
+
+def _openai_gateway_endpoint(base_url: object) -> bool:
+    if not isinstance(base_url, str) or base_url.rstrip("/") == DIRECT_OPENAI_CHAT_BASE_URL:
+        return False
+    endpoint = urlsplit(base_url)
+    return bool(
+        endpoint.hostname and endpoint.username is None and not (endpoint.query or endpoint.fragment)
+        and (endpoint.scheme == "https" or (
+            endpoint.scheme == "http" and endpoint.hostname in ("localhost", "127.0.0.1", "::1")
+        ))
+    )
+
+
+def _capture_standard_chat(settings, provider: str) -> tuple[str, str, DatabricksOAuth | None]:
+    paths = PROVIDER_SETTING_PATHS[provider]
+    options = (
+        settings.get(f"{provider}.API_BASE", None),
+        *(os.environ.get(name) for name in PROVIDER_API_BASE_ENV_VARS[provider]),
+        STANDARD_CHAT_BASE_URLS[provider],
+    )
+    base = next((value for value in options if value), "")
+    if not _openai_gateway_endpoint(base):
+        raise ValueError(f"Configured {provider} Chat Completions requires a valid provider API base")
+    key = settings.get(paths["api_key"], None) or next(
+        (value for name in PROVIDER_API_KEY_ENV_VARS[provider] if (value := os.environ.get(name))), None,
+    )
+    oauth = None
+    if provider == "databricks":
+        endpoint = urlsplit(base)
+        if endpoint.scheme != "https" or endpoint.path.rstrip("/") != "/serving-endpoints":
+            raise ValueError("Databricks requires an HTTPS workspace /serving-endpoints base")
+        client_id, client_secret = os.environ.get("DATABRICKS_CLIENT_ID"), os.environ.get("DATABRICKS_CLIENT_SECRET")
+        if client_id and client_secret:
+            if not all(_CREDENTIAL.fullmatch(value) for value in (client_id, client_secret)):
+                raise ValueError("Databricks requires printable OAuth credentials")
+            oauth = DatabricksOAuth(client_id, client_secret)
+    if oauth is None or key:
+        _require_credential(key, provider, _api_key_sources(provider))
+    if key and (not isinstance(key, str) or not _CREDENTIAL.fullmatch(key)):
+        raise ValueError(f"Configured {provider} Chat Completions requires a captured printable API key")
+    return base.rstrip("/"), key or "", oauth
 
 
 def _request_seed(setting: object, temperature: float, model: str) -> int | None:
@@ -293,26 +356,38 @@ def _capture_azure_route(settings, models: tuple[str, ...], attempts: int = 1) -
     if oidc and (not token.startswith(_AZURE_OIDC_SELECTOR) or token == _AZURE_OIDC_SELECTOR):
         raise ValueError("Configured Azure AgentAIHandler supports only an oidc/env/ selector")
     environment = os.environ.get
-    if (azure_ad or oidc or (responses and not key)) and environment("AZURE_CLIENT_ID") and (
-        (environment("AZURE_TENANT_ID") and environment("AZURE_CLIENT_SECRET"))
-        or (environment("AZURE_USERNAME") and environment("AZURE_PASSWORD"))
-    ):
-        # The legacy transport exchanges these credentials for the token instead.
-        name = "Azure Responses" if responses else "Azure Chat"
-        raise ValueError(f"{name} AgentAIHandler does not support automatic Entra authentication")
-    if not azure_ad:
+    client = environment("AZURE_CLIENT_ID")
+    tenant, secret = environment("AZURE_TENANT_ID"), environment("AZURE_CLIENT_SECRET")
+    username, password = environment("AZURE_USERNAME"), environment("AZURE_PASSWORD")
+    automatic_entra = (azure_ad or oidc or not key) and client and ((tenant and secret) or (username and password))
+    if not (azure_ad or automatic_entra):
         sources = (*_api_key_sources("azure", "OPENAI.KEY"), "AZURE_AD_TOKEN", "AZURE_OPENAI_AD_TOKEN")
         selected = (key or token) if responses or api_version in _AZURE_V1_API_VERSIONS else (token or key)
         _require_credential(selected, "azure", sources)
     entra = None
-    if azure_ad:
+    scope = AZURE_OPENAI_SCOPE
+    if automatic_entra:
+        resource_base = api_base.rstrip("/").removesuffix("/responses") if responses else api_base
+        if not verified_azure_chat_stream_endpoint(resource_base, api_version):
+            raise ValueError("Automatic Entra credentials require a verified Azure OpenAI endpoint")
+        authority = environment("AZURE_AUTHORITY_HOST")
+        if authority == "":
+            raise ValueError("Automatic Entra credentials require a nonempty authority")
+        scope = environment("AZURE_SCOPE") or AZURE_OPENAI_SCOPE
+        entra = (
+            create_azure_ad_credential(tenant, client, secret, authority=authority)
+            if tenant and secret else create_azure_password_credential(client, username, password, authority=authority)
+        )
+        key = token = None
+        oidc = False
+    elif azure_ad:
         identity = [settings.get(f"AZURE_AD.{name}", None) for name in ("TENANT_ID", "CLIENT_ID", "CLIENT_SECRET")]
         if not all(isinstance(value, str) and value for value in identity):
             raise ValueError("Azure AD AgentAIHandler requires string azure_ad tenant_id, client_id and client_secret")
         entra = create_azure_ad_credential(*identity)
     return {
         "api_base": api_base, "api_key": key or "", "api_version": api_version, "azure_ad_token": token,
-        "responses": responses, "entra": entra,
+        "responses": responses, "entra": entra, "entra_scope": scope,
         "oidc": {name: environment(name) for name in _AZURE_OIDC_ENVIRONMENT} if oidc else None,
     }
 
@@ -576,7 +651,7 @@ def _capture_openrouter_route(settings, models: tuple[str, ...], request_headers
     )
     if overrides or thinking and any(slug.startswith("anthropic/") for slug, _ in slugs):
         raise ValueError("OpenRouter AgentAIHandler does not support Claude thinking settings")
-    if capture_cache_control_injection_points(settings.get("LITELLM.CACHE_CONTROL_INJECTION_POINTS", None)) and any(
+    if capture_cache_control_injection_points(settings.get("AI.CACHE_CONTROL_INJECTION_POINTS", None)) and any(
         slug.startswith("anthropic/") for slug, _ in slugs
     ):
         raise ValueError("OpenRouter AgentAIHandler does not support prompt cache injection points for Claude")
@@ -597,7 +672,7 @@ def _capture_openrouter_route(settings, models: tuple[str, ...], request_headers
     provider, substrings = capture_streaming_settings(
         lambda: settings, warn=lambda message: get_logger().warning(message),
     )
-    custom_provider = str(settings.get("LITELLM.CUSTOM_LLM_PROVIDER", None) or "").strip().lower()
+    custom_provider = str(settings.get("AI.CUSTOM_LLM_PROVIDER", None) or "").strip().lower()
     streaming = custom_provider == provider == "openrouter" and any(
         substring in (base or _OPENROUTER_BASE_URL) for substring in substrings
     )
@@ -635,42 +710,65 @@ def _capture_bedrock_guardrail(settings) -> dict[str, str] | None:
 
 
 def _capture_bedrock_route(settings, models: tuple[str, ...], request_headers: Mapping[str, object]) -> dict:
-    """Capture the Bedrock Runtime Converse route verified for Claude 3.5 Sonnet with static SigV4 credentials."""
-    from pr_agent.algo.ai_handlers.providers.bedrock_sigv4 import BedrockSigV4Credentials
+    """Capture the Bedrock Converse route with static SigV4 or an EC2 instance role."""
+    from pr_agent.algo.ai_handlers.providers.bedrock_sigv4 import (
+        BEDROCK_ROLE_ENVIRONMENT,
+        BedrockSigV4Credentials,
+        capture_bedrock_role,
+    )
 
     if any(_bedrock_target(model) is None for model in models):
         raise ValueError(f"Configured Bedrock AgentAIHandler requires {_BEDROCK_PREFIX}{_BEDROCK_MODEL} models")
     selectors = (*PROVIDER_API_KEY_ENV_VARS["bedrock"], "AWS_PROFILE_NAME", "AWS_ROLE_NAME")
-    if os.environ.get("AWS_USE_IMDS", "").strip().lower() in ("1", "true", "yes") or any(
-        os.environ.get(name) for name in selectors
-    ) or request_headers:
-        raise ValueError("Configured Bedrock AgentAIHandler requires static AWS keys and no extra request headers")
+    use_imds = os.environ.get("AWS_USE_IMDS", "").strip().lower() in ("1", "true", "yes")
+    if any(os.environ.get(name) for name in selectors) or request_headers:
+        raise ValueError("Configured Bedrock AgentAIHandler requires SigV4 credentials and no extra request headers")
     configured_access = settings.get("AWS.AWS_ACCESS_KEY_ID", None)
-    if configured_access:
+    configured_secret = settings.get("AWS.AWS_SECRET_ACCESS_KEY", None)
+    configured_token = settings.get("AWS.AWS_SESSION_TOKEN", None) or None
+    env_access, env_secret = (os.environ.get(f"AWS_{name}") for name in ("ACCESS_KEY_ID", "SECRET_ACCESS_KEY"))
+    prefer_env = use_imds and bool(env_access and env_secret)
+    if configured_access and not prefer_env:
         access = configured_access
         secret, region = (settings.get(f"AWS.AWS_{name}", None) for name in ("SECRET_ACCESS_KEY", "REGION_NAME"))
         token = settings.get("AWS.AWS_SESSION_TOKEN", None) or None
         complete = bool(secret and region)
     else:
-        access, secret = os.environ.get("AWS_ACCESS_KEY_ID"), os.environ.get("AWS_SECRET_ACCESS_KEY")
-        token = os.environ.get("AWS_SESSION_TOKEN") or None
+        access, secret = env_access, env_secret
+        token = (os.environ.get("AWS_SECURITY_TOKEN") if prefer_env else None) or os.environ.get("AWS_SESSION_TOKEN")
         region = (
             os.environ.get("AWS_REGION_NAME") or settings.get("AWS.AWS_REGION_NAME", None)
             or os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
         )
         complete = bool(access and secret)
-    _require_credential(access, "bedrock", ("AWS.AWS_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"))
-    secret_source = "AWS.AWS_SECRET_ACCESS_KEY" if configured_access else "AWS_SECRET_ACCESS_KEY"
-    _require_credential(secret, "bedrock", (secret_source,))
-    if not complete or not all(
-        isinstance(value, str) and _CREDENTIAL.fullmatch(value) for value in (access, secret, token or "-")
+    if not use_imds or access or secret:
+        _require_credential(access, "bedrock", ("AWS.AWS_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"))
+        secret_source = "AWS.AWS_SECRET_ACCESS_KEY" if configured_access and not prefer_env else "AWS_SECRET_ACCESS_KEY"
+        _require_credential(secret, "bedrock", (secret_source,))
+    identity = (access or "-", secret or "-", token or "-")
+    if (not complete and (not use_imds or access or secret)) or not all(
+        isinstance(value, str) and _CREDENTIAL.fullmatch(value) for value in identity
     ):
         raise ValueError("Configured Bedrock AgentAIHandler requires complete printable static AWS credentials")
-    model_id = settings.get("LITELLM.MODEL_ID", None)
-    if settings.get("LITELLM.MODEL_IDS", None) or (model_id and not (
+    role_environment = None
+    if use_imds and not prefer_env and not (configured_access and bool(env_access) != bool(env_secret)):
+        if any(os.environ.get(name) for name in (
+            "AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_EC2_METADATA_SERVICE_ENDPOINT",
+        )):
+            raise ValueError("Native Bedrock workload authentication requires a standard AWS credential source")
+        role_environment = {name: os.environ[name] for name in BEDROCK_ROLE_ENVIRONMENT if name in os.environ}
+    model_id = settings.get("AI.MODEL_ID", None)
+    model_ids = settings.get("AI.MODEL_IDS", None) or {}
+    if not isinstance(model_ids, Mapping) or any(
+        not isinstance(name, str) or _bedrock_target(name) is None
+        or not isinstance(profile, str) or _BEDROCK_PROFILE.fullmatch(profile) is None
+        for name, profile in model_ids.items()
+    ) or (model_id and not (
         isinstance(model_id, str) and _BEDROCK_PROFILE.fullmatch(model_id)
     )):
-        raise ValueError("Bedrock AgentAIHandler supports only an inference profile ARN as litellm.model_id")
+        raise ValueError(
+            "Bedrock AgentAIHandler accepts only supported inference profiles in AI.MODEL_IDS or AI.MODEL_ID"
+        )
     endpoint = settings.get("AWS.AWS_BEDROCK_RUNTIME_ENDPOINT", None) or os.environ.get("AWS_BEDROCK_RUNTIME_ENDPOINT")
     config = settings.config
     no_temperature = _capture_no_temperature_models(config)
@@ -680,13 +778,14 @@ def _capture_bedrock_route(settings, models: tuple[str, ...], request_headers: M
     )
     if additional is None or not all(isinstance(entry, str) and entry.strip() for entry in additional) or (
         thinking_overrides or any(_listed(model, additional) for model in models)
-        or capture_cache_control_injection_points(settings.get("LITELLM.CACHE_CONTROL_INJECTION_POINTS", None))
+        or capture_cache_control_injection_points(settings.get("AI.CACHE_CONTROL_INJECTION_POINTS", None))
     ):
         raise ValueError("Bedrock AgentAIHandler does not support Claude thinking, reasoning or prompt cache settings")
     controls = {}
+    roles = {}
     for model in models:
         # A profile's own region takes precedence over the credentials' region, as in the legacy handler.
-        profile = model_id if model_id and model == config.model else None
+        profile = model_ids.get(model) or (model_id if model == config.model else None)
         model_region = (_BEDROCK_PROFILE.fullmatch(profile) if profile else None) or _BEDROCK_PROFILE.fullmatch(
             _bedrock_target(model)[0],
         )
@@ -696,9 +795,21 @@ def _capture_bedrock_route(settings, models: tuple[str, ...], request_headers: M
             endpoint and (not isinstance(endpoint, str) or endpoint.rstrip("/") != base_url)
         ):
             raise ValueError("Configured Bedrock AgentAIHandler requires a verified AWS region and canonical endpoint")
+        if role_environment is not None and request_region not in roles:
+            roles[request_region] = capture_bedrock_role(request_region, role_environment)
+        static_fallback = None
+        if prefer_env and all(
+            isinstance(value, str) and value != DUMMY_LITELLM_API_KEY and _CREDENTIAL.fullmatch(value)
+            for value in (configured_access, configured_secret, configured_token or "-")
+        ):
+            static_fallback = BedrockSigV4Credentials(
+                request_region, configured_access, configured_secret, configured_token,
+            )
         controls[model] = {
             "base_url": base_url, "model_id": profile, "temperature": not _listed(model, no_temperature),
-            "credentials": BedrockSigV4Credentials(request_region, access, secret, token),
+            "credentials": BedrockSigV4Credentials(
+                request_region, access or "", secret or "", token, roles.get(request_region), static_fallback,
+            ),
         }
     return {"models": controls, "guardrail": _capture_bedrock_guardrail(settings)}
 
@@ -723,7 +834,7 @@ def _capture_mantle_route(settings, models: tuple[str, ...], request_headers: Ma
         raise ValueError("Configured Bedrock Mantle AgentAIHandler requires unique string headers and no credentials")
     if _capture_bedrock_guardrail(settings) is not None:
         raise ValueError("Bedrock guardrails require the Converse route; use a 'bedrock/converse/' model")
-    capture_cache_control_injection_points(settings.get("LITELLM.CACHE_CONTROL_INJECTION_POINTS", None))
+    capture_cache_control_injection_points(settings.get("AI.CACHE_CONTROL_INJECTION_POINTS", None))
     config = settings.config
     # LiteLLM ignores AWS_DEFAULT_REGION for Mantle and takes the region of a regional host before any variable.
     base = os.environ.get("BEDROCK_MANTLE_API_BASE")
@@ -776,7 +887,7 @@ def _capture_vercel_route(settings, models: tuple[str, ...], request_headers: Ma
     additional = coerce_string_list_config(config.get("additional_reasoning_effort_models", None))
     if additional is None or not all(isinstance(entry, str) and entry.strip() for entry in additional):
         raise ValueError("Vercel AI Gateway AgentAIHandler requires a list of additional_reasoning_effort_models names")
-    if capture_cache_control_injection_points(settings.get("LITELLM.CACHE_CONTROL_INJECTION_POINTS", None)):
+    if capture_cache_control_injection_points(settings.get("AI.CACHE_CONTROL_INJECTION_POINTS", None)):
         raise ValueError("Vercel AI Gateway AgentAIHandler does not support prompt cache injection points")
     no_temperature = _capture_no_temperature_models(config)
     if any(_listed(model, additional) for model in models):
@@ -812,7 +923,7 @@ def _capture_mistral_route(settings, models: tuple[str, ...], request_headers: M
         "claude_extended_thinking_models_override", [],
     ):
         raise ValueError("Mistral AgentAIHandler does not support Claude thinking model overrides")
-    capture_cache_control_injection_points(settings.get("LITELLM.CACHE_CONTROL_INJECTION_POINTS", None))
+    capture_cache_control_injection_points(settings.get("AI.CACHE_CONTROL_INJECTION_POINTS", None))
     no_temperature = _capture_no_temperature_models(config)
     return {
         "api_key": key, "captured_base": base,
@@ -845,7 +956,7 @@ def _capture_deepseek_route(settings, models: tuple[str, ...], request_headers: 
         "claude_extended_thinking_models_override", [],
     ):
         raise ValueError("DeepSeek AgentAIHandler does not support Claude thinking model overrides")
-    capture_cache_control_injection_points(settings.get("LITELLM.CACHE_CONTROL_INJECTION_POINTS", None))
+    capture_cache_control_injection_points(settings.get("AI.CACHE_CONTROL_INJECTION_POINTS", None))
     no_temperature = _capture_no_temperature_models(config)
     return {
         "api_key": key, "captured_base": base,
@@ -878,7 +989,7 @@ def _capture_xai_route(settings, models: tuple[str, ...], request_headers: Mappi
         "claude_extended_thinking_models_override", [],
     ):
         raise ValueError("xAI AgentAIHandler does not support Claude thinking model overrides")
-    capture_cache_control_injection_points(settings.get("LITELLM.CACHE_CONTROL_INJECTION_POINTS", None))
+    capture_cache_control_injection_points(settings.get("AI.CACHE_CONTROL_INJECTION_POINTS", None))
     no_temperature = _capture_no_temperature_models(config)
     return {
         "api_key": key, "captured_base": base,
@@ -916,7 +1027,7 @@ def _capture_together_route(settings, models: tuple[str, ...], request_headers: 
         and any(_listed(model, additional) for model in models)
     ):
         raise ValueError("Together AI AgentAIHandler does not support additional_reasoning_effort_models")
-    capture_cache_control_injection_points(settings.get("LITELLM.CACHE_CONTROL_INJECTION_POINTS", None))
+    capture_cache_control_injection_points(settings.get("AI.CACHE_CONTROL_INJECTION_POINTS", None))
     no_temperature = _capture_no_temperature_models(config)
     return {
         "api_key": key, "captured_base": base,
@@ -947,7 +1058,7 @@ def _capture_fireworks_route(settings, models: tuple[str, ...], request_headers:
         "claude_extended_thinking_models_override", [],
     ):
         raise ValueError("Fireworks AI AgentAIHandler does not support Claude thinking model overrides")
-    capture_cache_control_injection_points(settings.get("LITELLM.CACHE_CONTROL_INJECTION_POINTS", None))
+    capture_cache_control_injection_points(settings.get("AI.CACHE_CONTROL_INJECTION_POINTS", None))
     no_temperature = _capture_no_temperature_models(config)
     return {
         "api_key": key, "captured_base": base,
@@ -983,7 +1094,7 @@ def _capture_cerebras_route(
         "claude_extended_thinking_models_override", [],
     ):
         raise ValueError("Cerebras AgentAIHandler does not support Claude thinking model overrides")
-    capture_cache_control_injection_points(settings.get("LITELLM.CACHE_CONTROL_INJECTION_POINTS", None))
+    capture_cache_control_injection_points(settings.get("AI.CACHE_CONTROL_INJECTION_POINTS", None))
     no_temperature = _capture_no_temperature_models(config)
     return {
         "api_key": key, "captured_base": base,
@@ -1029,7 +1140,7 @@ def _capture_ollama_route(settings, models: tuple[str, ...], request_headers: Ma
         raise ValueError("Ollama AgentAIHandler does not support custom_reasoning_model")
     if settings.get("HUGGINGFACE.REPETITION_PENALTY", None) is not None:
         raise ValueError("Ollama AgentAIHandler does not support huggingface.repetition_penalty")
-    capture_cache_control_injection_points(settings.get("LITELLM.CACHE_CONTROL_INJECTION_POINTS", None))
+    capture_cache_control_injection_points(settings.get("AI.CACHE_CONTROL_INJECTION_POINTS", None))
     no_temperature = _configured_model_names(config, "no_temperature_models")
     reasoning = _configured_model_names(config, "additional_reasoning_effort_models")
     return {
@@ -1174,6 +1285,7 @@ async def complete_agent_attempt[ClientT: "httpx.AsyncClient | AsyncClient2"](
     cache_usage_key: str = "token_usage",
     metrics: bool = False,
     streaming: bool = False,
+    trusted_response_metadata: bool = False,
 ) -> tuple[CompletionResult, UsageMetadata | None]:
     """Run one attempt and return its validated result and reported usage.
 
@@ -1204,9 +1316,17 @@ async def complete_agent_attempt[ClientT: "httpx.AsyncClient | AsyncClient2"](
                 states = await run_agent_attempt(
                     chat_model, messages, max_model_iterations=max_model_iterations, **attempt.run_options,
                 )
-                response = attempt.response = states[-1]
+                response = states[-1]
+                attempt.response = response
+                if not trusted_response_metadata and provider is not None:
+                    # An endpoint can reflect credentials in model, response ID or finish reason fields.
+                    reason = response.response_metadata.get("finish_reason")
+                    public_metadata = {"finish_reason": reason} if reason in (
+                        "stop", "length", "tool_calls", "function_call", "content_filter",
+                    ) else {}
+                    attempt.response = response.model_copy(update={"response_metadata": public_metadata})
                 if observation is not None:
-                    observation.response, observation.first_chunk_ns = response, attempt.first_chunk_ns
+                    observation.response, observation.first_chunk_ns = attempt.response, attempt.first_chunk_ns
 
         metadata = response.response_metadata
         trace_cost = observation is not None and tracing.record_success
@@ -1254,6 +1374,7 @@ async def complete_prepared_chat(
     project: str | None = None,
     default_headers: Mapping[str, str] | None = None,
     tracing: AttemptTracing | None = None,
+    trace_configured_route: bool = False,
 ) -> tuple[CompletionResult, UsageMetadata | None]:
     """Run the prepared route with request-owned endpoint and authentication."""
     direct_openai_chat = (
@@ -1262,7 +1383,7 @@ async def complete_prepared_chat(
         and request.transport_model.removeprefix("openai/") in DIRECT_OPENAI_CHAT_MODELS
     )
     direct_stream = is_direct_openai_chat_stream(request, route, base_url)
-    if tracing is not None and not (direct_openai_chat or direct_stream):
+    if tracing is not None and not (trace_configured_route or direct_openai_chat or direct_stream):
         raise ValueError("Langfuse model attempts require a verified first-party OpenAI Chat Completions route")
     if (vertex_adc_snapshot is not None or vertex_adc is not None) and route.transport != "vertex_ai":
         raise ValueError("A captured Vertex ADC source requires a Vertex AI route")
@@ -1287,7 +1408,7 @@ async def complete_prepared_chat(
 
         return await complete_anthropic_messages(
             request, route, base_url=base_url, api_key=api_key, auth_token=auth_token,
-            extra_headers=extra_headers, http_client_factory=http_client_factory,
+            extra_headers=extra_headers, http_client_factory=http_client_factory, tracing=tracing,
         )
     if route.transport in ("gemini", "vertex_ai"):
         from pr_agent.algo.ai_handlers.providers.gemini_developer import complete_gemini
@@ -1298,7 +1419,7 @@ async def complete_prepared_chat(
             request, route, base_url=base_url, api_key=api_key, auth_token=auth_token,
             vertex_project=vertex_project, vertex_location=vertex_location,
             vertex_adc_snapshot=vertex_adc_snapshot, vertex_adc=vertex_adc,
-            extra_headers=extra_headers, http_client_factory=http_client_factory,
+            extra_headers=extra_headers, http_client_factory=http_client_factory, tracing=tracing,
         )
         assert result is not None
         return result
@@ -1309,7 +1430,7 @@ async def complete_prepared_chat(
             raise ValueError("Ollama generate uses an API key or no credential")
         result = await complete_ollama_generate(
             request, route, base_url=base_url, api_key=api_key, extra_headers=extra_headers,
-            http_client_factory=http_client_factory,
+            http_client_factory=http_client_factory, tracing=tracing,
         )
         assert result is not None
         return result
@@ -1319,7 +1440,8 @@ async def complete_prepared_chat(
         if bedrock_credentials is None or api_key or auth_token or extra_headers:
             raise ValueError("Bedrock Converse requires explicit SigV4 credentials and no extra headers")
         return await complete_bedrock_converse(
-            request, route, base_url=base_url, credentials=bedrock_credentials, http_client_factory=http_client_factory,
+            request, route, base_url=base_url, credentials=bedrock_credentials,
+            http_client_factory=http_client_factory, tracing=tracing,
         )
     if route.transport == "openrouter":
         from pr_agent.algo.ai_handlers.providers.openrouter_chat import complete_openrouter_chat
@@ -1328,7 +1450,7 @@ async def complete_prepared_chat(
             raise ValueError("OpenRouter Chat Completions uses API-key authentication")
         result = await complete_openrouter_chat(
             request, route, base_url=base_url, api_key=api_key, extra_headers=extra_headers,
-            http_client_factory=http_client_factory,
+            http_client_factory=http_client_factory, tracing=tracing,
         )
         assert result is not None
         return result
@@ -1368,9 +1490,9 @@ async def complete_prepared_chat(
     return await complete_agent_attempt(
         request.model, request.messages or [], http_client_factory=http_client_factory, build_model=build_model,
         estimate_cost=estimate_cost, read_reported_cost=read_xai_chat_cost if direct_xai else None,
-        provider=route.provider if route.transport in ("openai", "vercel_ai_gateway") else None,
+        provider=route.provider if tracing is not None or route.transport in ("openai", "vercel_ai_gateway") else None,
         tracing=tracing, temperature=request.temperature, metrics=direct_openai_chat or direct_stream,
-        streaming=direct_stream,
+        streaming=request.streaming, trusted_response_metadata=direct_openai_chat or direct_stream,
     )
 
 
@@ -1401,11 +1523,11 @@ async def probe_prepared_chat(
         raise ValueError("Expected a verified first-party OpenAI or Azure Chat streaming probe")
     if route.transport not in (
         "azure", "openai", "vercel_ai_gateway", "mistral", "deepseek", "xai", "together_ai", "fireworks_ai",
-        "cerebras", "bedrock_mantle",
+        "cerebras", "bedrock_mantle", *STANDARD_CHAT_BASE_URLS,
     ):
         raise ValueError(
             "Expected a non-streaming OpenAI, Azure, Vercel, Mistral, DeepSeek, xAI, Together AI, "
-            "Fireworks AI, Cerebras, or Bedrock Mantle probe route"
+            "Fireworks AI, Cerebras, Bedrock Mantle, or a supported OpenAI-compatible probe route"
         )
     if (auth_token is not None or mantle_region is not None) and route.transport != "bedrock_mantle":
         raise ValueError("A captured Mantle bearer token and region require a Bedrock Mantle route")
@@ -1572,6 +1694,26 @@ def _normalize_openrouter_prompts(model: str, system_prompt: str, user_prompt: s
     )
 
 
+def _configured_route_family(model: str, azure_mode: bool) -> str:
+    if azure_mode:
+        routed = route_azure_model(model, None, provider_aliases=PROVIDER_SETTING_ALIASES)
+        if routed.startswith("azure/"):
+            return "azure_responses" if routed.startswith("azure/responses/") else "azure"
+        if routed.startswith("azure_text/"):
+            return "azure"
+    if model.startswith(_OPENAI_RESPONSES_PREFIX):
+        return "openai_responses"
+    if model.removeprefix("anthropic/").startswith("claude"):
+        return "anthropic"
+    prefix, _, _ = model.partition("/")
+    if prefix in (
+        "gemini", "vertex_ai", "openrouter", "vercel_ai_gateway", "mistral", "deepseek", "xai",
+        "together_ai", "fireworks_ai", "cerebras", "ollama", "bedrock", "bedrock_mantle", *STANDARD_CHAT_BASE_URLS,
+    ):
+        return prefix
+    return "openai"
+
+
 class AgentAIHandler(BaseAiHandler):
     """Run text chat for explicit GPT models or a supported route captured from settings."""
 
@@ -1600,6 +1742,8 @@ class AgentAIHandler(BaseAiHandler):
         self._reasoning_effort = "medium" if reasoning_model else None
         self._max_output_tokens = 0
         self._service_tier = None
+        self._gateway_options = None
+        self._gateway_reasoning_models: frozenset[str] = frozenset()
         self._send_request_user = False
         self._send_request_session = False
         self._seed_setting = -1
@@ -1622,9 +1766,12 @@ class AgentAIHandler(BaseAiHandler):
         self._ollama = None
         self._bedrock = None
         self._mantle = None
+        self._standard_chat = None
+        self._databricks_oauth = None
         self._cache_points = None
         self._auth_token = None
         self._tracing = None
+        self._configured_route = False
         self._base_url = base_url
         self._api_key = api_key
         self._timeout = timeout
@@ -1635,22 +1782,69 @@ class AgentAIHandler(BaseAiHandler):
         cls, http_client_factory: Callable[[], httpx.AsyncClient] = httpx.AsyncClient,
         *, tracing: AttemptTracing | None = None, _static_credential_check: bool = False,
     ):
-        """Capture the configured direct OpenAI route once, so one handler serves every configured fallback.
-
-        A host-owned Langfuse or LangSmith binding records model attempts using the host's private tracer.
-        """
+        """Capture one handler per provider route before the command selects a model."""
         from pr_agent.algo.pr_processing import _get_all_models
         from pr_agent.algo.utils import ModelType
 
         settings = get_settings()
-        is_azure = settings.get("OPENAI.API_TYPE", None) == "azure" or bool(settings.get("AZURE_AD.CLIENT_ID", None))
-        custom_provider = str(settings.get("LITELLM.CUSTOM_LLM_PROVIDER", None) or "").strip().lower()
+        azure_mode = settings.get("OPENAI.API_TYPE", None) == "azure" or bool(settings.get("AZURE_AD.CLIENT_ID", None))
+        chains = {kind: _get_all_models(kind) for kind in ModelType}
+        model_names = (
+            *(name for chain in chains.values() for name in chain),
+            *(rule[0] for rule in configured_model_routing_rules(settings)),
+        )
+        groups: dict[str, list[str]] = {}
+        for model in dict.fromkeys(model_names):
+            if not isinstance(model, str) or not model.strip():
+                raise ValueError("AgentAIHandler requires a configured model name")
+            if model in _RETIRED_CONFIGURED_MODELS:
+                raise ValueError(f"No configured native route for retired models: {model}")
+            family = _configured_route_family(model, azure_mode)
+            groups.setdefault(family, []).append(model)
+
+        primary = chains[ModelType.REGULAR][0]
+        primary_family = _configured_route_family(primary, azure_mode)
+        handlers = {}
+        for family, models in groups.items():
+            if _static_credential_check and family != primary_family:
+                continue
+            try:
+                handler = cls._from_route_settings(
+                    settings, family, tuple(models), azure_mode=azure_mode, http_client_factory=http_client_factory,
+                    tracing=tracing, static_credential_check=_static_credential_check,
+                    azure_attempts=max(map(len, chains.values())),
+                )
+            except MissingCredentialError as error:
+                if family == primary_family:
+                    raise
+                # Keep the captured failure with the route. An unused rule or fallback must not block the primary.
+                handler = str(error)
+            if handler is not None:
+                handlers.update(dict.fromkeys(models, handler))
+        if _static_credential_check:
+            return None
+        if len(groups) == 1:
+            return next(iter(handlers.values()))
+        return _ConfiguredModelRoutes(handlers, primary)
+
+    @classmethod
+    def _from_route_settings(
+        cls, settings, family: str, models: tuple[str, ...], *, azure_mode: bool,
+        http_client_factory: Callable[[], httpx.AsyncClient], tracing: AttemptTracing | None,
+        static_credential_check: bool, azure_attempts: int,
+    ):
+        is_azure = family in ("azure", "azure_responses")
+        is_standard_chat = family in STANDARD_CHAT_BASE_URLS
+        custom_provider = str(settings.get("AI.CUSTOM_LLM_PROVIDER", None) or "").strip().lower()
         unsupported = [
             name for name in _UNSUPPORTED_SETTINGS
-            if settings.get(name, None) and not (is_azure and name in _AZURE_SETTINGS)
+            if settings.get(name, None) and not (azure_mode and name in _AZURE_SETTINGS)
             and not (
-                name == "LITELLM.CUSTOM_LLM_PROVIDER"
-                and custom_provider in ("openrouter", "openai", "azure", "anthropic", "gemini")
+                name == "AI.CUSTOM_LLM_PROVIDER"
+                and (
+                    custom_provider in ("openrouter", "openai", "azure", "anthropic", "gemini")
+                    or (is_standard_chat and custom_provider == family)
+                )
             )
         ]
         if is_azure and settings.get("CONFIG.ADDITIONAL_REASONING_EFFORT_MODELS", None):
@@ -1659,54 +1853,38 @@ class AgentAIHandler(BaseAiHandler):
             unsupported.append("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER")
         if unsupported:
             raise ValueError(f"AgentAIHandler does not support the configured {', '.join(unsupported)}")
-        service_tier = _capture_service_tier(settings.get("LITELLM.EXTRA_BODY", None))
+        options = capture_openai_request_options(settings, os.environ)
+        gateway = family == "openai" and _openai_gateway_endpoint(options.get("api_base"))
+        service_tier, extra_body = _capture_openai_body_options(settings.get("AI.EXTRA_BODY", None), gateway=gateway)
         if is_azure and service_tier is not None:
             raise ValueError("Azure AgentAIHandler does not support service_tier")
-        models = tuple(dict.fromkeys(name for kind in ModelType for name in _get_all_models(kind)))
-        is_anthropic = not is_azure and any(
-            isinstance(model, str) and model.removeprefix("anthropic/").startswith("claude") for model in models
-        )
-        is_gemini = not is_azure and any(isinstance(model, str) and model.startswith("gemini/") for model in models)
-        is_vertex = not is_azure and any(isinstance(model, str) and model.startswith("vertex_ai/") for model in models)
+        is_anthropic = family == "anthropic"
+        is_gemini = family == "gemini"
+        is_vertex = family == "vertex_ai"
         # A static-key check cannot establish whether managed authentication will succeed.
-        if _static_credential_check and (is_vertex or (is_azure and settings.get("AZURE_AD.CLIENT_ID", None))):
+        if static_credential_check and (is_vertex or (is_azure and settings.get("AZURE_AD.CLIENT_ID", None))):
             return None
-        is_openrouter = not is_azure and any(
-            isinstance(model, str) and model.startswith("openrouter/") for model in models
-        )
-        direct_openai_models = all(
-            isinstance(model, str) and model.removeprefix("openai/") in DIRECT_OPENAI_CHAT_MODELS
-            for model in models
+        is_openrouter = family == "openrouter"
+        direct_openai_models = family == "openai" and all(
+            model.removeprefix("openai/") in DIRECT_OPENAI_CHAT_MODELS for model in models
         )
         if (custom_provider == "openrouter" and not is_openrouter) or (
-            custom_provider == "openai"
-            and (is_azure or not direct_openai_models)
+            custom_provider == "openai" and (is_azure or not (direct_openai_models or gateway))
         ) or (custom_provider == "azure" and not (is_azure and set(models) == {_AZURE_ROUTE_MODEL})) or (
             custom_provider == "anthropic" and not is_anthropic
         ) or (custom_provider == "gemini" and not is_gemini):
-            raise ValueError("AgentAIHandler does not support the configured LITELLM.CUSTOM_LLM_PROVIDER")
-        is_vercel = not is_azure and any(
-            isinstance(model, str) and model.startswith("vercel_ai_gateway/") for model in models
-        )
-        is_mistral = not is_azure and any(isinstance(model, str) and model.startswith("mistral/") for model in models)
-        is_deepseek = not is_azure and any(isinstance(model, str) and model.startswith("deepseek/") for model in models)
-        is_xai = not is_azure and any(isinstance(model, str) and model.startswith("xai/") for model in models)
-        is_together = not is_azure and any(
-            isinstance(model, str) and model.startswith("together_ai/") for model in models
-        )
-        is_fireworks = not is_azure and any(
-            isinstance(model, str) and model.startswith("fireworks_ai/") for model in models
-        )
-        is_cerebras = not is_azure and any(isinstance(model, str) and model.startswith("cerebras/") for model in models)
-        is_ollama = not is_azure and any(isinstance(model, str) and model.startswith("ollama/") for model in models)
-        is_bedrock = not is_azure and any(isinstance(model, str) and model.startswith("bedrock/") for model in models)
-        is_mantle = not is_azure and any(
-            isinstance(model, str) and model.startswith("bedrock_mantle/") for model in models
-        )
-        is_responses = not is_azure and any(
-            isinstance(model, str) and model.startswith(_OPENAI_RESPONSES_PREFIX) for model in models
-        )
-        options = capture_openai_request_options(settings, os.environ)
+            raise ValueError("AgentAIHandler does not support the configured AI.CUSTOM_LLM_PROVIDER")
+        is_vercel = family == "vercel_ai_gateway"
+        is_mistral = family == "mistral"
+        is_deepseek = family == "deepseek"
+        is_xai = family == "xai"
+        is_together = family == "together_ai"
+        is_fireworks = family == "fireworks_ai"
+        is_cerebras = family == "cerebras"
+        is_ollama = family == "ollama"
+        is_bedrock = family == "bedrock"
+        is_mantle = family == "bedrock_mantle"
+        is_responses = family == "openai_responses"
         request_headers = capture_request_headers(settings)
         defaults = capture_openai_header_defaults(os.environ, request_headers)
         if (
@@ -1714,13 +1892,13 @@ class AgentAIHandler(BaseAiHandler):
             and not (
                 is_azure or is_anthropic or is_gemini or is_vertex or is_openrouter or is_vercel or is_mistral
                 or is_deepseek or is_xai or is_together or is_fireworks or is_cerebras or is_ollama or is_bedrock
-                or is_mantle
+                or is_mantle or gateway or is_standard_chat
             )
         ):
             request_headers = {name: value for name, value in request_headers.items() if name.lower() != _ORGANIZATION}
             request_headers["OpenAI-Organization"] = organization
         azure = (
-            _capture_azure_route(settings, models, max(len(_get_all_models(kind)) for kind in ModelType))
+            _capture_azure_route(settings, models, azure_attempts)
             if is_azure else None
         )
         anthropic = _capture_anthropic_route(settings, models, request_headers) if is_anthropic else None
@@ -1749,8 +1927,6 @@ class AgentAIHandler(BaseAiHandler):
                 )
             ):
                 raise ValueError("Azure AgentAIHandler does not support no_temperature_models naming its model")
-            if tracing is not None:
-                raise ValueError("Langfuse model attempts require a verified first-party OpenAI Chat Completions route")
             if custom_provider == "azure" and azure["responses"]:
                 raise ValueError("Azure Chat streaming requires a Chat Completions route")
             if custom_provider == "azure" and not verified_azure_chat_stream_endpoint(
@@ -1763,10 +1939,7 @@ class AgentAIHandler(BaseAiHandler):
             ):
                 # LiteLLM sends these beside, not instead of, the SDK's own values.
                 raise ValueError("Azure Responses AgentAIHandler does not support api-key or duplicate extra headers")
-        elif responses is not None:
-            if tracing is not None:
-                raise ValueError("Langfuse model attempts require a verified first-party OpenAI Chat Completions route")
-        elif any(
+        elif is_standard_chat or any(
             route is not None
             for route in (
                 anthropic, gemini, openrouter, vercel, mistral, deepseek, xai, together, fireworks, cerebras, ollama,
@@ -1776,9 +1949,11 @@ class AgentAIHandler(BaseAiHandler):
             seed = configured_request_seed(
                 settings.config.get("seed", -1), warn=lambda message: get_logger().warning(message),
             )
-            if service_tier is not None or tracing is not None or seed >= 0:
-                raise ValueError("This AgentAIHandler route does not support service_tier, a fixed seed or tracing")
-        elif not direct_openai_models:
+            if service_tier is not None or seed >= 0:
+                raise ValueError("This AgentAIHandler route does not support service_tier or a fixed seed")
+        elif not (responses or direct_openai_models or (
+            gateway and all("/" not in model or model.startswith("openai/") for model in models)
+        )):
             raise ValueError("Configured AgentAIHandler requires direct GPT-6.1 Sol or GPT-6 Luna models")
         if (service_tier or "").lower() == "ultrafast" and any(
             model.removeprefix("openai/").removeprefix("responses/") != "gpt-6.1-sol" for model in models
@@ -1824,10 +1999,12 @@ class AgentAIHandler(BaseAiHandler):
             base_url, secret = next(iter(bedrock["models"].values()))["base_url"], "static-sigv4-credentials"
         elif mantle:
             base_url, secret = mantle["base_url"], mantle["api_key"]
+        elif is_standard_chat:
+            base_url, secret, databricks_oauth = _capture_standard_chat(settings, family)
         else:
             base_url = options.get("api_base") or DIRECT_OPENAI_CHAT_BASE_URL
             secret = options.get("api_key") or os.environ.get("OPENAI_API_KEY") or ""
-            if base_url.rstrip("/") != DIRECT_OPENAI_CHAT_BASE_URL:
+            if not gateway and base_url.rstrip("/") != DIRECT_OPENAI_CHAT_BASE_URL:
                 if responses:
                     raise ValueError("OpenAI Responses AgentAIHandler requires the direct OpenAI API base")
                 raise ValueError("AgentAIHandler requires the direct OpenAI API base for GPT-6 models")
@@ -1847,8 +2024,6 @@ class AgentAIHandler(BaseAiHandler):
         streaming = custom_provider == stream_provider and custom_provider in ("openai", "azure", "anthropic") and any(
             substring in api_base for substring in stream_substrings
         )
-        if streaming and tracing is not None and base_url.rstrip("/") != DIRECT_OPENAI_CHAT_BASE_URL:
-            raise ValueError("Langfuse model attempts require a verified first-party OpenAI Chat Completions route")
         if is_gemini and custom_provider == stream_provider == "gemini":
             for control in gemini["controls"].values():
                 # The legacy request matches the configured endpoint, or LiteLLM's default for the model.
@@ -1859,16 +2034,17 @@ class AgentAIHandler(BaseAiHandler):
                 "gpt-4o"
                 if (
                     azure or anthropic or gemini or openrouter or vercel or mistral or deepseek or xai or together
-                    or fireworks or cerebras or ollama or bedrock or mantle or responses
+                    or fireworks or cerebras or ollama or bedrock or mantle or responses or gateway or is_standard_chat
                 )
                 else models[0]
             ),
             base_url=base_url,
-            api_key=secret,
+            api_key=secret or "captured-databricks-oauth",
             timeout=settings.config.ai_timeout, http_client_factory=http_client_factory,
         )
         handler._models = models
         handler._tracing = tracing
+        handler._configured_route = True
         handler._force_streaming = streaming
         if azure:
             handler._api_key, handler._azure = azure["api_key"], azure
@@ -1877,17 +2053,25 @@ class AgentAIHandler(BaseAiHandler):
             else "medium" if effort is None else effort
         )
         handler._service_tier = service_tier
+        if gateway:
+            handler._gateway_options = extra_body
+            additional = coerce_string_list_config(settings.config.get("additional_reasoning_effort_models", []))
+            if additional is None:
+                raise ValueError("CONFIG.ADDITIONAL_REASONING_EFFORT_MODELS must be a list of model IDs")
+            handler._gateway_reasoning_models = frozenset(
+                model for model in models if _listed(model, additional)
+            )
         handler._send_request_user = _as_bool_setting(
             settings.config.get("add_user_to_requests", False), setting_name="CONFIG.ADD_USER_TO_REQUESTS",
         )
         handler._send_request_session = _as_bool_setting(
-            settings.litellm.get("add_session_id_to_requests", False),
-            setting_name="LITELLM.ADD_SESSION_ID_TO_REQUESTS",
+            settings.ai.get("add_session_id_to_requests", False),
+            setting_name="AI.ADD_SESSION_ID_TO_REQUESTS",
         )
         handler._seed_setting = settings.config.get("seed", -1)
         handler._image_input = not (
             azure or anthropic or gemini or openrouter or vercel or mistral or deepseek or xai or together
-            or fireworks or cerebras or ollama or bedrock or mantle or responses or streaming
+            or fireworks or cerebras or ollama or bedrock or mantle or responses or streaming or is_standard_chat
         )
         handler._max_output_tokens = configured_request_output_cap(
             settings.config.get("max_output_tokens", 0), warn=lambda message: get_logger().warning(message),
@@ -1896,6 +2080,15 @@ class AgentAIHandler(BaseAiHandler):
             "organization": defaults["organization"], "project": defaults["project"],
             "default_headers": defaults["custom_headers"], "extra_headers": request_headers,
         }
+        if gateway:
+            handler._account = {"extra_headers": request_headers}
+        if is_standard_chat:
+            no_temperature = _capture_no_temperature_models(settings.config)
+            handler._standard_chat = family, frozenset(
+                model for model in models if _listed(model, no_temperature)
+            )
+            handler._account = {"extra_headers": request_headers}
+            handler._api_key, handler._databricks_oauth = secret, databricks_oauth
         if responses:
             handler._openai_responses = responses
         if responses or (azure and azure["responses"]):
@@ -1907,7 +2100,7 @@ class AgentAIHandler(BaseAiHandler):
             handler._api_key, handler._auth_token = anthropic["api_key"], anthropic["auth_token"]
             handler._anthropic = _capture_anthropic_controls(settings, models, handler._max_output_tokens)
             handler._cache_points = capture_cache_control_injection_points(
-                settings.get("LITELLM.CACHE_CONTROL_INJECTION_POINTS", None),
+                settings.get("AI.CACHE_CONTROL_INJECTION_POINTS", None),
             )
             handler._account = {"extra_headers": request_headers}
             handler.get_output_token_limit = handler._anthropic_output_limit
@@ -1916,7 +2109,7 @@ class AgentAIHandler(BaseAiHandler):
             handler._api_key, handler._gemini = gemini["api_key"], gemini["controls"]
             handler._account = {"extra_headers": request_headers}
             # LiteLLM validates these points for Gemini but never sends them.
-            capture_cache_control_injection_points(settings.get("LITELLM.CACHE_CONTROL_INJECTION_POINTS", None))
+            capture_cache_control_injection_points(settings.get("AI.CACHE_CONTROL_INJECTION_POINTS", None))
         if vertex:
             handler._base_url, handler._vertex = "", vertex
         if openrouter:
@@ -1992,6 +2185,9 @@ class AgentAIHandler(BaseAiHandler):
             # Only the built-in and custom limits apply: the legacy lookup asked the server, and this route never does.
             options = {"model_info_lookup": lambda _: None}
         route = {}
+        if self._gateway_options is not None:
+            route = {"route_api_base": self._base_url, "native_route_override": False}
+            options = route
         if self._openrouter:
             # The built-in and custom limits are the only ones available without LiteLLM or an OpenRouter lookup.
             route = {"custom_llm_provider": "openrouter", "route_api_base": _OPENROUTER_BASE_URL}
@@ -2097,6 +2293,9 @@ class AgentAIHandler(BaseAiHandler):
             ):
                 raise ValueError("Refusing live api_key environment fallback for provider ollama")
             return model, CompletionRoute("ollama", "ollama", model), {}
+        if self._standard_chat:
+            provider, _ = self._standard_chat
+            return model, CompletionRoute(provider, provider, model), {}
         if not self._azure:
             routed = model.removeprefix("openai/") if self._force_streaming else model
             return routed, CompletionRoute("openai", "openai", routed), {}
@@ -2146,7 +2345,8 @@ class AgentAIHandler(BaseAiHandler):
         if request.streaming and not is_azure_chat_stream(request, route, self._base_url, credentials["api_version"]):
             # Refuse before any Entra exchange.
             raise ValueError("Expected a verified Azure Chat text stream with a captured Azure AD client secret")
-        return {**credentials, "azure_ad_token": await resolve_azure_ad_token(credential)}
+        scope = self._azure["entra_scope"]
+        return {**credentials, "azure_ad_token": await resolve_azure_ad_token(credential, scope)}
 
     def _request_account(self) -> dict:
         """Return the account options with the configured per-request session header."""
@@ -2157,6 +2357,13 @@ class AgentAIHandler(BaseAiHandler):
             # LiteLLM also sends the session id as the Fireworks node affinity unless the operator set one.
             headers = {**headers, "x-session-affinity": session_id}
         return {**self._account, "extra_headers": headers}
+
+    async def _request_api_key(self) -> str:
+        if self._databricks_oauth is None:
+            return self._api_key
+        # The legacy workspace validates configured OAuth even when a captured PAT signs inference.
+        token = await self._databricks_oauth.bearer_token(self._base_url, self._http_client_factory)
+        return self._api_key or token
 
     async def chat_completion(
         self, model: str, system: str, user: str, temperature: float = 0.2, img_path: str | None = None,
@@ -2196,6 +2403,8 @@ class AgentAIHandler(BaseAiHandler):
         if (
             self._azure or self._openrouter or self._vercel or self._mistral or self._deepseek or self._xai
             or self._together or self._fireworks or self._cerebras or self._ollama or self._bedrock or self._mantle
+            or self._gateway_options is not None
+            or self._standard_chat
         ):
             return 0  # These routes use the local TokenHandler estimate.
         if model not in self._models:
@@ -2292,7 +2501,7 @@ class AgentAIHandler(BaseAiHandler):
         )
         credentials = await self._with_azure_client_secret(credentials, request, route)
         await probe_prepared_chat(
-            request, route, base_url=self._base_url, api_key=self._api_key,
+            request, route, base_url=self._base_url, api_key=await self._request_api_key(),
             http_client_factory=self._http_client_factory, **self._request_account(),
             **self._with_azure_oidc(credentials),
         )
@@ -2320,6 +2529,15 @@ class AgentAIHandler(BaseAiHandler):
                 temperature=temperature if control["temperature"] == "caller" else control["temperature"],
                 max_tokens=control["max_tokens"], thinking=control["thinking"], output_config=control["output_config"],
                 cache_control_injection_points=self._cache_points,
+            )
+            return await self._complete_and_record(model, request, route, credentials)
+        if self._standard_chat:
+            routed, route, credentials = self._route(model)
+            _, omit_temperature = self._standard_chat
+            request = CompletionRequest(
+                model=routed, transport_model=routed, messages=messages, timeout=self._timeout,
+                streaming=False, temperature=None if model in omit_temperature else temperature,
+                max_tokens=self._max_output_tokens or None,
             )
             return await self._complete_and_record(model, request, route, credentials)
         if self._gemini:
@@ -2508,6 +2726,8 @@ class AgentAIHandler(BaseAiHandler):
                 model, request, route, credentials, base_url=self._mantle["base_url"],
             )
         effort = self._reasoning_effort
+        if self._gateway_options is not None and model not in self._gateway_reasoning_models:
+            effort = None
         if effort is not None:
             effort = normalize_configured_reasoning_effort(effort, warn=lambda message: get_logger().warning(message))
             if not self._openai_responses:  # LiteLLM rejects unsupported Responses efforts instead of clamping them.
@@ -2530,6 +2750,7 @@ class AgentAIHandler(BaseAiHandler):
             streaming=self._force_streaming, reasoning_effort=effort, temperature=request_temperature,
             service_tier=self._service_tier, seed=seed,
             user=request_user,
+            **(self._gateway_options or {}),
             **(
                 {output_token_limit_param(routed, route.provider): self._max_output_tokens}
                 if self._max_output_tokens else {}
@@ -2544,8 +2765,9 @@ class AgentAIHandler(BaseAiHandler):
         base_url: str | None = None,
     ) -> tuple[str, str | None]:
         result, usage = await complete_prepared_chat(
-            request, route, base_url=base_url or self._base_url, api_key=self._api_key,
-            http_client_factory=self._http_client_factory, tracing=self._tracing, **self._request_account(),
+            request, route, base_url=base_url or self._base_url, api_key=await self._request_api_key(),
+            http_client_factory=self._http_client_factory, tracing=self._tracing,
+            trace_configured_route=self._configured_route, **self._request_account(),
             **self._with_azure_oidc(credentials),
         )
         cache_tokens = dict(result.reported_cache_tokens)
@@ -2565,10 +2787,73 @@ class AgentAIHandler(BaseAiHandler):
             } if usage is not None else None,
             model=model, cost_usd=result.cost_usd,
         )
+        if (
+            context.exists() and context.get("_pr_agent_cli_invocation", False)
+            and get_verbosity_level() >= 2
+            and not _as_bool_setting(get_settings().config.get("publish_output", True), default=True)
+            and message_logging_disabled(get_settings(), host_settings=global_settings)
+        ):
+            # Keep explicitly requested local output separate from diagnostic logs.
+            print(f"\nAI response:\n{result.text}")
         finish_reason = result.finish_reason
         if self._openrouter and finish_reason is not None and finish_reason not in _OPENROUTER_FINISH:
             finish_reason = "stop"
         return result.text, finish_reason
+
+
+class _ConfiguredModelRoutes(BaseAiHandler):
+    """Dispatch every model-specific operation through the same captured route."""
+
+    def __init__(self, handlers: dict[str, AgentAIHandler | str], primary_model: str):
+        self._handlers = handlers
+        self._primary_model = primary_model
+
+    def _handler(self, model: str) -> AgentAIHandler:
+        if model not in self._handlers:
+            raise ValueError("AgentAIHandler requires the model selected at construction")
+        handler = self._handlers[model]
+        if isinstance(handler, str):
+            from pr_agent.algo.token_budget import FallbackEligibleError
+
+            raise FallbackEligibleError(handler)
+        return handler
+
+    @property
+    def deployment_id(self) -> str | None:
+        return self._handler(self._primary_model).deployment_id
+
+    async def chat_completion(
+        self, model: str, system: str, user: str, temperature: float = 0.2, img_path: str | None = None,
+    ) -> tuple[str, str | None]:
+        return await self._handler(model).chat_completion(model, system, user, temperature, img_path)
+
+    async def probe_completion(self, model: str, *, max_tokens: int = 10, timeout: float = 10) -> None:
+        await self._handler(model).probe_completion(model, max_tokens=max_tokens, timeout=timeout)
+
+    async def count_input_tokens(self, model: str, patch: str) -> int | None:
+        return await self._handler(model).count_input_tokens(model, patch)
+
+    def get_model_token_limits(self, model: str, *, ignore_max_model_tokens: bool = False) -> tuple[int, int | None]:
+        return self._handler(model).get_model_token_limits(model, ignore_max_model_tokens=ignore_max_model_tokens)
+
+    def get_output_token_reserve(self, model: str, default_output_tokens: int) -> int:
+        return self._handler(model).get_output_token_reserve(model, default_output_tokens)
+
+    def get_output_token_limit(self, model: str) -> int:
+        limit = getattr(self._handler(model), "get_output_token_limit", None)
+        return limit(model) if limit else 0
+
+    def prompt_cache_active(self, model: str, *, prompt_tokens: int | None = None) -> bool:
+        return self._handler(model).prompt_cache_active(model, prompt_tokens=prompt_tokens)
+
+    def normalize_request_prompts(self, model: str, system: str, user: str) -> tuple[str, str]:
+        normalize = getattr(self._handler(model), "normalize_request_prompts", None)
+        return normalize(model, system, user) if normalize else (system, user)
+
+    def build_request_messages(
+        self, model: str, system_prompt: str, user_prompt: str, *, image_path: str | None = None,
+    ) -> list[dict]:
+        return self._handler(model).build_request_messages(model, system_prompt, user_prompt, image_path=image_path)
 
 
 def missing_credential() -> MissingCredentialError | None:

@@ -506,7 +506,8 @@ class PRHelpMessage:
 
         try:
             if self.question_str:
-                get_logger().info(f'Answering a PR question about the PR {self.git_provider.pr_url} ')
+                target = getattr(self.git_provider, "pr_url", "a local diff")
+                get_logger().info(f"Answering a PR-Agent help question for {target}")
 
                 # run the AI model
                 response_yaml = await retry_with_fallback_models(self._prepare_prediction, model_type=ModelType.REGULAR)

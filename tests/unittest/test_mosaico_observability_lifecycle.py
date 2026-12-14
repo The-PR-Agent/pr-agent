@@ -165,7 +165,7 @@ async def test_native_route_drains_parent_and_child_through_the_private_app_owne
     monkeypatch.setattr(langfuse_exporter, "HTTPSConnection", MagicMock(return_value=connection))
     exporter = langfuse_exporter.LangfuseSpanExporter("sink.invalid", "pk-test", "sk-test", timeout=1)
     monkeypatch.setattr(langfuse_exporter.LangfuseSpanExporter, "from_host_environment", lambda *_a, **_kw: exporter)
-    monkeypatch.setattr(native, "global_settings", {"LITELLM.SUCCESS_CALLBACK": ["langfuse_otel"]})
+    monkeypatch.setattr(native, "global_settings", {"AI.SUCCESS_CALLBACK": ["langfuse_otel"]})
     monkeypatch.setattr(model_attempt, "message_logging_disabled", lambda: True)
     route = native.NativeRoute(lambda tracing: tracing)
     with capture_loguru() as logs:

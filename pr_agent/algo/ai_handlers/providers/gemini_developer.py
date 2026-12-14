@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from pr_agent.algo.ai_handlers.completion_results import CompletionResult
     from pr_agent.algo.ai_handlers.providers.vertex_adc import VertexAuthorizedUserADC
     from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
+    from pr_agent.telemetry.attempt_tracing import AttemptTracing
 
 _GEMINI_25_PRO = "gemini-2.5-pro"
 _GEMINI_3_MIN_THINKING_LEVEL = {
@@ -475,6 +476,7 @@ async def complete_gemini(
     extra_headers: Mapping[str, str] | None,
     http_client_factory: Callable[[], httpx.AsyncClient],
     probe: bool = False,
+    tracing: AttemptTracing | None = None,
 ) -> tuple[CompletionResult, UsageMetadata | None] | None:
     """Send a native Gemini completion or a single unrecorded Gemini probe."""
     from pr_agent.algo.ai_handlers.agent_ai_handler import complete_agent_attempt, run_agent_attempt
@@ -624,5 +626,7 @@ async def complete_gemini(
 
     return await complete_agent_attempt(
         request.model, messages, http_client_factory=http_client_factory, build_model=build_model,
+        provider=route.provider if tracing is not None else None, tracing=tracing,
+        temperature=request.temperature, streaming=request.streaming,
         estimate_cost=None if vertex else partial(estimate_gemini_developer_cost, request, route, priced_base_url),
     )

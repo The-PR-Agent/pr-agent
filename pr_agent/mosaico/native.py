@@ -89,7 +89,7 @@ class NativeRoute:
 
     def _task_handler(self, tracing):
         if tracing is not None and tracing.langsmith is not None and _as_bool_setting(
-            global_settings.get("LITELLM.ENABLE_CALLBACKS", False), setting_name="LITELLM.ENABLE_CALLBACKS"
+            global_settings.get("AI.ENABLE_CALLBACKS", False), setting_name="AI.ENABLE_CALLBACKS"
         ):
             task, set_labels = tracing.with_deferred_labels()
             handler = self._handler(task)

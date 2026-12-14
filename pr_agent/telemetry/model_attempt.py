@@ -117,7 +117,7 @@ def metrics_selected() -> bool:
     """The host chose the "otel" callback and its metrics; repository settings cannot."""
     try:
         return (
-            "otel" in normalize_setting_list(global_settings.get("LITELLM.SUCCESS_CALLBACK"))
+            "otel" in normalize_setting_list(global_settings.get("AI.SUCCESS_CALLBACK"))
             and os.environ.get(METRICS_ENV, "false").lower() == "true"
         )
     except Exception:
@@ -200,7 +200,7 @@ def _report(provider, chat_model, messages, started_ns, attempt, error) -> None:
     if provider is None:
         return
     try:
-        key = "LITELLM.FAILURE_CALLBACK" if error is not None else "LITELLM.SUCCESS_CALLBACK"
+        key = "AI.FAILURE_CALLBACK" if error is not None else "AI.SUCCESS_CALLBACK"
         if "otel" in normalize_setting_list(global_settings.get(key)):
             _export(provider, chat_model, messages, started_ns, time.time_ns(), attempt.response, error)
     except Exception as exc:

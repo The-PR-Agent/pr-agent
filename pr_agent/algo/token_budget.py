@@ -20,7 +20,7 @@ from pr_agent.algo.ai_handlers.model_metadata import (
     MODEL_INFO_LOOKUP_NAME,
     MODEL_INFO_SOURCE,
     model_info_input_limit,
-    prepare_model_info_lookup,
+    verified_model_info,
 )
 from pr_agent.algo.token_handler import TokenEncoder, TokenHandler
 from pr_agent.config_loader import get_settings
@@ -90,7 +90,7 @@ def _gpt6_budget_model(
 ) -> tuple[str, bool]:
     """Resolve a GPT-6 budget alias and identify its native provider route."""
     if custom_llm_provider is None:
-        custom_llm_provider = getattr(getattr(settings, "litellm", None), "custom_llm_provider", "")
+        custom_llm_provider = getattr(getattr(settings, "ai", None), "custom_llm_provider", "")
     custom_llm_provider = str(custom_llm_provider or "").strip().lower()
     openrouter_route = custom_llm_provider == "openrouter" or (
         not custom_llm_provider and model.startswith("openrouter/")
@@ -194,11 +194,10 @@ def _resolve_max_tokens(model, ignore_max_model_tokens=False, *, custom_llm_prov
     # LiteLLMAIHandler request normalization.
     model_for_max_tokens = model
     lookup_models = (model,)
-    verify_gateway_alias = False
     if model_base == "gpt-6.1-terra" and not native_gpt6_route:
         # Never infer a gateway's context limit from native Terra metadata.
         provider = str((
-            getattr(getattr(settings, "litellm", None), "custom_llm_provider", "")
+            getattr(getattr(settings, "ai", None), "custom_llm_provider", "")
             if custom_llm_provider is None else custom_llm_provider
         ) or "").strip().lower()
         if provider in ("openrouter", "azure", "azure_ai") or (
@@ -210,12 +209,10 @@ def _resolve_max_tokens(model, ignore_max_model_tokens=False, *, custom_llm_prov
         elif provider and provider not in ("openai", "aiohttp_openai"):
             # Custom deployments must use exact provider-qualified metadata.
             qualified_alias = model if model.startswith(f"{provider}/") else f"{provider}/{model}"
-            verify_gateway_alias = True
             lookup_models = (qualified_alias,)
         else:
             # Only use metadata specific to the gateway deployment; native Terra
             # and its normal OpenAI-qualified identity do not establish a gateway limit.
-            verify_gateway_alias = True
             lookup_models = (
                 (model,) if model != model_base and model != f"openai/{model_base}" else ()
             )
@@ -246,9 +243,8 @@ def _resolve_max_tokens(model, ignore_max_model_tokens=False, *, custom_llm_prov
         max_tokens_model = MAX_TOKENS[model_for_max_tokens]
     else:
         max_tokens_model = 0
-        lookup_models, model_info_lookup = prepare_model_info_lookup(
-            lookup_models, model_info_lookup, require_exact=verify_gateway_alias,
-        )
+        if model_info_lookup is None:
+            model_info_lookup = verified_model_info
         # Try provider-qualified and bare bases before the raw alias.
         for lookup_model in lookup_models:
             try:

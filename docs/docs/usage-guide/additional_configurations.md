@@ -364,142 +364,85 @@ add_user_to_requests = true
 The setting is disabled by default, since it shares request-attribution data with the model
 provider: enabling it is an explicit operator choice.
 
-## Grouping requests by PR in LiteLLM
+## Grouping model requests by PR {#grouping-requests-by-pr-in-litellm}
 
-When `add_session_id_to_requests` is enabled, PR-Agent sends a stable
-`x-litellm-session-id` header with every request. LiteLLM stores the value in the
-`session_id` column of its spend logs, so all commands run against the same PR can be
-found and grouped together, even when they arrive as separate requests.
+Set `add_session_id_to_requests` to send a stable `x-litellm-session-id` header with
+model requests. An explicit session header in the host's `AI.EXTRA_HEADERS`
+takes precedence.
 
-```
-[litellm]
+```toml
+[ai]
 add_session_id_to_requests = true
 ```
 
-The value is derived from the PR URL and normalized to the character set LiteLLM accepts,
-for example `pr-agent-github-com-owner-repo-pull-123-b065a0b1d1c7b721`. A header set explicitly through
-`LITELLM.EXTRA_HEADERS` takes precedence, and the setting is disabled by default.
+The generated value includes the PR's host and repository path. Enable it when
+the model provider can receive that information. Requests without a PR, such
+as `doctor` and the MOSAICO health probe, use a random ID shared by the process.
 
-The same value is passed to LiteLLM as `litellm_session_id`, which LiteLLM forwards as the
-provider's session header where one exists, such as OpenCode Go's required `x-opencode-session`.
-The value includes the PR's host and repository path, so enabling the setting sends them to that provider.
+## Model telemetry
 
-Requests without a PR, such as the `doctor` model ping and the MOSAICO health probe, use a random
-`pr-agent-<uuid>` value generated once per process instead.
+The native handler records LangSmith and Langfuse model attempts on supported configured routes.
+Choose destinations through the deployment's configuration or environment.
+For a GitHub Action, use `AI__SUCCESS_CALLBACK` and `AI__FAILURE_CALLBACK` in the workflow
+environment. A repository can opt out of model content tracing through `turn_off_message_logging`.
+A host opt-out always takes precedence.
 
-## Integrating with Logging Observability Platforms
+### LangSmith and Langfuse
 
-Various logging observability tools can be used out-of-the box when using the default LiteLLM AI Handler. Simply configure the LiteLLM callback settings in `configuration.toml` and set environment variables according to the LiteLLM [documentation](https://docs.litellm.ai/docs/).
-
-> The callback lists are process-wide LiteLLM settings, so only the deployment's own configuration and environment set them; a repository's `.pr_agent.toml` does not. In the GitHub Action, set them as `env` entries in the workflow, for example `LITELLM.SUCCESS_CALLBACK: '["langsmith"]'` and `LITELLM.FAILURE_CALLBACK: '["langsmith"]'`.
-
-For example, to use [LangSmith](https://www.langchain.com/langsmith) you can add the following to your `configuration.toml` file:
-
-```
-[litellm]
-enable_callbacks = true
-success_callback = ["langsmith"]
-failure_callback = ["langsmith"]
-service_callback = []
-```
-
-Then set the following environment variables:
-
-```
-LANGSMITH_API_KEY=<api_key>
-LANGSMITH_PROJECT=<project>
-LANGSMITH_BASE_URL=<url>
-```
-
-To use [Langfuse](https://langfuse.com) for utilization and adoption tracking (LLM cost, token usage, latency, and unique repo adoption), add the following to your configuration:
+Select a destination in `[ai]`. Set `enable_callbacks` to include command labels
+with LangSmith runs.
 
 ```toml
-[litellm]
+[ai]
 enable_callbacks = true
-success_callback = ["langfuse_otel"]
-failure_callback = ["langfuse_otel"]
+success_callback = ["langsmith", "langfuse_otel"]
+failure_callback = ["langsmith", "langfuse_otel"]
+turn_off_message_logging = true
+callback_timeout_seconds = 30
 ```
 
-> Note: use `langfuse_otel`, the OpenTelemetry-based integration also used by MOSAICO.
+Set `LANGSMITH_API_KEY` and optionally `LANGSMITH_PROJECT` or `LANGSMITH_BASE_URL`
+for [LangSmith](https://www.langchain.com/langsmith). For [Langfuse](https://langfuse.com),
+set `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY`. Set `LANGFUSE_OTEL_HOST`
+or `LANGFUSE_HOST` for a custom destination.
 
-Then set the following environment variables:
+Host-owned callback scopes drain on exit up to `callback_timeout_seconds`.
+A zero budget skips waiting. Selected model telemetry honors one-way content
+redaction. During migration, a true legacy `litellm.turn_off_message_logging`
+still suppresses content after callbacks move to `[ai]`. Configure callbacks
+and reporting under `[ai]`. Explicit CLI output and unrelated application logs can contain repository content.
 
-```
-LANGFUSE_HOST=https://cloud.langfuse.com
-LANGFUSE_PUBLIC_KEY=<public_key>
-LANGFUSE_SECRET_KEY=<secret_key>
-```
+### LLM telemetry via OpenTelemetry {#llm-telemetry-via-litellms-opentelemetry-integration}
 
-Each LLM call is traced with the command name, git provider, PR URL, model, token counts, and version as tags — giving you full visibility into how pr-agent is being used across your repositories.
-
-### LLM telemetry via LiteLLM's OpenTelemetry integration
-
-To emit OpenTelemetry traces and metrics for the LLM calls themselves — cost in USD, call duration, time to first token, and the input/output token split, on standard `gen_ai.*` semantic-convention names — enable LiteLLM's built-in `otel` callback:
+Select `otel` in the host's callback lists, set `OTEL__IS_ENABLED=true`, and configure
+[PR-Agent's OpenTelemetry exporter](#built-in-opentelemetry-command-telemetry).
+Set `LITELLM_OTEL_INTEGRATION_ENABLE_METRICS=true` to include model-attempt histograms.
 
 ```toml
-[litellm]
+[ai]
 success_callback = ["otel"]
 failure_callback = ["otel"]
 turn_off_message_logging = true
 ```
 
-> **Set `turn_off_message_logging = true`.** LiteLLM attaches full prompt and response content to what its
-> callbacks emit, which here means the entire PR diff. This also suppresses PR-Agent's own full prompt/response
-> diagnostics in the LiteLLM and OpenAI handlers, even at `DEBUG` log level or verbosity level 2. It does not sanitize
-> unrelated application logs or third-party callback errors. The default is `false` to preserve existing
-> behavior for Langfuse and LangSmith users. A deployment-level opt-out cannot be disabled by repository
-> settings. Unpublished CLI commands with verbosity level 2 still print model responses to stdout, which
-> may be captured separately; treat that explicit output as sensitive.
+The metrics use the `pr_agent` meter scope and the service name from `[otel]`.
+The existing `gen_ai.*` metrics and `gen_ai.framework=litellm` label remain available
+for dashboard filters. Streaming adds time to first token and time per output token.
+The latter uses the finalized positive output-token count. Use OTLP for these
+histograms.
 
-The integration is configured through environment variables:
+### Migrating model settings {#custom-callbacks}
 
-```
-OTEL_EXPORTER=otlp_http            # or "console", "otlp_grpc"
-OTEL_EXPORTER_OTLP_ENDPOINT=https://collector:4318
-OTEL_EXPORTER_OTLP_HEADERS=...
-OTEL_SERVICE_NAME=pr-agent
-LITELLM_OTEL_INTEGRATION_ENABLE_METRICS=true   # metrics are off by default
-```
+Deploy the native application with the corresponding `[ai]` settings and
+`AI__*` environment variables. Move your header, session, streaming and callback
+configuration together with the binary or image. Run `pr-agent doctor` with the
+deployment settings to verify the model configuration and identify obsolete keys.
+Use the previous image and its matching settings to roll back.
 
-The native LangChain handler exports metrics for direct OpenAI Sol and Luna Chat, streaming or not, through
-[PR-Agent's OpenTelemetry exporter](#built-in-opentelemetry-command-telemetry). Set `OTEL__IS_ENABLED=true`
-and use the OTLP exporter for Grafana. The host's `[litellm]` success callback and metrics opt-in above
-still select these metrics during the cutover. They use the `pr_agent` meter scope and the service name
-from PR-Agent's `[otel]` configuration. The histograms retain their `gen_ai.*` names and
-`gen_ai.framework=litellm` label. Provider metadata and hidden parameters are omitted from labels.
-A streamed answer also records `gen_ai.server.time_to_first_token` (model call start to the first chunk,
-a role-only one included) and `gen_ai.server.time_per_output_token` (first chunk to the end of the model
-call, per final output token; omitted without a positive count).
-PR-Agent's Prometheus exporter skips these histograms.
-
-Pending callbacks are flushed before the CLI and the GitHub Action runner exit, bounded by `callback_timeout_seconds` (see [Custom callbacks](#custom-callbacks)).
-
-### Custom callbacks
-
-If you embed PR-Agent in your own code, you can also register callbacks programmatically — for example a
-`litellm.CustomLogger` that records per-call token usage and cost:
-
-```python
-import litellm
-from pr_agent import cli
-
-class UsageLogger(litellm.integrations.custom_logger.CustomLogger):
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
-        record_usage(kwargs.get("model"), response_obj)
-
-litellm.callbacks = [UsageLogger()]
-cli.run_command("<pr_url>", "/review")
-```
-
-LiteLLM dispatches these callbacks asynchronously, after the completion call has already returned. PR-Agent
-flushes any pending callbacks before the CLI (and the GitHub Action runner) exits, so they are not lost when
-the event loop is torn down — no configuration required. Use `callback_timeout_seconds` to bound how long
-that flush may take:
-
-```
-[litellm]
-callback_timeout_seconds = 30 # default
-```
+For Python embedding, use
+`pr_agent.algo.ai_handlers.agent_ai_handler.AgentAIHandler.from_settings`
+for handler construction. Use the native telemetry destinations for model-attempt
+usage reporting.
 
 ## Built-in OpenTelemetry command telemetry
 

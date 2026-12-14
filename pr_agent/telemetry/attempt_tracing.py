@@ -104,7 +104,7 @@ def _open_langfuse(environment: Mapping[str, str], host_settings, *, timeout: fl
     """Capture the host's Langfuse destination and ``langfuse_otel`` selection as the tracer owner and binding."""
     success, failure = (
         "langfuse_otel" in normalize_setting_list(host_settings.get(key))
-        for key in ("LITELLM.SUCCESS_CALLBACK", "LITELLM.FAILURE_CALLBACK")
+        for key in ("AI.SUCCESS_CALLBACK", "AI.FAILURE_CALLBACK")
     )
     exporter = LangfuseSpanExporter.from_host_environment(environment, timeout=timeout) if success or failure else None
     if exporter is None:
@@ -127,16 +127,16 @@ async def callback_control_settings(host_settings):
     from pr_agent.config_loader import get_settings
     from pr_agent.servers.utils import apply_pinned_host_settings, pin_host_settings_source_for_webhook
 
-    controls = {key: host_settings.get(key) for key in ("LITELLM.ENABLE_CALLBACKS", "LITELLM.CALLBACK_TIMEOUT_SECONDS")}
+    controls = {key: host_settings.get(key) for key in ("AI.ENABLE_CALLBACKS", "AI.CALLBACK_TIMEOUT_SECONDS")}
     if not pin_host_settings_source_for_webhook():
         return controls
     context["native_callback_host_settings"] = True
     trusted = await apply_pinned_host_settings()
     scoped = get_settings()
     for section, values in (trusted or {}).items():
-        if section.lower() == "litellm" and isinstance(values, dict):
+        if section.lower() == "ai" and isinstance(values, dict):
             for name in values:
-                key = f"LITELLM.{name.upper()}"
+                key = f"AI.{name.upper()}"
                 if key in controls:
                     controls[key] = scoped.get(key)
     return controls
@@ -159,7 +159,7 @@ async def host_attempt_tracing(
     """
     try:
         if callback_timeout_seconds is None:
-            callback_timeout_seconds = host_settings.get("LITELLM.CALLBACK_TIMEOUT_SECONDS", 30)
+            callback_timeout_seconds = host_settings.get("AI.CALLBACK_TIMEOUT_SECONDS", 30)
         seconds = float(callback_timeout_seconds)
     except (TypeError, ValueError, OverflowError):
         seconds = 30.0

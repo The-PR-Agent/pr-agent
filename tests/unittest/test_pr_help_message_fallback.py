@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from pr_agent.algo import run_details
-from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
+from pr_agent.algo.ai_handlers.agent_ai_handler import _normalize_claude_prompts
 from pr_agent.commands import pr_help_message
 from pr_agent.commands.pr_help_message import PRHelpMessage
 from pr_agent.config_loader import get_settings
@@ -41,7 +41,7 @@ def help_command(tmp_path, monkeypatch):
     }
     snapshot = snapshot_settings([
         *overrides, "pr_help_prompts.system", "pr_help_prompts.user",
-        "litellm.custom_llm_provider", "config.custom_model_max_tokens",
+        "ai.custom_llm_provider", "config.custom_model_max_tokens",
     ])
     for key, value in overrides.items():
         get_settings().set(key, value)
@@ -466,7 +466,7 @@ def test_prompt_budget_uses_handler_reported_output_limit(help_command, monkeypa
 @pytest.mark.parametrize("reserve, expected", [(4096, 922000), (128000, 922000), (200000, 850000)])
 def test_help_budget_honors_native_gpt6_input_ceiling(help_command, monkeypatch, model, reserve, expected):
     command, _, _ = help_command
-    get_settings().set("litellm.custom_llm_provider", "openai")
+    get_settings().set("ai.custom_llm_provider", "openai")
     get_settings().set("config.custom_model_max_tokens", 0)
     command.ai_handler.get_output_token_reserve = Mock(return_value=reserve)
 
@@ -565,7 +565,7 @@ async def test_empty_claude_system_prompt_is_normalized_before_fitting(help_comm
     get_settings().set("pr_help_prompts.system", "")
     get_settings().set("pr_help_prompts.user", "{{ snippets }}")
     monkeypatch.setattr(command, "_get_prompt_budget", lambda _model: 80)
-    command.ai_handler.normalize_request_prompts = LiteLLMAIHandler.normalize_request_prompts
+    command.ai_handler.normalize_request_prompts = _normalize_claude_prompts
     counted_system_prompts = []
 
     def count_normalized_prompts(model, system_prompt, user_prompt):

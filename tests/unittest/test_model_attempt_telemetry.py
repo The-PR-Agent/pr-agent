@@ -12,7 +12,7 @@ from pr_agent.telemetry import model_attempt as telemetry
 from pr_agent.telemetry.langfuse_attempt import langfuse_model_attempt
 from tests.unittest._telemetry_helpers import build_in_memory_tracer
 
-KEY = "LITELLM.TURN_OFF_MESSAGE_LOGGING"
+KEY = "AI.TURN_OFF_MESSAGE_LOGGING"
 MESSAGES = [{"role": "system", "content": "SECRET-SYSTEM"}, {"role": "user", "content": "SECRET-DIFF"}]
 BOUNDED = {
     "gen_ai.request.model": "gpt-4o", "gen_ai.system": "openai", "gen_ai.request.temperature": 0.2,
@@ -38,7 +38,7 @@ def _attempt(monkeypatch, outcome, *, host=False, request=lambda: {KEY: False}, 
     ai_message = pytest.importorskip("langchain_core.messages").AIMessage
     command_tracer, exporter = build_in_memory_tracer()
     monkeypatch.setattr(telemetry, "get_tracer", tracer or (lambda: command_tracer))
-    callback_key = "LITELLM.FAILURE_CALLBACK" if outcome else "LITELLM.SUCCESS_CALLBACK"
+    callback_key = "AI.FAILURE_CALLBACK" if outcome else "AI.SUCCESS_CALLBACK"
     monkeypatch.setattr(telemetry, "global_settings", {KEY: host, callback_key: list(callback)})
     monkeypatch.setattr(telemetry, "get_settings", request)
     chat_model = SimpleNamespace(model_name="gpt-4o", temperature=0.2, streaming=False)

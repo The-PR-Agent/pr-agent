@@ -40,8 +40,15 @@ dependencies = [
   "GitPython>=3.1.62,<4",
   "starlette>=1.6.0,<2",
   "Jinja2==3.1.6",
-  "litellm==1.110.1",
-  # filelock arrives through litellm and huggingface-hub, whose ranges still allow releases
+  "langchain==1.6.0",
+  "langchain-core==1.9.4",
+  "langchain-openai==1.8.9",
+  "langchain-anthropic==1.9.1",
+  "langchain-aws==1.10.3",
+  "langchain-openrouter==0.3.0",
+  "langchain-google-genai==4.6.0",
+  "google-genai==3.9.0",
+  # Transitive filelock ranges still allow releases
   # before 4.2.1. Declare the floor so pip installs get the patched lock as well; it follows
   # the >=patched,<next-major convention above.
   "filelock>=4.2.1,<5",
@@ -62,13 +69,9 @@ dependencies = [
   "langfuse==4.18.0",
   "gunicorn==26.2.0",
   "pydantic==2.14.3",
-  # LiteLLM declares pydantic-settings as a base dependency and imports it unconditionally from
-  # litellm/integrations/otel/model/config.py. Keep the exact pin to lock the resolved transitive version.
-  # Recheck LiteLLM's declared constraint on upgrade; the observability guard covers callback imports.
-  "pydantic-settings==2.16.2",
   "html2text==2025.4.15",
   # pr_agent/telemetry imports these directly; already resolved transitively via
-  # langfuse and litellm, pinned here to lock the version the code is tested against.
+  # Langfuse, pinned here to lock the version the code is tested against.
   "opentelemetry-api==1.45.2",
   "opentelemetry-sdk==1.45.2",
   "opentelemetry-exporter-otlp-proto-http==1.45.2",
@@ -112,8 +115,6 @@ azure = [
 codecommit = ["boto3==1.44.4"]
 gitea = ["giteapy==1.0.8"]
 google = [
-  "google-cloud-aiplatform==2.7.0",
-  # google-cloud-aiplatform==1.154.0 requires storage <4,>=1.32.0 on py<3.13 and <4,>=3.10.0 on py>=3.13.
   # Pin per-Python so existing installs are unchanged and py3.13 resolves. See #2480.
   "google-cloud-storage==2.10.0; python_version < '3.13'",
   "google-cloud-storage==3.12.0; python_version >= '3.13'",
@@ -133,16 +134,6 @@ lambda = ["mangum==0.22.0"]
 # OTLP/gRPC transport for pr-agent telemetry (OTEL.OTLP_PROTOCOL = "grpc").
 # The default OTLP/HTTP transport needs no extra: its exporter is a base dependency.
 otel-grpc = ["opentelemetry-exporter-otlp-proto-grpc==1.45.2"]
-# Native AI handler adapters. Install with: uv sync --extra langchain
-langchain = [
-  "langchain==1.6.0",
-  "langchain-core==1.9.4",
-  "langchain-openai==1.8.9",
-  "langchain-anthropic==1.9.1",
-  "langchain-aws==1.10.3",
-  "langchain-openrouter==0.3.0",
-]
-
 [project.scripts]
 pr-agent = "pr_agent.cli:run"
 
@@ -159,7 +150,6 @@ similar-issue = [
   "qdrant-client==1.20.0",
 ]
 test-dev = [
-  "pr-agent[langchain]",
   # The Lambda webhook hand-off unit tests import the Mangum entry points.
   "pr-agent[lambda]",
   "pytest==9.2.0",
@@ -169,25 +159,8 @@ test-dev = [
   "ruff==0.17.5",
 ]
 dev = [{ include-group = "integration-dev" }, { include-group = "test-dev" }]
-# Legacy Vertex SDKs require google-genai < 3. Run this group on its own:
-# uv sync --no-default-groups --group native-gemini
-native-gemini = [
-  { include-group = "test-dev" },
-  "pr-agent[github,gitlab,bitbucket,azure,codecommit,gitea,mosaico]",
-  # Exercise the same storage integration without the legacy Vertex SDK.
-  "google-cloud-storage==2.10.0; python_version < '3.13'",
-  "google-cloud-storage==3.12.0; python_version >= '3.13'",
-  "langchain-google-genai==4.6.0",
-  "google-genai==3.9.0",
-]
 
 [tool.uv]
-conflicts = [
-  [{ extra = "google" }, { group = "native-gemini" }],
-  [{ extra = "all" }, { group = "native-gemini" }],
-  [{ group = "dev" }, { group = "native-gemini" }],
-  [{ group = "integration-dev" }, { group = "native-gemini" }],
-]
 # Keep the floor aligned with the patched uv release used by Docker and CI.
 required-version = ">=0.13.10"
 

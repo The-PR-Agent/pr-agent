@@ -28,9 +28,8 @@ from pr_agent.servers import github_action_runner
 def _provider_key_gate_passes(monkeypatch):
     """Isolate unrelated routing tests from credential/policy I/O.
     Tests of either gate override the corresponding attribute again."""
-    monkeypatch.setattr(github_action_runner, "missing_provider_key_env_vars", lambda: None)
+    monkeypatch.setattr(github_action_runner, "missing_native_credential", lambda: None)
     monkeypatch.setattr(github_action_runner, "enforce_request_policy", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(github_action_runner, "litellm_callbacks_registered", lambda: False)
 
 
 def test_is_true_accepts_bool_and_case_insensitive_true_string():
@@ -124,7 +123,7 @@ async def test_direct_auto_command_normalizes_publish_output(value, expected):
 
 @pytest.mark.asyncio
 async def test_direct_auto_command_exposes_pr_url_for_session_id():
-    from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
+    from pr_agent.algo.ai_handlers.request_attribution import capture_log_context
 
     observed = []
 
@@ -133,7 +132,7 @@ async def test_direct_auto_command_exposes_pr_url_for_session_id():
             pass
 
         async def run(self):
-            observed.append(LiteLLMAIHandler._capture_log_context("probe", "test probe").get("pr_url"))
+            observed.append(capture_log_context("probe", "test probe").get("pr_url"))
 
     await github_action_runner._run_auto_command(AutoCommand, "https://example/pr/1")
 
@@ -478,7 +477,7 @@ def _patch_issue_comment_deps(monkeypatch, handled):
         async def handle_request(self, url, body, notify=None):
             handled.append((url, body))
 
-    monkeypatch.setattr(github_action_runner, "PRAgent", FakeAgent)
+    monkeypatch.setattr(github_action_runner, "PRAgent", lambda **_kwargs: FakeAgent())
 
 
 async def _run_review_action_with_settings(
@@ -507,7 +506,7 @@ async def _run_review_action_with_settings(
         async def handle_request(self, url, body, notify=None):
             handled.append((url, body))
 
-    monkeypatch.setattr(github_action_runner, "PRAgent", FakeAgent)
+    monkeypatch.setattr(github_action_runner, "PRAgent", lambda **_kwargs: FakeAgent())
     monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request_review")
     monkeypatch.setenv(
         "GITHUB_EVENT_PATH",
@@ -528,7 +527,7 @@ async def test_review_submission_runs_configured_commands(monkeypatch, tmp_path,
         async def handle_request(self, url, body, notify=None):
             handled.append((url, body))
 
-    monkeypatch.setattr(github_action_runner, "PRAgent", FakeAgent)
+    monkeypatch.setattr(github_action_runner, "PRAgent", lambda **_kwargs: FakeAgent())
     monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request_review")
     monkeypatch.setenv("GITHUB_EVENT_PATH", str(_write_review_event(tmp_path, "CHANGES_REQUESTED")))
     monkeypatch.setenv("GITHUB_TOKEN", "token")
@@ -564,7 +563,7 @@ async def test_review_submission_ignores_unconfigured_state(monkeypatch, tmp_pat
         async def handle_request(self, url, body, notify=None):
             handled.append((url, body))
 
-    monkeypatch.setattr(github_action_runner, "PRAgent", FakeAgent)
+    monkeypatch.setattr(github_action_runner, "PRAgent", lambda **_kwargs: FakeAgent())
     monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request_review")
     monkeypatch.setenv("GITHUB_EVENT_PATH", str(_write_review_event(tmp_path, "approved")))
     monkeypatch.setenv("GITHUB_TOKEN", "token")
@@ -594,7 +593,7 @@ async def test_review_submission_ignores_unconfigured_author_type(monkeypatch, t
         async def handle_request(self, url, body, notify=None):
             handled.append((url, body))
 
-    monkeypatch.setattr(github_action_runner, "PRAgent", FakeAgent)
+    monkeypatch.setattr(github_action_runner, "PRAgent", lambda **_kwargs: FakeAgent())
     monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request_review")
     monkeypatch.setenv(
         "GITHUB_EVENT_PATH", str(_write_review_event(tmp_path, review_author_type="Bot"))
@@ -872,7 +871,7 @@ def _patch_synchronize_deps(monkeypatch, handled, push_commands, handle_push_tri
         async def handle_request(self, url, body, notify=None):
             handled.append((url, body))
 
-    monkeypatch.setattr(github_action_runner, "PRAgent", FakeAgent)
+    monkeypatch.setattr(github_action_runner, "PRAgent", lambda **_kwargs: FakeAgent())
 
 
 @pytest.mark.asyncio
@@ -920,7 +919,7 @@ def test_action_exits_nonzero_when_command_fails_and_continues(
             handled.append((url, body))
             return body != ["/review"]
 
-    monkeypatch.setattr(github_action_runner, "PRAgent", FakeAgent)
+    monkeypatch.setattr(github_action_runner, "PRAgent", lambda **_kwargs: FakeAgent())
     monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
     monkeypatch.setenv("GITHUB_EVENT_PATH", str(_write_synchronize_event(tmp_path)))
     monkeypatch.setenv("GITHUB_TOKEN", "token")
@@ -956,7 +955,6 @@ def _install_action_env(monkeypatch, tmp_path, event_path, event_name="pull_requ
     monkeypatch.setenv("GITHUB_TOKEN", "token")
 
 
-@pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("event_name", ["pull_request", "pull_request_target", "workflow_run"])
 @pytest.mark.parametrize("missing_model_key", [False, True])
 @pytest.mark.parametrize("title,repo_settings,allowed", [
@@ -966,7 +964,7 @@ def _install_action_env(monkeypatch, tmp_path, event_path, event_name="pull_requ
     ("Regular change", b'[config]\nignore_pr_labels = ["skip-review"]\n', False),
 ])
 async def test_auto_actions_apply_policy_after_repo_settings_without_rebuilding_provider(
-    monkeypatch, tmp_path, event_name, missing_model_key, title, repo_settings, allowed, native,
+    monkeypatch, tmp_path, event_name, missing_model_key, title, repo_settings, allowed,
 ):
     # Keep the Action's real settings/provider path; mock only SDK I/O and commands.
     get_settings().get("config")  # Initialize Dynaconf before copying its loaded sections.
@@ -974,10 +972,6 @@ async def test_auto_actions_apply_policy_after_repo_settings_without_rebuilding_
     monkeypatch.setenv("AUTO_CAST_FOR_DYNACONF", "false")
     monkeypatch.setattr(config_loader, "global_settings", settings)
     monkeypatch.setattr(github_action_runner, "enforce_request_policy", enforce_request_policy)
-    monkeypatch.setattr(
-        github_action_runner, "missing_provider_key_env_vars",
-        lambda: ("openai", ("OPENAI_KEY",)) if missing_model_key else None,
-    )
     status = MissingCredentialError("openai", ("OPENAI.KEY",)) if missing_model_key else None
     monkeypatch.setattr(github_action_runner, "missing_native_credential", lambda: status)
     settings.set("config.git_provider", "github")
@@ -1008,7 +1002,9 @@ async def test_auto_actions_apply_policy_after_repo_settings_without_rebuilding_
     })
 
     # Verify that ignored batches succeed without a model key, while allowed ones still require it.
-    handler = (lambda tracing: Mock()) if native else None
+    def handler(_tracing):
+        return Mock()
+
     if missing_model_key and allowed:
         with pytest.raises(SystemExit, match="Stopping before any command runs"):
             await github_action_runner._run_action_and_drain(handler)
@@ -1065,7 +1061,7 @@ class _FakeAutoCommand:
     name = "base"
     runs = []
 
-    def __init__(self, pr_url):
+    def __init__(self, pr_url, **_kwargs):
         self.pr_url = pr_url
 
     async def run(self):
@@ -1137,7 +1133,7 @@ def test_fresh_collector_per_command_and_sticky_status_when_gate_on(monkeypatch,
                 record_command_failure()
 
     _patch_synchronize_deps(monkeypatch, handled, ["/review", "/describe"])
-    monkeypatch.setattr(github_action_runner, "PRAgent", FakeAgent)
+    monkeypatch.setattr(github_action_runner, "PRAgent", lambda **_kwargs: FakeAgent())
     _install_action_env(monkeypatch, tmp_path, _write_synchronize_event(tmp_path))
     captured = _capture_action_status(monkeypatch)
 
@@ -1167,7 +1163,7 @@ def test_fresh_collector_per_command_when_gate_off(monkeypatch, tmp_path, restor
                 record_command_failure()
 
     _patch_synchronize_deps(monkeypatch, handled, ["/review", "/describe"])
-    monkeypatch.setattr(github_action_runner, "PRAgent", FakeAgent)
+    monkeypatch.setattr(github_action_runner, "PRAgent", lambda **_kwargs: FakeAgent())
     settings = get_settings()
     settings.set("GITHUB_ACTION_CONFIG.FAIL_ON_COMMAND_ERRORS", "false")
     _install_action_env(monkeypatch, tmp_path, _write_synchronize_event(tmp_path))
@@ -1190,7 +1186,7 @@ def test_recorded_command_failure_fails_action_with_default_gate(monkeypatch, tm
         async def handle_request(self, url, body, notify=None):
             record_command_failure()
 
-    monkeypatch.setattr(github_action_runner, "PRAgent", FailingAgent)
+    monkeypatch.setattr(github_action_runner, "PRAgent", lambda **_kwargs: FailingAgent())
     _install_action_env(
         monkeypatch, tmp_path, _write_issue_comment_event(tmp_path, "User"), event_name="issue_comment"
     )
@@ -1247,7 +1243,7 @@ def test_command_returning_false_fails_action_even_with_gate_off(monkeypatch, tm
             handled.append((url, body))
             return body != ["/review"]
 
-    monkeypatch.setattr(github_action_runner, "PRAgent", FakeAgent)
+    monkeypatch.setattr(github_action_runner, "PRAgent", lambda **_kwargs: FakeAgent())
     settings = get_settings()
     settings.set("GITHUB_ACTION_CONFIG.FAIL_ON_COMMAND_ERRORS", "false")
     _install_action_env(monkeypatch, tmp_path, _write_synchronize_event(tmp_path))
@@ -1390,7 +1386,7 @@ def test_skipped_unconfigured_review_state_stays_green(monkeypatch, tmp_path, re
         async def handle_request(self, url, body, notify=None):
             handled.append((url, body))
 
-    monkeypatch.setattr(github_action_runner, "PRAgent", FakeAgent)
+    monkeypatch.setattr(github_action_runner, "PRAgent", lambda **_kwargs: FakeAgent())
     _install_action_env(
         monkeypatch, tmp_path, _write_review_event(tmp_path, "approved"), event_name="pull_request_review"
     )
@@ -2127,7 +2123,7 @@ def _stub_auto_commands(monkeypatch, tmp_path):
 
     def make_command(name):
         class ProviderCommand:
-            def __init__(self, pr_url):
+            def __init__(self, pr_url, **_kwargs):
                 self.provider = get_git_provider_with_context(pr_url)
 
             async def run(self):
@@ -2156,7 +2152,7 @@ def _stub_push_commands(monkeypatch, tmp_path):
             provider = get_git_provider_with_context(url)
             handled.append((body[0], provider.diff_resets, provider.pr_refreshes))
 
-    monkeypatch.setattr(github_action_runner, "PRAgent", FakeAgent)
+    monkeypatch.setattr(github_action_runner, "PRAgent", lambda **_kwargs: FakeAgent())
     return created, handled
 
 
@@ -2243,7 +2239,7 @@ async def test_comment_command_builds_one_provider_for_settings_reaction_and_com
             notify()  # and acknowledges the comment once it accepts the command
 
     monkeypatch.setattr(github_action_runner, "apply_repo_settings", apply_repo_settings)
-    monkeypatch.setattr(github_action_runner, "PRAgent", FakeAgent)
+    monkeypatch.setattr(github_action_runner, "PRAgent", lambda **_kwargs: FakeAgent())
 
     await github_action_runner._run_action_and_drain()
 
@@ -2264,9 +2260,9 @@ def test_repo_settings_load_from_the_url_the_commands_use(event_name, payload, e
     assert github_action_runner._settings_pr_url(payload, event_name) == expected
 
 
-@pytest.mark.parametrize("native,labelled", [(False, False), (True, False), (True, True)])
-async def test_action_scopes_callback_ownership_and_labels(monkeypatch, native, labelled):
-    settings, drain = config_loader.global_settings, AsyncMock()
+@pytest.mark.parametrize("labelled", [False, True])
+async def test_action_scopes_callback_ownership_and_labels(monkeypatch, labelled):
+    settings = config_loader.global_settings
     tracing, host_scope = Mock(), MagicMock()
     host_scope.__aenter__.return_value = tracing
     host_tracing = Mock(return_value=host_scope)
@@ -2275,38 +2271,34 @@ async def test_action_scopes_callback_ownership_and_labels(monkeypatch, native, 
     @contextmanager
     def scope():
         with base_scope():
-            get_settings().set("litellm.enable_callbacks", not labelled)
+            get_settings().set("ai.enable_callbacks", not labelled)
             yield
 
     async def run_action():
-        get_settings().set("litellm.callback_timeout_seconds", 7)
+        get_settings().set("ai.callback_timeout_seconds", 7)
         binding = tracing.labelled.return_value if labelled else tracing
         command = github_action_runner._command_name('"/Ask" what does #123 do?')
-        assert github_action_runner._native_handler(command) is (binding if native else None)
+        assert github_action_runner._native_handler(command) is binding
 
-    monkeypatch.setitem(settings.litellm, "enable_callbacks", labelled)
+    monkeypatch.setitem(settings.ai, "enable_callbacks", labelled)
     monkeypatch.setitem(settings.config, "git_provider", "github")
     monkeypatch.setattr("pr_agent.telemetry.attempt_tracing.host_attempt_tracing", host_tracing)
     monkeypatch.setattr(github_action_runner, "_action_settings_scope", scope)
     monkeypatch.setattr(github_action_runner, "get_version", lambda: "1.2.3")
     monkeypatch.setattr(github_action_runner, "run_action", run_action)
-    monkeypatch.setattr(github_action_runner, "litellm_callbacks_registered", lambda: True)
-    monkeypatch.setattr(github_action_runner, "drain_litellm_callbacks", drain)
     prior = github_action_runner._NativeRun(lambda tracing: object(), None, False)
     monkeypatch.setattr(github_action_runner, "_native_run", ContextVar("test_native_run", default=prior))
-    await github_action_runner._run_action_and_drain(native_handler=(lambda binding: binding) if native else None)
+    await github_action_runner._run_action_and_drain(native_handler=lambda binding: binding)
     assert github_action_runner._native_run.get() is prior
-    assert host_tracing.call_count == host_scope.__aexit__.await_count == int(native)
-    if native:
-        assert host_tracing.call_args.args[1] is settings
-    assert drain.await_args_list == ([] if native else [call(7)])
-    assert settings.litellm.get("callback_timeout_seconds") != 7
+    assert host_tracing.call_count == host_scope.__aexit__.await_count == 1
+    assert host_tracing.call_args.args[1] is settings
+    assert settings.ai.get("callback_timeout_seconds") != 7
     assert tracing.labelled.call_args_list == ([call("ask", ("github", "ask", "version:1.2.3"))] if labelled else [])
 
 
 @pytest.mark.asyncio
 async def test_trusted_host_settings_reach_the_settings_the_run_is_copied_from(monkeypatch):
-    # The options LiteLLM reads from the process-wide settings must still see the trusted host layer,
+    # Model settings read from the process-wide scope must still see the trusted host layer,
     # and the run's own apply_repo_settings() must reuse the payload instead of fetching it again.
     get_settings().get("config")  # Initialize Dynaconf before copying its loaded sections.
     settings = copy.deepcopy(get_settings())
@@ -2318,21 +2310,21 @@ async def test_trusted_host_settings_reach_the_settings_the_run_is_copied_from(m
 
     def urlopen(request, timeout):
         fetches.append(request.full_url)
-        return io.BytesIO(b'[litellm]\nsuccess_callback = ["langsmith"]\n')
+        return io.BytesIO(b'[ai]\nsuccess_callback = ["langsmith"]\n')
 
     monkeypatch.setattr(git_utils, "urlopen", urlopen)
     seen = []
 
     async def run_action():
         git_utils.apply_host_settings()  # apply_repo_settings() applies the host layer first
-        seen.append(get_settings().litellm.get("success_callback"))
+        seen.append(get_settings().ai.get("success_callback"))
 
     monkeypatch.setattr(github_action_runner, "run_action", run_action)
 
     await github_action_runner._run_action_and_drain()
 
     assert seen == [["langsmith"]]
-    assert settings.litellm.get("success_callback") == ["langsmith"]
+    assert settings.ai.get("success_callback") == ["langsmith"]
     assert fetches == [host_url]
 
 
@@ -2440,8 +2432,8 @@ async def test_disable_auto_feedback_skips_automatic_events_and_key_gate(
     )
     monkeypatch.setattr(
         github_action_runner,
-        "missing_provider_key_env_vars",
-        lambda: ("openai", ("OPENAI_API_KEY",)),
+        "missing_native_credential",
+        lambda: MissingCredentialError("openai", ("OPENAI_API_KEY",)),
     )
     runs = []
 

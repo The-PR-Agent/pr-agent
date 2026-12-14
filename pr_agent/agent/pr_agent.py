@@ -1,8 +1,8 @@
 import asyncio
 import copy
 import json
+import os
 import shlex
-import sys
 import tomllib
 from contextlib import asynccontextmanager, contextmanager
 from functools import lru_cache, partial
@@ -23,6 +23,7 @@ from pr_agent.algo.comment_identity import (
 )
 from pr_agent.algo.i18n import t
 from pr_agent.algo.run_details import command_failed, get_run_details, init_run_details
+from pr_agent.algo.run_output import get_version
 from pr_agent.algo.setting_utils import _as_bool_setting
 from pr_agent.algo.utils import _fix_key_value, update_settings_from_args
 from pr_agent.commands.pr_description import PRDescription
@@ -334,21 +335,18 @@ def response_language_instructions():
 
 
 _command_initialization_locks = {}
-_LITELLM_HANDLER_MODULE = "pr_agent.algo.ai_handlers.litellm_ai_handler"
 _SHIPPING_HANDLER = object()
 
 
 def load_default_ai_handler():
-    """Import the shipping LiteLLM handler on first use, so injected handlers never load LiteLLM."""
-    from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
-
-    return LiteLLMAIHandler
+    """Load the native handler factory without capturing request settings."""
+    return native_handler_factory(None)
 
 
-def __getattr__(name):
-    if name == "LiteLLMAIHandler":
-        return load_default_ai_handler()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+def native_handler_factory(tracing):
+    from pr_agent.algo.ai_handlers.agent_ai_handler import AgentAIHandler
+
+    return partial(AgentAIHandler.from_settings, tracing=tracing)
 
 
 @asynccontextmanager
@@ -370,30 +368,41 @@ async def _serialize_command_initialization(pr_url):
 
 class PRAgent:
     def __init__(self, ai_handler: partial[BaseAiHandler,] = _SHIPPING_HANDLER):
-        if ai_handler is _SHIPPING_HANDLER:
+        self._uses_default_ai_handler = ai_handler is _SHIPPING_HANDLER
+        if self._uses_default_ai_handler:
             ai_handler = load_default_ai_handler()
         self.ai_handler = ai_handler  # handler factory passed to each command when it is instantiated
 
-    async def _create_command(self, command_class, pr_url, **kwargs):
+    @asynccontextmanager
+    async def _command_ai_handler(self, action, git_provider):
+        if not self._uses_default_ai_handler:
+            yield self.ai_handler
+            return
+
+        from pr_agent.telemetry.attempt_tracing import host_attempt_tracing
+
+        labels = {}
+        if _as_bool_setting(global_settings.get("AI.ENABLE_CALLBACKS", False), setting_name="AI.ENABLE_CALLBACKS"):
+            labels = {"run_name": action, "tags": (git_provider, action, f"version:{get_version()}")}
+        async with host_attempt_tracing(os.environ, global_settings, **labels) as tracing:
+            yield self.ai_handler if tracing is None else native_handler_factory(tracing)
+
+    async def _create_command(self, command_class, pr_url, *, ai_handler=None, **kwargs):
         """Offload eligible command setup while preserving its cancellation boundary."""
+        handler_factory = self.ai_handler if ai_handler is None else ai_handler
         if get_settings() is global_settings or command_class not in (
             PRReviewer, PRDescription, PRQuestions
         ):
             # Preserve shared settings and other commands' existing initialization
             # (some constructors also update external indexes).
-            return command_class(pr_url, ai_handler=self.ai_handler, **kwargs)
+            return command_class(pr_url, ai_handler=handler_factory, **kwargs)
 
         async with _serialize_command_initialization(pr_url):
-            # The shipping class can be the handler only once its module is imported.
-            shipping_module = sys.modules.get(_LITELLM_HANDLER_MODULE)
-            shipping = globals().get(
-                "LiteLLMAIHandler", getattr(shipping_module, "LiteLLMAIHandler", _SHIPPING_HANDLER),
-            )
-            if self.ai_handler is not shipping:
+            if not self._uses_default_ai_handler:
                 # Injected factories may require the calling event loop.
-                return command_class(pr_url, ai_handler=self.ai_handler, **kwargs)
+                return command_class(pr_url, ai_handler=handler_factory, **kwargs)
 
-            task = asyncio.create_task(asyncio.to_thread(command_class, pr_url, ai_handler=self.ai_handler, **kwargs))
+            task = asyncio.create_task(asyncio.to_thread(command_class, pr_url, ai_handler=handler_factory, **kwargs))
             cancelled = None
             while True:
                 try:
@@ -549,8 +558,11 @@ class PRAgent:
                 if action in _IMPROVE_ALIASES:
                     get_logger().warning(f"/{action} now runs /review")
                     command_kwargs["alias_notice"] = t("improve.alias_notice")
-                command = await self._create_command(command2class[action], pr_url, args=args, **command_kwargs)
-                result = await command.run()
+                async with self._command_ai_handler(action, _git_provider) as ai_handler:
+                    command = await self._create_command(
+                        command2class[action], pr_url, ai_handler=ai_handler, args=args, **command_kwargs,
+                    )
+                    result = await command.run()
                 if action == "add_docs" and result is False:
                     span.set_status(StatusCode.ERROR)
                     span.set_attribute("error.type", "documentation_publication_failed")

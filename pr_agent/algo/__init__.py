@@ -391,20 +391,6 @@ MAX_TOKENS = {
 }
 
 
-OPENROUTER_ROUTER_MODEL_ALIASES = {
-    "openrouter/auto": "openrouter/openrouter/auto",
-    "openrouter/free": "openrouter/openrouter/free",
-    "openrouter/fusion": "openrouter/openrouter/fusion",
-    "openrouter/pareto-code": "openrouter/openrouter/pareto-code",
-}
-
-
-def normalize_litellm_model(model: str, custom_llm_provider: str = "") -> str:
-    if custom_llm_provider.strip().lower() not in ("", "openrouter"):
-        return model
-    return OPENROUTER_ROUTER_MODEL_ALIASES.get(model, model)
-
-
 USER_MESSAGE_ONLY_MODELS = [
     "deepseek/deepseek-reasoner",
     "o1-mini",

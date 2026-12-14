@@ -1,73 +1,23 @@
-"""Exercise MOSAICO's span filtering and correlation with the installed Langfuse SDK."""
+"""Verify that the native app owns tracing without installing an ambient provider."""
 
-import httpx
 import langfuse
-from langfuse._client.resource_manager import LangfuseResourceManager
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.sdk.trace.sampling import ALWAYS_ON
+from opentelemetry import trace
 
-from pr_agent.mosaico import server
-from pr_agent.mosaico.observability import AGENT_NAME, langfuse_span
+from pr_agent.mosaico import native, server
 
 
-def test_langfuse_exports_existing_spans_and_preserves_trace_context(monkeypatch):
-    monkeypatch.setenv("LANGFUSE_TRACING_ENABLED", "true")
-    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
-    exporter = InMemorySpanExporter()
-    provider = TracerProvider(sampler=ALWAYS_ON, shutdown_on_exit=False)
-    real_langfuse = langfuse.Langfuse
-    clients = []
-    monkeypatch.setattr(LangfuseResourceManager, "_instances", {})  # Langfuse caches clients by public key.
-    monkeypatch.setattr(server, "_legacy_langfuse_initialized", False)
-    monkeypatch.setattr(server, "langfuse_env_present", lambda: True)
+async def test_native_app_does_not_construct_an_ambient_langfuse_client(monkeypatch):
+    monkeypatch.setenv("LANGFUSE_HOST", "https://langfuse.invalid")
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-fixture")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-fixture")
+    monkeypatch.setattr(native, "global_settings", {"AI.SUCCESS_CALLBACK": ["langfuse_otel"]})
+    provider = trace.get_tracer_provider()
 
-    with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json={}))) as http_client:
-        def create_client(**kwargs):
-            client = real_langfuse(
-                public_key="pk-lf-mosaico-export-test",
-                secret_key="sk-lf-test-only",
-                base_url="http://localhost:4318",
-                tracer_provider=provider,
-                span_exporter=exporter,
-                httpx_client=http_client,
-                tracing_enabled=True,
-                sample_rate=1.0,
-                **kwargs,
-            )
-            clients.append(client)
-            return client
+    def unexpected_client(**_kwargs):
+        raise AssertionError("native app constructed an ambient Langfuse client")
 
-        monkeypatch.setattr(langfuse, "Langfuse", create_client)
-        try:
-            server.build_app()
-            assert len(clients) == 1, "MOSAICO must successfully initialize the real Langfuse SDK"
-            client = clients[0]
-            monkeypatch.setattr(langfuse, "get_client", lambda: client)
-            metadata = {
-                "mosaico-root-task-id": "123e4567-e89b-12d3-a456-426614174000",
-                "mosaico-super-task-id": "00112233-4455-6677-8899-aabbccddeeff",
-                "mosaico-root-task-name": "export-test",
-            }
-            with langfuse_span(metadata, "test-session"):
-                for scope in ("litellm", "framework", "a2a-python-sdk", "a2a-python-sdk-child"):
-                    with provider.get_tracer(scope).start_as_current_span(f"operation-{scope}"):
-                        pass
-
-            client.flush()
-            spans = {span.name: span for span in exporter.get_finished_spans()}
-            assert set(spans) == {
-                AGENT_NAME, "operation-litellm", "operation-framework", "operation-a2a-python-sdk-child"
-            }
-            root = spans[AGENT_NAME]
-            assert root.context.trace_id == int("123e4567e89b12d3a456426614174000", 16)
-            assert root.parent.span_id == int("8899aabbccddeeff", 16)
-            assert root.attributes["session.id"] == "test-session"
-            assert root.attributes["langfuse.trace.name"] == "export-test"
-            for name in ("litellm", "framework", "a2a-python-sdk-child"):
-                assert spans[f"operation-{name}"].context.trace_id == root.context.trace_id
-                assert spans[f"operation-{name}"].parent.span_id == root.context.span_id
-        finally:
-            for client in clients:
-                client.shutdown()
-            provider.shutdown()
+    monkeypatch.setattr(langfuse, "Langfuse", unexpected_client)
+    app = server.build_app()
+    async with app.router.lifespan_context(app):
+        assert trace.get_tracer_provider() is provider
+    assert trace.get_tracer_provider() is provider

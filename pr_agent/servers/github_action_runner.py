@@ -2,7 +2,6 @@ import asyncio
 import copy
 import json
 import os
-import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -14,6 +13,7 @@ from pr_agent.agent.pr_agent import (
     PRAgent,
     _normalize_boolean_settings,
     command2class,
+    native_handler_factory,
     parse_command,
     publish_incomplete_files_comment,
     response_language_instructions,
@@ -60,26 +60,6 @@ class _NativeRun:
 
 
 _native_run: ContextVar[_NativeRun | None] = ContextVar("pr_agent_action_native_run", default=None)
-
-
-def litellm_callbacks_registered():
-    if "litellm" not in sys.modules:
-        return False
-    from pr_agent.algo.ai_handlers.litellm_helpers import litellm_callbacks_registered as registered
-
-    return registered()
-
-
-async def drain_litellm_callbacks(timeout):
-    from pr_agent.algo.ai_handlers.litellm_helpers import drain_litellm_callbacks as drain
-
-    await drain(timeout)
-
-
-def missing_provider_key_env_vars():
-    from pr_agent.doctor import missing_provider_key_env_vars as missing
-
-    return missing()
 
 
 def missing_native_credential():
@@ -436,44 +416,19 @@ async def run_action():
         and isinstance(comment_body, str)
         and comment_body.strip().lower() in {"/help", "/config", "/settings"}
     )
-    # The staged native route checks the credential its own capture reports, never building LiteLLM's handler.
-    staged = _native_run.get() is not None
-    preflight = missing_native_credential if staged else missing_provider_key_env_vars
-    missing_key = preflight() if pr_url and not static_comment_command else None
+    missing_key = missing_native_credential() if pr_url and not static_comment_command else None
     if missing_key is not None:
         # Skip ignored automatic PR batches before enforcing a model key they do not need.
         if (GITHUB_EVENT_NAME in ("pull_request", "pull_request_target", "workflow_run")
                 and enforce_request_policy(pr_url, provider=settings_provider) is False):
             return
-        if staged:
-            state = "the placeholder" if missing_key.placeholder else "missing"
-            sources = missing_key.sources
-            if missing_key.provider in ("openai", "azure"):
-                sources = ("OPENAI_KEY", *sources)
-            raise SystemExit(
-                f"Stopping before any command runs: the '{missing_key.provider}' credential is {state}. "
-                f"Set {' or '.join(sources)} in provider settings or this workflow's env."
-            )
-        _provider, env_var_names = missing_key
-        # Raised, not printed, and rendered only from constant-table env var names and
-        # static text: CodeQL's clear-text-logging sinks (logging/print/stderr) never
-        # see anything derived near key handling, and the raise is not a sink itself.
-        from pr_agent.doctor import PROVIDER_AUTH_CORRECTIONS
-
-        correction = PROVIDER_AUTH_CORRECTIONS.get(env_var_names)
-        if correction is not None:
-            raise SystemExit(
-                f"Stopping before any command runs: {correction} 'pr-agent doctor' preflights the same check by hand."
-            )
-        key_hint = (
-            f"Set {' or '.join(env_var_names)} in this workflow's env."
-            if env_var_names
-            else "Replace the placeholder key in provider settings or workflow env."
-        )
+        state = "the placeholder" if missing_key.placeholder else "missing"
+        sources = missing_key.sources
+        if missing_key.provider in ("openai", "azure"):
+            sources = ("OPENAI_KEY", *sources)
         raise SystemExit(
-            "Stopping before any command runs: no usable API key for the active model's provider. "
-            f"{key_hint} "
-            "'pr-agent doctor' preflights the same check by hand."
+            f"Stopping before any command runs: the '{missing_key.provider}' credential is {state}. "
+            f"Set {' or '.join(sources)} in provider settings or this workflow's env."
         )
 
     # Handle pull request opened event
@@ -756,7 +711,7 @@ async def _run_native_action(native_handler):
     from pr_agent.telemetry.attempt_tracing import host_attempt_tracing
 
     host = get_settings(use_context=False)
-    labelled = _as_bool_setting(host.get("LITELLM.ENABLE_CALLBACKS", False), setting_name="LITELLM.ENABLE_CALLBACKS")
+    labelled = _as_bool_setting(host.get("AI.ENABLE_CALLBACKS", False), setting_name="AI.ENABLE_CALLBACKS")
     async with host_attempt_tracing(os.environ, host) as tracing:
         token = _native_run.set(_NativeRun(native_handler, tracing, labelled))
         try:
@@ -765,15 +720,8 @@ async def _run_native_action(native_handler):
             _native_run.reset(token)
 
 
-async def _run_action_and_drain(native_handler=None):
-    """
-    Run the action, then flush litellm's deferred callbacks before the loop closes.
-
-    Wrapping here rather than at the end of run_action() covers its many early
-    returns too, and keeps run_action() itself free of teardown concerns.
-    ``native_handler(tracing)`` is the staged native handler factory and the default None keeps LiteLLM. The native
-    route closes the tracing its handlers record with instead, and never drains LiteLLM's callbacks.
-    """
+async def _run_action_and_drain(native_handler=native_handler_factory):
+    """Run one Action with shared request settings and bounded model telemetry shutdown."""
     status = _ActionStatus()
     token = _action_status.set(status)
     native_token = _native_run.set(None)
@@ -782,18 +730,7 @@ async def _run_action_and_drain(native_handler=None):
         # One request scope per run, as in the webhook servers and CLI, lets the run's commands share the
         # GitHub provider and its PR, commit and file-content caches instead of rebuilding them per command.
         with _action_settings_scope():
-            try:
-                await (run_action() if native_handler is None else _run_native_action(native_handler))
-            finally:
-                if native_handler is None and litellm_callbacks_registered():
-                    from pr_agent.algo.ai_handlers.litellm_helpers import DEFAULT_CALLBACK_TIMEOUT_SECONDS
-
-                    await drain_litellm_callbacks(
-                        get_settings().litellm.get(
-                            "callback_timeout_seconds",
-                            DEFAULT_CALLBACK_TIMEOUT_SECONDS,
-                        )
-                    )
+            await _run_native_action(native_handler)
     finally:
         _native_run.reset(native_token)
         _action_status.reset(token)
@@ -806,7 +743,7 @@ def main():
     # github_app is no longer imported here, so its JSON logging setup does not
     # run; configure logging explicitly so the level and analytics filter work.
     setup_logger(level=get_settings().get("CONFIG.LOG_LEVEL", "INFO"))
-    asyncio.run(_run_action_and_drain())
+    asyncio.run(_run_action_and_drain(native_handler=native_handler_factory))
 
 
 if __name__ == '__main__':

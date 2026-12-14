@@ -9,7 +9,6 @@ Import applies MOSAICO environment settings and registers its Git provider. Lega
 the process-wide Langfuse client at build time. Native apps own their tracing in their lifespan.
 uvicorn.run is only invoked under __main__."""
 import os
-from threading import Lock
 
 from a2a.server.context import ServerCallContext
 from a2a.server.request_handlers import DefaultRequestHandler
@@ -31,11 +30,12 @@ from starlette_context.middleware import RawContextMiddleware
 # that chain completes before any get_settings() call below, avoiding a partial-init
 # circular import when server.py is the first module loaded (e.g. at test collection).
 import pr_agent.config_loader  # noqa: F401  (import-order load; do not remove)
+from pr_agent.agent.pr_agent import native_handler_factory
 from pr_agent.config_loader import get_settings
 from pr_agent.log import LoggingFormat, get_logger, setup_logger
 from pr_agent.mosaico.auth import MosaicoAuthenticationBackend, MosaicoCallContextBuilder, authentication_error
 from pr_agent.mosaico.card import build_agent_card
-from pr_agent.mosaico.env_bridge import apply_mosaico_env, langfuse_env_present
+from pr_agent.mosaico.env_bridge import apply_mosaico_env
 from pr_agent.mosaico.executor import PRAgentExecutor, health_check
 from pr_agent.mosaico.native import NativeRoute
 from pr_agent.mosaico.task_store import MosaicoTaskStore
@@ -44,8 +44,6 @@ from pr_agent.servers.request_body_limit import RequestBodyLimitMiddleware, get_
 HEALTH_PATH = "/health"
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 9000
-_legacy_langfuse_lock = Lock()
-_legacy_langfuse_initialized = False
 
 
 class MosaicoRequestHandler(DefaultRequestHandler):
@@ -84,37 +82,11 @@ def _configure_runtime() -> None:
     import pr_agent.mosaico.provider_registration  # noqa: F401
 
 
-def _configure_langfuse() -> None:
-    """Construct the Langfuse client ONCE with a2a transport spans suppressed.
-    No-op when creds are absent; degrades on any failure."""
-    if not langfuse_env_present():
-        return
-    try:
-        from langfuse import Langfuse
-        # Preserve pre-v4 export behavior while suppressing only A2A transport spans.
-        Langfuse(should_export_span=lambda span: (
-            span.instrumentation_scope is None or span.instrumentation_scope.name != "a2a-python-sdk"
-        ))
-        get_logger().info("MOSAICO: Langfuse client initialised (a2a-python-sdk spans blocked).")
-    except Exception as e:
-        get_logger().warning(f"MOSAICO: Langfuse client init failed (continuing untraced): {e}")
-
-
-def _configure_legacy_langfuse() -> None:
-    global _legacy_langfuse_initialized
-    with _legacy_langfuse_lock:
-        if not _legacy_langfuse_initialized:
-            _configure_langfuse()
-            _legacy_langfuse_initialized = True
-
-
-def build_app(native_handler=None):
+def build_app(native_handler=native_handler_factory):
     """Build the Starlette app: A2A card + JSONRPC routes + /health, with RawContextMiddleware on it (A2A 1.0).
 
-    ``native_handler(tracing)`` is the staged native handler factory, and None keeps the shipping handler."""
-    native = None if native_handler is None else NativeRoute(native_handler)
-    if native is None:
-        _configure_legacy_langfuse()
+    ``native_handler(tracing)`` provides the app's native handler factory."""
+    native = NativeRoute(native_handler)
     auth_backend = MosaicoAuthenticationBackend(get_settings().get("MOSAICO.BEARER_TOKENS", {}))
     card = build_agent_card(require_auth=auth_backend.enabled)
     executor = PRAgentExecutor(native=native)
@@ -133,7 +105,7 @@ def build_app(native_handler=None):
         *create_jsonrpc_routes(handler, rpc_url="/", context_builder=MosaicoCallContextBuilder()),
         Route(HEALTH_PATH, _health_route(native), methods=["GET"]),
     ]
-    return Starlette(routes=routes, lifespan=None if native is None else native.lifespan, middleware=[
+    return Starlette(routes=routes, lifespan=native.lifespan, middleware=[
         Middleware(AuthenticationMiddleware, backend=auth_backend, on_error=authentication_error),
         Middleware(RequestBodyLimitMiddleware, max_body_size=get_max_request_body_size()),
         Middleware(RawContextMiddleware),

@@ -1,9 +1,7 @@
-from types import SimpleNamespace
-
 import pytest
 
-import pr_agent.algo.ai_handlers.litellm_helpers as helpers
-from pr_agent.algo.ai_handlers.agent_ai_handler import _capture_service_tier
+from pr_agent.algo.ai_handlers.agent_ai_handler import _capture_openai_body_options
+from pr_agent.algo.ai_handlers.request_plan import merge_extra_body_options
 
 
 @pytest.mark.parametrize(("value", "options", "reason"), (
@@ -15,17 +13,15 @@ from pr_agent.algo.ai_handlers.agent_ai_handler import _capture_service_tier
     ('["service_tier"]', None, "must be a JSON object"),
     ("{invalid}", None, "invalid JSON"),
 ))
-def test_extra_body_options_preserve_or_merge_request(monkeypatch, value, options, reason):
-    settings = SimpleNamespace(litellm=SimpleNamespace(extra_body=value))
-    monkeypatch.setattr(helpers, "get_settings", lambda: settings)
+def test_extra_body_options_preserve_or_merge_request(value, options, reason):
     if reason is not None:
         kwargs = {"service_tier": "priority"}
         with pytest.raises(ValueError, match=reason):
-            helpers._process_litellm_extra_body(kwargs)
+            merge_extra_body_options(kwargs, value)
         assert kwargs == {"service_tier": "priority"}
     else:
         kwargs = {"extra_body": {"provider": {"only": ["a"]}}}
-        assert helpers._process_litellm_extra_body(kwargs) is kwargs
+        assert merge_extra_body_options(kwargs, value) is kwargs
         assert kwargs == {"extra_body": {"provider": {"only": ["a"]}}, **options}
         with pytest.raises(ValueError, match="EXTRA_BODY"):
-            _capture_service_tier(value)
+            _capture_openai_body_options(value, gateway=False)

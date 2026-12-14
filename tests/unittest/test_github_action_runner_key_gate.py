@@ -8,13 +8,12 @@ from unittest.mock import Mock
 import pytest
 from starlette_context import request_cycle_context
 
-from pr_agent import doctor, git_providers
+from pr_agent import git_providers
 from pr_agent.agent import pr_agent as pr_agent_module
 from pr_agent.algo.ai_handlers.completion_errors import MissingCredentialError
 from pr_agent.config_loader import get_settings
 from pr_agent.git_providers.github_provider import GithubProvider
 from pr_agent.servers import github_action_runner
-from tests.unittest._settings_helpers import restore_settings, snapshot_settings
 
 
 @pytest.fixture
@@ -62,17 +61,15 @@ def pr_comment_env(action_env_factory):
     return _factory
 
 
-@pytest.fixture(params=("legacy", "native"))
-def gate(request, monkeypatch):
-    """Fail the credential gate of the LiteLLM Action or the staged native one, recording each preflight in a list."""
-    calls, native = [], request.param == "native"
-    status = MissingCredentialError("openai", ("OPENAI.KEY", "OPENAI_API_KEY")) if native else (
-        "openai", ("OPENAI_API_KEY",))
+@pytest.fixture
+def gate(monkeypatch):
+    """Record native credential preflights and reject unexpected model construction."""
+    calls = []
+    status = MissingCredentialError("openai", ("OPENAI.KEY", "OPENAI_API_KEY"))
     ai_factory = Mock(side_effect=AssertionError("Preflight and static commands must not build a model handler"))
     run = github_action_runner._NativeRun(lambda tracing: ai_factory, None, False)
-    monkeypatch.setattr(github_action_runner, "_native_run", ContextVar("native", default=run if native else None))
-    gate_name = "missing_native_credential" if native else "missing_provider_key_env_vars"
-    monkeypatch.setattr(github_action_runner, gate_name, lambda: calls.append("gate") or status)
+    monkeypatch.setattr(github_action_runner, "_native_run", ContextVar("native", default=run))
+    monkeypatch.setattr(github_action_runner, "missing_native_credential", lambda: calls.append("gate") or status)
     return calls
 
 
@@ -94,7 +91,7 @@ async def test_static_pr_comments_render_without_model_key(monkeypatch, pr_comme
     ai_init = Mock(side_effect=AssertionError("Static commands must not initialize an AI handler"))
     monkeypatch.setattr(github_action_runner, "apply_repo_settings", lambda url: None)
     monkeypatch.setattr(pr_agent_module, "apply_repo_settings", lambda url: None)
-    monkeypatch.setattr(pr_agent_module.LiteLLMAIHandler, "__init__", ai_init)
+    monkeypatch.setattr("pr_agent.algo.ai_handlers.agent_ai_handler.AgentAIHandler.from_settings", ai_init)
     monkeypatch.setitem(git_providers._GIT_PROVIDERS, "github", StaticProvider)
     monkeypatch.setitem(get_settings().config, "git_provider", "github")
     monkeypatch.setitem(get_settings().config, "publish_output", True)
@@ -129,18 +126,11 @@ async def test_static_pr_comments_still_require_github_token(monkeypatch, pr_com
         await github_action_runner.run_action()
 
 
-async def test_placeholder_without_known_env_names_has_actionable_guidance(monkeypatch, action_env):
-    monkeypatch.setattr(
-        github_action_runner, "missing_provider_key_env_vars",
-        lambda: ("unlisted_provider", ()),
-    )
-
-    with pytest.raises(SystemExit) as error:
+async def test_placeholder_names_the_native_credential_source(monkeypatch, action_env):
+    status = MissingCredentialError("openai", ("OPENAI.KEY", "OPENAI_API_KEY"), placeholder=True)
+    monkeypatch.setattr(github_action_runner, "missing_native_credential", lambda: status)
+    with pytest.raises(SystemExit, match="credential is the placeholder.*OPENAI_API_KEY"):
         await github_action_runner.run_action()
-
-    message = str(error.value)
-    assert "Replace the placeholder key in provider settings or workflow env." in message
-    assert "Set  in this workflow" not in message
 
 
 @pytest.mark.parametrize(
@@ -260,7 +250,7 @@ async def test_inline_command_comments_keep_setup_before_line_conversion(monkeyp
     order = []
     converted = ["/ask_line", "Why?"]
     monkeypatch.setattr(github_action_runner, "apply_repo_settings", lambda url: order.append("repo_settings"))
-    monkeypatch.setattr(github_action_runner, "missing_provider_key_env_vars", lambda: order.append("gate"))
+    monkeypatch.setattr(github_action_runner, "missing_native_credential", lambda: order.append("gate"))
     monkeypatch.setattr(github_action_runner, "_inject_artifact_context", lambda: None)
 
     def convert_line_comment(event, comment_body):
@@ -290,83 +280,6 @@ async def test_inline_command_comments_keep_setup_before_line_conversion(monkeyp
     else:
         expected.append(("dispatch", body))
     assert order == expected
-
-
-@pytest.mark.parametrize("provider", ["watsonx", "watsonx_text"])
-@pytest.mark.parametrize(
-    ("source", "value"),
-    [
-        ("LITELLM.EXTRA_HEADERS.Authorization", ""),
-        ("LITELLM.EXTRA_HEADERS.Authorization", "Bearer"),
-        ("LITELLM.EXTRA_HEADERS.Authorization", "Bearer dummy_key"),
-        ("LITELLM.EXTRA_HEADERS.Authorization", "ZenApiKey dummy_key"),
-        ("WATSONX_TOKEN", "dummy_key"),
-        ("WATSONX_ZENAPIKEY", "dummy_key"),
-    ],
-)
-async def test_watsonx_gate_names_the_override_that_must_be_corrected(
-    monkeypatch, action_env, capsys, provider, source, value,
-):
-    from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
-
-    # Watsonx's authentication checks must not trigger unrelated AWS discovery.
-    monkeypatch.setattr(LiteLLMAIHandler, "_initialize_aws_request_credentials", lambda self, settings: None)
-    settings = get_settings()
-    snapshot = snapshot_settings((
-        "config.model", "litellm.custom_llm_provider", "litellm.extra_headers",
-        "openai.api_type", "openai.org", "watsonx", "watsonx_text",
-        "github.user_token", "github.deployment_type", "github_action_config.enable_output",
-    ))
-    secret = "synthetic-native-key-not-for-diagnostics"
-    dispatches = []
-
-    async def run_command(*args):
-        dispatches.append(args)
-
-    try:
-        for key in ("watsonx", "watsonx_text"):
-            settings.set(key, {})
-        settings.set("config.model", f"{provider}/ibm/granite-3-8b-instruct")
-        for key in ("litellm.custom_llm_provider", "litellm.extra_headers", "openai.api_type"):
-            settings.set(key, None)
-        for name in ("WATSONX_APIKEY", "WATSONX_API_KEY", "WX_API_KEY", "WATSONX_TOKEN", "WATSONX_ZENAPIKEY"):
-            monkeypatch.delenv(name, raising=False)
-        monkeypatch.setenv("WATSONX_APIKEY", secret)
-        monkeypatch.setenv("WATSONX_URL", "https://watsonx.example")
-        if source == "LITELLM.EXTRA_HEADERS.Authorization":
-            headers = {"authorization": value, "X-Private": secret}
-            if value == "Bearer dummy_key":
-                headers = {"Authorization": "Bearer valid-earlier-entry", **headers}
-            settings.set("litellm.extra_headers", json.dumps(headers))
-        else:
-            monkeypatch.setenv(source, value)
-        monkeypatch.setattr(github_action_runner, "apply_repo_settings", lambda url: None)
-        monkeypatch.setattr(github_action_runner, "enforce_request_policy", lambda *args, **kwargs: True)
-        monkeypatch.setattr(github_action_runner, "_run_auto_command", run_command)
-
-        # Use the real handler and shared gate; a valid native key cannot fix an overriding credential.
-        assert doctor.missing_provider_key_env_vars() == (provider, (source,))
-        with pytest.raises(SystemExit) as error:
-            await github_action_runner.run_action()
-        message = str(error.value)
-        if source == "LITELLM.EXTRA_HEADERS.Authorization":
-            assert "last case-insensitive Authorization entry in LITELLM.EXTRA_HEADERS" in message
-        else:
-            assert f"Correct or remove {source}" in message
-        assert "Set WATSONX_API" not in message
-        assert secret not in message
-        assert dispatches == []
-        output = capsys.readouterr()
-        assert secret not in output.out + output.err
-
-        # Removing the indicated source allows the already-present native key to be used.
-        if source == "LITELLM.EXTRA_HEADERS.Authorization":
-            settings.set("litellm.extra_headers", None)
-        else:
-            monkeypatch.delenv(source)
-        assert doctor.missing_provider_key_env_vars() is None
-    finally:
-        restore_settings(snapshot)
 
 
 @pytest.mark.parametrize("locale_encoding", ["cp1252", "ascii"])

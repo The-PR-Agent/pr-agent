@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 
     from pr_agent.algo.ai_handlers.completion_results import CompletionResult
     from pr_agent.algo.ai_handlers.request_plan import CompletionRequest, CompletionRoute
+    from pr_agent.telemetry.attempt_tracing import AttemptTracing
 
 _DEFAULT_MAX_TOKENS = 128_000
 _MESSAGES_VERSION = "2023-06-01"
@@ -239,6 +240,7 @@ async def complete_anthropic_messages(
     auth_token: str | None,
     extra_headers: Mapping[str, str] | None,
     http_client_factory: Callable[[], AsyncClient],
+    tracing: AttemptTracing | None = None,
 ) -> tuple[CompletionResult, UsageMetadata | None]:
     """Use the caller's async client and resolved credentials for plain text Messages."""
     import anthropic
@@ -396,6 +398,8 @@ async def complete_anthropic_messages(
     try:
         return await complete_agent_attempt(
             request.model, messages, http_client_factory=http_client_factory, build_model=build_model,
+            provider=route.provider if tracing is not None else None, tracing=tracing,
+            temperature=request.temperature, streaming=request.streaming,
             estimate_cost=partial(estimate_anthropic_messages_cost, request, base_url, credential, extra_headers),
             cache_usage_key="usage",
         )

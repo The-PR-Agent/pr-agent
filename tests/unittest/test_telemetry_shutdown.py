@@ -172,7 +172,7 @@ async def test_private_tracer_owner_closes_once_and_drains_in_isolation(monkeypa
     if smith:
         host = {"LANGSMITH_BASE_URL": "https://sink.invalid/relay", "LANGSMITH_API_KEY": "fixture-key",
                 "LANGSMITH_TENANT_ID": "fixture-tenant", "LANGSMITH_PROJECT": "fixture-project"}
-        selection = {"LITELLM.SUCCESS_CALLBACK": ["langsmith"]}
+        selection = {"AI.SUCCESS_CALLBACK": ["langsmith"]}
         assert not hasattr(LangSmithRunExporter, "from_host_environment")
         open_tracing = langsmith_attempt.open_langsmith_tracing
         assert open_tracing(host, {}, timeout=1) is None

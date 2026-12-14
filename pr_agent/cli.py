@@ -12,7 +12,7 @@ import yaml
 from starlette_context import context
 
 from pr_agent.agent.command_registry import COMMAND_SPECS
-from pr_agent.agent.pr_agent import PRAgent, commands, parse_command
+from pr_agent.agent.pr_agent import PRAgent, commands, native_handler_factory, parse_command
 from pr_agent.agent.request_policy import RequestOutcome
 from pr_agent.algo.artifacts import inject_artifact_context
 from pr_agent.algo.review_json_output import (
@@ -241,26 +241,9 @@ async def run_doctor_checks():
     return await checks()
 
 
-def litellm_callbacks_registered():
-    if "litellm" not in sys.modules:
-        return False
-    from pr_agent.algo.ai_handlers.litellm_helpers import litellm_callbacks_registered as registered
-
-    return registered()
-
-
-async def drain_litellm_callbacks(timeout):
-    from pr_agent.algo.ai_handlers.litellm_helpers import drain_litellm_callbacks as drain
-
-    await drain(timeout)
-
-
 @asynccontextmanager
 async def _agent_scope(native_handler, command):
-    """Yield the command's agent; the staged native route also owns and closes the tracing its handler records with."""
-    if native_handler is None:
-        yield PRAgent()
-        return
+    """Own the command's model tracing for the duration of the agent scope."""
     from pr_agent.algo.setting_utils import _as_bool_setting
     from pr_agent.telemetry.attempt_tracing import callback_control_settings, host_attempt_tracing
 
@@ -269,13 +252,13 @@ async def _agent_scope(native_handler, command):
     controls = await callback_control_settings(global_settings)
     labels = {}
     if _as_bool_setting(
-        controls.get("LITELLM.ENABLE_CALLBACKS", False), setting_name="LITELLM.ENABLE_CALLBACKS"
+        controls.get("AI.ENABLE_CALLBACKS", False), setting_name="AI.ENABLE_CALLBACKS"
     ):
         provider = get_settings().config.git_provider
         labels = {"run_name": command, "tags": (provider, command, f"version:{get_version()}")}
     async with host_attempt_tracing(
         os.environ, global_settings,
-        callback_timeout_seconds=controls.get("LITELLM.CALLBACK_TIMEOUT_SECONDS"), **labels,
+        callback_timeout_seconds=controls.get("AI.CALLBACK_TIMEOUT_SECONDS"), **labels,
     ) as tracing:
         yield PRAgent(ai_handler=native_handler(tracing))
 
@@ -289,8 +272,8 @@ def run_command(pr_url, command):
     return run(args=args)
 
 
-def run(inargs=None, args=None, *, native_handler=None):
-    """Run one command; ``native_handler(tracing)`` is the staged native handler factory, and None keeps LiteLLM."""
+def run(inargs=None, args=None, *, native_handler=native_handler_factory):
+    """Run one command with the native handler factory."""
     parser = set_parser()
     if not args:
         args = parser.parse_args(inargs)
@@ -386,17 +369,6 @@ def run(inargs=None, args=None, *, native_handler=None):
             if result is RequestOutcome.SKIPPED:
                 # No command ran, so there are no command callbacks or failures to drain.
                 return RequestOutcome.SKIPPED, False, None
-
-            # litellm defers its success/failure callbacks onto the event loop, which
-            # asyncio.run() below tears down the moment this coroutine returns. Give
-            # them a chance to run first, or they are silently dropped.
-            if native_handler is None and litellm_callbacks_registered():
-                from pr_agent.algo.ai_handlers.litellm_helpers import DEFAULT_CALLBACK_TIMEOUT_SECONDS
-
-                get_logger().debug("Waiting for event queue to complete")
-                await drain_litellm_callbacks(
-                    get_settings().litellm.get("callback_timeout_seconds", DEFAULT_CALLBACK_TIMEOUT_SECONDS)
-                )
 
             return (
                 result,
