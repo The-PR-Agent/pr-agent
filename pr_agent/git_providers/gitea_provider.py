@@ -3,6 +3,7 @@ import io
 import json
 from collections import Counter
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote, urlparse
 
@@ -10,7 +11,11 @@ import giteapy
 from giteapy.rest import ApiException
 
 from pr_agent.agent.request_policy import policy_metadata, policy_value
-from pr_agent.algo.comment_identity import PRCommandNoticeIdentity
+from pr_agent.algo.comment_identity import (
+    PRCommandNoticeIdentity,
+    comment_matches_any_identity,
+    get_pr_review_comment_identifiers,
+)
 from pr_agent.algo.file_filter import filter_ignored
 from pr_agent.algo.git_patch_processing import (
     NO_NEWLINE_AT_EOF_MARKER,
@@ -23,7 +28,7 @@ from pr_agent.algo.language_handler import is_valid_file
 from pr_agent.algo.setting_utils import _as_bool_setting
 from pr_agent.algo.token_budget import clip_tokens
 from pr_agent.algo.types import EDIT_TYPE
-from pr_agent.algo.utils import find_line_number_of_relevant_line_in_file
+from pr_agent.algo.utils import find_line_number_of_relevant_line_in_file, load_large_diff
 from pr_agent.config_loader import get_settings
 from pr_agent.git_providers.git_provider import (
     MAX_FILES_ALLOWED_FULL,
@@ -116,6 +121,25 @@ class IncompleteGiteaPullRequestFilesError(IncompleteProviderPullRequestFilesErr
     notice_marker = PRCommandNoticeIdentity.INCOMPLETE_GITEA_FILES.value
 
 
+def _comment_attr(obj, name):
+    """Read a field from a giteapy model or a raw dict."""
+    return obj.get(name) if isinstance(obj, Mapping) else getattr(obj, name, None)
+
+
+def _parse_iso_datetime(value) -> datetime | None:
+    """Parse an API timestamp (str or datetime) into an aware datetime, or None."""
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
 class _GiteaCommitAdapter:
     """Mimics PyGithub `Commit` shape (.sha, .html_url) over a raw Gitea commit payload."""
 
@@ -126,6 +150,19 @@ class _GiteaCommitAdapter:
         commit = raw.get("commit")
         message = commit.get("message") if isinstance(commit, Mapping) else None
         self.message = message if isinstance(message, str) and message.strip() else ""
+        parents = raw.get("parents")
+        self.parents = tuple(
+            parent.get("sha", "") for parent in parents if isinstance(parent, Mapping)
+        ) if isinstance(parents, list) else None
+        # Rebasing rewrites the commit but keeps the author date, so anchor on the committer date.
+        self.timeline_date = None
+        if isinstance(commit, Mapping):
+            for role in ("committer", "author"):
+                person = commit.get(role)
+                date = _parse_iso_datetime(person.get("date")) if isinstance(person, Mapping) else None
+                if date is not None:
+                    self.timeline_date = date
+                    break
 
 
 def _with_default_request_timeout(call_api):
@@ -761,10 +798,127 @@ class GiteaProvider(GitProvider):
         return self.repo_api.get_file_content(
             owner=self.owner,
             repo=self.repo,
-            commit_sha=self.last_commit.sha if self.last_commit else self.sha,
+            commit_sha=getattr(getattr(self, "incremental", None), "last_seen_commit_sha", None)
+            or (self.last_commit.sha if self.last_commit else self.sha),
             filepath=filename,
             propagate_errors=True,
         )
+
+    def get_incremental_commits(self, incremental: IncrementalPR | None = None):
+        """Select the commits pushed since the previous PR-Agent review (`/review -i`).
+
+        Any inconsistency falls back to a full review, never to a wrong partial one.
+        """
+        self.diff_files = None
+        self.incremental = incremental if incremental is not None else IncrementalPR(False)
+        self.unreviewed_files_map = dict()
+        self.unreviewed_rename_sources = []
+        if self.incremental.is_incremental:
+            try:
+                self._get_incremental_commits()
+            except Exception as e:
+                self.logger.warning(f"Incremental review unavailable ({e}); falling back to a full review")
+                self.incremental.is_incremental = False
+                self.unreviewed_files_map = dict()
+                self.unreviewed_rename_sources = []
+
+    def _get_incremental_commits(self):
+        if not self.pr_commits:
+            self._set_pr_commits()
+        if not self.pr_commits or self.pr_commits[-1].sha != self.sha:
+            self.logger.info("PR commit list inconsistent with the head; falling back to a full review")
+            self.incremental.is_incremental = False
+            return
+
+        self.previous_review = self.get_previous_review(full=True, incremental=True)
+        if not self.previous_review:
+            self.logger.info("No previous review found, will review the entire PR")
+            self.incremental.is_incremental = False
+            return
+
+        commits_range = self.get_commit_range()
+        self.incremental.commits_range = commits_range
+        if commits_range and self.incremental.last_seen_commit is None:
+            self.logger.info("No commit predates the previous review; falling back to a full review")
+            self.incremental.is_incremental = False
+            return
+        if not commits_range:
+            # Nothing new since the last review; keep the incremental flag so callers can report that.
+            return
+        self.incremental.head_sha = self.sha
+        for commit in commits_range:
+            if commit.parents is None or len(commit.parents) > 1:
+                self.logger.info(f"Skipping merge commit {commit.sha}")
+                continue
+            for file in self.repo_api.get_commit_files(self.owner, self.repo, commit.sha):
+                filename = file.get("filename")
+                if not filename:
+                    continue
+                previous = file.get("previous_filename")
+                if previous and previous not in self.unreviewed_rename_sources:
+                    self.unreviewed_rename_sources.append(previous)
+                self.unreviewed_files_map[filename] = file
+
+    def get_previous_review(self, *, full: bool, incremental: bool):
+        if not (full or incremental):
+            raise ValueError("At least one of full or incremental must be True")
+        comments = self.get_issue_comments()
+        identifiers = get_pr_review_comment_identifiers(full=full, incremental=incremental)
+        for comment in reversed(comments):
+            body = comment.get("body") if isinstance(comment, dict) else getattr(comment, "body", "")
+            if not isinstance(body, str) or not comment_matches_any_identity(body, identifiers):
+                continue
+            try:
+                if self.is_comment_authored_by_pr_agent(comment):
+                    return comment
+            except RuntimeError:
+                self.logger.debug("Could not verify the author of a Gitea review anchor")
+        return None
+
+    def get_commit_range(self):
+        created = _comment_attr(self.previous_review, "created_at")
+        last_review_time = _parse_iso_datetime(created)
+        if last_review_time is None:
+            raise RuntimeError("previous review has no usable timestamp")
+        first_new_index = None
+        for index in range(len(self.pr_commits) - 1, -1, -1):
+            commit = self.pr_commits[index]
+            if commit.timeline_date is None:
+                raise RuntimeError(f"commit {commit.sha} has no date")
+            if commit.timeline_date > last_review_time:
+                self.incremental.first_new_commit = commit
+                first_new_index = index
+            else:
+                self.incremental.last_seen_commit = commit
+                break
+        return self.pr_commits[first_new_index:] if first_new_index is not None else []
+
+    def _agent_login(self) -> str:
+        if getattr(self, "_cached_agent_login", None) is None:
+            response = self.api_client.call_api(
+                '/user', 'GET', path_params={}, query_params=[], response_type=None,
+                _return_http_data_only=False, _preload_content=False,
+                auth_settings=['AuthorizationHeaderToken'],
+            )
+            raw = response.data.read() if hasattr(response, 'data') else response[0].read()
+            login = json.loads(raw.decode('utf-8')).get("login")
+            if not isinstance(login, str) or not login:
+                raise RuntimeError("Gitea identity cannot be verified")
+            self._cached_agent_login = login
+        return self._cached_agent_login
+
+    def is_comment_authored_by_pr_agent(self, comment) -> bool:
+        author = _comment_attr(comment, "user")
+        login = _comment_attr(author, "login")
+        if not isinstance(login, str) or not login.strip():
+            raise RuntimeError("Gitea comment author cannot be verified")
+        try:
+            agent_login = self._agent_login()
+        except RuntimeError:
+            raise
+        except Exception as e:
+            raise RuntimeError("Gitea identity cannot be verified") from e
+        return login.casefold() == agent_login.casefold()
 
     def get_diff_files(self) -> list[FilePatchInfo]:
         """Get files that were modified in the PR"""
@@ -844,6 +998,9 @@ class GiteaProvider(GitProvider):
                 raise IncompleteGiteaPullRequestFilesError(
                     f"Gitea raw diff has an incomplete file patch: {filename}"
                 )
+            incremental_active = bool(self.incremental.is_incremental and self.unreviewed_files_map)
+            if incremental_active and filename not in self.unreviewed_files_map:
+                continue  # unchanged since the previous review
             avoid_load = False
             head_file = ""
             base_file = ""
@@ -858,8 +1015,7 @@ class GiteaProvider(GitProvider):
 
             if avoid_load:
                 head_file = ""
-            elif (status in ('removed', 'deleted') and self.sha
-                  and not (self.incremental.is_incremental and self.unreviewed_files_map)):
+            elif status in ('removed', 'deleted') and (self.sha or incremental_active):
                 # A full deletion has no head content; retain any existing cached value.
                 head_file = self.file_contents.setdefault(filename, "")
             elif self.__add_file_content(filename):
@@ -869,15 +1025,24 @@ class GiteaProvider(GitProvider):
                 head_file = ""
                 content_fetch_failed = True
 
-            incremental_active = bool(self.incremental.is_incremental and self.unreviewed_files_map)
             if incremental_active:
                 if not content_fetch_failed:
                     try:
-                        base_file = self._get_file_content_from_latest_commit(filename)
+                        base_file = self._get_file_content_from_latest_commit(old_filename or filename)
+                    except ApiException as e:
+                        if getattr(e, "status", None) == 404:
+                            base_file = ""  # added after the previous review
+                        else:
+                            self.logger.error(f"Error getting file content for {filename}: {str(e)}")
+                            base_file = ""
+                            content_fetch_failed = True
                     except Exception as e:
                         self.logger.error(f"Error getting file content for {filename}: {str(e)}")
                         base_file = ""
                         content_fetch_failed = True
+                    if not content_fetch_failed and status not in ('removed', 'deleted'):
+                        # Diff against the last reviewed commit, not the merge base.
+                        patch = load_large_diff(filename, head_file, base_file)
             # An added file cannot exist at the merge base, so fetching it there only costs a
             # request and logs an error. Matches GithubProvider.get_diff_files().
             elif avoid_load or status == 'added' or content_fetch_failed:
@@ -1707,6 +1872,24 @@ class RepoApi(giteapy.RepositoryApi):
             repo=repo,
             index=issue_number
         )
+
+    def get_commit_files(self, owner: str, repo: str, sha: str) -> list[dict[str, Any]]:
+        """Files touched by one commit. Errors propagate so the caller can fall back to a full review."""
+        response = self.api_client.call_api(
+            f'/repos/{owner}/{repo}/git/commits/{quote(sha, safe="")}',
+            'GET',
+            path_params={},
+            query_params=[('stat', 'false'), ('verification', 'false'), ('files', 'true')],
+            response_type=None,
+            _return_http_data_only=False,
+            _preload_content=False,
+            auth_settings=['AuthorizationHeaderToken']
+        )
+        raw_data = response.data.read() if hasattr(response, 'data') else response[0].read()
+        files = json.loads(raw_data.decode('utf-8')).get("files")
+        if not isinstance(files, list):
+            raise RuntimeError(f"Gitea returned no file list for commit {sha}")
+        return [file for file in files if isinstance(file, dict)]
 
     def get_pr_commits(self, owner: str, repo: str, pr_number: int):
         """Get all commits in a pull request"""
