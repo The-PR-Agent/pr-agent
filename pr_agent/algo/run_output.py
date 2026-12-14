@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from datetime import UTC, datetime
@@ -24,7 +25,7 @@ from pr_agent.algo.output_sinks import (
     _selected_output_commands,
     create_output_sink,
 )
-from pr_agent.algo.run_details import get_run_details
+from pr_agent.algo.run_details import get_command_arguments, get_run_details
 from pr_agent.algo.setting_utils import _as_bool_setting, normalize_setting_list
 from pr_agent.config_loader import get_settings
 from pr_agent.config_security import should_skip_config_key
@@ -325,6 +326,9 @@ def show_run_details(gfm_supported: bool) -> str:
     else:
         fallback = f" ({t('run_details.fallback')})" if details.fallback_used else ""
         lines = [f"- {t('run_details.model')}: {details.model_used}{fallback}"]
+    arguments = get_command_arguments()
+    if arguments:
+        lines.append(f"- {t('run_details.arguments')}: " + " ".join(_argument_code_span(arg) for arg in arguments))
     if details.has_token_usage:
         # Drop zero-valued components because providers may omit their usage counts.
         counts = [(details.prompt_tokens, "tokens_in"), (details.completion_tokens, "tokens_out"),
@@ -360,6 +364,21 @@ def show_run_details(gfm_supported: bool) -> str:
         return (f"\n<hr>\n<details> <summary><strong>{title}</strong></summary>\n\n"
                 f"{body}\n\n</details>\n")
     return f"\n___\n\n**{title}**\n\n{body}\n"
+
+
+_MAX_SHOWN_ARGUMENT_CHARS = 120
+
+
+def _argument_code_span(argument: str) -> str:
+    """Render one command argument as an inline code span: one line, clipped, credentials redacted."""
+    text = " ".join(redact_credentials(argument).split())
+    if len(text) > _MAX_SHOWN_ARGUMENT_CHARS:
+        text = text[: _MAX_SHOWN_ARGUMENT_CHARS - 3] + "..."
+    # A fence one backtick longer than any run inside keeps the span closed whatever the value holds.
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    fence = "`" * (longest + 1)
+    padding = " " if text.startswith("`") or text.endswith("`") else ""
+    return f"{fence}{padding}{text}{padding}{fence}"
 
 
 def show_fallback_note() -> str:

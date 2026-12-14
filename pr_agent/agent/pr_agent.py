@@ -22,7 +22,7 @@ from pr_agent.algo.comment_identity import (
     comment_matches_identity,
 )
 from pr_agent.algo.i18n import t
-from pr_agent.algo.run_details import command_failed, get_run_details, init_run_details
+from pr_agent.algo.run_details import command_failed, get_run_details, init_run_details, record_command_arguments
 from pr_agent.algo.setting_utils import _as_bool_setting
 from pr_agent.algo.utils import _fix_key_value, update_settings_from_args
 from pr_agent.commands.pr_description import PRDescription
@@ -467,6 +467,8 @@ class PRAgent:
         # Keep command-level language overrides from affecting later commands.
         settings = get_settings()
         previous_response_language = settings.config.get("response_language", "en-us")
+        # Shown in the run-details section, so a reader can tell which settings this run overrode
+        record_command_arguments(raw_args)
         try:
             args = update_settings_from_args(args)
         except Exception:
