@@ -1,5 +1,11 @@
 # Fixed text of PR-Agent comments, in Japanese. Keys mirror en.toml.
 
+[description_coverage]
+heading = "説明の対象範囲："
+summary = "ファイル説明の作成に失敗したか不完全だったチャンクは {failed}/{total} です。一部の変更ファイルには詳細な要約がありません。"
+possibly_uncovered_files = "作成に失敗したか不完全だったチャンクのファイルは、説明の対象外になっている可能性があります。"
+more_files = "... ほか {count} ファイル"
+
 [review]
 intro = "レビューの参考となる主な確認事項です："
 estimated_effort = "レビューの推定作業量"
