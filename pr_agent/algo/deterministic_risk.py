@@ -141,31 +141,46 @@ _CACHE_LOGIC_PATTERNS: list[tuple[str, str, re.Pattern]] = [
 ]
 
 # Function signature removal / rewrite (on '-' lines only). Leading whitespace is allowed so methods
-# inside classes and impl blocks count too.
+# inside classes and impl blocks count too. The `name` group (and `recv` for Go methods) identifies the
+# function, so a signature change, where the same function comes back on a '+' line, is not reported
+# as a removal. Each pattern matches either diff prefix; scan_file_diff decides which side it reads.
 _REMOVED_FUNCTION_PATTERNS: list[tuple[str, str, re.Pattern]] = [
     (
         "removed_function",
         "Removed Python function",
-        re.compile(r"^-\s*(?:async\s+)?def\s+[A-Za-z_][A-Za-z0-9_]*\s*\("),
+        re.compile(r"^[-+]\s*(?:async\s+)?def\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\("),
     ),
     (
         "removed_function",
         "Removed JS/TS function",
         re.compile(
-            r"^-\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function(?:\s+[A-Za-z_$][A-Za-z0-9_$]*)?\s*\("
+            r"^[-+]\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function(?:\s+(?P<name>[A-Za-z_$][A-Za-z0-9_$]*))?\s*\("
         ),
     ),
     (
         "removed_function",
         "Removed Go function",
-        re.compile(r"^-\s*func\s+(?:\([^)]+\)\s+)?[A-Za-z_][A-Za-z0-9_]*\s*\("),
+        re.compile(
+            r"^[-+]\s*func\s+(?:\(\s*(?:[A-Za-z_][A-Za-z0-9_]*\s+)?\*?\s*(?P<recv>[A-Za-z_][A-Za-z0-9_.]*)"
+            r"(?:\[[^\]]*\])?\s*\)\s*)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*[(\[]"
+        ),
     ),
     (
         "removed_function",
         "Removed Rust function",
-        re.compile(r"^-\s*(?:pub\s+)?(?:async\s+)?fn\s+[A-Za-z_][A-Za-z0-9_]*\s*[(<]"),
+        re.compile(r"^[-+]\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*[(<]"),
     ),
 ]
+
+
+def _function_key(desc: str, match: re.Match) -> tuple[str, str, str] | None:
+    """Identify a matched function by language, receiver type and name. None for anonymous functions."""
+    name = match.group("name")
+    if not name:
+        return None
+    # Go receivers `T`, `*T` and `*T[K]` all capture `T`, so they name the same type.
+    return desc, match.groupdict().get("recv") or "", name
+
 
 # Removed configuration defaults (on '-' lines in config files)
 _REMOVED_CONFIG_DEFAULT_PATTERN = re.compile(r"^-[A-Za-z0-9_.-]+\s*[:=]\s*\S+")
@@ -342,7 +357,22 @@ def scan_file_diff(
         filename.endswith(ext) for ext in (".toml", ".yaml", ".yml", ".json", ".ini", ".env")
     )
 
-    for raw_line in split_diff_lines(patch):
+    diff_lines = split_diff_lines(patch)
+
+    # Functions defined on '+' lines. A '-' line for one of these is a signature change, not a removal.
+    added_functions: set[tuple[str, str, str]] = set()
+    for raw_line in diff_lines:
+        if len(raw_line) < 2 or raw_line[0] != "+":
+            continue
+        for _cat, desc, pat in _REMOVED_FUNCTION_PATTERNS:
+            m = pat.search(raw_line[:MAX_LINE_CHARS])
+            if m:
+                key = _function_key(desc, m)
+                if key:
+                    added_functions.add(key)
+                break
+
+    for raw_line in diff_lines:
         if not raw_line or len(raw_line) < 2:
             continue
         prefix = raw_line[0]
@@ -356,7 +386,10 @@ def scan_file_diff(
         # Check removed function signatures on '-' lines
         if prefix == "-":
             for cat, desc, pat in _REMOVED_FUNCTION_PATTERNS:
-                if pat.search(line_capped):
+                m = pat.search(line_capped)
+                if m:
+                    if _function_key(desc, m) in added_functions:
+                        break
                     findings.append({
                         "category": cat,
                         "description": desc,
