@@ -1674,9 +1674,13 @@ class AgentAIHandler(BaseAiHandler):
         is_openrouter = not is_azure and any(
             isinstance(model, str) and model.startswith("openrouter/") for model in models
         )
+        direct_openai_models = all(
+            isinstance(model, str) and model.removeprefix("openai/") in DIRECT_OPENAI_CHAT_MODELS
+            for model in models
+        )
         if (custom_provider == "openrouter" and not is_openrouter) or (
             custom_provider == "openai"
-            and (is_azure or any(model not in DIRECT_OPENAI_CHAT_MODELS for model in models))
+            and (is_azure or not direct_openai_models)
         ) or (custom_provider == "azure" and not (is_azure and set(models) == {_AZURE_ROUTE_MODEL})) or (
             custom_provider == "anthropic" and not is_anthropic
         ) or (custom_provider == "gemini" and not is_gemini):
@@ -1774,10 +1778,7 @@ class AgentAIHandler(BaseAiHandler):
             )
             if service_tier is not None or tracing is not None or seed >= 0:
                 raise ValueError("This AgentAIHandler route does not support service_tier, a fixed seed or tracing")
-        elif any(
-            not isinstance(model, str) or model.removeprefix("openai/") not in DIRECT_OPENAI_CHAT_MODELS
-            for model in models
-        ):
+        elif not direct_openai_models:
             raise ValueError("Configured AgentAIHandler requires direct GPT-6.1 Sol or GPT-6 Luna models")
         if (service_tier or "").lower() == "ultrafast" and any(
             model.removeprefix("openai/").removeprefix("responses/") != "gpt-6.1-sol" for model in models
@@ -2097,7 +2098,8 @@ class AgentAIHandler(BaseAiHandler):
                 raise ValueError("Refusing live api_key environment fallback for provider ollama")
             return model, CompletionRoute("ollama", "ollama", model), {}
         if not self._azure:
-            return model, CompletionRoute("openai", "openai", model), {}
+            routed = model.removeprefix("openai/") if self._force_streaming else model
+            return routed, CompletionRoute("openai", "openai", routed), {}
         deployment_id = self.deployment_id or None
         routed = route_azure_model(model, deployment_id, provider_aliases=PROVIDER_SETTING_ALIASES)
         responses = self._azure["responses"]

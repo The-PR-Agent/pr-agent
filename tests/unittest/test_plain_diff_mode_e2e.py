@@ -852,3 +852,38 @@ def test_native_capture_reports_a_missing_or_placeholder_credential_by_constant_
             if status:
                 assert status.__traceback__ is None and name in status.sources and "dummy_key" not in str(status)
     client.assert_not_called()
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_configured_openai_provider_accepts_mosaico_model_spelling(monkeypatch, streaming):
+    from pr_agent.mosaico.env_bridge import apply_mosaico_env
+    from tests.unittest.test_litellm_api_key_guard import _sdk_chat_event, _sdk_chat_response
+
+    model = "gpt-6.1-sol"
+    monkeypatch.setenv("MODEL_NAME", model)
+    monkeypatch.setenv("API_BASE", "https://api.openai.com/v1")
+    monkeypatch.setenv("API_KEY", "fixture-key")
+    sent = []
+
+    def send(request):
+        sent.append(request)
+        if streaming:
+            data = _sdk_chat_event({"role": "assistant", "content": "ok"}, "stop", model=model)
+            return httpx.Response(200, content=data + b"data: [DONE]\n\n",
+                                  headers={"content-type": "text/event-stream"})
+        return _sdk_chat_response(request, model=model)
+
+    with _local_diff_request(DIFF, {
+        "config.model_weak": None, "litellm.custom_llm_provider": "openai",
+        "litellm.force_streaming_custom_llm_provider": "openai",
+        "litellm.force_streaming_api_base_substrings": ["api.openai.com"] if streaming else [],
+    }):
+        apply_mosaico_env()
+        configured_model = get_settings().config.model
+        assert configured_model == f"openai/{model}"
+        handler = AgentAIHandler.from_settings(lambda: httpx.AsyncClient(transport=httpx.MockTransport(send)))
+        assert await handler.chat_completion(configured_model, "system", "user") == ("ok", "stop")
+
+    assert len(sent) == 1 and str(sent[0].url) == "https://api.openai.com/v1/chat/completions"
+    payload = json.loads(sent[0].content)
+    assert payload["model"] == model and payload.get("stream", False) is streaming
