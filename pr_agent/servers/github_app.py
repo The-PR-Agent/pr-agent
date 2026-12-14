@@ -271,7 +271,7 @@ def _start_auto_command_check_run(provider, command) -> str | None:
     if provider is None or name is None:
         return None
     try:
-        provider.start_check_run(name, f"{get_bot_display_name()} is running {action}")
+        provider.start_check_run(name, f"{get_bot_display_name()} started {action}")
     except Exception as e:
         get_logger().warning(f"Failed to open the {name} check run: {e}")
     return name
