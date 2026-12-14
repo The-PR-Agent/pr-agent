@@ -18,8 +18,8 @@ def test_langfuse_exports_existing_spans_and_preserves_trace_context(monkeypatch
     provider = TracerProvider(sampler=ALWAYS_ON, shutdown_on_exit=False)
     real_langfuse = langfuse.Langfuse
     clients = []
-    # Keep this local provider isolated; Langfuse caches clients by public key.
-    monkeypatch.setattr(LangfuseResourceManager, "_instances", {})
+    monkeypatch.setattr(LangfuseResourceManager, "_instances", {})  # Langfuse caches clients by public key.
+    monkeypatch.setattr(server, "_legacy_langfuse_initialized", False)
     monkeypatch.setattr(server, "langfuse_env_present", lambda: True)
 
     with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json={}))) as http_client:
@@ -40,7 +40,7 @@ def test_langfuse_exports_existing_spans_and_preserves_trace_context(monkeypatch
 
         monkeypatch.setattr(langfuse, "Langfuse", create_client)
         try:
-            server._configure_langfuse()
+            server.build_app()
             assert len(clients) == 1, "MOSAICO must successfully initialize the real Langfuse SDK"
             client = clients[0]
             monkeypatch.setattr(langfuse, "get_client", lambda: client)

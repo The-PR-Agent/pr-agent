@@ -2,7 +2,7 @@
 
 The destination opens for the app's lifespan and a task reaches it only through a private parent. The lifespan ends
 after the tasks still running, within the host's callback budget, so they record before the destination drains. The
-process-wide client that server.py creates at import is not part of this route and keeps its own lifecycle."""
+process-wide client created when building the legacy app has its own lifecycle."""
 import asyncio
 import contextlib
 import os

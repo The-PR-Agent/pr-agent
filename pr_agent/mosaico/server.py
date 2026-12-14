@@ -5,10 +5,11 @@ route, with RawContextMiddleware on the SAME app so every request runs inside a
 starlette_context scope (MANDATORY: the executor installs a request-scoped deepcopy of
 the settings there; without the scope it raises ContextDoesNotExistError).
 
-Module import side effects (so build_app works in tests): JSON logger, apply_mosaico_env(),
-provider registration, and a one-time Langfuse client construction when creds are present.
+Import applies MOSAICO environment settings and registers its Git provider. Legacy apps initialize
+the process-wide Langfuse client at build time. Native apps own their tracing in their lifespan.
 uvicorn.run is only invoked under __main__."""
 import os
+from threading import Lock
 
 from a2a.server.context import ServerCallContext
 from a2a.server.request_handlers import DefaultRequestHandler
@@ -43,6 +44,8 @@ from pr_agent.servers.request_body_limit import RequestBodyLimitMiddleware, get_
 HEALTH_PATH = "/health"
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 9000
+_legacy_langfuse_lock = Lock()
+_legacy_langfuse_initialized = False
 
 
 class MosaicoRequestHandler(DefaultRequestHandler):
@@ -79,7 +82,6 @@ def _configure_runtime() -> None:
     apply_mosaico_env()
     # Idempotent registration (register_git_provider("mosaico_diff", ...)).
     import pr_agent.mosaico.provider_registration  # noqa: F401
-    _configure_langfuse()
 
 
 def _configure_langfuse() -> None:
@@ -98,11 +100,21 @@ def _configure_langfuse() -> None:
         get_logger().warning(f"MOSAICO: Langfuse client init failed (continuing untraced): {e}")
 
 
+def _configure_legacy_langfuse() -> None:
+    global _legacy_langfuse_initialized
+    with _legacy_langfuse_lock:
+        if not _legacy_langfuse_initialized:
+            _configure_langfuse()
+            _legacy_langfuse_initialized = True
+
+
 def build_app(native_handler=None):
     """Build the Starlette app: A2A card + JSONRPC routes + /health, with RawContextMiddleware on it (A2A 1.0).
 
     ``native_handler(tracing)`` is the staged native handler factory, and None keeps the shipping handler."""
     native = None if native_handler is None else NativeRoute(native_handler)
+    if native is None:
+        _configure_legacy_langfuse()
     auth_backend = MosaicoAuthenticationBackend(get_settings().get("MOSAICO.BEARER_TOKENS", {}))
     card = build_agent_card(require_auth=auth_backend.enabled)
     executor = PRAgentExecutor(native=native)
