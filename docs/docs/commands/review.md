@@ -745,6 +745,16 @@ The model can only make the verdict more cautious: it can lower a clean verdict,
 `no_concerns_found` requires all deterministic checks to pass and no model veto. If any deterministic check cannot be
 evaluated, the verdict fails closed. The review includes each check and its result.
 
+The deterministic checks are available on GitHub, GitLab, and Azure DevOps. On Azure DevOps:
+
+- CI is the PR's build validation and status check policies, required or optional, plus the PR statuses posted for
+  its latest iteration. An expired build counts as pending.
+- The head is stale when the target branch has moved on from the commit the PR's merge was computed against and
+  the new target commits change a file of the PR.
+- People are Entra or Microsoft account users. Service principals, build services and groups are not, nor are
+  commits whose git author is a bot (`[bot]`) or a build service.
+- The changed-line cap and the risk checks read every file of the PR, at most 300.
+
 **Configuration and status publishing**
 
 - `pr_reviewer.sensitive_paths`: glob patterns for files treated as sensitive by deterministic risk checks.
