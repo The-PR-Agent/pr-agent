@@ -1254,10 +1254,20 @@ class PRReviewer:
             return False
         capability = getattr(provider, "supports_review_finding_state", None)
         implementation = getattr(capability, "__func__", capability)
-        return (
-            callable(capability)
-            and implementation is not GitProvider.supports_review_finding_state
-        )
+        if not callable(capability) or implementation is GitProvider.supports_review_finding_state:
+            return False
+        fails_closed = getattr(provider, "review_finding_state_fails_closed", None)
+        try:
+            if not callable(fails_closed) or fails_closed() is not False:
+                return True
+            if capability() is True:
+                return True
+            get_logger().warning("Review finding state is unavailable because the git provider cannot verify its "
+                                 "own identity; publishing the ordinary persistent review instead")
+            return False
+        except Exception as e:
+            get_logger().warning(f"Could not check review finding state support, error: {e}")
+            return True
 
     def _persistent_review_comment_exists(self) -> bool | None:
         """Whether a comment already carries the full-review identity.

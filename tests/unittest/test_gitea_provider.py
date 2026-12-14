@@ -3382,3 +3382,245 @@ class TestGiteaAddedFileBaseFetch:
         assert "broken.py" in warnings
         assert "ok.py" not in warnings
         assert "empty.py" not in warnings
+
+
+# Review finding state: PR-Agent's identity comes from GET /user, and the inline threads come from the review
+# comments, shaped like Forgejo 15 / Gitea answer them (`resolver` on a conversation's first comment).
+_AGENT = {"id": 7, "login": "pr-agent", "full_name": ""}
+_HUMAN = {"id": 42, "login": "alice", "full_name": "Alice Example"}
+_KEY_ISSUE = "**Possible Issue**\n\nThe lock is never released."
+
+
+def _key_issue_body(body=_KEY_ISSUE):
+    from pr_agent.algo.inline_comment_dedup import key_issue_body_with_markers
+    return key_issue_body_with_markers(body, "aabbccddeeff", "112233445566")
+
+
+def _review_comment(comment_id, review_id, *, user=_AGENT, body=None, resolver=None, path="app.py", position=2,
+                    original_position=0):
+    return {"id": comment_id, "pull_request_review_id": review_id, "user": user, "resolver": resolver,
+            "body": _key_issue_body() if body is None else body, "path": path, "position": position,
+            "original_position": original_position, "commit_id": "head", "original_commit_id": "base",
+            "diff_hunk": "@@ -1,2 +1,2 @@", "html_url": f"https://gitea.test/owner/repo/pulls/1#issuecomment-{comment_id}",
+            "pull_request_url": "https://gitea.test/owner/repo/pulls/1", "created_at": "2026-12-07T10:00:00Z",
+            "updated_at": "2026-12-07T10:00:00Z"}
+
+
+class _ReviewCommentServer:
+    """Answers the giteapy HTTP layer like Gitea's /user and pull-review endpoints for pull request 1."""
+
+    def __init__(self, request, reviews, comments_by_review, *, user=_AGENT, user_status=200, page_size=2):
+        self.reviews = reviews
+        self.comments_by_review = comments_by_review
+        self.user = user
+        self.user_status = user_status
+        self.page_size = page_size
+        self.paths = []
+        request.side_effect = self.respond
+
+    def respond(self, method, url, body=None, **kwargs):
+        assert method == "GET"
+        parts = urlsplit(url)
+        self.paths.append(parts.path)
+        if parts.path == "/api/v1/user":
+            if self.user_status != 200:
+                return _guidance_response(b'{"message": "token does not have at least one of required scope(s)"}',
+                                          status=self.user_status, reason="Forbidden")
+            return _guidance_response(json.dumps(self.user).encode())
+        if parts.path == "/api/v1/repos/owner/repo/pulls/1/reviews":
+            page = dict(kwargs.get("fields") or ())["page"]
+            start = (page - 1) * self.page_size
+            return _guidance_response(json.dumps(self.reviews[start:start + self.page_size]).encode())
+        prefix = "/api/v1/repos/owner/repo/pulls/1/reviews/"
+        assert parts.path.startswith(prefix) and parts.path.endswith("/comments")
+        review_id = int(parts.path[len(prefix):-len("/comments")])
+        return _guidance_response(json.dumps(self.comments_by_review[review_id]).encode())
+
+
+def _finding_state_provider(repo_api):
+    provider = GiteaProvider.__new__(GiteaProvider)
+    provider.repo_api = repo_api
+    provider.owner = "owner"
+    provider.repo = "repo"
+    provider.pr_number = 1
+    provider.enabled_pr = True
+    provider.logger = MagicMock()
+    return provider
+
+
+def test_repo_api_lists_review_comments_of_every_review_page(guidance_raw_api):
+    api, request = guidance_raw_api
+    reviews = [{"id": 1, "comments_count": 1}, {"id": 2, "comments_count": 0}, {"id": 3, "comments_count": 2}]
+    comments = {1: [_review_comment(10, 1)],
+                3: [_review_comment(30, 3), _review_comment(31, 3, user=_HUMAN, body="Reply")]}
+    server = _ReviewCommentServer(request, reviews, comments)
+
+    listed = api.list_pull_review_comments("owner", "repo", 1)
+
+    assert [comment["id"] for comment in listed] == [10, 30, 31]
+    assert "/api/v1/repos/owner/repo/pulls/1/reviews/2/comments" not in server.paths
+    assert api.list_pull_review_comment_bodies("owner", "repo", 1) == [_key_issue_body(), _key_issue_body(), "Reply"]
+
+
+def test_repo_api_review_comment_listing_propagates_errors(guidance_raw_api):
+    api, request = guidance_raw_api
+    request.return_value = _guidance_response(b'{"message": "boom"}', status=500, reason="Internal Server Error")
+
+    with pytest.raises(ApiException):
+        api.list_pull_review_comments("owner", "repo", 1)
+
+
+def test_gitea_finding_state_resolves_identity_once_from_the_token_user(guidance_raw_api):
+    api, request = guidance_raw_api
+    server = _ReviewCommentServer(request, [], {})
+    provider = _finding_state_provider(api)
+
+    assert provider.supports_review_finding_state() is True
+    assert provider.review_finding_state_fails_closed() is True
+    assert provider.is_comment_authored_by_pr_agent(SimpleNamespace(user=SimpleNamespace(id=7))) is True
+    assert provider.is_comment_authored_by_pr_agent({"user": dict(_HUMAN)}) is False
+    assert server.paths.count("/api/v1/user") == 1
+
+
+def test_gitea_token_without_read_user_turns_finding_state_off_without_failing_closed(guidance_raw_api):
+    api, request = guidance_raw_api
+    server = _ReviewCommentServer(request, [], {}, user_status=403)
+    provider = _finding_state_provider(api)
+
+    assert provider.supports_review_finding_state() is False
+    assert provider.review_finding_state_fails_closed() is False
+    assert server.paths.count("/api/v1/user") == 1
+    provider.logger.warning.assert_called_once()
+    assert "lacks the read:user scope" in provider.logger.warning.call_args.args[0]
+    with pytest.raises(RuntimeError, match="authenticated user cannot be verified"):
+        provider.is_comment_authored_by_pr_agent({"user": dict(_AGENT)})
+
+
+@pytest.mark.parametrize("status", [401, 500, 503])
+def test_gitea_transient_identity_failure_keeps_the_stored_state(guidance_raw_api, status):
+    # Falling back to the ordinary persistent review would rewrite the review without its state marker.
+    api, request = guidance_raw_api
+    _ReviewCommentServer(request, [], {}, user_status=status)
+    provider = _finding_state_provider(api)
+
+    assert provider.supports_review_finding_state() is False
+    assert provider.review_finding_state_fails_closed() is True
+    provider.logger.warning.assert_called_once()
+    message = provider.logger.warning.call_args.args[0]
+    assert "the stored review state is kept" in message
+    assert "read:user" not in message
+
+
+def test_gitea_transport_failure_of_the_identity_lookup_keeps_the_stored_state():
+    repo_api = MagicMock()
+    repo_api.get_authenticated_user.side_effect = TimeoutError("read timed out")
+    provider = _finding_state_provider(repo_api)
+
+    assert provider.supports_review_finding_state() is False
+    assert provider.review_finding_state_fails_closed() is True
+
+
+@pytest.mark.parametrize("user", [{"id": -2, "login": "gitea-actions"}, {"id": -1, "login": "Ghost"},
+                                  {"id": 0, "login": "x"}])
+def test_gitea_token_user_that_cannot_name_pr_agent_turns_finding_state_off(guidance_raw_api, user):
+    api, request = guidance_raw_api
+    _ReviewCommentServer(request, [], {}, user=user)
+    provider = _finding_state_provider(api)
+
+    assert provider.supports_review_finding_state() is False
+    assert provider.review_finding_state_fails_closed() is False
+    assert "belongs to no regular Gitea user" in provider.logger.warning.call_args.args[0]
+
+
+@pytest.mark.parametrize("user", [["not", "a", "user"], {"login": "pr-agent"}, {"id": "7"}, {"id": True},
+                                  {"id": None}])
+def test_gitea_malformed_identity_payload_keeps_the_stored_state(guidance_raw_api, user):
+    # Only a numeric non-regular user is a configuration; anything else is an unexpected answer and fails closed.
+    api, request = guidance_raw_api
+    _ReviewCommentServer(request, [], {}, user=user)
+    provider = _finding_state_provider(api)
+
+    assert provider.supports_review_finding_state() is False
+    assert provider.review_finding_state_fails_closed() is True
+    provider.logger.warning.assert_called_once()
+
+
+@pytest.mark.parametrize("comment", [{"user": None}, {"user": {"login": "pr-agent"}}, SimpleNamespace(user=None),
+                                     {"user": {"id": "7"}}])
+def test_gitea_comment_without_a_numeric_author_cannot_be_verified(comment):
+    provider = _finding_state_provider(MagicMock())
+    provider._own_user_id = 7
+
+    with pytest.raises(RuntimeError, match="comment author cannot be verified"):
+        provider.is_comment_authored_by_pr_agent(comment)
+
+
+def test_gitea_review_threads_group_conversations_and_report_who_resolved_them(guidance_raw_api):
+    api, request = guidance_raw_api
+    reviews = [{"id": 1, "comments_count": 3}, {"id": 2, "comments_count": 1}, {"id": 3, "comments_count": 1},
+               {"id": 4, "comments_count": 3}]
+    comments = {
+        # Resolved by a human, with replies that Gitea attaches to the bot's review on the same line.
+        1: [_review_comment(12, 1, user=_HUMAN, body="Not a problem here."),
+            _review_comment(11, 1, resolver=_HUMAN),
+            _review_comment(13, 1, user={"id": 43, "login": "bob", "full_name": ""}, body="By design.")],
+        2: [_review_comment(20, 2, resolver=_AGENT, path="lib.py")],
+        3: [_review_comment(30, 3, path="open.py")],
+        # Not PR-Agent's: a human comment, an old-side comment and a comment by another user with a marker.
+        4: [_review_comment(40, 4, user=_HUMAN, body="Just a note", path="x.py"),
+            _review_comment(41, 4, position=0, original_position=5, path="removed.py"),
+            _review_comment(42, 4, user=_HUMAN, resolver=_HUMAN, path="forged.py")],
+    }
+    _ReviewCommentServer(request, reviews, comments)
+    provider = _finding_state_provider(api)
+
+    threads = list(provider._iter_review_threads())
+
+    assert [(thread.thread_id, thread.file, thread.status, thread.authored_by_agent) for thread in threads] == [
+        (42, "forged.py", "resolved", False),
+        (30, "open.py", "open", True),
+        (20, "lib.py", "auto_resolved", True),
+        (11, "app.py", "resolved", True),
+    ]
+    human_resolved = threads[-1]
+    assert (human_resolved.start_line, human_resolved.end_line) == (2, 2)
+    assert human_resolved.suggestion == _key_issue_body()
+    assert human_resolved.replies == [("Alice Example", "Not a problem here."), ("bob", "By design.")]
+
+
+def test_gitea_review_threads_split_one_review_into_one_conversation_per_line():
+    repo_api = MagicMock()
+    repo_api.list_pull_review_comments.return_value = [
+        _review_comment(11, 1, position=2, resolver=_HUMAN),
+        _review_comment(12, 1, position=9),
+        _review_comment(13, 1, position=9, user=_HUMAN, body="Fixed in the next commit."),
+    ]
+    provider = _finding_state_provider(repo_api)
+    provider._own_user_id = 7
+
+    threads = list(provider._iter_review_threads())
+
+    assert [(thread.thread_id, thread.start_line, thread.status, thread.replies) for thread in threads] == [
+        (12, 9, "open", [("Alice Example", "Fixed in the next commit.")]),
+        (11, 2, "resolved", []),
+    ]
+
+
+def test_gitea_review_threads_are_empty_when_the_listing_fails():
+    repo_api = MagicMock()
+    repo_api.list_pull_review_comments.side_effect = ApiException(status=500, reason="Internal Server Error")
+    provider = _finding_state_provider(repo_api)
+
+    assert list(provider._iter_review_threads()) == []
+    provider.logger.warning.assert_called_once()
+
+
+def test_gitea_review_threads_mark_authorship_unknown_without_an_identity():
+    repo_api = MagicMock()
+    repo_api.list_pull_review_comments.return_value = [_review_comment(11, 1, resolver=_HUMAN)]
+    provider = _finding_state_provider(repo_api)
+    provider._own_user_id = None
+
+    [thread] = provider._iter_review_threads()
+
+    assert (thread.status, thread.authored_by_agent) == ("resolved", None)
