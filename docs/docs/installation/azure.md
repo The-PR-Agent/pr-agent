@@ -130,6 +130,11 @@ the server receives requests at `POST /` and listens on the port set by `PORT` (
 Use the "Pull request created" type to trigger a review, or "Pull request commented on" to trigger a supported
 `/<command> <args>` comment. API v2.0 is required for comment events.
 
+To review new pushes to an open PR, also add a "Pull request updated" webhook with the change filter
+"Source branch updated" and set `azure_devops_server.handle_push_trigger = true` (see
+[Azure DevOps Webhook](../usage-guide/automations_and_usage.md#azure-devops-webhook)). The filter keeps status,
+reviewer and vote changes from reaching the server; PR-Agent also ignores them if they arrive.
+
 Questions can also address the agent without a slash command. Mention the Azure DevOps identity used by PR-Agent at
 the start of a PR or line comment. PR-Agent discovers that identity from its earlier comments, answers in the same
 thread, and uses the existing thread discussion as context. Generic phrases such as `hi agent` do not trigger a

@@ -1897,6 +1897,67 @@ class AzureDevopsProvider(GitProvider):
         )
         return self.pr
 
+    def get_push_commits(self) -> tuple[str | None, str | None]:
+        """Source-branch heads before and after the PR's latest push: `(previous, latest)`.
+
+        Azure's "pull request updated" event says neither, nor whether the update was a push at all. Each
+        push makes a new iteration that records the source branch's head, so the last two iterations are
+        the push's before and after. With one iteration `previous` is None; with none, both are.
+        """
+        iterations = self.azure_devops_client.get_pull_request_iterations(
+            repository_id=self.repo_slug,
+            pull_request_id=self.pr_num,
+            project=self.workspace_slug,
+        ) or []
+        heads = [
+            getattr(getattr(iteration, "source_ref_commit", None), "commit_id", None)
+            for iteration in iterations[-2:]
+        ]
+        if not heads or not heads[-1]:
+            return None, None
+        return (heads[0] if len(heads) == 2 else None), heads[-1]
+
+    def is_base_branch_merge(self, sha: str, previous_head: str) -> bool:
+        """Whether commit `sha` only merges the target branch into `previous_head`.
+
+        Same rule as the GitHub provider: exactly two parents, `previous_head` first, and a second parent
+        on the target branch (its head as of Azure's last merge, or an ancestor of that head).
+        """
+        commit = self.azure_devops_client.get_commit(
+            commit_id=sha, repository_id=self.repo_slug, project=self.workspace_slug
+        )
+        parents = list(getattr(commit, "parents", None) or [])
+        if len(parents) != 2 or parents[0] != previous_head:
+            return False
+        target_head = getattr(getattr(self.pr, "last_merge_target_commit", None), "commit_id", None)
+        if not target_head:
+            return False
+        if parents[1] == target_head:
+            return True
+        merge_bases = self.azure_devops_client.get_merge_bases(
+            repository_name_or_id=self.repo_slug,
+            commit_id=parents[1],
+            other_commit_id=target_head,
+            project=self.workspace_slug,
+        ) or []
+        return any(getattr(base, "commit_id", None) == parents[1] for base in merge_bases)
+
+    def merge_status_for(self, source_sha: str) -> str:
+        """Azure's merge status for `source_sha`, re-reading the PR: "pending" until Azure has merged it.
+
+        After a push Azure computes the PR's merge commit asynchronously, and the diff is taken from that
+        commit, so a review started before it is ready would read the previous push.
+        """
+        pr = self._get_pr()
+        self.diff_files = None
+        self._diff_path_map = None
+        self._pr_iteration_changes_cache = None
+        merged_source = getattr(getattr(pr, "last_merge_source_commit", None), "commit_id", None)
+        status = str(getattr(pr, "merge_status", "") or "").split(".")[-1]
+        if merged_source != source_sha or status in ("", "notSet", "queued"):
+            return "pending"
+        return status
+
     def get_commit_messages(self) -> str:
         return ""  # not implemented yet
 

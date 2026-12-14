@@ -38,10 +38,9 @@ from pr_agent.servers.github_common import (
     handle_file_question_comment,
     handle_line_comments,
     matches_review_state,
-    pushed_base_branch_merge,
     revoke_auto_approval_on_push,
 )
-from pr_agent.servers.utils import dedupe_review_commands, is_ask_command_comment
+from pr_agent.servers.utils import dedupe_review_commands, is_ask_command_comment, pushed_base_branch_merge
 
 
 @dataclass

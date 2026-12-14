@@ -28,7 +28,6 @@ from pr_agent.servers.github_common import (
     _normalise_setting_list,
     _reformat_quote_ask_command,
     handle_file_question_comment,
-    pushed_base_branch_merge,
     revoke_auto_approval_on_push,
 )
 from pr_agent.servers.github_common import handle_line_comments as handle_line_comments
@@ -44,6 +43,7 @@ from pr_agent.servers.utils import (
     is_ask_command_comment,
     load_host_settings_for_webhook,
     push_trigger_slot,
+    pushed_base_branch_merge,
     shared_should_process_pr_logic,
     verify_signature,
 )
