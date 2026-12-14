@@ -23,6 +23,7 @@ from pr_agent.algo.inline_comment_dedup import (
     key_issue_location_fingerprint,
     marker_fingerprints,
 )
+from pr_agent.algo.review_finding_state import normalize_finding
 from pr_agent.algo.review_json_output import review_json_output_path
 from pr_agent.algo.run_details import command_failed
 from pr_agent.algo.token_budget import FallbackEligibleError
@@ -1630,8 +1631,8 @@ def test_batch_that_raises_retries_only_the_comments_it_did_not_post():
     provider.publish_code_suggestions.side_effect = [RuntimeError("API died mid-batch"), True]
 
     def location(issue, start, end):
-        body = f"**Possible Issue**\n\n{issue['issue_content']}"
-        return key_issue_location_fingerprint(key_issue_fingerprint("app.py", body), start, end)
+        fingerprint = normalize_finding(PRReviewer._review_finding_from_issue(issue))["finding_id"]
+        return key_issue_location_fingerprint(fingerprint, start, end)
 
     posted_location = location(posted, 2, 3)
     reviewer._published_inline_key_issue_fingerprints.side_effect = [
@@ -1780,6 +1781,19 @@ def test_same_finding_at_failed_location_stays_in_the_summary():
 
     assert reviewer.git_provider.azure_devops_client.create_thread.call_count == 2
     assert result["review"]["key_issues_to_review"] == [failed]
+
+
+def test_inline_key_issue_marker_matches_the_persisted_finding_id():
+    issue = _key_issue(issue_content="**Stale default**\n\nThe fallback is no longer reachable.")
+    reviewer, data = _reviewer_with_findings(issue)
+
+    reviewer._publish_key_issues_as_inline_comments(data)
+    comment = _published_comment(reviewer.git_provider)
+    finding = PRReviewer._review_finding_from_issue(issue)
+    finding_id = normalize_finding(finding)["finding_id"]
+
+    assert key_issue_fingerprint("app.py", finding.rendered_body) != finding_id
+    assert finding_id in marker_fingerprints(comment["body"])
 
 
 def test_key_issue_already_anchored_on_the_pr_is_not_published_again():
