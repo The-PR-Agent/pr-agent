@@ -110,6 +110,16 @@ def _publish_incomplete_files_comment(
     except Exception:
         get_logger().exception("Failed to publish the incomplete-files notice")
 
+
+def split_request_command(request: str) -> list[str]:
+    """Split a request while keeping apostrophes and hash signs literal."""
+    lexer = shlex.shlex(request, posix=True)
+    lexer.whitespace_split = True
+    lexer.quotes = '"'
+    lexer.commenters = ''
+    return list(lexer)
+
+
 def parse_command(command: str) -> list[str]:
     """Normalize configured command strings to argv without applying settings."""
     tokens = _split_command(command)
@@ -461,15 +471,7 @@ class PRAgent:
             return RequestOutcome.SKIPPED
 
         if isinstance(request, str):
-            lexer = shlex.shlex(request, posix=True)
-            lexer.whitespace_split = True
-            # Keep apostrophes literal without adding backslashes inside double quotes.
-            lexer.quotes = '"'
-            # Treat "#" as ordinary text. shlex drops it and everything after it as a shell
-            # comment, which silently truncated questions such as "/ask what does #123 do?".
-            # This input is a single already-parsed command, never a shell script.
-            lexer.commenters = ''
-            action, *raw_args = list(lexer)
+            action, *raw_args = split_request_command(request)
             args = _reencode_quoted_setting_args(request, raw_args)
         else:
             action, *raw_args = request

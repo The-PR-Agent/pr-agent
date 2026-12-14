@@ -2281,7 +2281,8 @@ async def test_action_scopes_callback_ownership_and_labels(monkeypatch, native, 
     async def run_action():
         get_settings().set("litellm.callback_timeout_seconds", 7)
         binding = tracing.labelled.return_value if labelled else tracing
-        assert github_action_runner._native_handler("ask") is (binding if native else None)
+        command = github_action_runner._command_name('"/Ask" what does #123 do?')
+        assert github_action_runner._native_handler(command) is (binding if native else None)
 
     monkeypatch.setitem(settings.litellm, "enable_callbacks", labelled)
     monkeypatch.setitem(settings.config, "git_provider", "github")

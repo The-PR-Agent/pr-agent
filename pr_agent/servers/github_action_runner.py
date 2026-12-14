@@ -17,6 +17,7 @@ from pr_agent.agent.pr_agent import (
     parse_command,
     publish_incomplete_files_comment,
     response_language_instructions,
+    split_request_command,
 )
 from pr_agent.agent.request_policy import RequestOutcome, enforce_request_policy
 from pr_agent.algo.artifacts import inject_artifact_context as _inject_artifact_context
@@ -101,7 +102,10 @@ def _native_handler(command):
 
 def _command_name(body):
     """The action ``PRAgent`` dispatches a command string or argv to, or empty."""
-    tokens = body if isinstance(body, list | tuple) else str(body or "").split(None, 1)
+    try:
+        tokens = body if isinstance(body, list | tuple) else split_request_command(str(body or ""))
+    except ValueError:
+        return ""
     return str(tokens[0]).lstrip("/").lower() if tokens else ""
 
 
