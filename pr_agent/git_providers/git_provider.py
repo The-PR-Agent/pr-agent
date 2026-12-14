@@ -1436,6 +1436,16 @@ class GitProvider(ABC):
         """
         return ""
 
+    def is_pr_head_current(self, head_sha: str) -> bool | None:
+        """Check whether the pull request still points at ``head_sha``.
+
+        Re-reads the live pull request, so a push that landed after the review
+        started is detected. Returns True when the live head matches, False when
+        it moved, and None when the provider cannot verify the live head, in
+        which case callers keep the current behaviour.
+        """
+        return None
+
     def get_pr_identity(self) -> dict:
         """Return the identity external output sinks attach to a run.
 

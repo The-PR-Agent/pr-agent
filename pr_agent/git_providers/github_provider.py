@@ -981,6 +981,32 @@ class GithubProvider(GitProvider):
         head_sha = getattr(head, "sha", None)
         return head_sha if isinstance(head_sha, str) else ""
 
+    def is_pr_head_current(self, head_sha: str) -> bool | None:
+        """Re-read the pull request and compare its live head with ``head_sha``.
+
+        Mirrors the check ``auto_approve`` makes before approving: the live PR is
+        fetched again, so a push that landed after the review started is detected.
+        A retarget also counts as moved, since it changes the reviewed diff without
+        moving the head. An unreadable live PR returns None, so the caller keeps
+        the current behaviour instead of dropping a review on a transient error.
+        """
+        if not head_sha:
+            return None
+        try:
+            current_pr = self._get_pr()
+        except Exception as e:
+            get_logger().warning(f"Cannot verify GitHub PR head before publishing review, error: {e}")
+            return None
+        current_head_sha = policy_value(current_pr, "head", "sha")
+        if not isinstance(current_head_sha, str) or not current_head_sha:
+            return None
+        if current_head_sha != head_sha:
+            return False
+        reviewed_head_sha, reviewed_base_sha = (self._pr_revision_loaded or (None, None))[:2]
+        if reviewed_base_sha and policy_value(current_pr, "base", "sha") != reviewed_base_sha:
+            return False
+        return True
+
     def get_pr_identity(self) -> dict:
         return {
             "url": self.get_pr_url() or "",
