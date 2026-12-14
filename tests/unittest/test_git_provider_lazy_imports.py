@@ -50,9 +50,19 @@ def test_package_level_provider_import_stays_compatible_and_lazy():
 
 def test_injected_ai_factory_does_not_import_the_shipping_handler():
     _assert_loaded(
-        "from pr_agent import cli\nfrom pr_agent.servers import github_action_runner\ncli.PRAgent(ai_handler=object)\n"
-        "assert not (cli.litellm_callbacks_registered() or github_action_runner.litellm_callbacks_registered())", [],
+        "from pr_agent import cli\nfrom pr_agent.servers import github_action_runner as a, github_polling as p\n"
+        "cli.PRAgent(ai_handler=object)\nassert not any(m.litellm_callbacks_registered() for m in (cli, a, p))", [],
         modules=("litellm", "pr_agent.algo.ai_handlers.litellm_ai_handler"),
+    )
+
+
+def test_polling_main_preloads_the_default_handler_before_it_starts():
+    _assert_loaded(
+        "import asyncio, multiprocessing as mp, runpy\nasyncio.run = lambda coro: coro.close()\n"
+        "calls = []\nmp.get_all_start_methods = lambda: ['forkserver']\nmp.set_forkserver_preload = calls.append\n"
+        "runpy.run_path('pr_agent/servers/github_polling.py', run_name='__main__')\n"
+        "assert calls == [['__main__', 'pr_agent.algo.ai_handlers.litellm_ai_handler']]",
+        ["litellm"], modules=("litellm",),
     )
 
 

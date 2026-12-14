@@ -2,21 +2,19 @@ import asyncio
 import copy
 import math
 import multiprocessing
+import os
 import re
 import shlex
+import sys
 import traceback
 from collections import deque
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 
 import aiohttp
 
-from pr_agent.agent.pr_agent import PRAgent, commands
-from pr_agent.algo.ai_handlers.litellm_helpers import (
-    DEFAULT_CALLBACK_TIMEOUT_SECONDS,
-    drain_litellm_callbacks,
-    litellm_callbacks_registered,
-)
+from pr_agent.agent.pr_agent import PRAgent, command2class, commands, load_default_ai_handler
+from pr_agent.algo.run_output import get_version
 from pr_agent.config_loader import get_settings, global_settings, safe_request_cycle_context
 from pr_agent.git_providers import get_git_provider, get_git_provider_with_context
 from pr_agent.log import LoggingFormat, get_logger, setup_logger
@@ -211,15 +209,56 @@ def now() -> str:
     now_utc = now_utc.replace("+00:00", "Z")
     return now_utc
 
-async def async_handle_request(pr_url, rest_of_comment, comment_id):
-    agent = PRAgent()
+def litellm_callbacks_registered():
+    if "litellm" not in sys.modules:
+        return False
+    from pr_agent.algo.ai_handlers.litellm_helpers import litellm_callbacks_registered as registered
+
+    return registered()
+
+
+async def drain_litellm_callbacks(timeout):
+    from pr_agent.algo.ai_handlers.litellm_helpers import drain_litellm_callbacks as drain
+
+    await drain(timeout)
+
+
+def _polled_command(request):
+    """The command ``PRAgent`` dispatches a polled comment to, parsed as it does, else ``unknown``."""
+    lexer = shlex.shlex(request, posix=True)
+    lexer.whitespace_split, lexer.quotes, lexer.commenters = True, '"', ''
+    try:
+        action = next(lexer, "").lstrip("/").lower()
+    except ValueError:
+        return "unknown"
+    return action if action in command2class else "unknown"
+
+
+@asynccontextmanager
+async def _native_agent(native_handler, request):
+    """Yield the comment's agent; the staged native route opens, and on every exit closes, the host's tracing."""
+    from pr_agent.algo.setting_utils import _as_bool_setting
+    from pr_agent.telemetry.attempt_tracing import host_attempt_tracing
+
+    labels = {}
+    if _as_bool_setting(
+        global_settings.get("LITELLM.ENABLE_CALLBACKS", False), setting_name="LITELLM.ENABLE_CALLBACKS"
+    ):
+        command, provider = _polled_command(request), get_settings().config.git_provider
+        labels = {"run_name": command, "tags": (provider, command, f"version:{get_version()}")}
+    async with host_attempt_tracing(os.environ, global_settings, **labels) as tracing:
+        yield PRAgent(ai_handler=native_handler(tracing))
+
+
+async def async_handle_request(pr_url, rest_of_comment, comment_id, agent=None):
+    agent = PRAgent() if agent is None else agent
     return await agent.handle_request(
         pr_url,
         rest_of_comment,
         notify=lambda: get_git_provider_with_context(pr_url).add_eyes_reaction(comment_id)
     )
 
-async def _handle_request_and_drain(pr_url, rest_of_comment, comment_id):
+async def _handle_request_and_drain(pr_url, rest_of_comment, comment_id, native_handler=None):
     """
     Run the request, then flush litellm's deferred callbacks before the loop closes.
 
@@ -227,17 +266,23 @@ async def _handle_request_and_drain(pr_url, rest_of_comment, comment_id):
     down and the process exits immediately afterwards - without the drain the last
     completion's callback is dropped.
     """
+    if native_handler is not None:
+        async with _native_agent(native_handler, rest_of_comment) as agent:
+            return await async_handle_request(pr_url, rest_of_comment, comment_id, agent)
     try:
         return await async_handle_request(pr_url, rest_of_comment, comment_id)
     finally:
         if litellm_callbacks_registered():
+            from pr_agent.algo.ai_handlers.litellm_helpers import DEFAULT_CALLBACK_TIMEOUT_SECONDS
+
             await drain_litellm_callbacks(
                 get_settings().litellm.get("callback_timeout_seconds", DEFAULT_CALLBACK_TIMEOUT_SECONDS)
             )
 
 
-def run_handle_request(pr_url, rest_of_comment, comment_id):
-    return asyncio.run(_handle_request_and_drain(pr_url, rest_of_comment, comment_id))
+def run_handle_request(pr_url, rest_of_comment, comment_id, *, native_handler=None):
+    """Run one comment; ``native_handler(tracing)`` is the staged native handler factory, and None keeps LiteLLM."""
+    return asyncio.run(_handle_request_and_drain(pr_url, rest_of_comment, comment_id, native_handler))
 
 
 def _polling_request_settings():
@@ -261,10 +306,10 @@ def _polling_settings_scope():
         yield
 
 
-def process_comment_sync(pr_url, rest_of_comment, comment_id):
+def process_comment_sync(pr_url, rest_of_comment, comment_id, *, native_handler=None):
     try:
         with _polling_settings_scope():
-            run_handle_request(pr_url, rest_of_comment, comment_id)
+            run_handle_request(pr_url, rest_of_comment, comment_id, native_handler=native_handler)
     except Exception as e:
         get_logger().error(f"Error processing comment: {e}", artifact={"traceback": traceback.format_exc()})
 
@@ -591,4 +636,7 @@ async def polling_loop():
 
 
 if __name__ == '__main__':
+    load_default_ai_handler()  # imported before the workers start, as the webhook servers do
+    if "forkserver" in multiprocessing.get_all_start_methods():  # Linux default since Python 3.14
+        multiprocessing.set_forkserver_preload(["__main__", "pr_agent.algo.ai_handlers.litellm_ai_handler"])
     asyncio.run(polling_loop())
