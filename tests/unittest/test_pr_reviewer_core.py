@@ -2590,6 +2590,34 @@ async def test_run_failure_result_publication_does_not_mask_review_error(
     git_provider.remove_comment.assert_called_once_with(progress_comment)
 
 
+@pytest.mark.parametrize(("require_tests", "require_security"), [
+    (False, False), (False, True), (True, False), (True, True),
+])
+@pytest.mark.parametrize("merged", [False, True])
+def test_prepare_review_omits_disabled_sections(monkeypatch, require_tests, require_security, merged):
+    reviewer = _make_prediction_reviewer()
+    reviewer.vars = {"require_tests": require_tests, "require_security_review": require_security}
+    reviewer.git_provider.get_diff_files.return_value = []
+    reviewer.git_provider.is_supported.return_value = False
+    reviewer.set_review_labels = MagicMock()
+    monkeypatch.setitem(get_settings().config, "response_language", "en")
+    reviewer.prediction = """review:
+  key_issues_to_review: []
+  relevant_tests: "No"
+  security_concerns: "No"
+"""
+    if merged:
+        reviewer.prediction_data = reviewer._load_review_yaml(reviewer.prediction)
+
+    markdown = reviewer._prepare_pr_review()
+
+    assert ("No relevant tests" in markdown) is require_tests
+    assert ("No security concerns identified" in markdown) is require_security
+    structured = reviewer.git_provider.publish_structured_review.call_args.args[0]["review"]
+    assert ("relevant_tests" in structured) is require_tests
+    assert ("security_concerns" in structured) is require_security
+
+
 def test_prepare_review_publishes_provider_neutral_structured_data(monkeypatch):
     git_provider = MagicMock()
     git_provider.is_supported.return_value = False
