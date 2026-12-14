@@ -51,6 +51,7 @@ from pr_agent.algo import (
     GPT6_OPENROUTER_ROUTING_SUFFIXES,
     GPT6_PROVIDER_BRIDGE_MODELS,
     GPT6_SOL_TIER_MODELS,
+    GPT6_XHIGH_EXTRA_BODY_MODELS,
     GROK_REASONING_EFFORT_LEVELS,
     STREAMING_REQUIRED_MODELS,
     USER_MESSAGE_ONLY_MODELS,
@@ -3417,7 +3418,7 @@ class LiteLLMAIHandler(BaseAiHandler):
                     if openrouter_model:
                         openrouter_reasoning_effort = effort
                     elif (
-                        (gpt6_model in GPT6_SOL_TIER_MODELS and effort == ReasoningEffort.XHIGH.value)
+                        (gpt6_model in GPT6_XHIGH_EXTRA_BODY_MODELS and effort == ReasoningEffort.XHIGH.value)
                         or (gpt6_model in GPT6_PROVIDER_BRIDGE_MODELS
                             and request_provider in ("azure", "azure_ai")
                             and effort == ReasoningEffort.NONE.value)

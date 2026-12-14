@@ -10,7 +10,9 @@ import pr_agent.algo.ai_handlers.litellm_ai_handler as litellm_handler
 from pr_agent.algo import (
     GPT6_MODELS,
     GPT6_MODELS_WITHOUT_NONE_EFFORT,
+    GPT6_PROVIDER_BRIDGE_MODELS,
     GPT6_SOL_TIER_MODELS,
+    GPT6_XHIGH_EXTRA_BODY_MODELS,
     token_budget,
 )
 from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
@@ -1270,12 +1272,12 @@ class TestLiteLLMReasoningEffortGPT6:
         assert completion.call_args.kwargs["api_base"] == "https://gateway.example.com/v1"
         assert completion.call_args.kwargs["model"] == model
 
-    @pytest.mark.parametrize("model", ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol"])
+    @pytest.mark.parametrize("model", ["gpt-6-astra", "gpt-6.3-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol"])
     @pytest.mark.parametrize("provider", ["openai", "azure"])
     @pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max"])
     def test_litellm_forwards_gpt6_reasoning(self, monkeypatch, model, provider, effort):
         monkeypatch.setattr(litellm, "drop_params", False)
-        use_extra_body = model in GPT6_SOL_TIER_MODELS and (
+        use_extra_body = model in GPT6_XHIGH_EXTRA_BODY_MODELS and (
             effort == "xhigh" or (provider == "azure" and effort == "none")
         )
         request_params = (
@@ -1319,6 +1321,7 @@ class TestLiteLLMReasoningEffortGPT6:
 
     @pytest.mark.parametrize(("model", "none_expected"), [
         ("gpt-6-astra", "low"),
+        ("gpt-6.3-astra", "low"),
         ("gpt-6-sol", "none"),
         ("gpt-6-luna", "none"),
         ("gpt-6.1-sol", "low"),
@@ -1350,7 +1353,7 @@ class TestLiteLLMReasoningEffortGPT6:
         kwargs = completion.call_args.kwargs
         expected = none_expected if effort == "none" else expected
         assert kwargs["model"] == "openai/" + model
-        if model in GPT6_SOL_TIER_MODELS and expected == "xhigh":
+        if model in GPT6_XHIGH_EXTRA_BODY_MODELS and expected == "xhigh":
             assert "reasoning_effort" not in kwargs
             assert kwargs["extra_body"]["reasoning_effort"] == "xhigh"
         else:
@@ -1363,20 +1366,23 @@ class TestLiteLLMReasoningEffortGPT6:
         ]
         assert result == ("test", "stop")
 
-    @pytest.mark.parametrize("model", (*GPT6_SOL_TIER_MODELS, "gpt-6.1-terra"))
+    @pytest.mark.parametrize("model", (*GPT6_SOL_TIER_MODELS, "gpt-6.1-terra", "gpt-6.3-astra"))
     @pytest.mark.parametrize("effort", ["none", "xhigh", "max"])
     @pytest.mark.asyncio
     async def test_azure_gpt6_reasoning_uses_extra_body_when_litellm_map_is_missing(
         self, monkeypatch, model, effort
     ):
         # A model whose page omits "none" never reaches this branch: the clamp above
-        # rewrites the effort first, so only "xhigh"/"max" use extra_body there.
-        expected_effort = "xhigh" if effort == "max" else effort
+        # rewrites the effort first, so only "xhigh"/"max" use extra_body there. Azure maps
+        # "max" to "xhigh" for the provider-bridge models only; GPT-6.3 Astra keeps "max".
+        expected_effort = "xhigh" if effort == "max" and model in GPT6_PROVIDER_BRIDGE_MODELS else effort
         if model in GPT6_MODELS_WITHOUT_NONE_EFFORT and effort == "none":
             expected_effort = ReasoningEffort.LOW.value
             extra_body_expected = False
         else:
-            extra_body_expected = effort == "none" or model in GPT6_SOL_TIER_MODELS
+            extra_body_expected = effort == "none" or (
+                model in GPT6_XHIGH_EXTRA_BODY_MODELS and expected_effort == "xhigh"
+            )
         monkeypatch.setattr(litellm_handler, "get_settings", lambda: create_mock_settings(effort))
         self._isolate_env(monkeypatch)
 
@@ -1398,7 +1404,9 @@ class TestLiteLLMReasoningEffortGPT6:
             assert "extra_body" not in kwargs
         assert "temperature" not in kwargs
 
-    @pytest.mark.parametrize("model", ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra"])
+    @pytest.mark.parametrize("model", [
+        "gpt-6-astra", "gpt-6.3-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra",
+    ])
     @pytest.mark.parametrize("prefix", ["", "openai/", "azure/", "azure/openai/"])
     @pytest.mark.parametrize("suffix", ["", "_thinking"])
     @pytest.mark.parametrize("azure", [False, True])
@@ -1422,7 +1430,9 @@ class TestLiteLLMReasoningEffortGPT6:
         assert kwargs["reasoning_effort"] == "medium"
         assert "temperature" not in kwargs
 
-    @pytest.mark.parametrize("model", ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra"])
+    @pytest.mark.parametrize("model", [
+        "gpt-6-astra", "gpt-6.3-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra",
+    ])
     @pytest.mark.asyncio
     async def test_gpt6_output_limit(self, monkeypatch, model):
         fake_settings = create_mock_settings("max")
@@ -1438,7 +1448,9 @@ class TestLiteLLMReasoningEffortGPT6:
         assert kwargs["max_completion_tokens"] == 4096
         assert "max_tokens" not in kwargs
 
-    @pytest.mark.parametrize("model", ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra"])
+    @pytest.mark.parametrize("model", [
+        "gpt-6-astra", "gpt-6.3-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra",
+    ])
     @pytest.mark.parametrize("prefix", ["", "openai/", "azure/", "azure/openai/"])
     @pytest.mark.parametrize("suffix", ["", "_thinking"])
     @pytest.mark.asyncio
@@ -1480,9 +1492,11 @@ class TestLiteLLMReasoningEffortGPT6:
 
     # The maintained registry, transcribed from the OpenAI model pages:
     # https://developers.openai.com/api/docs/models/gpt-6-astra (no "none"),
-    # .../gpt-6-sol and .../gpt-6-luna (accept "none"), .../gpt-6.1-sol (no "none").
+    # .../gpt-6.3-astra (no "none"), .../gpt-6-sol and .../gpt-6-luna (accept "none"),
+    # .../gpt-6.1-sol (no "none").
     @pytest.mark.parametrize(("model", "accepts_none"), [
         ("gpt-6-astra", False),
+        ("gpt-6.3-astra", False),
         ("gpt-6-sol", True),
         ("gpt-6-luna", True),
         ("gpt-6.1-sol", False),
