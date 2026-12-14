@@ -57,3 +57,11 @@ def test_tailwind_arbitrary_values_are_ignored(description):
 def test_real_references_are_still_extracted(description, number):
     links = _links(description)
     assert f"{BASE}/{REPO}/issues/{number}" in links
+
+
+@pytest.mark.parametrize("description", [
+    "[#&#8203;68014](https://redirect.github.com/nodejs/node/pull/68014)",
+    "@&#8203;contributor, &#65;, &#x41;",
+])
+def test_numeric_character_references_are_not_issues(description):
+    assert _links(f"{description} Fixes #42") == [f"{BASE}/{REPO}/issues/42"]
