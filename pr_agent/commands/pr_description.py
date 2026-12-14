@@ -153,15 +153,15 @@ def _wrap_marker_block(name: str, content: str) -> str:
     return f"<!-- pr_agent:{name}:start -->\n{content}\n<!-- pr_agent:{name}:end -->"
 
 
-def refresh_marker_block(body: str, name: str, content: str, append: bool = False) -> str:
+def refresh_marker_block(body: str, name: str, content: str, append: bool = False, keep_slot: bool = False) -> str:
     """Replace the delimited `name` section of `body` with `content`, keeping the delimiters.
 
     Without an existing section, an empty `content` leaves `body` untouched and a non-empty one is appended
-    when `append` is set. An existing section is removed when `content` is empty.
+    when `append` is set. An existing section is removed when `content` is empty, or emptied with `keep_slot`.
     """
     spans = _marker_block_spans(body, lambda block_name: block_name == name)
     if spans:
-        return _replace_spans(body, spans, _wrap_marker_block(name, content) if content else "")
+        return _replace_spans(body, spans, _wrap_marker_block(name, content) if content or keep_slot else "")
     if content and append:
         return f"{body.rstrip()}\n\n{_wrap_marker_block(name, content)}\n"
     return body
@@ -1190,8 +1190,8 @@ class PRDescription:
             body = refresh_marker_block(body, 'summary', '')
             body = re.sub(r'<!--\s*pr_agent:summary\s*-->|pr_agent:summary', '', body)
         elif not ai_summary:
-            # No summary this time: drop the one a previous refresh left behind
-            body = refresh_marker_block(body, 'summary', '')
+            # No summary this time: empty a previous refresh's section, keep its slot for the next run
+            body = refresh_marker_block(body, 'summary', '', keep_slot=True)
 
         ai_walkthrough = self.data.get('pr_files')
         walkthrough_gfm = ""
@@ -1203,8 +1203,8 @@ class PRDescription:
                 get_logger().error(f"Failing to process walkthrough {self.pr_id}: {e}")
                 body = self._replace_marker(body, 'walkthrough', "")
         elif not ai_walkthrough:
-            # No walkthrough this time: drop the one a previous refresh left behind
-            body = refresh_marker_block(body, 'walkthrough', '')
+            # No walkthrough this time: empty a previous refresh's section, keep its slot for the next run
+            body = refresh_marker_block(body, 'walkthrough', '', keep_slot=True)
 
         # Add support for pr_agent:diagram marker (plain and HTML comment formats)
         ai_diagram = self.data.get('changes_diagram')
@@ -1212,8 +1212,8 @@ class PRDescription:
             body = self._replace_marker(body, 'diagram', ai_diagram,
                                         pattern=re.compile(r'<!--\s*pr_agent:diagram\s*-->|pr_agent:diagram(?![:\w])'))
         else:
-            # No diagram this time: drop the one a previous refresh left behind
-            body = refresh_marker_block(body, 'diagram', '')
+            # No diagram this time: empty a previous refresh's section, keep its slot for the next run
+            body = refresh_marker_block(body, 'diagram', '', keep_slot=True)
 
         return title, body
 

@@ -733,7 +733,7 @@ class TestPRDescriptionCore:
         assert "stale" not in body and "old" not in body
 
     @patch('pr_agent.commands.pr_description.get_settings')
-    def test_refresh_markers_drops_a_stale_diagram_when_none_is_generated(self, mock_get_settings):
+    def test_refresh_markers_empty_a_stale_diagram_and_keep_its_slot(self, mock_get_settings):
         obj, settings = self._marker_instance(refresh=True)
         mock_get_settings.return_value = settings
         obj.data["changes_diagram"] = ""
@@ -741,7 +741,22 @@ class TestPRDescriptionCore:
 
         _title, body = obj._prepare_pr_answer_with_markers()
 
-        assert body == "Intro\n\nOutro\n"
+        assert body == "Intro\n<!-- pr_agent:diagram:start -->\n\n<!-- pr_agent:diagram:end -->\nOutro\n"
+        assert has_content_markers(body)
+
+    @patch('pr_agent.commands.pr_description.get_settings')
+    def test_refresh_markers_refill_an_emptied_diagram_slot(self, mock_get_settings):
+        obj, settings = self._marker_instance(refresh=True)
+        mock_get_settings.return_value = settings
+        obj.data["changes_diagram"] = ""
+        obj.user_description = "Intro\n<!-- pr_agent:diagram:start -->\nold\n<!-- pr_agent:diagram:end -->\nOutro\n"
+        _title, emptied = obj._prepare_pr_answer_with_markers()
+
+        obj.data["changes_diagram"] = "new"
+        obj.user_description = emptied
+        _title, body = obj._prepare_pr_answer_with_markers()
+
+        assert body == "Intro\n<!-- pr_agent:diagram:start -->\nnew\n<!-- pr_agent:diagram:end -->\nOutro\n"
 
     @patch('pr_agent.commands.pr_description.get_settings')
     def test_refresh_markers_survive_generated_text_quoting_a_delimiter(self, mock_get_settings):
@@ -847,7 +862,7 @@ class TestPRDescriptionCore:
         assert second == "<!-- pr_agent:summary:start -->\nSecond\n<!-- pr_agent:summary:end -->\nOutro\n"
 
     @patch('pr_agent.commands.pr_description.get_settings')
-    def test_refresh_markers_drop_a_stale_walkthrough_when_none_is_generated(self, mock_get_settings):
+    def test_refresh_markers_empty_a_stale_walkthrough_and_keep_its_slot(self, mock_get_settings):
         obj, settings = self._marker_instance(refresh=True)
         mock_get_settings.return_value = settings
         obj.data.pop("pr_files", None)
@@ -857,7 +872,8 @@ class TestPRDescriptionCore:
 
         _title, body = obj._prepare_pr_answer_with_markers()
 
-        assert body == "Intro\n\nOutro\n"
+        assert body == "Intro\n<!-- pr_agent:walkthrough:start -->\n\n<!-- pr_agent:walkthrough:end -->\nOutro\n"
+        assert has_content_markers(body)
 
     @patch('pr_agent.commands.pr_description.get_settings')
     def test_prompt_description_strips_generated_sections_only_when_refreshing(self, mock_get_settings):
@@ -882,7 +898,7 @@ class TestPRDescriptionCore:
         obj.git_provider.get_pr_description.assert_called_with(full=False)
 
     @patch('pr_agent.commands.pr_description.get_settings')
-    def test_refresh_markers_drop_a_stale_summary_when_none_is_generated(self, mock_get_settings):
+    def test_refresh_markers_empty_a_stale_summary_and_keep_its_slot(self, mock_get_settings):
         obj, settings = self._marker_instance(refresh=True)
         mock_get_settings.return_value = settings
         obj.data["description"] = ""
@@ -890,7 +906,8 @@ class TestPRDescriptionCore:
 
         _title, body = obj._prepare_pr_answer_with_markers()
 
-        assert body == "Intro\n\nOutro\n"
+        assert body == "Intro\n<!-- pr_agent:summary:start -->\n\n<!-- pr_agent:summary:end -->\nOutro\n"
+        assert has_content_markers(body)
 
     def test_has_content_markers_ignores_footer_blocks_and_guide_text(self):
         assert has_content_markers("pr_agent:type")
