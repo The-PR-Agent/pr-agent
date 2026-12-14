@@ -180,7 +180,7 @@ for the authoritative default values.
   </tr>
   <tr>
     <td><b>inline_key_issues</b></td>
-    <td>If set to true (the default), each key issue is published as an inline comment where the provider supports verified inline-comment publication (GitHub, Bitbucket Cloud, Azure DevOps, GitLab, Gitea). A finding leaves the review summary when a matching comment exists or the provider accepts the new comment. Findings that cannot be anchored or published stay in the summary. A finding that carries a fix is published as a committable suggestion when `pr_code_suggestions.committable_code_suggestions` is true, the fix is at most ten lines and its `existing_code` matches the file at the finding's lines; otherwise the fix appears as a code block in the comment.</td>
+    <td>If set to true (the default), each key issue is published as an inline comment where the provider supports verified inline-comment publication (GitHub, Bitbucket Cloud, Bitbucket Server, Azure DevOps, GitLab, Gitea). A finding leaves the review summary when a matching comment exists or the provider accepts the new comment. Findings that cannot be anchored or published stay in the summary. A finding that carries a fix is published as a committable suggestion when `pr_code_suggestions.committable_code_suggestions` is true, the fix is at most ten lines and its `existing_code` matches the file at the finding's lines; otherwise the fix appears as a code block in the comment.</td>
   </tr>
   <tr>
     <td><b>min_finding_confidence</b></td>
@@ -414,8 +414,8 @@ Use triple quotes to write multi-line instructions. Use bullet points to make th
 A finding can carry a fix: the model adds `existing_code` (the lines it wants to change, copied from the file) and
 `improved_code` (their replacement) when a concrete change resolves the issue. A finding without a clear fix has neither field.
 
-When `inline_key_issues` is on (the default) and the provider can verify inline comments (GitHub, Bitbucket Cloud, Azure DevOps,
-GitLab, Gitea), each finding is posted as an inline comment. If `pr_code_suggestions.committable_code_suggestions` is true and
+When `inline_key_issues` is on (the default) and the provider can verify inline comments (GitHub, Bitbucket Cloud, Bitbucket Server,
+Azure DevOps, GitLab, Gitea), each finding is posted as an inline comment. If `pr_code_suggestions.committable_code_suggestions` is true and
 `existing_code` matches the file at the finding's lines, the fix is posted as a committable suggestion that you can apply from the
 PR page. Otherwise the fix is shown as a text block in the comment. A finding that is not posted inline (the provider cannot verify
 inline comments, `inline_key_issues` is off, or publishing failed) stays in the review summary, and its fix appears there as a text
