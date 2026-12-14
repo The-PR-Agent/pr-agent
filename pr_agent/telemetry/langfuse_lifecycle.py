@@ -78,19 +78,10 @@ def _resolve(loop: asyncio.AbstractEventLoop, waiter: asyncio.Future, _finished:
         loop.call_soon_threadsafe(waiter.set_result, None)
 
 
-async def drain_owners(owners: Sequence[LangfuseTracerOwner], deadline: float) -> None:
-    """Close every owner on its own thread and wait on the loop until all end or the deadline passes.
-
-    A cancellation arriving meanwhile is deferred to that point, then raised. A spent budget returns at once.
-    """
-    loop, pending, cancelled = asyncio.get_running_loop(), {}, None
-    for owner in owners:
-        finished = owner.begin_close(deadline)
-        until = min(deadline, owner._deadline)  # begin_close preserves the first caller's deadline.
-        if not finished.done() and until > monotonic():
-            waiter = loop.create_future()
-            finished.add_done_callback(partial(_resolve, loop, waiter))
-            pending[waiter] = until
+async def wait_pending(pending: dict[asyncio.Future, float]) -> None:
+    """Wait on the loop until each future is done or its own time passes. A cancellation arriving meanwhile is
+    deferred to that point, then raised. A spent budget returns at once."""
+    cancelled = None
     while pending:
         now = monotonic()
         pending = {waiter: until for waiter, until in pending.items() if not waiter.done() and until > now}
@@ -102,3 +93,19 @@ async def drain_owners(owners: Sequence[LangfuseTracerOwner], deadline: float) -
             cancelled = exc
     if cancelled is not None:
         raise cancelled
+
+
+async def drain_owners(owners: Sequence[LangfuseTracerOwner], deadline: float) -> None:
+    """Close every owner on its own thread and wait on the loop until all end or the deadline passes.
+
+    A cancellation arriving meanwhile is deferred to that point, then raised. A spent budget returns at once.
+    """
+    loop, pending = asyncio.get_running_loop(), {}
+    for owner in owners:
+        finished = owner.begin_close(deadline)
+        until = min(deadline, owner._deadline)  # begin_close preserves the first caller's deadline.
+        if not finished.done() and until > monotonic():
+            waiter = loop.create_future()
+            finished.add_done_callback(partial(_resolve, loop, waiter))
+            pending[waiter] = until
+    await wait_pending(pending)

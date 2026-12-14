@@ -19,6 +19,7 @@ TaskArtifactUpdateEvent (not a TaskStatusUpdateEvent), otherwise the SDK raises
 
 health_check issues a single, NON-retry-wrapped litellm probe."""
 import asyncio
+import contextlib
 import copy
 from collections import deque
 from math import isfinite
@@ -96,6 +97,10 @@ class PRAgentExecutor(AgentExecutor):
         return list(reversed(turns))
 
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
+        with contextlib.nullcontext() if self.native is None else self.native.running():
+            await self._execute(context, event_queue)
+
+    async def _execute(self, context: RequestContext, event_queue: EventQueue) -> None:
         # In A2A 1.0 DefaultRequestHandler sets task_id/context_id on the context before
         # execute() is reached (the SDK also rejects non-1.0 requests upstream).  We still
         # build the updater INSIDE the try and validate the fields explicitly: a context

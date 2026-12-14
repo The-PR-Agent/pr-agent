@@ -16,7 +16,7 @@ from pr_agent.telemetry.langfuse_lifecycle import LangfuseTracerOwner, drain_own
 from pr_agent.telemetry.langsmith_attempt import LangSmithBinding, open_langsmith_tracing
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 
     from opentelemetry.context import Context
 
@@ -109,13 +109,15 @@ def _open_langfuse(environment: Mapping[str, str], host_settings, *, timeout: fl
 @asynccontextmanager
 async def host_attempt_tracing(
     environment: Mapping[str, str], host_settings, *, run_name: str | None = None, tags: Sequence[str] = (),
+    quiesce: Callable[[float], Awaitable[None]] | None = None,
 ) -> AsyncIterator[TracingGroup | None]:
     """Open the LangSmith and Langfuse destinations the host selected and close each on every exit of the block.
 
     Only the host's environment and settings choose a destination. Each owner drains in its own daemon thread against
     one absolute deadline, so neither the event loop nor the other destination waits on a slow one. A destination that
     cannot be opened is logged by error type and skipped, so the command result is unchanged. Nothing selected yields
-    ``None``.
+    ``None``. A host with work still recording passes ``quiesce``, awaited with that same deadline before the owners
+    close, so the work and the drain share one budget.
     """
     try:
         seconds = float(host_settings.get("LITELLM.CALLBACK_TIMEOUT_SECONDS", 30))
@@ -139,8 +141,13 @@ async def host_attempt_tracing(
                 get_logger().warning(f"Failed to open the {name} tracing: {type(exc).__name__}")
         yield TracingGroup(*bindings) if bindings else None
     finally:
+        deadline = monotonic() + seconds
         try:
-            await drain_owners(owners, monotonic() + seconds)
+            if quiesce is not None:
+                await quiesce(deadline)
         finally:
-            if seconds and not all(owner.finished_in_time for owner in owners):
-                get_logger().warning("Tracing did not finish draining before its deadline")
+            try:
+                await drain_owners(owners, deadline)
+            finally:
+                if seconds and not all(owner.finished_in_time for owner in owners):
+                    get_logger().warning("Tracing did not finish draining before its deadline")
