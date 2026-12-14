@@ -2041,6 +2041,34 @@ class TestBitbucketServerProvider:
         assert BitbucketServerProvider._parse_bitbucket_server(pr_url) == server_url
 
     @pytest.mark.parametrize(
+        ("pr_url", "workspace_slug", "git_url"),
+        [
+            (
+                "https://git.example.com/projects/PROJ/repos/my-repo/pull-requests/7",
+                "PROJ",
+                "https://git.example.com/scm/proj/my-repo.git",
+            ),
+            (
+                "https://git.example.com/bitbucket/projects/PROJ/repos/my-repo/pull-requests/7",
+                "PROJ",
+                "https://git.example.com/bitbucket/scm/proj/my-repo.git",
+            ),
+            (
+                "http://git.example.com:7990/apps/bitbucket/users/alice/repos/my-repo/pull-requests/7/overview",
+                "~alice",
+                "http://git.example.com:7990/apps/bitbucket/scm/~alice/my-repo.git",
+            ),
+        ],
+    )
+    def test_get_git_repo_url_keeps_context_path(self, pr_url, workspace_slug, git_url):
+        provider = BitbucketServerProvider.__new__(BitbucketServerProvider)
+        provider.pr_url = pr_url
+        provider.workspace_slug = workspace_slug
+        provider.repo_slug = "my-repo"
+
+        assert provider.get_git_repo_url() == git_url
+
+    @pytest.mark.parametrize(
         ("pr_url", "server_url", "workspace_slug"),
         [
             (
