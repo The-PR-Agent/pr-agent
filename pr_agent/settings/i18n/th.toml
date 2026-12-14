@@ -23,6 +23,14 @@ lifecycle_reappeared = "- ↩️ กลับมาพบอีกหลัง�
 lifecycle_still_open = "- ⏳ ยังไม่แก้ไข: {count} รายการ"
 lifecycle_new = "- ✚ พบใหม่ในการทำงานครั้งนี้: {count} รายการ"
 
+[describe]
+progress = "กำลังเตรียมคำอธิบาย PR..."
+finished = "กระบวนการสร้างคำอธิบาย PR สิ้นสุดแล้ว"
+update_failed = "อัปเดตคำอธิบาย PR ไม่สำเร็จ"
+description_link = "คำอธิบาย PR"
+updated = "อัปเดต {link} ถึง commit ล่าสุด {commit} แล้ว"
+updated_until_commit = "อัปเดตคำอธิบายถึง commit {commit} แล้ว"
+
 [improve]
 alias_notice = "คำสั่ง /improve ถูกรวมเข้ากับ /review แล้ว และจะถูกนำออกในเวอร์ชันถัดไป"
 merge_notice = "/improve จะรวมเข้ากับ /review ในรุ่นถัดไป"

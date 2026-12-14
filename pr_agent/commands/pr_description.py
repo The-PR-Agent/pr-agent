@@ -15,6 +15,7 @@ from pr_agent.algo.artifacts import get_artifact_context
 from pr_agent.algo.chunk_runner import run_chunk_batch
 from pr_agent.algo.code_fence import strip_wrapping_code_fence
 from pr_agent.algo.comment_identity import PRDescriptionHeader
+from pr_agent.algo.i18n import t
 from pr_agent.algo.language_handler import filter_bad_extensions
 from pr_agent.algo.markdown_span import _markdown_code_span
 from pr_agent.algo.output_models import PRDescriptionAssembled
@@ -58,7 +59,6 @@ from pr_agent.log import get_logger
 from pr_agent.servers.help import HelpMessage
 
 MAX_DESCRIPTION_COVERAGE_FILES = 50
-DESCRIBE_PROGRESS_COMMENT = "Preparing PR description..."
 
 
 def _description_filename_key(filename: str) -> str:
@@ -235,7 +235,7 @@ class PRDescription:
             get_logger().debug("Relevant configs", artifact=relevant_configs)
             if get_settings().config.publish_output and not get_settings().config.get('is_auto_command', False):
                 self.progress_response = self.git_provider.publish_comment(
-                    DESCRIBE_PROGRESS_COMMENT, is_temporary=True)
+                    t("describe.progress"), is_temporary=True)
 
             # PyGithub fetches diff files synchronously; keep large fetches off the webhook event loop.
             diff_files = await asyncio.to_thread(self.git_provider.get_diff_files)
@@ -394,7 +394,7 @@ class PRDescription:
                         self.git_provider.publish_description(title_to_publish, pr_body)
                     except Exception:
                         try:
-                            self.git_provider.publish_command_failure("describe", "Failed to update PR description")
+                            self.git_provider.publish_command_failure("describe", t("describe.update_failed"))
                         except Exception as publication_error:
                             get_logger().exception(
                                 f"Failed to publish PR description failure result, error: {publication_error}"
@@ -410,9 +410,9 @@ class PRDescription:
                             latest_commit_url = self.git_provider.get_latest_commit_url()
                             if latest_commit_url:
                                 pr_url = self.git_provider.get_pr_url()
-                                update_comment = (
-                                    f"**[PR Description]({pr_url})** "
-                                    f"updated to latest commit ({latest_commit_url})"
+                                link = f"**[{t('describe.description_link')}]({pr_url})**"
+                                update_comment = t(
+                                    "describe.updated", link=link, commit=f"({latest_commit_url})",
                                 )
                                 self.git_provider.publish_comment(update_comment)
                         except Exception as feedback_error:
@@ -437,7 +437,7 @@ class PRDescription:
             if self.progress_response is not None:
                 try:
                     self.git_provider.edit_comment(
-                        self.progress_response, "PR description generation finished.")
+                        self.progress_response, t("describe.finished"))
                 except Exception as e:
                     get_logger().exception(
                         f"Failed to update PR description progress comment, "
@@ -945,7 +945,8 @@ class PRDescription:
 
     def _describe_progress_body(self, line: str) -> str:
         """Render the temporary description placeholder plus the current chunk progress line."""
-        return f"{DESCRIBE_PROGRESS_COMMENT} {line}" if line else DESCRIBE_PROGRESS_COMMENT
+        progress = t("describe.progress")
+        return f"{progress} {line}" if line else progress
 
     def _chunk_progress_reporter(self, total: int) -> ChunkProgressReporter | None:
         """Report chunk progress by rewriting the temporary description comment in place.
@@ -966,7 +967,7 @@ class PRDescription:
         return ChunkProgressReporter.create(
             self.git_provider,
             comment,
-            DESCRIBE_PROGRESS_COMMENT,
+            t("describe.progress"),
             total=total,
             body_builder=self._describe_progress_body,
             label="description",

@@ -23,6 +23,14 @@ lifecycle_reappeared = "- ↩️ Reapareceram após uma correção anterior: {co
 lifecycle_still_open = "- ⏳ Ainda abertos: {count}"
 lifecycle_new = "- ✚ Novos problemas encontrados nesta execução: {count}"
 
+[describe]
+progress = "Preparando a descrição do PR..."
+finished = "O processo de geração da descrição do PR terminou."
+update_failed = "Não foi possível atualizar a descrição do PR"
+description_link = "Descrição do PR"
+updated = "{link} atualizada até o commit mais recente {commit}"
+updated_until_commit = "Descrição atualizada até o commit {commit}"
+
 [improve]
 alias_notice = "/improve foi incorporado ao /review e será removido na próxima versão."
 merge_notice = "/improve será incorporado ao /review na próxima versão."

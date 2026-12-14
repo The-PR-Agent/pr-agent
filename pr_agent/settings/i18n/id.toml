@@ -23,6 +23,14 @@ lifecycle_reappeared = "- ↩️ Muncul kembali setelah perbaikan sebelumnya: {c
 lifecycle_still_open = "- ⏳ Masih terbuka: {count}"
 lifecycle_new = "- ✚ Baru ditemukan dalam proses ini: {count}"
 
+[describe]
+progress = "Menyiapkan deskripsi PR..."
+finished = "Proses pembuatan deskripsi PR telah berakhir."
+update_failed = "Gagal memperbarui deskripsi PR"
+description_link = "Deskripsi PR"
+updated = "{link} diperbarui hingga commit terbaru {commit}"
+updated_until_commit = "Deskripsi diperbarui hingga commit {commit}"
+
 [improve]
 alias_notice = "/improve telah digabungkan ke /review dan akan dihapus pada versi berikutnya."
 merge_notice = "/improve akan digabungkan ke /review pada rilis berikutnya."

@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from pr_agent.algo.pr_processing import PackedPRDiffs
-from pr_agent.commands.pr_description import DESCRIBE_PROGRESS_COMMENT, PRDescription
+from pr_agent.commands.pr_description import PRDescription
 from pr_agent.commands.pr_reviewer import PRReviewer
 from pr_agent.commands.progress_comment import (
     ChunkProgressReporter,
@@ -371,6 +371,7 @@ _DESCRIBE_KEYS = (
     "config.publish_output",
     "config.publish_output_progress",
     "config.is_auto_command",
+    "config.response_language",
     "pr_description.use_description_markers",
     "pr_description.enable_large_pr_handling",
     "pr_description.async_ai_calls",
@@ -400,7 +401,7 @@ def _make_describe_command(provider, chunk_predictions):
     command.vars = {"title": "t", "diff": "", "include_file_summary_changes": True}
     command.user_description = ""
     command.keys_fix = []
-    command.progress_response = SimpleNamespace(id=1, body=DESCRIBE_PROGRESS_COMMENT)
+    command.progress_response = SimpleNamespace(id=1, body="Preparing PR description...")
     command._chunk_progress = None
 
     async def extend_uncovered(walkthrough):
@@ -456,6 +457,7 @@ async def _run_chunked_describe(command, chunk_count=2, **overrides):
 @pytest.fixture
 def published_describe():
     snapshot = snapshot_settings(_DESCRIBE_KEYS)
+    get_settings().config.response_language = "en-US"
     yield
     restore_settings(snapshot)
 
@@ -591,7 +593,12 @@ async def test_describe_progress_reports_sync_chunk_settlement(published_describ
 
 
 @pytest.mark.asyncio
-async def test_describe_fallback_attempt_restores_the_placeholder(published_describe):
+@pytest.mark.parametrize(("language", "progress"), [
+    ("en-US", "Preparing PR description..."),
+    ("zh-TW", "正在準備 PR 描述..."),
+])
+async def test_describe_fallback_attempt_restores_the_placeholder(published_describe, language, progress):
+    get_settings().config.response_language = language
     provider, edits = _review_progress_editor()
     provider.get_filtered_diff_file_names.return_value = []
     error = RuntimeError("model refused")
@@ -602,9 +609,9 @@ async def test_describe_fallback_attempt_restores_the_placeholder(published_desc
     await _run_chunked_describe(command)
 
     assert edits[3:] == [
-        DESCRIBE_PROGRESS_COMMENT,
-        "Preparing PR description... analyzed 1 of 2 chunks",
-        "Preparing PR description... analyzed 2 of 2 chunks",
+        progress,
+        f"{progress} analyzed 1 of 2 chunks",
+        f"{progress} analyzed 2 of 2 chunks",
     ]
 
 

@@ -23,6 +23,14 @@ lifecycle_reappeared = "- ↩️ {count} reaparecidos tras una corrección anter
 lifecycle_still_open = "- ⏳ {count} siguen abiertos"
 lifecycle_new = "- ✚ {count} nuevos en esta revisión"
 
+[describe]
+progress = "Preparando la descripción del PR..."
+finished = "Terminó la generación de la descripción del PR."
+update_failed = "No se pudo actualizar la descripción del PR"
+description_link = "Descripción del PR"
+updated = "{link} actualizada al último commit {commit}"
+updated_until_commit = "Descripción actualizada hasta el commit {commit}"
+
 [improve]
 no_suggestions = "No se encontraron sugerencias para mejorar este PR."
 no_suggestions_for_pr = "No se encontraron sugerencias de código para el PR."
