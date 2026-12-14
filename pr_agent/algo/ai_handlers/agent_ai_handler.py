@@ -17,11 +17,12 @@ import openai
 
 from pr_agent.algo import run_details
 from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
-from pr_agent.algo.ai_handlers.completion_errors import EmptyTruncatedResponseError
+from pr_agent.algo.ai_handlers.completion_errors import EmptyTruncatedResponseError, MissingCredentialError
 from pr_agent.algo.ai_handlers.completion_results import CompletionResult
 from pr_agent.algo.ai_handlers.completion_retry import retry_sdk_completion
 from pr_agent.algo.ai_handlers.model_metadata import prompt_cache_min_tokens
 from pr_agent.algo.ai_handlers.provider_settings import (
+    DUMMY_LITELLM_API_KEY,
     PROVIDER_API_BASE_ENV_VARS,
     PROVIDER_API_KEY_ENV_VARS,
     PROVIDER_SETTING_ALIASES,
@@ -45,6 +46,7 @@ from pr_agent.algo.ai_handlers.providers.deepseek_chat_cost import estimate_deep
 from pr_agent.algo.ai_handlers.providers.mistral_chat_cost import estimate_mistral_chat_cost
 from pr_agent.algo.ai_handlers.providers.openai_chat_cost import estimate_openai_chat_cost
 from pr_agent.algo.ai_handlers.providers.openai_compatible import (
+    _AZURE_V1_API_VERSIONS,
     CEREBRAS_CHAT_MODELS,
     COMPATIBLE_CHAT_BASE_URLS,
     DEEPSEEK_CHAT_MODELS,
@@ -196,6 +198,19 @@ _UNSUPPORTED_SETTINGS = (
 )
 
 
+def _api_key_sources(provider: str, setting: str | None = None) -> tuple[str, ...]:
+    """The constant setting path and environment variables a provider's API key is captured from."""
+    path = setting or PROVIDER_SETTING_PATHS.get(provider, {}).get("api_key")
+    return (*((path,) if path else ()), *PROVIDER_API_KEY_ENV_VARS.get(provider, ()))
+
+
+def _require_credential(value: object, provider: str, sources: tuple[str, ...]):
+    """Raise the structured status for an absent or placeholder credential; other malformed values stay unsupported."""
+    placeholder = value == DUMMY_LITELLM_API_KEY
+    if placeholder or value is None or (isinstance(value, str) and not value.strip()):
+        raise MissingCredentialError(provider, sources, placeholder)
+
+
 def _capture_service_tier(extra_body: object) -> str | None:
     """Capture the one LITELLM.EXTRA_BODY control this route reproduces, using the shared body-option policy."""
     try:
@@ -277,8 +292,6 @@ def _capture_azure_route(settings, models: tuple[str, ...], attempts: int = 1) -
     oidc = (token or "").startswith("oidc/")
     if oidc and (not token.startswith(_AZURE_OIDC_SELECTOR) or token == _AZURE_OIDC_SELECTOR):
         raise ValueError("Configured Azure AgentAIHandler supports only an oidc/env/ selector")
-    if not (key or token or azure_ad):
-        raise ValueError("Configured Azure AgentAIHandler requires a captured API key or literal Entra token")
     environment = os.environ.get
     if (azure_ad or oidc or (responses and not key)) and environment("AZURE_CLIENT_ID") and (
         (environment("AZURE_TENANT_ID") and environment("AZURE_CLIENT_SECRET"))
@@ -287,6 +300,10 @@ def _capture_azure_route(settings, models: tuple[str, ...], attempts: int = 1) -
         # The legacy transport exchanges these credentials for the token instead.
         name = "Azure Responses" if responses else "Azure Chat"
         raise ValueError(f"{name} AgentAIHandler does not support automatic Entra authentication")
+    if not azure_ad:
+        sources = (*_api_key_sources("azure", "OPENAI.KEY"), "AZURE_AD_TOKEN", "AZURE_OPENAI_AD_TOKEN")
+        selected = (key or token) if responses or api_version in _AZURE_V1_API_VERSIONS else (token or key)
+        _require_credential(selected, "azure", sources)
     entra = None
     if azure_ad:
         identity = [settings.get(f"AZURE_AD.{name}", None) for name in ("TENANT_ID", "CLIENT_ID", "CLIENT_SECRET")]
@@ -352,6 +369,7 @@ def _capture_anthropic_route(settings, models: tuple[str, ...], request_headers:
     # A captured key takes precedence; the bearer applies only without one.
     token = None if key else os.environ.get("ANTHROPIC_AUTH_TOKEN") or None
     credential = key or token
+    _require_credential(credential, "anthropic", (*_api_key_sources("anthropic"), "ANTHROPIC_AUTH_TOKEN"))
     if (
         not isinstance(credential, str) or not _CREDENTIAL.fullmatch(credential)
         or credential.startswith(("oidc/", "sk-ant-oat"))
@@ -384,6 +402,7 @@ def _capture_gemini_route(settings, models: tuple[str, ...], request_headers: Ma
     key = settings.get(PROVIDER_SETTING_PATHS["gemini"]["api_key"], None) or next(
         (value for name in PROVIDER_API_KEY_ENV_VARS["gemini"] if (value := os.environ.get(name))), None,
     )
+    _require_credential(key, "gemini", _api_key_sources("gemini"))
     if not isinstance(key, str) or not _CREDENTIAL.fullmatch(key):
         raise ValueError("Configured Gemini AgentAIHandler requires a captured API key")
     controls = _capture_gemini_controls(settings, {
@@ -541,6 +560,7 @@ def _capture_openrouter_route(settings, models: tuple[str, ...], request_headers
     key = settings.get(PROVIDER_SETTING_PATHS["openrouter"]["api_key"], None) or next(
         (value for name in PROVIDER_API_KEY_ENV_VARS["openrouter"] if (value := os.environ.get(name))), None,
     )
+    _require_credential(key, "openrouter", _api_key_sources("openrouter"))
     if not isinstance(key, str) or not _CREDENTIAL.fullmatch(key):
         raise ValueError("Configured OpenRouter AgentAIHandler requires a captured OpenRouter API key")
     config = settings.config
@@ -625,8 +645,9 @@ def _capture_bedrock_route(settings, models: tuple[str, ...], request_headers: M
         os.environ.get(name) for name in selectors
     ) or request_headers:
         raise ValueError("Configured Bedrock AgentAIHandler requires static AWS keys and no extra request headers")
-    access = settings.get("AWS.AWS_ACCESS_KEY_ID", None)
-    if access:
+    configured_access = settings.get("AWS.AWS_ACCESS_KEY_ID", None)
+    if configured_access:
+        access = configured_access
         secret, region = (settings.get(f"AWS.AWS_{name}", None) for name in ("SECRET_ACCESS_KEY", "REGION_NAME"))
         token = settings.get("AWS.AWS_SESSION_TOKEN", None) or None
         complete = bool(secret and region)
@@ -638,6 +659,9 @@ def _capture_bedrock_route(settings, models: tuple[str, ...], request_headers: M
             or os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
         )
         complete = bool(access and secret)
+    _require_credential(access, "bedrock", ("AWS.AWS_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"))
+    secret_source = "AWS.AWS_SECRET_ACCESS_KEY" if configured_access else "AWS_SECRET_ACCESS_KEY"
+    _require_credential(secret, "bedrock", (secret_source,))
     if not complete or not all(
         isinstance(value, str) and _CREDENTIAL.fullmatch(value) for value in (access, secret, token or "-")
     ):
@@ -683,13 +707,14 @@ def _capture_mantle_route(settings, models: tuple[str, ...], request_headers: Ma
     """Capture the Bedrock Mantle Chat Completions route verified for GPT-OSS-120B with a captured bearer token."""
     if any(model != _MANTLE_MODEL for model in models):
         raise ValueError(f"Configured Bedrock Mantle AgentAIHandler requires {_MANTLE_MODEL} models")
-    key = next((value for name in PROVIDER_API_KEY_ENV_VARS["bedrock_mantle"] if (value := os.environ.get(name))), None)
-    if not isinstance(key, str) or not _CREDENTIAL.fullmatch(key):
-        raise ValueError("Configured Bedrock Mantle AgentAIHandler requires a captured printable bearer token")
     if os.environ.get("AWS_USE_IMDS", "").strip().lower() in ("1", "true", "yes") or any(
         os.environ.get(name) for name in ("AWS_PROFILE_NAME", "AWS_ROLE_NAME")
     ):
         raise ValueError("Configured Bedrock Mantle AgentAIHandler does not support IMDS, profile or role credentials")
+    key = next((value for name in PROVIDER_API_KEY_ENV_VARS["bedrock_mantle"] if (value := os.environ.get(name))), None)
+    _require_credential(key, "bedrock_mantle", _api_key_sources("bedrock_mantle"))
+    if not isinstance(key, str) or not _CREDENTIAL.fullmatch(key):
+        raise ValueError("Configured Bedrock Mantle AgentAIHandler requires a captured printable bearer token")
     names = [name.lower() for name in request_headers]
     if (
         len(set(names)) != len(names) or not all(isinstance(value, str) for value in request_headers.values())
@@ -738,6 +763,7 @@ def _capture_vercel_route(settings, models: tuple[str, ...], request_headers: Ma
     key = next(
         (value for name in PROVIDER_API_KEY_ENV_VARS["vercel_ai_gateway"] if (value := os.environ.get(name))), None,
     )
+    _require_credential(key, "vercel_ai_gateway", _api_key_sources("vercel_ai_gateway"))
     if not isinstance(key, str) or not _CREDENTIAL.fullmatch(key):
         raise ValueError("Configured Vercel AI Gateway AgentAIHandler requires a captured printable bearer token")
     names = [name.lower() for name in request_headers]
@@ -772,6 +798,7 @@ def _capture_mistral_route(settings, models: tuple[str, ...], request_headers: M
     key = settings.get(PROVIDER_SETTING_PATHS["mistral"]["api_key"], None) or next(
         (value for name in PROVIDER_API_KEY_ENV_VARS["mistral"] if (value := os.environ.get(name))), None,
     )
+    _require_credential(key, "mistral", _api_key_sources("mistral"))
     if not isinstance(key, str) or not _CREDENTIAL.fullmatch(key):
         raise ValueError("Configured Mistral AgentAIHandler requires a captured printable API key")
     names = [name.lower() for name in request_headers]
@@ -804,6 +831,7 @@ def _capture_deepseek_route(settings, models: tuple[str, ...], request_headers: 
     key = settings.get(PROVIDER_SETTING_PATHS["deepseek"]["api_key"], None) or next(
         (value for name in PROVIDER_API_KEY_ENV_VARS["deepseek"] if (value := os.environ.get(name))), None,
     )
+    _require_credential(key, "deepseek", _api_key_sources("deepseek"))
     if not isinstance(key, str) or not _CREDENTIAL.fullmatch(key):
         raise ValueError("Configured DeepSeek AgentAIHandler requires a captured printable API key")
     names = [name.lower() for name in request_headers]
@@ -836,6 +864,7 @@ def _capture_xai_route(settings, models: tuple[str, ...], request_headers: Mappi
     key = settings.get(PROVIDER_SETTING_PATHS["xai"]["api_key"], None) or next(
         (value for name in PROVIDER_API_KEY_ENV_VARS["xai"] if (value := os.environ.get(name))), None,
     )
+    _require_credential(key, "xai", _api_key_sources("xai"))
     if not isinstance(key, str) or not _CREDENTIAL.fullmatch(key):
         raise ValueError("Configured xAI AgentAIHandler requires a captured printable API key")
     names = [name.lower() for name in request_headers]
@@ -866,6 +895,7 @@ def _capture_together_route(settings, models: tuple[str, ...], request_headers: 
     if base is not None and base not in (origin, origin + "/"):
         raise ValueError(f"Configured Together AI AgentAIHandler requires the {origin} endpoint")
     key = next((value for name in PROVIDER_API_KEY_ENV_VARS["together_ai"] if (value := os.environ.get(name))), None)
+    _require_credential(key, "together_ai", _api_key_sources("together_ai"))
     if not isinstance(key, str) or not _CREDENTIAL.fullmatch(key):
         raise ValueError("Configured Together AI AgentAIHandler requires a captured printable API key")
     names = [name.lower() for name in request_headers]
@@ -903,6 +933,7 @@ def _capture_fireworks_route(settings, models: tuple[str, ...], request_headers:
     if base is not None and base not in (origin, origin + "/"):
         raise ValueError(f"Configured Fireworks AI AgentAIHandler requires the {origin} endpoint")
     key = next((value for name in PROVIDER_API_KEY_ENV_VARS["fireworks_ai"] if (value := os.environ.get(name))), None)
+    _require_credential(key, "fireworks_ai", _api_key_sources("fireworks_ai"))
     if not isinstance(key, str) or not _CREDENTIAL.fullmatch(key):
         raise ValueError("Configured Fireworks AI AgentAIHandler requires a captured printable API key")
     names = [name.lower() for name in request_headers]
@@ -935,6 +966,7 @@ def _capture_cerebras_route(
     if base is not None and base not in (origin, origin + "/"):
         raise ValueError(f"Configured Cerebras AgentAIHandler requires the {origin} endpoint")
     key = next((value for name in PROVIDER_API_KEY_ENV_VARS["cerebras"] if (value := os.environ.get(name))), None)
+    _require_credential(key, "cerebras", _api_key_sources("cerebras"))
     if not isinstance(key, str) or not _CREDENTIAL.fullmatch(key):
         raise ValueError("Configured Cerebras AgentAIHandler requires a captured printable API key")
     names = [name.lower() for name in request_headers]
@@ -1601,7 +1633,7 @@ class AgentAIHandler(BaseAiHandler):
     @classmethod
     def from_settings(
         cls, http_client_factory: Callable[[], httpx.AsyncClient] = httpx.AsyncClient,
-        *, tracing: AttemptTracing | None = None,
+        *, tracing: AttemptTracing | None = None, _static_credential_check: bool = False,
     ):
         """Capture the configured direct OpenAI route once, so one handler serves every configured fallback.
 
@@ -1636,6 +1668,9 @@ class AgentAIHandler(BaseAiHandler):
         )
         is_gemini = not is_azure and any(isinstance(model, str) and model.startswith("gemini/") for model in models)
         is_vertex = not is_azure and any(isinstance(model, str) and model.startswith("vertex_ai/") for model in models)
+        # A static-key check cannot establish whether managed authentication will succeed.
+        if _static_credential_check and (is_vertex or (is_azure and settings.get("AZURE_AD.CLIENT_ID", None))):
+            return None
         is_openrouter = not is_azure and any(
             isinstance(model, str) and model.startswith("openrouter/") for model in models
         )
@@ -1791,9 +1826,12 @@ class AgentAIHandler(BaseAiHandler):
         else:
             base_url = options.get("api_base") or DIRECT_OPENAI_CHAT_BASE_URL
             secret = options.get("api_key") or os.environ.get("OPENAI_API_KEY") or ""
-            if responses:
-                if base_url.rstrip("/") != DIRECT_OPENAI_CHAT_BASE_URL:
+            if base_url.rstrip("/") != DIRECT_OPENAI_CHAT_BASE_URL:
+                if responses:
                     raise ValueError("OpenAI Responses AgentAIHandler requires the direct OpenAI API base")
+                raise ValueError("AgentAIHandler requires the direct OpenAI API base for GPT-6 models")
+            _require_credential(secret, "openai", _api_key_sources("openai", "OPENAI.KEY"))
+            if responses:
                 base_url = DIRECT_OPENAI_CHAT_BASE_URL
         # Match the base LiteLLM uses for an explicit OpenAI, Azure, Anthropic or Gemini transport.
         stream_provider, stream_substrings = (
@@ -2529,3 +2567,17 @@ class AgentAIHandler(BaseAiHandler):
         if self._openrouter and finish_reason is not None and finish_reason not in _OPENROUTER_FINISH:
             finish_reason = "stop"
         return result.text, finish_reason
+
+
+def missing_credential() -> MissingCredentialError | None:
+    """The structured status of a required credential the configured route lacks, from its capture alone.
+
+    No model client is built and no credential is exchanged; any other capture failure is the run's to report.
+    """
+    try:
+        AgentAIHandler.from_settings(_static_credential_check=True)
+    except MissingCredentialError as error:
+        return error.with_traceback(None)
+    except Exception:
+        pass
+    return None

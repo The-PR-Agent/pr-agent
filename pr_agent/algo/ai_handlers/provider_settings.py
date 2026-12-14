@@ -7,6 +7,8 @@ from pr_agent.algo.ai_handlers.base_ai_handler import api_version_text
 
 # Lowest config.max_output_tokens honored; Bedrock Claude with thinking needs this much to answer.
 MIN_MAX_OUTPUT_TOKENS = 4096
+# The literal an API key must not be: LiteLLM's request-local guard against its process-wide key fallbacks.
+DUMMY_LITELLM_API_KEY = "dummy_key"
 
 PROVIDER_SETTING_ALIASES = {
     "aiohttp_openai": "openai",

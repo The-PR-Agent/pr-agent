@@ -81,6 +81,12 @@ def missing_provider_key_env_vars():
     return missing()
 
 
+def missing_native_credential():
+    from pr_agent.algo.ai_handlers.agent_ai_handler import missing_credential
+
+    return missing_credential()
+
+
 def _native_handler(command):
     """The handler factory for ``command`` when the run is staged onto the native route, else None (LiteLLM)."""
     native = _native_run.get()
@@ -426,14 +432,24 @@ async def run_action():
         and isinstance(comment_body, str)
         and comment_body.strip().lower() in {"/help", "/config", "/settings"}
     )
-    # The key preflight builds LiteLLM's handler, so the staged native route does not run it.
+    # The staged native route checks the credential its own capture reports, never building LiteLLM's handler.
     staged = _native_run.get() is not None
-    missing_key = missing_provider_key_env_vars() if pr_url and not static_comment_command and not staged else None
+    preflight = missing_native_credential if staged else missing_provider_key_env_vars
+    missing_key = preflight() if pr_url and not static_comment_command else None
     if missing_key is not None:
         # Skip ignored automatic PR batches before enforcing a model key they do not need.
         if (GITHUB_EVENT_NAME in ("pull_request", "pull_request_target", "workflow_run")
                 and enforce_request_policy(pr_url, provider=settings_provider) is False):
             return
+        if staged:
+            state = "the placeholder" if missing_key.placeholder else "missing"
+            sources = missing_key.sources
+            if missing_key.provider in ("openai", "azure"):
+                sources = ("OPENAI_KEY", *sources)
+            raise SystemExit(
+                f"Stopping before any command runs: the '{missing_key.provider}' credential is {state}. "
+                f"Set {' or '.join(sources)} in provider settings or this workflow's env."
+            )
         _provider, env_var_names = missing_key
         # Raised, not printed, and rendered only from constant-table env var names and
         # static text: CodeQL's clear-text-logging sinks (logging/print/stderr) never

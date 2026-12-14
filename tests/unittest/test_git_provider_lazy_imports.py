@@ -51,7 +51,11 @@ def test_package_level_provider_import_stays_compatible_and_lazy():
 def test_injected_ai_factory_does_not_import_the_shipping_handler():
     _assert_loaded(
         "from pr_agent import cli\nfrom pr_agent.servers import github_action_runner as a, github_polling as p\n"
-        "cli.PRAgent(ai_handler=object)\nassert not any(m.litellm_callbacks_registered() for m in (cli, a, p))", [],
+        "cli.PRAgent(ai_handler=object)\nassert not any(m.litellm_callbacks_registered() for m in (cli, a, p))\n"
+        "import os\nfrom pr_agent.config_loader import get_settings\nos.environ.pop('OPENAI_API_KEY', None)\n"
+        "for k, v in {'OPENAI.KEY': '', 'config.model': 'gpt-6.1-sol', 'config.model_weak': None,\n"
+        "             'config.fallback_models': []}.items(): get_settings().set(k, v)\n"
+        "assert a.missing_native_credential().provider == 'openai'", [],
         modules=("litellm", "pr_agent.algo.ai_handlers.litellm_ai_handler"),
     )
 

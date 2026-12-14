@@ -30,6 +30,7 @@ from pr_agent.algo.ai_handlers.provider_settings import (
     _SDK_HEADER_MARKER as _SDK_HEADER_MARKER,
 )
 from pr_agent.algo.ai_handlers.provider_settings import (
+    DUMMY_LITELLM_API_KEY,
     PROVIDER_API_BASE_ENV_VARS,
     PROVIDER_API_KEY_ENV_VARS,
     PROVIDER_ROUTING_ENV_VARS,
@@ -96,7 +97,6 @@ def _resolve_provider_registry():
     return _handler_attr("JSONProviderRegistry", JSONProviderRegistry)
 
 
-DUMMY_LITELLM_API_KEY = "dummy_key"  # request-local guard against LiteLLM's process-wide key fallbacks
 OPENAI_COMPATIBLE_REQUEST_PROVIDERS = {"custom_openai", "openai_like"}
 MANAGED_AUTH_REQUEST_PROVIDERS = {"chatgpt", "github_copilot"}
 OPENAI_RAW_HTTP_REQUEST_PROVIDERS = {

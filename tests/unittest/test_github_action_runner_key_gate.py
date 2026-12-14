@@ -2,6 +2,7 @@
 
 import copy
 import json
+from contextvars import ContextVar
 from unittest.mock import Mock
 
 import pytest
@@ -9,6 +10,7 @@ from starlette_context import request_cycle_context
 
 from pr_agent import doctor, git_providers
 from pr_agent.agent import pr_agent as pr_agent_module
+from pr_agent.algo.ai_handlers.completion_errors import MissingCredentialError
 from pr_agent.config_loader import get_settings
 from pr_agent.git_providers.github_provider import GithubProvider
 from pr_agent.servers import github_action_runner
@@ -60,9 +62,23 @@ def pr_comment_env(action_env_factory):
     return _factory
 
 
+@pytest.fixture(params=("legacy", "native"))
+def gate(request, monkeypatch):
+    """Fail the credential gate of the LiteLLM Action or the staged native one, recording each preflight in a list."""
+    calls, native = [], request.param == "native"
+    status = MissingCredentialError("openai", ("OPENAI.KEY", "OPENAI_API_KEY")) if native else (
+        "openai", ("OPENAI_API_KEY",))
+    ai_factory = Mock(side_effect=AssertionError("Preflight and static commands must not build a model handler"))
+    run = github_action_runner._NativeRun(lambda tracing: ai_factory, None, False)
+    monkeypatch.setattr(github_action_runner, "_native_run", ContextVar("native", default=run if native else None))
+    gate_name = "missing_native_credential" if native else "missing_provider_key_env_vars"
+    monkeypatch.setattr(github_action_runner, gate_name, lambda: calls.append("gate") or status)
+    return calls
+
+
 @pytest.mark.parametrize("event_name", ["issue_comment", "pull_request_review_comment"])
 @pytest.mark.parametrize("body", ["/help", "/config", "/settings", " \t/HELP \n", " /CoNfIg \t", "\n/SETTINGS "])
-async def test_static_pr_comments_render_without_model_key(monkeypatch, pr_comment_env, event_name, body):
+async def test_static_pr_comments_render_without_model_key(monkeypatch, pr_comment_env, event_name, body, gate):
     class StaticProvider(GithubProvider):
         def __init__(self, pr_url=None):
             super().__init__(None)
@@ -75,9 +91,7 @@ async def test_static_pr_comments_render_without_model_key(monkeypatch, pr_comme
         def get_request_policy_metadata(self, required_fields):
             return {"title": "Test PR"}
 
-    gate = Mock(return_value=("openai", ("OPENAI_API_KEY",)))
     ai_init = Mock(side_effect=AssertionError("Static commands must not initialize an AI handler"))
-    monkeypatch.setattr(github_action_runner, "missing_provider_key_env_vars", gate)
     monkeypatch.setattr(github_action_runner, "apply_repo_settings", lambda url: None)
     monkeypatch.setattr(pr_agent_module, "apply_repo_settings", lambda url: None)
     monkeypatch.setattr(pr_agent_module.LiteLLMAIHandler, "__init__", ai_init)
@@ -89,7 +103,7 @@ async def test_static_pr_comments_render_without_model_key(monkeypatch, pr_comme
     with request_cycle_context({"settings": copy.deepcopy(get_settings())}):
         await github_action_runner.run_action()
 
-    gate.assert_not_called()
+    assert gate == []
     ai_init.assert_not_called()
     StaticProvider.publish_comment.assert_called_once()
     expected = "PR Agent Walkthrough" if body.strip().lower() == "/help" else "config.model ="
@@ -98,12 +112,8 @@ async def test_static_pr_comments_render_without_model_key(monkeypatch, pr_comme
 
 @pytest.mark.parametrize("event_name", ["issue_comment", "pull_request_review_comment"])
 @pytest.mark.parametrize("body", ["/help How do I configure reviews?", "/review", "/configuration", "/config typo"])
-async def test_other_pr_commands_still_require_model_key(monkeypatch, pr_comment_env, event_name, body):
+async def test_other_pr_commands_still_require_model_key(monkeypatch, pr_comment_env, event_name, body, gate):
     monkeypatch.setattr(github_action_runner, "apply_repo_settings", lambda url: None)
-    monkeypatch.setattr(
-        github_action_runner, "missing_provider_key_env_vars",
-        lambda: ("openai", ("OPENAI_API_KEY",)),
-    )
     pr_comment_env(body, event_name)
 
     with pytest.raises(SystemExit, match="Stopping before any command runs.*OPENAI_API_KEY"):
@@ -116,18 +126,6 @@ async def test_static_pr_comments_still_require_github_token(monkeypatch, pr_com
     monkeypatch.delenv("GITHUB_TOKEN")
 
     with pytest.raises(SystemExit, match="GITHUB_TOKEN not set"):
-        await github_action_runner.run_action()
-
-
-async def test_missing_key_stops_before_commands_naming_the_env_variable(
-    monkeypatch, action_env
-):
-    monkeypatch.setattr(
-        github_action_runner, "missing_provider_key_env_vars",
-        lambda: ("openai", ("OPENAI_API_KEY",)),
-    )
-
-    with pytest.raises(SystemExit, match="Stopping before any command runs.*OPENAI_API_KEY"):
         await github_action_runner.run_action()
 
 
@@ -145,30 +143,14 @@ async def test_placeholder_without_known_env_names_has_actionable_guidance(monke
     assert "Set  in this workflow" not in message
 
 
-async def test_repository_settings_are_applied_before_key_gate(monkeypatch, action_env):
-    order = []
-    monkeypatch.setattr(
-        github_action_runner, "apply_repo_settings",
-        lambda pr_url: order.append(("repo_settings", pr_url)),
-    )
-    monkeypatch.setattr(
-        github_action_runner, "missing_provider_key_env_vars",
-        lambda: order.append("gate") or ("openai", ("OPENAI_API_KEY",)),
-    )
-    monkeypatch.setattr(
-        github_action_runner, "get_setting_or_env", lambda key, default=None: default,
-    )
-
-    # A repo-level .pr_agent.toml can select a different provider, so its settings must
-    # be applied before the gate judges the active provider's key.
-    with pytest.raises(SystemExit):
-        await github_action_runner.run_action()
-    assert order == [("repo_settings", "https://api.github.com/repos/owner/repo/pulls/1"), "gate"]
-
-
 @pytest.mark.parametrize(
     "event_name, event, expected_url",
     [
+        (
+            "pull_request",
+            {"action": "opened", "pull_request": {"url": "https://api.github.com/repos/owner/repo/pulls/1"}},
+            "https://api.github.com/repos/owner/repo/pulls/1",
+        ),
         (
             "issue_comment",
             {
@@ -195,28 +177,17 @@ async def test_repository_settings_are_applied_before_key_gate(monkeypatch, acti
         ),
     ],
 )
-async def test_repository_settings_are_applied_before_key_gate_on_comment_and_workflow_run_events(
-    monkeypatch, action_env_factory, event_name, event, expected_url
+async def test_repository_settings_are_applied_before_key_gate_on_every_pr_event(
+    monkeypatch, action_env_factory, event_name, event, expected_url, gate
 ):
-    order = []
-    monkeypatch.setattr(
-        github_action_runner, "apply_repo_settings",
-        lambda pr_url: order.append(("repo_settings", pr_url)),
-    )
-    monkeypatch.setattr(
-        github_action_runner, "missing_provider_key_env_vars",
-        lambda: order.append("gate") or ("openai", ("OPENAI_API_KEY",)),
-    )
-    monkeypatch.setattr(
-        github_action_runner, "get_setting_or_env", lambda key, default=None: default,
-    )
+    monkeypatch.setattr(github_action_runner, "apply_repo_settings", lambda url: gate.append(("repo_settings", url)))
+    monkeypatch.setattr(github_action_runner, "get_setting_or_env", lambda key, default=None: default)
     action_env_factory(event, event_name)
 
-    # The gate must judge the provider the repo-level settings select, whatever event
-    # shape carried the PR.
-    with pytest.raises(SystemExit):
+    # A repo-level .pr_agent.toml can select another provider, so the gate judges the settings it applied.
+    with pytest.raises(SystemExit, match="Stopping before any command runs.*OPENAI_API_KEY"):
         await github_action_runner.run_action()
-    assert order == [("repo_settings", expected_url), "gate"]
+    assert gate == [("repo_settings", expected_url), "gate"]
 
 
 @pytest.mark.parametrize(
@@ -239,26 +210,14 @@ async def test_repository_settings_are_applied_before_key_gate_on_comment_and_wo
         ),
     ],
 )
-async def test_events_without_a_pr_skip_the_gate(
-    monkeypatch, action_env_factory, event_name, event
-):
-    calls = []
-    monkeypatch.setattr(
-        github_action_runner, "apply_repo_settings",
-        lambda pr_url: calls.append(("repo_settings", pr_url)),
-    )
-    monkeypatch.setattr(
-        github_action_runner, "missing_provider_key_env_vars",
-        lambda: calls.append("gate") or ("openai", ("OPENAI_API_KEY",)),
-    )
-    monkeypatch.setattr(
-        github_action_runner, "get_setting_or_env", lambda key, default=None: default,
-    )
+async def test_events_without_a_pr_skip_the_gate(monkeypatch, action_env_factory, event_name, event, gate):
+    monkeypatch.setattr(github_action_runner, "apply_repo_settings", lambda url: gate.append(("repo_settings", url)))
+    monkeypatch.setattr(github_action_runner, "get_setting_or_env", lambda key, default=None: default)
     action_env_factory(event, event_name)
 
     # No PR, no repo settings: the run decides, as on main.
     await github_action_runner.run_action()
-    assert calls == []
+    assert gate == []
 
 
 @pytest.mark.parametrize(
@@ -274,19 +233,15 @@ async def test_events_without_a_pr_skip_the_gate(
     ],
 )
 async def test_ignored_pr_comments_skip_repository_settings_and_key_gate(
-    monkeypatch, action_env_factory, event_name, action, sender_type, body
+    monkeypatch, action_env_factory, event_name, action, sender_type, body, gate
 ):
-    calls = []
+    calls = gate
 
     async def handle_request(url, command, notify=None):
         calls.append("dispatch")
 
     monkeypatch.setattr(github_action_runner, "_handle_request", handle_request)
     monkeypatch.setattr(github_action_runner, "apply_repo_settings", lambda url: calls.append("repo_settings"))
-    monkeypatch.setattr(
-        github_action_runner, "missing_provider_key_env_vars",
-        lambda: calls.append("gate") or ("openai", ("OPENAI_API_KEY",)),
-    )
     pr = {"html_url": "https://github.com/owner/repo/pull/1", "url": "https://api.github.com/repos/owner/repo/pulls/1"}
     event = {"action": action, "sender": {"type": sender_type}, "comment": {"body": body}}
     if event_name == "issue_comment":

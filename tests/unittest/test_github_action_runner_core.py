@@ -14,6 +14,7 @@ import pr_agent.agent.pr_agent as pr_agent_module
 from pr_agent import config_loader
 from pr_agent.agent.request_policy import enforce_request_policy
 from pr_agent.algo import artifacts
+from pr_agent.algo.ai_handlers.completion_errors import MissingCredentialError
 from pr_agent.algo.run_details import command_failed, get_run_details, record_command_failure
 from pr_agent.algo.utils import decode_user_text_args
 from pr_agent.config_loader import get_settings
@@ -955,6 +956,7 @@ def _install_action_env(monkeypatch, tmp_path, event_path, event_name="pull_requ
     monkeypatch.setenv("GITHUB_TOKEN", "token")
 
 
+@pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("event_name", ["pull_request", "pull_request_target", "workflow_run"])
 @pytest.mark.parametrize("missing_model_key", [False, True])
 @pytest.mark.parametrize("title,repo_settings,allowed", [
@@ -964,7 +966,7 @@ def _install_action_env(monkeypatch, tmp_path, event_path, event_name="pull_requ
     ("Regular change", b'[config]\nignore_pr_labels = ["skip-review"]\n', False),
 ])
 async def test_auto_actions_apply_policy_after_repo_settings_without_rebuilding_provider(
-    monkeypatch, tmp_path, event_name, missing_model_key, title, repo_settings, allowed,
+    monkeypatch, tmp_path, event_name, missing_model_key, title, repo_settings, allowed, native,
 ):
     # Keep the Action's real settings/provider path; mock only SDK I/O and commands.
     get_settings().get("config")  # Initialize Dynaconf before copying its loaded sections.
@@ -976,6 +978,8 @@ async def test_auto_actions_apply_policy_after_repo_settings_without_rebuilding_
         github_action_runner, "missing_provider_key_env_vars",
         lambda: ("openai", ("OPENAI_KEY",)) if missing_model_key else None,
     )
+    status = MissingCredentialError("openai", ("OPENAI.KEY",)) if missing_model_key else None
+    monkeypatch.setattr(github_action_runner, "missing_native_credential", lambda: status)
     settings.set("config.git_provider", "github")
     settings.set("config.ignore_pr_title", ["^\\[Auto\\]", "^Auto"])
     settings.set("github_action_config.pr_actions", ["opened"])
@@ -1004,11 +1008,12 @@ async def test_auto_actions_apply_policy_after_repo_settings_without_rebuilding_
     })
 
     # Verify that ignored batches succeed without a model key, while allowed ones still require it.
+    handler = (lambda tracing: Mock()) if native else None
     if missing_model_key and allowed:
-        with pytest.raises(SystemExit, match="no usable API key"):
-            await github_action_runner._run_action_and_drain()
+        with pytest.raises(SystemExit, match="Stopping before any command runs"):
+            await github_action_runner._run_action_and_drain(handler)
     else:
-        await github_action_runner._run_action_and_drain()
+        await github_action_runner._run_action_and_drain(handler)
 
     for command in commands:
         expected_calls = int(allowed and not missing_model_key)

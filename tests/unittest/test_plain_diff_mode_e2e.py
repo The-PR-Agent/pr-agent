@@ -10,8 +10,10 @@ import pytest
 from starlette_context import request_cycle_context
 
 from pr_agent.agent.pr_agent import PRAgent, parse_command
+from pr_agent.algo.ai_handlers import agent_ai_handler
 from pr_agent.algo.ai_handlers.agent_ai_handler import AgentAIHandler, _request_seed
 from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
+from pr_agent.algo.ai_handlers.provider_settings import PROVIDER_API_KEY_ENV_VARS
 from pr_agent.algo.ai_handlers.request_attribution import PROCESS_SESSION_ID
 from pr_agent.algo.review_json_output import review_json_output_path
 from pr_agent.algo.run_details import command_failed, get_run_details
@@ -815,3 +817,38 @@ async def test_improve_alias_rejects_truncated_responses_through_diff_provider(
     assert "line2-changed" in calls[0]
     output = capsys.readouterr().out
     assert ("Failed to review PR" in output) is expected_failure
+
+
+_ROUTES = {  # model: (provider, the environment variable that supplies its credential); no provider is a deferral
+    "gpt-6.1-sol": ("openai", "OPENAI_API_KEY"), "openai/responses/gpt-6.1-sol": ("openai", "OPENAI_API_KEY"),
+    "gpt-4o": ("azure", "AZURE_API_KEY"), "anthropic/claude-sonnet-5": ("anthropic", "ANTHROPIC_API_KEY"),
+    "gemini/gemini-2.5-pro": ("gemini", "GEMINI_API_KEY"), "openrouter/auto": ("openrouter", "OPENROUTER_API_KEY"),
+    "mistral/mistral-small-latest": ("mistral", "MISTRAL_API_KEY"), "xai/grok-4.6": ("xai", "XAI_API_KEY"),
+    "deepseek/deepseek-v4-pro": ("deepseek", "DEEPSEEK_API_KEY"),
+    "cerebras/gpt-oss-120b": ("cerebras", "CEREBRAS_API_KEY"),
+    "together_ai/meta-models/Muse-Glimmer-30B": ("together_ai", "TOGETHER_API_KEY"),
+    "fireworks_ai/accounts/fireworks/models/gpt-oss-120b": ("fireworks_ai", "FIREWORKS_API_KEY"),
+    "vercel_ai_gateway/gpt-4o": ("vercel_ai_gateway", "VERCEL_OIDC_TOKEN"),
+    "bedrock_mantle/openai.gpt-oss-120b": ("bedrock_mantle", "BEDROCK_MANTLE_API_KEY"),
+    "bedrock/converse/anthropic.claude-3-5-sonnet-20240620-v1:0": ("bedrock", "AWS_ACCESS_KEY_ID"),
+    "ollama/qwen3.8:27b": (None, None), "vertex_ai/gemini-2.5-pro": (None, None), "gpt-5": (None, None),
+}
+
+
+@pytest.mark.parametrize("model", _ROUTES)
+def test_native_capture_reports_a_missing_or_placeholder_credential_by_constant_names(monkeypatch, model):
+    provider, name = _ROUTES[model]
+    names = {*sum(PROVIDER_API_KEY_ENV_VARS.values(), ()), "AWS_ACCESS_KEY_ID", "OPENAI_BASE_URL", "AZURE_AD_TOKEN",
+             "ANTHROPIC_AUTH_TOKEN"}
+    [monkeypatch.delenv(variable, raising=False) for variable in names]
+    azure = {"openai.api_type": "azure", "openai.api_base": "https://azure.invalid"} if provider == "azure" else {}
+    monkeypatch.setattr(httpx.AsyncClient, "__init__", client := Mock(return_value=None))
+    with _local_diff_request(DIFF, {"config.model": model, "config.model_weak": None, "openai.key": None, **azure}):
+        for placeholder in (False, True):
+            if placeholder and provider:
+                monkeypatch.setenv(name, "dummy_key")
+            status = agent_ai_handler.missing_credential()
+            assert (status and (status.provider, status.placeholder)) == ((provider, placeholder) if provider else None)
+            if status:
+                assert status.__traceback__ is None and name in status.sources and "dummy_key" not in str(status)
+    client.assert_not_called()

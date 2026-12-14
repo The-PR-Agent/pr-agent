@@ -42,7 +42,6 @@ _ALLOWLIST = {
         "AWS Lambda entry point, named in docker/Dockerfile.lambda",
     ("pr_agent/servers/gitlab_lambda_webhook.py", "lambda_handler"):
         "AWS Lambda entry point, named in docker/Dockerfile.lambda",
-    ("pr_agent/algo/ai_handlers/agent_ai_handler.py", "from_settings"): "Staged direct OpenAI handler factory.",
     ("pr_agent/algo/ai_handlers/cloud_auth.py", "get_aws_security_credentials"):
         "google.auth.aws.AwsSecurityCredentialsSupplier interface method, called by google-auth",
     ("pr_agent/algo/ai_handlers/cloud_auth.py", "get_aws_region"):

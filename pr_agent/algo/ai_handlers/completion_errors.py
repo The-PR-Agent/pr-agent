@@ -16,3 +16,11 @@ class InterruptedStreamError(openai.APIError):
 
 class AzureOIDCTransportError(openai.APIConnectionError):
     """A failed Entra POST with its assertion removed from the request."""
+
+
+class MissingCredentialError(ValueError):
+    """A required static credential is missing or the placeholder; `sources` holds only constant names."""
+
+    def __init__(self, provider: str, sources: tuple[str, ...], placeholder: bool = False):
+        super().__init__(f"No usable credential for '{provider}'; set {' or '.join(sources)}")
+        self.provider, self.sources, self.placeholder = provider, sources, placeholder
