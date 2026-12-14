@@ -1,4 +1,6 @@
 import ast
+import base64
+import binascii
 import difflib
 import json
 import math
@@ -1033,8 +1035,14 @@ class BitbucketProvider(GitProvider):
             return None
 
         if self.auth_type == "basic":
-            # Basic auth with token
-            clone_url = f"{scheme}x-token-auth:{self.basic_token}@bitbucket.org{base_url}"
+            # BITBUCKET.BASIC_TOKEN is base64("email:api_token") for the REST API. Git doesn't
+            # accept the email as the username, so clone with the API token and Bitbucket's
+            # static Git username instead.
+            api_token = self._api_token_from_basic_token()
+            if api_token is None:
+                get_logger().error("BITBUCKET.BASIC_TOKEN is not a base64-encoded 'username:token' pair.")
+                return None
+            clone_url = f"{scheme}x-bitbucket-api-token-auth:{api_token}@bitbucket.org{base_url}"
         elif self.auth_type == "bearer":
             # Bearer token
             clone_url = f"{scheme}x-token-auth:{self.bearer_token}@bitbucket.org{base_url}"
@@ -1047,3 +1055,11 @@ class BitbucketProvider(GitProvider):
             return None
 
         return clone_url
+
+    def _api_token_from_basic_token(self) -> str | None:
+        try:
+            credentials = base64.b64decode(self.basic_token, validate=True).decode("utf-8")
+        except (binascii.Error, UnicodeDecodeError):
+            return None
+        _, separator, api_token = credentials.partition(":")
+        return api_token if separator and api_token else None
