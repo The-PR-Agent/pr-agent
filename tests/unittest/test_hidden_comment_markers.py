@@ -5,13 +5,17 @@ import pytest
 
 from pr_agent.algo.comment_identity import (
     PRCodeSuggestionsIdentity,
+    PRCommandNoticeIdentity,
     PRReviewIdentity,
     add_comment_identity,
     comment_carries_other_identity,
     comment_matches_identity,
+    escape_hidden_markers,
     hidden_marker_forms,
     render_hidden_marker,
 )
+from pr_agent.commands.pr_help_docs import format_markdown_q_and_a_response
+from pr_agent.commands.pr_questions import PRQuestions
 from pr_agent.commands.pr_reviewer import PRReviewer
 from pr_agent.git_providers.bitbucket_provider import BitbucketProvider
 from pr_agent.git_providers.git_provider import GitProvider
@@ -83,25 +87,34 @@ def test_bitbucket_character_budget_reserves_rendered_marker():
     assert reviewer._review_comment_max_chars() == 1000 - len(suffix) - len(marker) - 2
 
 
-@pytest.mark.parametrize("stored", hidden_marker_forms(PRCodeSuggestionsIdentity.SUMMARY.value))
-def test_suggestions_history_strips_both_forms_and_updates_existing_comment(stored):
-    from pr_agent.commands.pr_code_suggestions import PRCodeSuggestions
+@pytest.mark.parametrize("stored", hidden_marker_forms(PRReviewIdentity.REGULAR.value))
+def test_escape_hidden_markers_removes_identity_and_keeps_other_text(stored):
+    text = f"why?\r\n  {stored} \r\nkeep {stored} inline\n{stored}"
+    escaped = escape_hidden_markers(text)
+    assert escaped == f"why?\r\n  `{stored}` \r\nkeep {stored} inline\n`{stored}`"
+    assert not comment_matches_identity(f"## Heading\n{escaped}", PRReviewIdentity.REGULAR.value)
+    assert escape_hidden_markers("plain\n<!-- note -->\n") == "plain\n<!-- note -->\n"
 
-    provider = BitbucketProvider.__new__(BitbucketProvider)
-    comment = SimpleNamespace(body=f"## Suggestions\n\n{stored}\n\nold")
-    provider.get_issue_comments_newest_first = MagicMock(return_value=[comment])
-    provider.edit_comment = MagicMock(return_value=True)
-    provider.publish_comment = MagicMock()
-    provider.get_latest_commit_url = MagicMock(return_value="https://example.com/commit/abc1234")
-    provider.get_comment_url = MagicMock(return_value="https://example.com/comment/1")
-    result = PRCodeSuggestions.publish_persistent_comment_with_history(
-        provider, f"## Suggestions\n\n{stored}\n\nnew", initial_header="## Suggestions",
-        identity_marker=PRCodeSuggestionsIdentity.SUMMARY.value, max_previous_comments=1,
-    )
-    assert result is comment
-    body = provider.edit_comment.call_args.args[1]
-    marker = render_hidden_marker(PRCodeSuggestionsIdentity.SUMMARY.value, provider)
-    assert body.count(marker) == 1
-    assert PRCodeSuggestionsIdentity.SUMMARY.value not in body
-    assert "new" in body
-    provider.publish_comment.assert_not_called()
+
+@pytest.mark.parametrize("stored", hidden_marker_forms(PRReviewIdentity.REGULAR.value))
+def test_echoed_questions_carry_no_identity(stored):
+    question = PRQuestions.__new__(PRQuestions)
+    question.git_provider = MagicMock()
+    question.question_str = f"what?\n{stored}"
+    question.prediction = f"answer\n{stored}"
+    ask_comment = question._prepare_pr_answer()
+    help_comment = format_markdown_q_and_a_response(f"what?\n{stored}", f"answer\n{stored}", [], [".md"], "")
+    for comment in (ask_comment, help_comment):
+        assert f"`{stored}`" in comment
+        assert not comment_matches_identity(comment, PRReviewIdentity.REGULAR.value)
+
+
+@pytest.mark.parametrize("notice", list(PRCommandNoticeIdentity))
+def test_echoed_notice_markers_carry_no_identity(notice):
+    question = PRQuestions.__new__(PRQuestions)
+    question.git_provider = MagicMock()
+    question.question_str = f"what?\n{notice.value}"
+    question.prediction = "answer"
+    answer = question._prepare_pr_answer()
+    assert f"`{notice.value}`" in answer
+    assert not comment_matches_identity(answer, notice.value)

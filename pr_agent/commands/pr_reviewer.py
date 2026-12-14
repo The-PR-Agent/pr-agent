@@ -2,9 +2,11 @@ import asyncio
 import copy
 import datetime
 import re
+import threading
 from dataclasses import replace
 from functools import partial
 
+from openai import APIError
 from pydantic import ValidationError
 
 from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
@@ -19,6 +21,7 @@ from pr_agent.algo.comment_identity import (
     add_comment_identity,
     add_pr_review_identity,
     comment_authorship_available,
+    comment_matches_identity,
     format_failed_commit_marker,
     format_reviewed_commit_marker,
     get_pr_review_comment_identifiers,
@@ -28,7 +31,7 @@ from pr_agent.algo.comment_identity import (
 )
 from pr_agent.algo.deterministic_risk import build_risk_checks
 from pr_agent.algo.findings import Finding
-from pr_agent.algo.git_patch_processing import split_diff_lines
+from pr_agent.algo.git_patch_processing import quote_diff_filename, split_diff_lines
 from pr_agent.algo.i18n import t
 from pr_agent.algo.inline_comment_dedup import (
     KEY_ISSUE_LOCATION_MARKER_RE,
@@ -51,12 +54,15 @@ from pr_agent.algo.output_models import (
     parse_failure_modes,
 )
 from pr_agent.algo.pr_processing import (
+    DELETED_FILES_,
+    FILTERED_FILES_,
     OUTPUT_BUFFER_TOKENS_HARD_THRESHOLD,
     OUTPUT_BUFFER_TOKENS_SOFT_THRESHOLD,
     FallbackEligibleError,
     PreparedPRDiff,
+    _append_metadata_section,
+    _filtered_file_entries,
     add_ai_metadata_to_diff_files,
-    append_filtered_file_names,
     get_pr_diff,
     get_pr_multi_diffs,
     retry_with_fallback_models,
@@ -90,6 +96,7 @@ from pr_agent.algo.run_output import (
     append_run_details,
     github_action_output,
     push_outputs_async,
+    show_custom_comment_footer,
     show_relevant_configurations,
 )
 from pr_agent.algo.setting_utils import _as_bool_setting
@@ -97,11 +104,13 @@ from pr_agent.algo.skills_loader import get_skills_context
 from pr_agent.algo.structural_reach import build_structural_reach
 from pr_agent.algo.suggestion_checks import (
     dedent_code_for_file,
+    get_committable_code_suggestions,
     is_line_range_in_diff,
     python_syntax_is_valid,
     validate_suggestion,
 )
-from pr_agent.algo.token_budget import AttemptTokenBudget, clip_tokens
+from pr_agent.algo.token_budget import AttemptTokenBudget, clip_tokens, prepare_model_token_limits
+from pr_agent.algo.unchanged_diff import UnchangedDiffGuard, skip_unchanged_diff_configured
 from pr_agent.algo.utils import (
     ModelType,
     convert_to_markdown_v2,
@@ -110,7 +119,6 @@ from pr_agent.algo.utils import (
     is_value_no,
     load_yaml,
 )
-from pr_agent.commands.pr_code_suggestions import get_committable_code_suggestions
 from pr_agent.commands.progress_comment import ChunkProgressReporter
 from pr_agent.commands.ticket_pr_compliance_check import (
     extract_and_cache_pr_tickets,
@@ -132,6 +140,9 @@ from pr_agent.log import get_logger
 from pr_agent.servers.help import HelpMessage
 
 MAX_REVIEW_COVERAGE_FILES = 50
+
+# Include the older "Review effort: 3/5" and "Review effort [1-5]: 3" spellings.
+_REVIEW_EFFORT_LABEL_RE = re.compile(r"review effort(?::? [1-5]/5| \[1-5\]: [1-5])")
 
 _REVIEW_FAILURE_REASONS = (
     (
@@ -165,6 +176,9 @@ _REVIEW_FAILURE_REASONS = (
         "Every configured model attempt failed. Check the {bot_name} service logs for the provider error, then retry.",
     ),
 )
+_REVIEW_FAILURE_HEADING = "Failed to review PR"
+_REVIEW_FAILURE_REASON_PREFIX = "**Reason:** "
+_UNLOADED_COMMITS_DETAIL = "The changes of these commits could not be loaded: "
 _UNKNOWN_REVIEW_FAILURE_REASON = (
     "{bot_name} encountered an unexpected internal error. Check the {bot_name} service logs for details."
 )
@@ -194,7 +208,7 @@ def _as_bool(value) -> bool:
 def _review_failure_comment(error: Exception) -> str:
     """Build an optional deterministic failure explanation from an allowlist of safe messages."""
     if not _as_bool(get_settings().pr_reviewer.get("publish_error_details", False)):
-        return "Failed to review PR"
+        return _REVIEW_FAILURE_HEADING
 
     error_text = _exception_chain_text(error)
     reason = _UNKNOWN_REVIEW_FAILURE_REASON
@@ -203,7 +217,14 @@ def _review_failure_comment(error: Exception) -> str:
             reason = candidate
             break
     reason = reason.format(bot_name=get_bot_display_name())
-    return f"Failed to review PR\n\n**Reason:** {reason}"
+    return f"{_REVIEW_FAILURE_HEADING}\n\n{_REVIEW_FAILURE_REASON_PREFIX}{reason}"
+
+
+def _is_plain_review_failure_notice(lines: list[str]) -> bool:
+    """Whether a comment without the identity has exactly the form of a failure comment this command publishes."""
+    details = [line for line in lines[1:] if line.strip()]
+    return len(details) <= 2 and all(
+        line.startswith((_REVIEW_FAILURE_REASON_PREFIX, _UNLOADED_COMMITS_DETAIL)) for line in details)
 
 
 PER_COMMIT_MAX_AUTO_ATTEMPTS = 3
@@ -212,6 +233,20 @@ _STATE_BLOCK_INVALID_MARKER = "invalid_marker"
 _STATE_BLOCK_READ_ERROR = "read_error"
 _STATE_BLOCK_REVIEW_DATA = "review_data"
 _STATE_BLOCK_SIZE = "state_size"
+
+
+def _changed_file_path(file) -> str | None:
+    """Return a changed-file entry's current path exactly as the provider gives it:
+    `filename` on GitHub-style objects, `new_path` on GitLab change dicts."""
+    path = file.get("new_path") if isinstance(file, dict) else getattr(file, "filename", None)
+    return path if isinstance(path, str) and path else None
+
+
+def _count_unread_files(model_files, complete_files) -> int:
+    """Count the files of the complete PR diff whose current path is absent from the diff the model read,
+    such as files removed by the ignore rules or the file-type filter. An entry without a path counts as unread."""
+    read_paths = {path for file in model_files or [] if (path := _changed_file_path(file))}
+    return sum(1 for file in complete_files if _changed_file_path(file) not in read_paths)
 
 
 def _is_structural_reach_key(key) -> bool:
@@ -321,7 +356,11 @@ class PRReviewer:
     _review_has_findings = False
     _review_fingerprint = ""
     _review_done = False
+    _review_degraded = False
+    _review_labels_degraded = False
+    _review_output_touched = False
     _review_published = False
+    _keep_review_failure_notices = False
 
     def __init__(self, pr_url: str, args: list = None,
                  ai_handler: partial[BaseAiHandler,] = LiteLLMAIHandler, alias_notice: str = ""):
@@ -451,8 +490,25 @@ class PRReviewer:
             and not hosted_markdown_export.get()
         ):
             await self._run_per_commit()
-        else:
+            return
+        guard = None
+        # Incremental review already reviews only what is new.
+        if skip_unchanged_diff_configured() and not self.incremental.is_incremental:
+            guard = UnchangedDiffGuard("review", self.git_provider)
+        if guard is not None and await asyncio.to_thread(guard.should_skip):
+            return
+        run_clean = False
+        try:
             await self._run_review()
+            run_clean = self._review_done and not self._review_degraded and not command_failed()
+        finally:
+            if guard is not None:
+                if run_clean:
+                    await asyncio.to_thread(
+                        guard.record, replaced_output=self._review_output_touched
+                    )
+                elif self._review_output_touched:
+                    await asyncio.to_thread(guard.invalidate)
 
     async def _review_as_one(self, reason: str, notice: str) -> None:
         get_logger().warning(f"{reason}, skipping per commit review")
@@ -469,9 +525,85 @@ class PRReviewer:
                 and _as_bool(get_settings().pr_reviewer.get("publish_review_failure_comment", True))
                 and not get_settings().config.get("is_auto_command", False)):
             try:
-                self.git_provider.publish_comment(_review_failure_comment(error) + detail)
+                self._publish_review_failure_notice(_review_failure_comment(error) + detail)
             except Exception as e:
                 get_logger().exception(f"Failed to publish review failure result, error: {e}")
+
+    def _review_failure_notice_managed(self) -> bool:
+        """Whether a failure notice can be found again, so it is updated in place and removed after a review."""
+        provider = getattr(self, "git_provider", None)
+        try:
+            return comment_authorship_available(provider) and provider.supports_comment_editing() is True
+        except Exception as e:
+            get_logger().warning(f"Review failure notices cannot be tracked on this provider, error: {e}")
+            return False
+
+    def _review_failure_notices(self):
+        """Yield the failure notices this agent wrote: the ones with the identity, then the plain ones without it.
+
+        Each group is newest first. Plain notices come from earlier versions and from runs that could not verify
+        the author, and count only in the exact form this command publishes. A comment that only quotes the
+        identity or the heading is not a notice.
+        """
+        identity = PRCommandNoticeIdentity.REVIEW_FAILURE.value
+        seen = {}
+        for comment, body in GitProvider._iter_persistent_comments(
+                self.git_provider, [identity, _REVIEW_FAILURE_HEADING], identity_marker=identity):
+            lines = body.splitlines()
+            if id(comment) in seen or lines[:1] != [_REVIEW_FAILURE_HEADING]:
+                continue
+            # The reference keeps the id from being reused by another comment while this scan runs.
+            seen[id(comment)] = comment
+            if not comment_matches_identity(body, identity) and not _is_plain_review_failure_notice(lines):
+                continue
+            # Each author is checked here, so a comment that cannot be verified is skipped, not the rest with it.
+            try:
+                authored = self.git_provider.is_comment_authored_by_pr_agent(comment)
+            except Exception as e:
+                get_logger().warning(f"Skipping a review failure notice whose author cannot be verified, error: {e}")
+                continue
+            if authored:
+                yield comment
+
+    def _publish_review_failure_notice(self, body: str, persistent_write_failed: bool = False) -> None:
+        if not self._review_failure_notice_managed():
+            self.git_provider.publish_comment(body)
+            return
+        body = add_comment_identity(body, PRCommandNoticeIdentity.REVIEW_FAILURE.value, self.git_provider)
+        # A reply belongs to the command that triggered it, and a persistent write that just failed is not
+        # retried. Both stay separate comments that carry the identity, so the next review removes them.
+        replies_to_trigger = (self.git_provider.should_reply_to_trigger_comment() is True
+                              and bool(get_settings().get("comment_id", "")))
+        if not (persistent_write_failed or replies_to_trigger):
+            try:
+                notice = next(self._review_failure_notices(), None)
+            except Exception as e:
+                get_logger().warning(f"Failed to look for an earlier review failure notice, error: {e}")
+                notice = None
+            if notice is not None:
+                # A notice that cannot be updated still reports the failure, so no second one is published.
+                try:
+                    if self.git_provider.edit_comment(notice, body) is False:
+                        get_logger().warning("Failed to update the review failure notice, keeping the earlier one")
+                except Exception as e:
+                    get_logger().warning(f"Failed to update the review failure notice, keeping the earlier one: {e}")
+                return
+        self.git_provider.publish_comment(body)
+
+    def _remove_review_failure_notices(self) -> None:
+        """Remove the failure notices of earlier runs once a review has completed."""
+        if not get_settings().config.publish_output or not self._review_failure_notice_managed():
+            return
+        try:
+            notices = list(self._review_failure_notices())
+        except Exception as e:
+            get_logger().warning(f"Failed to look for earlier review failure notices, error: {e}")
+            return
+        for comment in notices:
+            try:
+                self.git_provider.remove_comment(comment)
+            except Exception as e:
+                get_logger().warning(f"Failed to remove an earlier review failure notice, error: {e}")
 
     async def _run_per_commit(self) -> None:
         init_run_details()
@@ -523,6 +655,7 @@ class PRReviewer:
         cleared_failures = False
         reviewed_count = 0
         failed = False
+        unreviewed = False
         first_error = None
         unloaded = []
         cap_fallback = False
@@ -546,6 +679,7 @@ class PRReviewer:
                 if fingerprint in reviewed_fingerprints:
                     new_records[commit.sha] = fingerprint
                 elif is_auto and failures.get(fingerprint, 0) >= PER_COMMIT_MAX_AUTO_ATTEMPTS:
+                    unreviewed = True
                     get_logger().warning(f"Commit {commit.sha} failed to review {failures[fingerprint]} times, "
                                          f"leaving it to a manual /review")
                 elif fingerprint != NO_OWN_CHANGES_FINGERPRINT:
@@ -557,10 +691,15 @@ class PRReviewer:
                 if incremental_args:
                     self._deferred_previous_findings = True
                     self._deferred_commit_messages = True
-                await self._review_as_one(
-                    f"{len(pending)} commits to review exceed max_commits_per_review={max_commits}",
-                    f"There are {len(pending)} commits to review, more than the limit of {max_commits} for per "
-                    f"commit review, so the whole PR was reviewed in one review instead.")
+                # A commit that could not be loaded fails this run, which may publish no notice of its own.
+                self._keep_review_failure_notices = bool(unloaded)
+                try:
+                    await self._review_as_one(
+                        f"{len(pending)} commits to review exceed max_commits_per_review={max_commits}",
+                        f"There are {len(pending)} commits to review, more than the limit of {max_commits} for per "
+                        f"commit review, so the whole PR was reviewed in one review instead.")
+                finally:
+                    self._keep_review_failure_notices = False
                 if self._review_done and not command_failed():
                     new_records.update((commit.sha, fingerprint) for commit, fingerprint in pending)
                 else:
@@ -583,6 +722,7 @@ class PRReviewer:
                     reviewed_count += 1
                     failed = failed or command_failed()
                     done = self._review_done and not command_failed()
+                    unreviewed = unreviewed or bool(self.review_failed_chunk_count)
                 except IncompleteProviderPullRequestFilesError:
                     raise
                 except Exception as e:
@@ -590,6 +730,7 @@ class PRReviewer:
                     failed = True
                     first_error = first_error or e
                 if not done:
+                    unreviewed = True
                     new_failures[fingerprint] = failures.get(fingerprint, 0) + 1
                     continue
                 cleared_failures = cleared_failures or fingerprint in failures
@@ -611,7 +752,7 @@ class PRReviewer:
                 failed = True
                 first_error = first_error or unloaded[0][1]
                 self._publish_per_commit_failure(
-                    unloaded[0][1], "\n\nThe changes of these commits could not be loaded: "
+                    unloaded[0][1], f"\n\n{_UNLOADED_COMMITS_DETAIL}"
                     + ", ".join(f"`{sha}`" for sha, _ in unloaded))
             if (new_records or new_failures or cleared_failures) and get_settings().config.publish_output:
                 self._record_commit_reviews(commits, fingerprints, new_records, new_failures)
@@ -628,6 +769,8 @@ class PRReviewer:
                     get_logger().exception(f"Failed to publish the per commit review notice, error: {e}")
         if failed:
             record_command_failure()
+        elif not unreviewed:
+            self._remove_review_failure_notices()
         if first_error is not None and get_settings().config.get("propagate_command_errors", False):
             raise first_error
 
@@ -693,9 +836,10 @@ class PRReviewer:
 
     async def _run_review(self) -> None:
         init_run_details()
+        self.remaining_files_list = []
         self.partial_files_list = []
         for name in ("_chunked_patches_diff_list", "_chunked_remaining_files_list", "_chunked_partial_files_list",
-                     "_chunked_results", "_chunked_primary_model"):
+                     "_chunked_results", "_chunked_primary_model", "_review_deleted_files"):
             self.__dict__.pop(name, None)
         progress_response = None
         partial_review_error = None
@@ -703,11 +847,16 @@ class PRReviewer:
         review_failed = False
         review_completed = False
         persistent_write_failed = False
+        non_authoritative_review = False
         self._progress_response = None
         self._chunk_progress = None
         self._structured_review_data = None
+        self._merge_recommendation_status = None
         self._approval_model_fields = (None, None)
-        self._review_done = self._review_published = False
+        self._approval_unread_file_count = 0
+        self._review_done = self._review_degraded = self._review_labels_degraded = (
+            self._review_output_touched
+        ) = self._review_published = False
         # An approval stands only for a run that finished clean; a new run starts without one.
         if self._auto_approval_enabled():
             self._withdraw_auto_approval("a new review started")
@@ -768,6 +917,7 @@ class PRReviewer:
 
             # PyGithub fetches diff files synchronously; keep large fetches off the webhook event loop.
             diff_files = await asyncio.to_thread(self.git_provider.get_diff_files)
+            has_unreadable_files = any(getattr(f, "content_fetch_failed", False) for f in (diff_files or ()))
             # Since #4861 every provider caches a completed empty diff, so an unconfirmed
             # one — an empty result whose provider left the cache unset — is only possible
             # for a provider that does not follow the contract yet.
@@ -788,7 +938,7 @@ class PRReviewer:
             if not self.prediction:
                 return None
 
-            pr_review = self._prepare_pr_review()
+            pr_review = await self._run_prepare_pr_review()
             get_logger().debug("PR output", artifact=pr_review)
 
             # Deliver the review to the external sinks before anything else, so a sink
@@ -806,6 +956,10 @@ class PRReviewer:
                 or state_changed
                 or state_blocked
                 or self.review_failed_chunk_count > 0
+                or (
+                    get_settings().pr_reviewer.enable_review_coverage_footer
+                    and bool(self.remaining_files_list or self.partial_files_list)
+                )
             )
             if not should_publish:
                 reason = "Review output is not published"
@@ -819,8 +973,13 @@ class PRReviewer:
                     and not self.review_failed_chunk_count
                 ):
                     hosted_markdown_artifact.set(pr_review)
-                self._publish_merge_recommendation_status()
                 review_completed = True
+                self._review_degraded = (
+                    partial_review_error is not None
+                    or bool(self.review_failed_chunk_count)
+                    or self._review_labels_degraded
+                    or has_unreadable_files
+                )
                 self._review_done = True
                 return
 
@@ -851,6 +1010,7 @@ class PRReviewer:
                     **review_thread_kwargs,
                 )
                 persistent_write_failed = True
+                self._review_output_touched = True
                 result = self.git_provider.publish_persistent_comment_full(
                     pr_review, **persistent_args
                 )
@@ -862,6 +1022,8 @@ class PRReviewer:
                     "Review finding state is blocked by review data or provider read failure; "
                     "publishing without changing persistent state"
                 )
+                non_authoritative_review = state_block_reason != _STATE_BLOCK_SIZE
+                self._review_output_touched = True
                 self.git_provider.publish_comment(
                     self._as_non_authoritative_review(pr_review),
                     **review_thread_kwargs,
@@ -877,11 +1039,13 @@ class PRReviewer:
                     **review_thread_kwargs,
                 )
                 if not self._review_finding_state_in_play():
+                    self._review_output_touched = True
                     self.git_provider.publish_persistent_comment(pr_review, **persistent_args)
                 elif state_result is not None:
                     persistent_args["require_agent_authorship"] = True
                     persistent_args["fallback_on_error"] = False
                     persistent_write_failed = True
+                    self._review_output_touched = True
                     result = self.git_provider.publish_persistent_comment_full(
                         pr_review, **persistent_args
                     )
@@ -894,6 +1058,7 @@ class PRReviewer:
                     persistent_args["require_agent_authorship"] = True
                     persistent_args["fallback_on_error"] = False
                     persistent_write_failed = True
+                    self._review_output_touched = True
                     result = self.git_provider.publish_persistent_comment_full(
                         pr_review, **persistent_args
                     )
@@ -904,9 +1069,12 @@ class PRReviewer:
                     # There is no review comment to replace, so creating one cannot overwrite
                     # a comment PR-Agent did not author. An identity this deployment cannot
                     # resolve is not a reason to demote the canonical review.
+                    self._review_output_touched = True
                     self.git_provider.publish_persistent_comment(pr_review, **persistent_args)
                 else:
                     # An unverified provider identity must never update a canonical review.
+                    non_authoritative_review = True
+                    self._review_output_touched = True
                     self.git_provider.publish_comment(
                         self._as_non_authoritative_review(pr_review),
                         **review_thread_kwargs,
@@ -923,9 +1091,17 @@ class PRReviewer:
                         else PRReviewIdentity.REGULAR.value
                     )
                     pr_review = add_pr_review_identity(pr_review, identity_marker, self.git_provider)
+                self._review_output_touched = True
                 self.git_provider.publish_comment(pr_review, **review_thread_kwargs)
                 self._review_published = True
             review_completed = True
+            self._review_degraded = (
+                non_authoritative_review
+                or partial_review_error is not None
+                or bool(self.review_failed_chunk_count)
+                or self._review_labels_degraded
+                or has_unreadable_files
+            )
             self._review_done = not review_failed
         except Exception as e:
             review_error = e
@@ -943,7 +1119,7 @@ class PRReviewer:
                     self.git_provider.remove_comment(progress_response)
                 except Exception as e:
                     get_logger().exception(f"Failed to remove review progress comment, error: {e}")
-            if not review_failed:
+            if review_completed and not review_failed:
                 self._publish_merge_recommendation_status()
             if review_failed:
                 # Record the failure here, where `review_failed` is consumed: the branches above
@@ -962,15 +1138,22 @@ class PRReviewer:
                 )
             ):
                 try:
-                    self.git_provider.publish_comment(_review_failure_comment(review_error))
+                    self._publish_review_failure_notice(
+                        _review_failure_comment(review_error), persistent_write_failed=persistent_write_failed)
                 except Exception as e:
                     get_logger().exception(f"Failed to publish review failure result, error: {e}")
+            # Failed chunks are a failure that a retry can fix, so the notices stay. Files left out for the
+            # token budget are not, and would keep the notices forever. A per commit run removes the notices
+            # itself, once every commit has been reviewed.
+            if (review_completed and not review_failed and not self.review_failed_chunk_count
+                    and self._review_commit is None and not self._keep_review_failure_notices):
+                self._remove_review_failure_notices()
             # Runs on failed and cancelled reviews too, so an earlier approval is withdrawn.
             self.auto_approve_logic(partial_review_error, review_completed=review_completed and not review_failed)
-            if (partial_review_error is not None and not review_failed
+            if (review_completed and partial_review_error is not None and not review_failed
                     and get_settings().config.get("propagate_command_errors", False)):
                 raise partial_review_error
-            if not review_failed and self._structured_review_data is not None:
+            if review_completed and not review_failed and self._structured_review_data is not None:
                 write_review_json_output(self._structured_review_data)
 
     def _review_finding_state_enabled(self) -> bool:
@@ -1032,6 +1215,7 @@ class PRReviewer:
         publisher = getattr(self.git_provider, "_publish_check_run", None)
         if not callable(publisher):
             return False
+        self._review_output_touched = True
         try:
             return publisher(pr_review, "review") is True
         except Exception as error:
@@ -1055,8 +1239,12 @@ class PRReviewer:
             get_logger().warning(
                 f"Git provider does not support publishing merge recommendation status: {recommendation}"
             )
-        elif not publisher(recommendation):
-            get_logger().warning(f"Failed to publish merge recommendation status: {recommendation}")
+            return
+        try:
+            if not publisher(recommendation):
+                get_logger().warning(f"Failed to publish merge recommendation status: {recommendation}")
+        except Exception as e:
+            get_logger().warning(f"Failed to publish merge recommendation status: {recommendation}, error: {e}")
 
     def _review_finding_state_in_play(self) -> bool:
         if not get_settings().pr_reviewer.get("persistent_finding_state", True):
@@ -1223,6 +1411,24 @@ class PRReviewer:
             return ""
         return value if isinstance(value, str) else ""
 
+    def _append_review_state_with_footer(self, review_body: str, state: dict) -> str:
+        """Append the custom comment footer and the review state, dropping the footer unless it fits intact.
+
+        Raises ValueError, like append_review_state, when the state does not fit even without the footer.
+        """
+        max_chars = self._review_comment_max_chars()
+        footer = show_custom_comment_footer()
+        if footer:
+            try:
+                with_footer = append_review_state(review_body + footer, state, max_chars=max_chars)
+                # append_review_state truncates the body to fit; keep the footer only if nothing was cut.
+                if with_footer == append_review_state(review_body + footer, state):
+                    return with_footer
+            except ValueError:
+                pass
+            get_logger().warning("Custom comment footer omitted so the review comment fits the comment limit")
+        return append_review_state(review_body, state, max_chars=max_chars)
+
     def _review_comment_max_chars(self) -> int | None:
         for attribute in ("max_comment_chars", "max_comment_length"):
             value = getattr(self.git_provider, attribute, None)
@@ -1250,6 +1456,8 @@ class PRReviewer:
             return
 
         parsed = self._load_review_finding_state()
+        if self._prepare_cancelled():
+            return
         if parsed is not None and parsed.valid:
             self._review_finding_previous_state = parsed.state
         if parsed is None and self._review_state_block_reason != _STATE_BLOCK_INVALID_MARKER:
@@ -1339,6 +1547,8 @@ class PRReviewer:
         return t("review.no_major_issues") not in pr_review
 
     async def _prepare_prediction(self, model: str) -> None:
+        if not hasattr(self, "_chunked_primary_model"):
+            self._chunked_primary_model = model
         # Each model attempt owns a fresh result. A malformed primary must not
         # leave state that can be mistaken for a successful fallback response.
         self.prediction = None
@@ -1351,6 +1561,7 @@ class PRReviewer:
         self.partial_files_list = []
         raw_prompt_vars = getattr(self, "_raw_prompt_vars", getattr(self, "vars", None))
         ai_handler = getattr(self, "ai_handler", None)
+        await prepare_model_token_limits(ai_handler, model)
         output_token_reserve = getattr(
             ai_handler, "get_output_token_reserve", None
         )
@@ -1383,15 +1594,18 @@ class PRReviewer:
             "add_line_numbers_to_hunks": True,
             "disable_extra_lines": False,
             "return_remaining_files": True,
+            "return_prepared": True,
+            "defer_file_notices": True,
         }
         if callable(output_token_reserve):
             diff_kwargs["output_token_reserve"] = output_token_reserve
-        if chunking_enabled:
-            diff_kwargs["return_prepared"] = True
         output = await run_diff_preparation(get_pr_diff, self.git_provider, self.token_handler, model, **diff_kwargs)
-        if isinstance(output, PreparedPRDiff):
+        prepared = isinstance(output, PreparedPRDiff)
+        deleted_files = getattr(self, "_review_deleted_files", [])
+        if prepared:
             self.patches_diff = output.diff
             self.remaining_files_list = output.remaining_files_list
+            deleted_files = list(dict.fromkeys([*deleted_files, *(output.deleted_files_list or [])]))
         elif isinstance(output, tuple):
             self.patches_diff, self.remaining_files_list = output
         else:
@@ -1401,24 +1615,35 @@ class PRReviewer:
         # Resume an incomplete chunk plan even when a fallback model can fit the full diff.
         # Otherwise, the single-call path would bypass cached successful chunks.
         has_incomplete_chunk_plan = hasattr(self, "_chunked_patches_diff_list")
-        if chunking_enabled and (self.remaining_files_list or has_incomplete_chunk_plan):
-            chunk_coro = self._prepare_chunked_prediction(
-                model, output if isinstance(output, PreparedPRDiff) else None
-            )
+        should_chunk = chunking_enabled and (self.remaining_files_list or has_incomplete_chunk_plan)
+        # Deleted source is never analyzed by the line-number renderer. Keep all known
+        # deletions for this review, independently of the model's chunk plan.
+        self._review_deleted_files = deleted_files
+        # Do not chunk just to send a deletion notice.
+        if deleted_files:
+            self.remaining_files_list = list(dict.fromkeys([*self.remaining_files_list, *deleted_files]))
+        if should_chunk:
+            chunk_coro = self._prepare_chunked_prediction(model, output if prepared else None)
             del output
             if await chunk_coro:
                 return
         else:
             del output
 
+        if (prepared or should_chunk) and self.patches_diff:
+            remaining = set(self.remaining_files_list)
+            self.patches_diff = self._append_review_file_notices(
+                model, self.patches_diff, deleted_files=[name for name in deleted_files if name in remaining],
+            )
+
         if self.patches_diff:
             get_logger().debug("PR diff", diff=self.patches_diff)
             prediction = await self._get_prediction(model)
             self._load_valid_review_yaml(prediction)
             self.prediction = prediction
-        elif not self.remaining_files_list and not self.partial_files_list:
-            # Every changed file was filtered out (lockfile, asset, ignore rule), so there is
-            # nothing left to review. Skip the model chain instead of failing the command.
+        elif not self.partial_files_list and not set(self.remaining_files_list).difference(deleted_files):
+            # Filtered files and deletion-only notices provide no source to review.
+            # Skip the model chain, but retain fallback for omitted source changes.
             get_logger().info(f"PR has no analyzable files: {self.pr_url}, skipping review")
             self._review_done = True
         else:
@@ -1461,8 +1686,14 @@ class PRReviewer:
         Returns False when chunking does not apply, leaving the single-call flow in place.
         """
         patches_diff_list = getattr(self, "_chunked_patches_diff_list", None)
+        original_plan = None
+        # Prediction preparation tracks deletions across both single and multi-chunk attempts.
+        deleted_files = getattr(self, "_review_deleted_files", [])
         if patches_diff_list is not None:
-            self._resize_pending_review_chunks(model)
+            self._chunked_remaining_files_list = list(dict.fromkeys([
+                *self._chunked_remaining_files_list, *deleted_files,
+            ]))
+            original_plan = self._resize_pending_review_chunks(model)
             patches_diff_list = self._chunked_patches_diff_list
         if patches_diff_list is not None and self._chunked_remaining_files_list:
             self._include_newly_reviewable_files(model)
@@ -1488,39 +1719,32 @@ class PRReviewer:
             multi_diff_kwargs.clear()
             prepared_diff = None
             patches_diff_list = coverage.chunks
-            self._chunked_patches_diff_list = patches_diff_list
-            self._chunked_remaining_files_list = coverage.remaining_files_list
-            self._chunked_partial_files_list = coverage.partial_files_list
-            self._chunked_primary_model = model
+            remaining_files = list(dict.fromkeys([*coverage.remaining_files_list, *deleted_files]))
+            if not hasattr(self, "_chunked_primary_model"):
+                self._chunked_primary_model = model
             if len(patches_diff_list) == 1:
                 self.patches_diff = patches_diff_list[0]
-                self.remaining_files_list = coverage.remaining_files_list
+                self.remaining_files_list = remaining_files
                 self.partial_files_list = coverage.partial_files_list
+            if len(patches_diff_list) < 2:
+                # Cache only multi-chunk plans; single calls must replan on fallback.
+                get_logger().info("Large-diff chunking produced a single chunk, reviewing the PR in one call")
+                return False
+            self._chunked_patches_diff_list = patches_diff_list
+            self._chunked_remaining_files_list = remaining_files
+            self._chunked_partial_files_list = coverage.partial_files_list
         prepared_diff = None
-        if len(patches_diff_list) < 2:
-            get_logger().info("Large-diff chunking produced a single chunk, reviewing the PR in one call")
-            return False
 
         get_logger().info(f"Number of PR chunk calls: {len(patches_diff_list)}")
         get_logger().debug("PR diff chunks", artifact=patches_diff_list)
         chunk_results = getattr(self, "_chunked_results", {})
         pending_indices = [index for index in range(len(patches_diff_list)) if index not in chunk_results]
-        filtered_files = getattr(self.git_provider, "get_filtered_diff_file_names", lambda: [])()
-        if isinstance(filtered_files, (list, tuple)) and filtered_files:
-            attempt_budget = self._review_attempt_budget(model)
-            attempt_token_handler = attempt_budget.token_handler
-            max_tokens = attempt_token_handler.prompt_tokens + attempt_budget.available_tokens(
-                OUTPUT_BUFFER_TOKENS_HARD_THRESHOLD, preserve_minimum=True, clamp=False,
-            )
+        remaining = set(self._chunked_remaining_files_list)
+        deleted_notices = [name for name in deleted_files if name in remaining]
 
-            async def _run_chunk(index: int):
-                prompt = append_filtered_file_names(
-                    patches_diff_list[index], self.git_provider, attempt_token_handler, max_tokens,
-                )
-                return await self._get_prediction(model, prompt)
-        else:
-            async def _run_chunk(index: int):
-                return await self._get_prediction(model, patches_diff_list[index])
+        async def _run_chunk(index: int):
+            prompt = self._append_review_file_notices(model, patches_diff_list[index], deleted_files=deleted_notices)
+            return await self._get_prediction(model, prompt)
         # A fallback model starts a new batch, so clear the previous attempt's line first.
         # Otherwise it stays on screen at "N of N" and the new attempt's first chunk rewinds
         # it; the chunks an earlier attempt finished are counted through `completed` below.
@@ -1559,18 +1783,59 @@ class PRReviewer:
             self._validate_review_schema(data)
             chunk_results[chunk_index] = (prediction, data, model)
         self._chunked_results = chunk_results
+        if original_plan is not None and len(chunk_results) == len(original_plan[1]):
+            self._chunked_patches_diff_list, self._chunked_results = original_plan
         if self._chunk_progress is not None:
             await self._chunk_progress.set_failed(len(patches_diff_list) - len(chunk_results))
 
         if len(chunk_results) < len(patches_diff_list):
             if chunk_errors:
-                raise chunk_errors[0]
+                raise next(
+                    (error for error in chunk_errors
+                     if not isinstance(error, (APIError, TimeoutError, FallbackEligibleError))),
+                    chunk_errors[0],
+                )
             raise FallbackEligibleError("No valid review output was produced for one or more chunks")
 
         return self._merge_cached_review_chunks()
 
-    def _resize_pending_review_chunks(self, model: str) -> None:
-        """Split oversized pending chunks at file boundaries while preserving result order."""
+    def _append_review_file_notices(self, model: str, diff: str, *,
+                                  deleted_files: list[str]) -> str:
+        """Append filename notices only when the complete request still fits."""
+        sections = []
+        filtered_files = getattr(self.git_provider, "get_filtered_diff_file_names", lambda: [])()
+        if isinstance(filtered_files, (list, tuple)) and filtered_files:
+            entries = _filtered_file_entries(filtered_files)
+            # Preserve the filtered context already available to packed reviews.
+            sections.append((FILTERED_FILES_ + "\n" + "\n".join(entries), entries))
+        if deleted_files:
+            sections.append((DELETED_FILES_ + "\n" + "\n".join(deleted_files), deleted_files))
+        if not sections:
+            return diff
+        budget = self._review_attempt_budget(model)
+        max_tokens = budget.input_token_limit(OUTPUT_BUFFER_TOKENS_HARD_THRESHOLD, preserve_minimum=True)
+
+        def fits_request(candidate):
+            variables = dict(getattr(self, "vars", {}), diff=candidate)
+            try:
+                system, user = budget.render_prompt_templates(variables)
+                return budget.prepare_request(self.ai_handler, system, user).input_tokens <= max_tokens
+            except Exception as error:
+                # Reject only this optional candidate. The final prediction still validates the
+                # required prompt and propagates any errors in its rendering or preparation.
+                get_logger().debug(f"Rejected optional review file notice: {type(error).__name__}")
+                return False
+
+        token_count = budget.prompt_tokens + budget.count_tokens(diff)
+        for section, filenames in sections:
+            diff, token_count, _ = _append_metadata_section(
+                diff, token_count, section, max_tokens, budget.token_handler,
+                whole_lines=True, fits_request=fits_request, metadata_filenames=filenames,
+            )
+        return diff
+
+    def _resize_pending_review_chunks(self, model: str) -> tuple[list[str], dict] | None:
+        """Split pending chunks and return their original plan only for partial recovery."""
         chunks = self._chunked_patches_diff_list
         results = getattr(self, "_chunked_results", {})
         attempt_budget = self._review_attempt_budget(model)
@@ -1580,15 +1845,19 @@ class PRReviewer:
         )
         max_calls = get_settings().pr_reviewer.get("max_number_of_calls", 3)
         resized, retained = [], {}
+        original_plan = None
+        remaining_files = set(getattr(self, "_chunked_remaining_files_list", []))
+        remaining_files.difference_update(getattr(self, "_review_deleted_files", []))
         for index, chunk in enumerate(chunks):
             if index in results:
                 retained[len(resized)] = results[index]
                 resized.append(chunk)
                 continue
-            if attempt_budget.count_tokens(chunk) <= chunk_limit:
+            chunk_tokens = attempt_budget.count_tokens(chunk)
+            if chunk_tokens <= chunk_limit:
                 resized.append(chunk)
                 continue
-            sections = re.split(r"(?=^## File: ')", chunk, flags=re.MULTILINE)
+            sections = re.split(r"""(?=^## File: ['"])""", chunk, flags=re.MULTILINE)
             parts, current = [], ""
             for section in sections:
                 if current and attempt_budget.count_tokens(current + section) > chunk_limit:
@@ -1601,11 +1870,24 @@ class PRReviewer:
             if (parts and len(resized) + len(parts) + reserved <= max_calls
                     and all(attempt_budget.count_tokens(part) <= chunk_limit for part in parts)):
                 resized.extend(parts)
-            else:
-                # Retain unsplittable work for a later model and report it as failed if none can fit it.
-                resized.append(chunk)
+                continue
+            # Partial recovery must not compete with other pending or omitted source.
+            if (len(chunks) - len(results) == 1 and not remaining_files
+                    and chunk_tokens > attempt_budget.available_tokens(
+                        OUTPUT_BUFFER_TOKENS_HARD_THRESHOLD, preserve_minimum=True,
+                    )):
+                # Keep each file in its own slot so later tokenizers need no further splits.
+                parts = [section for section in sections if section.strip()]
+                if (parts and len(resized) + len(parts) + reserved <= max_calls
+                        and any(attempt_budget.count_tokens(part) <= chunk_limit for part in parts)):
+                    resized.extend(parts)
+                    original_plan = chunks, results
+                    continue
+            # Retain unsplittable work for a later model and report it as failed if none can fit it.
+            resized.append(chunk)
         self._chunked_patches_diff_list = resized
         self._chunked_results = retained
+        return original_plan
 
     def _include_newly_reviewable_files(self, model: str) -> None:
         """Add newly fitting files to pending work without resending successful chunks."""
@@ -1620,21 +1902,23 @@ class PRReviewer:
         )
         max_calls = get_settings().pr_reviewer.get("max_number_of_calls", 3)
         included = set()
-        for section in re.split(r"(?=^## File: ')", self.patches_diff or "", flags=re.MULTILINE):
-            match = re.match(r"## File: '(.*)'\n", section)
-            if not match or match[1] not in remaining or match[1] in included:
+        metadata_only = set(getattr(self, "_review_deleted_files", []))
+        names_by_label = {f"## File: {quote_diff_filename(name)}": name for name in remaining}
+        for section in re.split(r"""(?=^## File: ['"])""", self.patches_diff or "", flags=re.MULTILINE):
+            filename = names_by_label.get(section.partition("\n")[0])
+            if filename is None or filename in included or filename in metadata_only:
                 continue
             for index in pending:
                 combined = chunks[index] + "\n\n" + section
                 if attempt_budget.count_tokens(combined) <= chunk_limit:
                     chunks[index] = combined
-                    included.add(match[1])
+                    included.add(filename)
                     break
             else:
                 if len(chunks) < max_calls and attempt_budget.count_tokens(section) <= chunk_limit:
                     pending.append(len(chunks))
                     chunks.append(section)
-                    included.add(match[1])
+                    included.add(filename)
         self._chunked_remaining_files_list = [name for name in remaining if name not in included]
 
     def _review_attempt_budget(self, model: str) -> AttemptTokenBudget:
@@ -1825,7 +2109,20 @@ class PRReviewer:
             data["review"]["artifact_findings"] = parse_artifact_findings(
                 data["review"]["artifact_findings"], getattr(self, "vars", {}).get("artifact_context")
             )
-        github_action_output(data, 'review')
+        require_merge_recommendation = getattr(self, "vars", {}).get("require_merge_recommendation", False)
+        action_output_written = False
+
+        def _write_action_output():
+            nonlocal action_output_written
+            if action_output_written:
+                return
+            github_action_output(data, 'review')
+            action_output_written = True
+
+        if self._prepare_cancelled():
+            return ""
+        if not require_merge_recommendation:
+            _write_action_output()
 
         if not isinstance(data, dict) or not isinstance(data.get('review'), dict) or not data['review']:
             if self._review_finding_state_enabled():
@@ -1833,6 +2130,7 @@ class PRReviewer:
                 self._review_state_block_reason = _STATE_BLOCK_REVIEW_DATA
                 get_logger().warning("Review data is invalid; preserving persistent finding state")
             get_logger().exception("Failed to parse review data", artifact={"data": data})
+            _write_action_output()
             return ""
 
         structural_reach = build_structural_reach(resolve_artifact_path)
@@ -1840,7 +2138,9 @@ class PRReviewer:
             data["review"] = {"structural_reach": structural_reach, **data["review"]}
 
         diff_files = self.git_provider.get_diff_files()
-        require_merge_recommendation = getattr(self, "vars", {}).get("require_merge_recommendation", False)
+        if self._prepare_cancelled():
+            _write_action_output()
+            return ""
         unfiltered_files = None
         verdict_diff_files = None
         if require_merge_recommendation:
@@ -1851,6 +2151,11 @@ class PRReviewer:
                 get_logger().warning(f"Could not retrieve the complete PR diff for merge recommendation: {error}")
                 verdict_diff_files = None
             risk_diff_files = verdict_diff_files
+            if verdict_diff_files is not None:
+                self._approval_unread_file_count = _count_unread_files(diff_files, verdict_diff_files)
+            if self._prepare_cancelled():
+                _write_action_output()
+                return ""
         else:
             risk_diff_files = diff_files
         incremental_scope = bool(
@@ -1869,6 +2174,9 @@ class PRReviewer:
                 unfiltered_files = self.git_provider.get_pr_file_paths()
             except Exception:
                 unfiltered_files = None
+            if self._prepare_cancelled():
+                _write_action_output()
+                return ""
         if not incremental_scope and not unfiltered_files and hasattr(self.git_provider, "get_files"):
             try:
                 unfiltered_files = self.git_provider.get_files()
@@ -1896,6 +2204,9 @@ class PRReviewer:
             data["review"] = {"risk_checks": risk_checks, **data["review"]}
 
         if require_merge_recommendation:
+            if self._prepare_cancelled():
+                _write_action_output()
+                return ""
             verdict = compute_merge_verdict(
                 self.git_provider,
                 verdict_diff_files,
@@ -1905,6 +2216,7 @@ class PRReviewer:
             )
             self._merge_recommendation_status = verdict["recommendation"]
             data["review"] = _with_merge_verdict(data["review"], verdict)
+        _write_action_output()
 
         structured_publisher = getattr(self.git_provider, "publish_structured_review", None)
         if callable(structured_publisher) or review_json_output_path.get():
@@ -1930,6 +2242,8 @@ class PRReviewer:
                 "files_partially_reviewed": list(self.partial_files_list or []),
             }
             self._structured_review_data = structured_data
+            if self._prepare_cancelled():
+                return ""
             if callable(structured_publisher):
                 structured_publisher(structured_data)
 
@@ -1938,11 +2252,17 @@ class PRReviewer:
             key_issues_to_review = data['review'].pop('key_issues_to_review')
             data['review']['key_issues_to_review'] = key_issues_to_review
 
+        if self._prepare_cancelled():
+            return ""
         self._prepare_review_finding_state(data)
         # Inline publication returns a pruned copy; the external sinks get the complete review, as /improve's do.
         complete_data = data
+        if self._prepare_cancelled():
+            return ""
         if get_settings().config.publish_output and get_settings().pr_reviewer.get('inline_key_issues', True):
             data = self._publish_key_issues_as_inline_comments(data)
+        if self._prepare_cancelled():
+            return ""
         issues = data['review'].get('key_issues_to_review')
         self._review_has_findings = isinstance(issues, list) and any(
             isinstance(issue, dict) and issue for issue in issues)
@@ -1994,7 +2314,7 @@ class PRReviewer:
 
         if get_settings().pr_reviewer.enable_review_coverage_footer:
             for files, explanation in (
-                (self.remaining_files_list, "were not included in this review because of the token budget"),
+                (self.remaining_files_list, "had no source changes analyzed in this review"),
                 (self.partial_files_list,
                  "had patches clipped before analysis to fit the token budget (partial input coverage)"),
             ):
@@ -2021,16 +2341,15 @@ class PRReviewer:
             markdown_text += show_relevant_configurations(relevant_section='pr_reviewer')
 
         # Output the fallback-model note, and the agent run details (model, tokens, time cost) if enabled
-        markdown_text = append_run_details(markdown_text, self.git_provider)
+        # The custom footer is added with the review state below, so it cannot crowd the state out.
+        markdown_text = append_run_details(markdown_text, self.git_provider, include_footer=False)
 
-        if self._review_state_result is not None:
+        if self._review_state_result is None:
+            markdown_text = (markdown_text or "") + show_custom_comment_footer()
+        else:
             state_result = self._review_state_result
             try:
-                markdown_text = append_review_state(
-                    markdown_text or "",
-                    state_result.state,
-                    max_chars=self._review_comment_max_chars(),
-                )
+                markdown_text = self._append_review_state_with_footer(markdown_text or "", state_result.state)
             except ValueError as error:
                 # The delta section is the first thing to sacrifice: advancing the state
                 # outranks showing it.
@@ -2040,11 +2359,7 @@ class PRReviewer:
                         f"\n\n{lifecycle_summary}\n\n", "\n", 1
                     ).replace(f"\n\n{lifecycle_summary}", "", 1)
                     try:
-                        markdown_text = append_review_state(
-                            body_without_summary,
-                            state_result.state,
-                            max_chars=self._review_comment_max_chars(),
-                        )
+                        markdown_text = self._append_review_state_with_footer(body_without_summary, state_result.state)
                         degraded = False
                     except ValueError:
                         markdown_text = body_without_summary
@@ -2059,11 +2374,7 @@ class PRReviewer:
                     )
                     if previous_state is not None:
                         try:
-                            markdown_text = append_review_state(
-                                markdown_text or "",
-                                previous_state,
-                                max_chars=self._review_comment_max_chars(),
-                            )
+                            markdown_text = self._append_review_state_with_footer(markdown_text or "", previous_state)
                         except ValueError as previous_error:
                             get_logger().warning(
                                 f"Previous persistent review state also did not fit the provider "
@@ -2076,6 +2387,8 @@ class PRReviewer:
         # publish_output gates it so a dry run makes no external calls. The "no major issues"
         # suppression deliberately does not: that only silences the PR comment.
         # The delivery itself is left to run(), which awaits it off the event loop.
+        if self._prepare_cancelled():
+            return ""
         if get_settings().config.publish_output:
             sink_markdown = markdown_text
             if complete_data is not data:
@@ -2083,6 +2396,8 @@ class PRReviewer:
                     complete_data, self.git_provider.is_supported("gfm_markdown"),
                     incremental_review_markdown_text, git_provider=self.git_provider,
                     files=self.git_provider.get_diff_files(), commit_review=commit_review_markdown_text)
+            if self._prepare_cancelled():
+                return ""
             self._pending_sink_output = ("review", complete_data.get('review', {}), sink_markdown)
 
         # Add custom labels from the review prediction (effort, security)
@@ -2092,6 +2407,79 @@ class PRReviewer:
             markdown_text = ""
 
         return markdown_text
+
+    def _prepare_cancelled(self) -> bool:
+        event = getattr(self, "_prepare_cancel_event", None)
+        return bool(event is not None and event.is_set())
+
+    async def _run_prepare_pr_review(self) -> str:
+        """Offload post-prediction preparation while draining the worker before cleanup on cancel."""
+        if get_settings() is get_settings(use_context=False):
+            return self._prepare_pr_review()
+        loop = asyncio.get_running_loop()
+        cancel_event = threading.Event()
+        state_lock = threading.Lock()
+        worker_started = False
+        worker_done = loop.create_future()
+
+        def _mark_worker_done() -> None:
+            if not worker_done.done():
+                worker_done.set_result(None)
+
+        def _run_prepare_sync() -> str:
+            nonlocal worker_started
+            with state_lock:
+                if cancel_event.is_set():
+                    return ""
+                worker_started = True
+            try:
+                return self._prepare_pr_review()
+            finally:
+                try:
+                    loop.call_soon_threadsafe(_mark_worker_done)
+                except RuntimeError:
+                    pass
+
+        self._prepare_cancel_event = cancel_event
+        task = asyncio.create_task(run_diff_preparation(_run_prepare_sync))
+        cancelled = None
+        try:
+            while True:
+                try:
+                    pr_review = await asyncio.shield(task)
+                    break
+                except asyncio.CancelledError as error:
+                    # A worker thread cannot be stopped by cancelling its awaiter. Signal it
+                    # to skip later writes and drain it only if it has already started.
+                    with state_lock:
+                        cancel_event.set()
+                        started = worker_started
+                    if not started:
+                        task.cancel()
+                        raise
+                    if task.cancelled():
+                        raise
+                    cancelled = error
+                except Exception:
+                    if cancelled is not None:
+                        raise cancelled from None
+                    raise
+            if cancelled is not None:
+                raise cancelled
+            return pr_review
+        finally:
+            with state_lock:
+                cancel_event.set()
+                need_drain = worker_started and not worker_done.done()
+            while need_drain and not worker_done.done():
+                try:
+                    await asyncio.shield(worker_done)
+                except asyncio.CancelledError:
+                    # Keep waiting until the already-started worker exits before finally cleanup runs.
+                    continue
+            if cancelled is not None or task.cancelled():
+                self._pending_sink_output = None
+            self._prepare_cancel_event = None
 
     async def _deliver_sink_output(self) -> None:
         """Deliver the prepared review to the external sinks, if there is one.
@@ -2244,6 +2632,8 @@ class PRReviewer:
             get_logger().warning("Inline key-issue publishing cannot verify existing provider comments; "
                                  "keeping findings in the review summary")
             return data
+        if self._prepare_cancelled():
+            return data
         remaining_issues = []
         candidate_comments = {}
         candidate_issues = {}
@@ -2277,6 +2667,7 @@ class PRReviewer:
                 comment["body"] = key_issue_body_with_markers(
                     comment["body"], fingerprint, location_fingerprint,
                     max_chars, self.git_provider)
+                comment["_dedup_key_issue"] = True
                 candidate_comments[location_fingerprint] = comment
                 candidate_issues[location_fingerprint] = [issue]
                 candidate_fingerprints[location_fingerprint] = fingerprint
@@ -2285,20 +2676,29 @@ class PRReviewer:
                                      artifact={"issue": issue})
                 remaining_issues.append(issue)
 
+        if self._prepare_cancelled():
+            return data
         if candidate_comments:
             try:
                 batch = list(candidate_comments.values())
                 already_posted = set()
+                self._review_output_touched = True
                 try:
                     batch_published = self.git_provider.publish_code_suggestions(batch)
                 except Exception as e:
                     get_logger().warning(f"Batch publication of review findings raised, error: {e}")
                     batch_published = False
+                    if self._prepare_cancelled():
+                        return data
                     # The batch may have posted some comments before it raised: retry only the others.
                     already_posted = self._published_inline_key_issue_fingerprints(store, set(candidate_comments))
                 if not batch_published:
+                    if self._prepare_cancelled():
+                        return data
                     get_logger().info("Failed to publish review findings, trying to publish each one separately")
                     for location_fingerprint, comment in candidate_comments.items():
+                        if self._prepare_cancelled():
+                            return data
                         if location_fingerprint in already_posted:
                             continue
                         try:
@@ -2317,6 +2717,8 @@ class PRReviewer:
                 get_logger().warning(
                     f"Failed to publish review findings as inline comments, error: {e}",
                     artifact={"locations": locations})
+            if self._prepare_cancelled():
+                return data
             verified_locations = self._published_inline_key_issue_fingerprints(store, set(candidate_comments))
             for location_fingerprint, comment in candidate_comments.items():
                 issues_for_location = candidate_issues[location_fingerprint]
@@ -2438,28 +2840,32 @@ class PRReviewer:
                 if current_labels is None:
                     # The read failed with no snapshot to fall back on. publish_labels
                     # replaces the whole set, so publishing would delete human labels.
+                    self._review_labels_degraded = True
                     get_logger().error(
                         "Skipping review label publish: existing labels could not be read, "
                         "and publishing would remove them")
                     return
                 if not current_labels:
                     current_labels = []
+                if self._prepare_cancelled():
+                    return
                 get_logger().debug(f"Current labels:\n{current_labels}")
-                if current_labels:
-                    current_labels_filtered = [label for label in current_labels if
-                                               (not (label.lower().startswith('review effort')
-                                                     and has_valid_effort_estimate) and
-                                                not (label.lower().startswith(
-                                                    'possible security concern') and has_valid_security_verdict))]
-                else:
-                    current_labels_filtered = []
+                current_labels_filtered = [
+                    label for label in current_labels
+                    if not (has_valid_effort_estimate and _REVIEW_EFFORT_LABEL_RE.fullmatch(label.lower()))
+                    and not (has_valid_security_verdict and label.lower() == "possible security concern")
+                ]
                 new_labels = review_labels + current_labels_filtered
                 if (current_labels or review_labels) and sorted(new_labels) != sorted(current_labels):
                     get_logger().info(f"Setting review labels:\n{review_labels + current_labels_filtered}")
-                    self.git_provider.publish_labels(new_labels)
+                    # Multi-call providers (e.g. Azure DevOps) can mutate labels before failing.
+                    self._review_output_touched = True
+                    if self.git_provider.publish_labels(new_labels) is False:
+                        self._review_labels_degraded = True
                 else:
                     get_logger().info(f"Review labels are already set:\n{review_labels + current_labels_filtered}")
             except Exception as e:
+                self._review_labels_degraded = True
                 get_logger().error(f"Failed to set review labels, error: {e}")
 
     def auto_approve_logic(self, partial_review_error=None, review_completed=False) -> None:
@@ -2478,7 +2884,8 @@ class PRReviewer:
             model_risk_level=model_risk_level,
             is_incremental=self.incremental.is_incremental,
             unreviewed_file_count=len(getattr(self, "remaining_files_list", []) or [])
-            + len(getattr(self, "partial_files_list", []) or []),
+            + len(getattr(self, "partial_files_list", []) or [])
+            + getattr(self, "_approval_unread_file_count", 0),
             failed_chunk_count=getattr(self, "review_failed_chunk_count", 0),
             partial_review_error=partial_review_error,
             state_blocked=getattr(self, "_review_state_blocked", False),

@@ -9,6 +9,7 @@ import tiktoken
 from pydantic import BaseModel, ConfigDict, Field
 
 from pr_agent.algo import MAX_TOKENS
+from pr_agent.algo.run_output import show_custom_comment_footer
 from pr_agent.config_loader import get_settings
 from pr_agent.git_providers import get_git_provider
 from pr_agent.log import get_logger
@@ -516,7 +517,7 @@ class PRSimilarIssue:
                     from pr_agent.git_providers import get_git_provider_with_context
 
                     provider = get_git_provider_with_context(self.issue_url)
-                    provider.publish_comment(message)
+                    provider.publish_comment(message + show_custom_comment_footer())
                 except Exception as e:
                     get_logger().warning(
                         "Failed to publish /similar_issue unsupported message",
@@ -593,7 +594,7 @@ class PRSimilarIssue:
                 url = list(islice(issue.get_comments(), comment_index, comment_index + 1))[0].html_url
             similar_issues_str += f"{i + 1}. **[{title}]({url})** (score={score_list[i]})\n\n"
         if get_settings().config.publish_output:
-            issue_main.create_comment(similar_issues_str)
+            issue_main.create_comment(similar_issues_str + show_custom_comment_footer())
         get_logger().info(similar_issues_str)
         get_logger().info("Done")
 
@@ -608,17 +609,9 @@ class PRSimilarIssue:
         issue_str = f"Issue Header: \"{header}\"\n\nIssue Body:\n{body}"
         return issue_str, comments, number
 
-    def _update_index_with_issues(self, issues_list, repo_name_for_index, pinecone_namespace, upsert=False):
-        import pandas as pd
-
-        get_logger().info('Processing issues...')
+    def _collect_issue_corpus(self, issues_list, repo_name_for_index) -> "Corpus":
+        """Collect indexable issues and comments without backend completion markers."""
         corpus = Corpus()
-        example_issue_record = Record(
-            id=f"example_issue_{repo_name_for_index}",
-            text="example_issue",
-            metadata=Metadata(repo=repo_name_for_index)
-        )
-
         counter = 0
         issues_iterator = iter(issues_list)
         while True:
@@ -667,23 +660,32 @@ class PRSimilarIssue:
                 counter += 1
                 if counter % 100 == 0:
                     get_logger().info(f"Scanned {counter} issues")
+        return corpus
+
+    def _update_index_with_issues(self, issues_list, repo_name_for_index, pinecone_namespace, upsert=False):
+        get_logger().info('Processing issues...')
+        example_issue_record = Record(
+            id=f"example_issue_{repo_name_for_index}",
+            text="example_issue",
+            metadata=Metadata(repo=repo_name_for_index)
+        )
+
+        corpus = self._collect_issue_corpus(issues_list, repo_name_for_index)
 
         # the sentinel row is written last so its presence only signals a completed ingest:
         # a run interrupted partway will leave no sentinel and the next run re-indexes instead
         # of trusting a partial newest-first prefix
         corpus.append(example_issue_record)
-        df = pd.DataFrame(corpus.model_dump()["documents"])
         get_logger().info('Done')
 
         get_logger().info('Embedding...')
-        list_to_encode = df["text"].to_list()
+        list_to_encode = [record.text for record in corpus.documents]
         embeds = _embed_with_fallback(list_to_encode)
-        df["values"] = embeds
         get_logger().info('Done')
 
         vectors = [
-            (row["id"], row["values"], row["metadata"])
-            for row in df.to_dict(orient="records")
+            (record.id, vector, record.metadata.model_dump())
+            for record, vector in zip(corpus.documents, embeds, strict=True)
         ]
         sentinel_vector = next(
             vector for vector in vectors
@@ -740,57 +742,9 @@ class PRSimilarIssue:
 
         get_logger().info('Processing issues...')
 
-        corpus = Corpus()
         sentinel_id = f"example_issue_{repo_name_for_index}"
 
-        counter = 0
-        issues_iterator = iter(issues_list)
-        while True:
-            if counter >= self.max_issues_to_scan:
-                get_logger().info(f"Scanned {self.max_issues_to_scan} issues, stopping")
-                break
-            try:
-                issue = next(issues_iterator)
-            except StopIteration:
-                break
-            if _is_pull_request(issue):
-                continue
-
-            issue_str, comments, number = self._process_issue(issue)
-            issue_key = f"issue_{number}"
-            username = issue.user.login
-            created_at = str(issue.created_at)
-            if _fits_embedding_input(issue_str):
-                issue_record = Record(
-                    id=issue_key + "." + "issue",
-                    text=issue_str,
-                    metadata=Metadata(repo=repo_name_for_index,
-                                        username=username,
-                                        created_at=created_at,
-                                        level=IssueLevel.ISSUE)
-                )
-                corpus.append(issue_record)
-                if comments:
-                    for j, comment in enumerate(comments):
-                        comment_body = comment.body
-                        if not isinstance(comment_body, str) or len(comment_body.split()) < 10:
-                            continue
-
-                        if _fits_embedding_input(comment_body):
-                            comment_record = Record(
-                                id=issue_key + ".comment_" + str(j),
-                                text=comment_body,
-                                metadata=Metadata(repo=repo_name_for_index,
-                                                    username=username,  # use issue username for all comments
-                                                    created_at=created_at,
-                                                    level=IssueLevel.COMMENT)
-                            )
-                            corpus.append(comment_record)
-
-                # Count only indexed issues so oversized rejects do not burn the scan budget
-                counter += 1
-                if counter % 100 == 0:
-                    get_logger().info(f"Scanned {counter} issues")
+        corpus = self._collect_issue_corpus(issues_list, repo_name_for_index)
 
         if len(corpus.documents) == 0:
             if ingest and not force_refresh:
@@ -839,99 +793,41 @@ class PRSimilarIssue:
 
 
     def _update_qdrant_with_issues(self, issues_list, repo_name_for_index, ingest=False):
-        try:
-            import pandas as pd
-            from qdrant_client.models import FieldCondition, Filter, MatchValue, PointStruct
-        except Exception:
-            raise
+        from qdrant_client.models import FieldCondition, Filter, MatchValue, PointStruct
 
         get_logger().info('Processing issues...')
-        corpus = Corpus()
         example_issue_record = Record(
             id=f"example_issue_{repo_name_for_index}",
             text="example_issue",
             metadata=Metadata(repo=repo_name_for_index)
         )
 
-        counter = 0
-        issues_iterator = iter(issues_list)
-        while True:
-            if counter >= self.max_issues_to_scan:
-                get_logger().info(f"Scanned {self.max_issues_to_scan} issues, stopping")
-                break
-            try:
-                issue = next(issues_iterator)
-            except StopIteration:
-                break
-            if _is_pull_request(issue):
-                continue
-
-            issue_str, comments, number = self._process_issue(issue)
-            issue_key = f"issue_{number}"
-            username = issue.user.login
-            created_at = str(issue.created_at)
-            if _fits_embedding_input(issue_str):
-                issue_record = Record(
-                    id=issue_key + "." + "issue",
-                    text=issue_str,
-                    metadata=Metadata(repo=repo_name_for_index,
-                                      username=username,
-                                      created_at=created_at,
-                                      level=IssueLevel.ISSUE)
-                )
-                corpus.append(issue_record)
-                if comments:
-                    for j, comment in enumerate(comments):
-                        comment_body = comment.body
-                        if not isinstance(comment_body, str) or len(comment_body.split()) < 10:
-                            continue
-
-                        if _fits_embedding_input(comment_body):
-                            comment_record = Record(
-                                id=issue_key + ".comment_" + str(j),
-                                text=comment_body,
-                                metadata=Metadata(repo=repo_name_for_index,
-                                                  username=username,
-                                                  created_at=created_at,
-                                                  level=IssueLevel.COMMENT)
-                            )
-                            corpus.append(comment_record)
-
-                # Count only indexed issues so oversized rejects do not burn the scan budget
-                counter += 1
-                if counter % 100 == 0:
-                    get_logger().info(f"Scanned {counter} issues")
+        corpus = self._collect_issue_corpus(issues_list, repo_name_for_index)
 
         # Write the sentinel row last so its presence only signals a completed ingest:
         # a run interrupted partway will leave no sentinel and the next run re-indexes instead
         # of trusting a partial newest-first prefix
         corpus.append(example_issue_record)
 
-        df = pd.DataFrame(corpus.model_dump()["documents"])
         get_logger().info('Done')
 
         get_logger().info('Embedding...')
-        list_to_encode = df["text"].to_list()
+        list_to_encode = [record.text for record in corpus.documents]
         embeds = _embed_with_fallback(list_to_encode)
-        df["vector"] = embeds
         get_logger().info('Done')
 
         get_logger().info('Upserting into Qdrant...')
         points = []
-        for row in df.to_dict(orient="records"):
+        for record, vector in zip(corpus.documents, embeds, strict=True):
             point_uuid = uuid.uuid5(
                 uuid.NAMESPACE_DNS,
-                f"{repo_name_for_index}:{row['id']}",
+                f"{repo_name_for_index}:{record.id}",
             ).hex
             points.append(
                 PointStruct(
                     id=point_uuid,
-                    vector=row["vector"],
-                    payload={
-                        "id": row["id"],
-                        "text": row["text"],
-                        "metadata": row["metadata"],
-                    },
+                    vector=vector,
+                    payload=record.model_dump(),
                 )
             )
         sentinel_point = next(

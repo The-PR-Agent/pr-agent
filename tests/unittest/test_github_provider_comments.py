@@ -544,11 +544,15 @@ def test_publish_code_suggestions_multi_line_payload_shape():
 
     assert "comments" in captured
     payload = captured["comments"][0]
-    # publish_code_suggestions attaches an internal '_dedup_code_fp' fingerprint that
-    # publish_inline_comments consumes and strips before the GitHub API call; it is not
-    # part of the API payload shape under test, so drop it before comparing.
+    # publish_code_suggestions attaches internal '_dedup_body_fp' and '_dedup_code_fp'
+    # fingerprints that publish_inline_comments consumes and strips before the GitHub API
+    # call; they are not part of the API payload shape under test, so drop them first.
+    assert "_dedup_body_fp" in payload
     assert "_dedup_code_fp" in payload
-    payload = {key: value for key, value in payload.items() if key != "_dedup_code_fp"}
+    payload = {
+        key: value for key, value in payload.items()
+        if key not in ("_dedup_body_fp", "_dedup_code_fp")
+    }
     assert payload == {
         "body": "```suggestion\nnew\n```",
         "path": "src/foo.py",
@@ -578,11 +582,15 @@ def test_publish_code_suggestions_single_line_payload_shape():
 
     assert provider.publish_code_suggestions(suggestions) is True
     payload = captured["c"][0]
-    # publish_code_suggestions attaches an internal '_dedup_code_fp' fingerprint that
-    # publish_inline_comments consumes and strips before the GitHub API call; it is not
-    # part of the API payload shape under test, so drop it before comparing.
+    # publish_code_suggestions attaches internal '_dedup_body_fp' and '_dedup_code_fp'
+    # fingerprints that publish_inline_comments consumes and strips before the GitHub API
+    # call; they are not part of the API payload shape under test, so drop them first.
+    assert "_dedup_body_fp" in payload
     assert "_dedup_code_fp" in payload
-    payload = {key: value for key, value in payload.items() if key != "_dedup_code_fp"}
+    payload = {
+        key: value for key, value in payload.items()
+        if key not in ("_dedup_body_fp", "_dedup_code_fp")
+    }
     assert payload == {
         "body": "fix",
         "path": "src/foo.py",
@@ -1240,7 +1248,12 @@ def test_user_comment_authorship_resolves_authenticated_user():
     assert provider.is_comment_authored_by_pr_agent(comment) is True
 
 
-def test_validate_comments_inside_hunks_preserves_backslashes_in_fallback_diff():
+@pytest.mark.parametrize(
+    ("separator", "suffix"),
+    [("", ""), ("\f", ""), ("\u2028", ""), ("", "\f"), ("", "\u2028")],
+    ids=["backslashes", "form-feed", "unicode-separator", "trailing-form-feed", "trailing-unicode-separator"],
+)
+def test_publish_code_suggestions_preserves_source_characters_in_fallback_diff(monkeypatch, separator, suffix):
     provider = _make_provider()
     provider.get_diff_files = lambda: [
         SimpleNamespace(
@@ -1249,26 +1262,32 @@ def test_validate_comments_inside_hunks_preserves_backslashes_in_fallback_diff()
             language="python",
         )
     ]
+    existing_code = f'pattern = r"\\1{separator}"{suffix}'
+    improved_code = f'pattern = r"\\1\\n\\\\x{separator}"{suffix}'
     suggestion = {
-        "body": '**Suggestion:** preserve escapes\n```suggestion\npattern = r"\\1\\n\\\\x"\n```',
+        "body": f"**Suggestion:** preserve escapes\n```suggestion\n{improved_code}\n```",
         "relevant_file": "src/example.py",
         "relevant_lines_start": 9,
         "relevant_lines_end": 11,
         "original_suggestion": {
-            "existing_code": 'pattern = r"\\1"',
-            "improved_code": 'pattern = r"\\1\\n\\\\x"',
+            "existing_code": existing_code,
+            "improved_code": improved_code,
         },
     }
 
-    validated = provider.validate_comments_inside_hunks([suggestion])
-    result = validated[0]
+    published = []
+    monkeypatch.setattr(provider, "publish_inline_comments", lambda comments: published.extend(comments) or True)
 
-    assert result["relevant_lines_start"] == 10
-    assert result["relevant_lines_end"] == 11
+    assert provider.publish_code_suggestions([suggestion]) is True
+    assert len(published) == 1
+    result = published[0]
+
+    assert result["start_line"] == 10
+    assert result["line"] == 11
     assert "```suggestion" not in result["body"]
     assert "```diff" in result["body"]
-    assert r'-pattern = r"\1"' in result["body"]
-    assert r'+pattern = r"\1\n\\x"' in result["body"]
+    assert f"-{existing_code}" in result["body"]
+    assert f"+{improved_code}" in result["body"]
 
 
 @pytest.mark.parametrize(
@@ -1390,3 +1409,89 @@ def test_validate_comments_inside_hunks_does_not_partially_update_on_render_erro
     assert result["relevant_lines_start"] == 9
     assert result["relevant_lines_end"] == 11
     assert result["body"] == original_body
+
+
+def test_validate_comments_inside_hunks_closes_details_before_trailing_markers():
+    provider = _make_provider()
+    provider.get_diff_files = lambda: [
+        SimpleNamespace(
+            filename="src/example.py",
+            patch="@@ -10,2 +10,2 @@\n-old\n+new\n ctx",
+            language="python",
+        )
+    ]
+    marker = "<!-- pr-agent-dedup: aabbccddeeff -->\n<!-- pr-agent-key-issue-location: 112233445566 -->"
+    suggestion = {
+        "body": f"**Possible Issue**\n\nUse safe lookup.\n\n```suggestion\nvalue = data.get('k')\n```\n\n{marker}",
+        "relevant_file": "src/example.py",
+        "relevant_lines_start": 9,
+        "relevant_lines_end": 11,
+        "original_suggestion": {
+            "existing_code": "value = data['k']",
+            "improved_code": "value = data.get('k')",
+        },
+    }
+
+    validated = provider.validate_comments_inside_hunks([suggestion])
+    body = validated[0]["body"]
+
+    assert "</details>" in body
+    assert body.index("</details>") < body.index("<!-- pr-agent-dedup: aabbccddeeff -->")
+    assert body.rstrip().endswith(marker)
+
+
+def test_validate_comments_inside_hunks_omits_stray_details_without_suggestion_block():
+    provider = _make_provider()
+    provider.get_diff_files = lambda: [
+        SimpleNamespace(
+            filename="src/example.py",
+            patch="@@ -10,2 +10,2 @@\n-old\n+new\n ctx",
+            language="python",
+        )
+    ]
+    original_body = "**Possible Issue**\n\nExplain the fix without a suggestion block."
+    suggestion = {
+        "body": original_body,
+        "relevant_file": "src/example.py",
+        "relevant_lines_start": 9,
+        "relevant_lines_end": 11,
+        "original_suggestion": {
+            "existing_code": "old",
+            "improved_code": "new",
+        },
+    }
+
+    validated = provider.validate_comments_inside_hunks([suggestion])
+    result = validated[0]
+
+    assert result["relevant_lines_start"] == 10
+    assert result["relevant_lines_end"] == 11
+    assert "</details>" not in result["body"]
+    assert result["body"] == original_body
+
+
+def test_validate_comments_inside_hunks_fences_triple_backticks_in_fallback_diff():
+    provider = _make_provider()
+    provider.get_diff_files = lambda: [
+        SimpleNamespace(
+            filename="docs/example.md",
+            patch="@@ -10,2 +10,2 @@\n-old\n+new\n ctx",
+            language="markdown",
+        )
+    ]
+    suggestion = {
+        "body": "Update snippet\n\n````suggestion\n```python\nx = 2\n```\n````",
+        "relevant_file": "docs/example.md",
+        "relevant_lines_start": 9,
+        "relevant_lines_end": 11,
+        "original_suggestion": {
+            "existing_code": "```python\nx = 1\n```",
+            "improved_code": "```python\nx = 2\n```",
+        },
+    }
+
+    validated = provider.validate_comments_inside_hunks([suggestion])
+    body = validated[0]["body"]
+
+    assert "````diff\n" in body
+    assert "\n````\n\n</details>" in body

@@ -102,6 +102,12 @@ And to ignore Python files in all PRs using `regex` pattern, set in a configurat
 regex = ['.*\.py$']
 ```
 
+Each `regex` pattern is matched with a time limit: a match that takes longer than 50 ms counts as no match, logs a
+warning and skips that pattern for the rest of the PR, and the patterns share a budget of one second per filter pass.
+The result is then marked incomplete, as it is for a pattern that does not compile. A pattern longer than 1024
+characters, or whose counted repeats such as `{100}` multiply to more than 10,000, is skipped the same way,
+before it is compiled.
+
 A `**/` segment in a `glob` pattern matches zero or more directories, so `src/**/generated_*.py` also ignores `src/generated_pb.py` and not only `src/api/generated_pb.py`. Note that `*` still matches across `/`, as in `['*.py']` above.
 
 Each ignore-glob list keeps at most 256 additional, distinct zero-directory regexes. Patterns with more than six standalone `**/` segments or more than 256 characters are not expanded. Configured patterns and the existing root-level form of a leading `**/` are always kept and do not count toward the limit. Skipped variants are reported once per list; files only those variants match are still analyzed.
@@ -132,6 +138,32 @@ host-only: repository settings, namespace settings repositories, per-directory s
 `/command --config.system_instructions=...` arguments cannot set or replace it.
 `extra_instructions` retains its existing behavior; use `system_instructions` when a rule must not be
 overridable by a repository or comment author.
+
+## Custom comment footer
+
+`extra_instructions` and `system_instructions` guide the model; they do not insert fixed text. To add the same
+literal text to the bot's output in every repository, for example how to opt out or where to send feedback, host
+operators can set `config.custom_comment_footer` (Markdown):
+
+```toml
+[config]
+custom_comment_footer = """
+To disable PR-Agent on this PR, add the label `no-pr-agent`.
+For feedback on the AI results, open a ticket in the internal tracker.
+"""
+```
+
+PR-Agent adds the text after a horizontal rule at the end of the result of `/review` (and `/improve`, which runs
+`/review`), `/describe`, `/ask`, `/ask_line`, `/help`, `/help_docs`, `/update_changelog`, `/config`,
+`/similar_issue`, and the labels comment `/generate_labels` posts on providers without label support. When
+`/describe` updates the PR description rather than posting a comment, the footer becomes part of the PR
+description. Progress, temporary and failure notices are left unchanged, and so are inline code suggestions
+(posted one per line, so a footer would repeat on every suggestion). If a `/review` comment and its persistent
+review state do not fit the provider's comment size limit together with the footer, the footer is omitted so the
+review is not cut short.
+
+The setting is host-only: repository settings, namespace settings repositories, per-directory settings, and
+`/command --config.custom_comment_footer=...` arguments cannot set or remove it. An empty value disables it.
 
 ## Language Settings
 
@@ -198,7 +230,7 @@ harness. The Chinese catalogs (`zh-cn` and `zh-tw`) also received human review b
 The other 26 catalogs were machine-drafted and AI-reviewed, but have not undergone native-speaker human review.
 Corrections from native speakers are welcome.
 
-Use `zh-CN` or `zh-TW` for Chinese, and `pt-BR` or `pt-PT` for Portuguese. There is no shared `zh` or `pt` catalog, and script tags such as `zh-Hant` are not mapped to a regional catalog.
+Use `zh-CN` or `zh-TW` for Chinese, and `pt-BR` or `pt-PT` for Portuguese. There is no shared `zh` or `pt` catalog. Chinese and Mandarin script tags (`zh-Hans`, `zh-Hant`, `cmn-Hans`, `cmn-Hant`, and the extended `zh-cmn` forms) fall back to the corresponding `zh-cn` and `zh-tw` catalogs, including tags with other regions (for example, `zh-Hant-HK`). Other Chinese varieties without a shipped catalog (such as `zh-yue`) and the tag `zh` alone still fall back to English.
 
 In the `/review` comment, the intro line, the effort, tests, security and key-issue labels, the resolved-findings section, the finding lifecycle summary, the suggested-fix label, the persistent-review update lines and the "Preparing review..." message are translated. `/improve` and `/improve_code` now run `/review`; their one-line notice is also translated. The agent run details section is translated for every command. Other fixed text stays in U.S. English: the review heading (set it with `pr_reviewer.review_heading`), the other `/review` fields (ticket compliance, risk level, failure modes and the other opt-in fields), the review coverage footer, chunk progress, other commands' comments outside their run details, and the labels added to the PR. Numbers keep the U.S. format.
 
@@ -348,6 +380,13 @@ The value is derived from the PR URL and normalized to the character set LiteLLM
 for example `pr-agent-github-com-owner-repo-pull-123-b065a0b1d1c7b721`. A header set explicitly through
 `LITELLM.EXTRA_HEADERS` takes precedence, and the setting is disabled by default.
 
+The same value is passed to LiteLLM as `litellm_session_id`, which LiteLLM forwards as the
+provider's session header where one exists, such as OpenCode Go's required `x-opencode-session`.
+The value includes the PR's host and repository path, so enabling the setting sends them to that provider.
+
+Requests without a PR, such as the `doctor` model ping and the MOSAICO health probe, use a random
+`pr-agent-<uuid>` value generated once per process instead.
+
 ## Integrating with Logging Observability Platforms
 
 Various logging observability tools can be used out-of-the box when using the default LiteLLM AI Handler. Simply configure the LiteLLM callback settings in `configuration.toml` and set environment variables according to the LiteLLM [documentation](https://docs.litellm.ai/docs/).
@@ -404,7 +443,13 @@ failure_callback = ["otel"]
 turn_off_message_logging = true
 ```
 
-> **Set `turn_off_message_logging = true`.** LiteLLM attaches full prompt and response content to what its callbacks emit, which here means the entire PR diff. The default is `false` to preserve existing behavior for Langfuse and LangSmith users.
+> **Set `turn_off_message_logging = true`.** LiteLLM attaches full prompt and response content to what its
+> callbacks emit, which here means the entire PR diff. This also suppresses PR-Agent's own full prompt/response
+> diagnostics in the LiteLLM and OpenAI handlers, even at `DEBUG` log level or verbosity level 2. It does not sanitize
+> unrelated application logs or third-party callback errors. The default is `false` to preserve existing
+> behavior for Langfuse and LangSmith users. A deployment-level opt-out cannot be disabled by repository
+> settings. Unpublished CLI commands with verbosity level 2 still print model responses to stdout, which
+> may be captured separately; treat that explicit output as sensitive.
 
 The integration is configured through environment variables:
 
@@ -538,10 +583,12 @@ Notes:
 
 `Platforms supported: GitHub, GitLab, Gitea, Bitbucket, Azure DevOps, Local`
 
-To give PR-Agent's commands additional project context, you can have it include repository instruction files — such as [AGENTS.md](https://agents.md/) or [CLAUDE.md](https://www.anthropic.com/engineering/claude-code-best-practices) — in the prompts for the `/review`, `/describe`, `/improve`, `/ask`, and `/ask_line` commands.
+To give PR-Agent's commands additional project context, you can have it include repository instruction files — such as [AGENTS.md](https://agents.md/) or [CLAUDE.md](https://www.anthropic.com/engineering/claude-code-best-practices) — in the prompts for the `/review`, `/describe`, `/improve`, `/ask`, `/ask_line`, and `/add_docs` commands.
 
 Both Ask modes add instructions only after fitting their existing question, diff, and history context, and report when the instruction block does not fit.
 See [Ask: Repository instructions](../commands/ask.md#repository-instructions).
+
+The `/add_docs` command uses configured local repository files by default; structured sibling-repository entries are excluded because generated documentation suggestions may be published. Set `pr_add_docs.use_repo_context = false` to opt out for that command.
 
 By default, PR-Agent includes the `AGENTS.md` file at the repository root:
 
@@ -656,6 +703,23 @@ comment commands such as `/review` and `/ask`, and to CLI `--pr_url` runs. In th
 request exits successfully without running the command. Plain-diff CLI inputs (`--diff-file` and
 `--stdin`) have no PR metadata and are not excluded by these rules.
 
+For automatic PR/MR webhooks in GitHub App, GitLab, Gitea, and Bitbucket Cloud,
+host exclusions are evaluated before repository settings.
+A repository cannot clear a host exclusion already matched at this stage; it can still
+exclude additional requests. Manual commands and CLI runs use their effective repository policy.
+
+An automatic webhook may now read `CONFIG.EXTRA_CONFIG_URL` even when the host policy
+rejects the event, adding a configuration fetch that would previously have been skipped.
+On these webhooks, `ignore_pr_authors` checks the PR/MR author rather than the event actor;
+unavailable author metadata retains the existing best-effort policy behavior.
+GitLab may also make an extra MR-author API request for relevant events when Host author
+filtering is enabled and the event actor differs from the MR author.
+
+For GitHub App webhooks, `github_app.override_deployment_type` defaults to `true`
+to preserve App authentication after trusted external Host settings are loaded.
+Trusted Host settings may set it to `false` to retain their configured deployment
+type; repository settings cannot control this option.
+
 For GitHub Actions, matching PRs also skip automatic review, description, and improve commands
 on `pull_request`, `pull_request_target`, and `workflow_run` events.
 
@@ -693,6 +757,12 @@ ignore_repositories = ["my-org/my-repo1", "my-org/my-repo2"]
 ```
 
 Where the `ignore_repositories` is a list of regex patterns to match the repositories you want to ignore. This is useful when you have multiple repositories and want to exclude certain ones from analysis.
+
+The regex patterns of `ignore_repositories`, `ignore_pr_authors`, `ignore_pr_title`, `ignore_pr_source_branches` and
+`ignore_pr_target_branches` are matched with a time limit of 50 ms per match and one second for all of them together;
+a pattern that runs out of time counts as not matching, so the PR is processed, and a warning is logged.
+A pattern longer than 1024 characters, or whose counted repeats such as `{100}` multiply to more than 10,000, is
+treated like one that does not compile.
 
 
 ### Ignoring PRs not from specific folders

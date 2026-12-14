@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from pathlib import Path
 from types import SimpleNamespace
@@ -67,7 +68,7 @@ def _run_with_result(monkeypatch, result, *, propagate_command_errors, recorded_
     [
         (True, False, None, False),
         (True, True, None, False),
-        (False, False, None, True),
+        (False, False, 1, True),
         (False, True, 1, True),
         (None, True, None, True),
         (0, True, None, True),
@@ -94,7 +95,7 @@ def test_run_maps_request_result_to_status(
 @pytest.mark.parametrize(
     ("propagate_command_errors", "expected_status"),
     [
-        (False, None),
+        (False, 1),
         (True, 1),
     ],
 )
@@ -181,7 +182,7 @@ def test_run_drains_callbacks_before_returning_failure_status(monkeypatch):
     [
         (False, True, 1),
         (True, None, 1),
-        (True, False, None),
+        (True, False, 1),
     ],
 )
 @pytest.mark.parametrize("recorded_failure", [False, True])
@@ -247,12 +248,12 @@ def test_real_request_failure_uses_effective_propagation_setting(
 @pytest.mark.parametrize(
     ("baseline", "override_source", "override", "first_succeeds", "expected_statuses"),
     [
-        (False, "repository", True, False, [1, None]),
-        (False, "command", True, False, [1, None]),
-        (True, "repository", False, False, [None, 1]),
-        (True, "command", False, False, [None, 1]),
-        (False, "repository", True, True, [None, None]),
-        (False, "command", True, True, [None, None]),
+        (False, "repository", True, False, [1, 1]),
+        (False, "command", True, False, [1, 1]),
+        (True, "repository", False, False, [1, 1]),
+        (True, "command", False, False, [1, 1]),
+        (False, "repository", True, True, [None, 1]),
+        (False, "command", True, True, [None, 1]),
         (True, "repository", False, True, [None, 1]),
         (True, "command", False, True, [None, 1]),
     ],
@@ -399,6 +400,77 @@ def test_run_without_a_target_does_not_enter_settings_scope(monkeypatch, capsys)
     assert "usage:" in capsys.readouterr().out
 
 
+_MISPLACED_PR_URL = "--pr_url must appear before the command (for example: --pr_url=<URL> review)"
+_MISPLACED_ISSUE_URL = "--issue_url must appear before the command (for example: --issue_url=<URL> similar_issue)"
+_MISPLACED_STDIN = "--stdin must appear before the command (for example: --stdin review)"
+_MISPLACED_DIFF_FILE = "--diff-file must appear before the command (for example: --diff-file=<path> review)"
+
+
+@pytest.mark.parametrize(
+    ("inargs", "message"),
+    [
+        (["review", "--pr_url=https://example.com/org/repo/pull/1"], _MISPLACED_PR_URL),
+        (["review", "--pr_url", "https://example.com/org/repo/pull/1"], _MISPLACED_PR_URL),
+        (["similar_issue", "--issue_url=https://example.com/org/repo/issues/1"], _MISPLACED_ISSUE_URL),
+        (["review", "--stdin"], _MISPLACED_STDIN),
+        (["review", "--diff-file=changes.diff"], _MISPLACED_DIFF_FILE),
+        (
+            ["review", "--pr_reviewer.extra_instructions=x", "--pr_url=https://example.com/org/repo/pull/1"],
+            _MISPLACED_PR_URL,
+        ),
+        # An abbreviation argparse accepts before the command is recognised after it too.
+        (["review", "--pr", "https://example.com/org/repo/pull/1"], _MISPLACED_PR_URL),
+        # The first misplaced target option is the one reported.
+        (["review", "--stdin", "--pr_url=https://example.com/org/repo/pull/1"], _MISPLACED_STDIN),
+    ],
+)
+def test_run_rejects_target_option_after_command(monkeypatch, capsys, inargs, message):
+    def fail_if_entered():
+        pytest.fail("a misplaced target option must not enter the mutation scope")
+
+    async def fail_if_dispatched(*_args, **_kwargs):
+        pytest.fail("a misplaced target option must not dispatch a request")
+
+    monkeypatch.setattr(cli, "_cli_settings_scope", fail_if_entered)
+    monkeypatch.setattr(
+        cli,
+        "PRAgent",
+        lambda: SimpleNamespace(handle_request=fail_if_dispatched),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.run(inargs=inargs)
+
+    assert exc_info.value.code == 2
+    assert f"error: {message}\n" in capsys.readouterr().err
+
+
+def test_run_forwards_target_option_text_after_correct_target(monkeypatch):
+    seen = []
+
+    async def recording_handle_request(target, request, notify=None):
+        seen.append((target, request))
+        return True
+
+    monkeypatch.setattr(
+        cli,
+        "PRAgent",
+        lambda: SimpleNamespace(handle_request=recording_handle_request),
+    )
+    monkeypatch.setattr(cli, "inject_artifact_context", lambda: None)
+    monkeypatch.setattr(cli, "litellm_callbacks_registered", lambda: False)
+
+    status = cli.run(
+        inargs=["--pr_url=https://example.com/org/repo/pull/1", "ask", "why", "--pr_url", "matters"]
+    )
+
+    assert status is None
+    assert len(seen) == 1
+    target, request = seen[0]
+    assert target == "https://example.com/org/repo/pull/1"
+    assert request == ["ask", "why", "--pr_url", "matters"]
+
+
 @pytest.mark.parametrize("raised", [RuntimeError, KeyboardInterrupt])
 def test_run_restores_outer_context_when_dispatch_raises(monkeypatch, raised):
     outer_settings = copy.deepcopy(global_settings)
@@ -515,11 +587,30 @@ PRAgent.handle_request = controlled_handle_request
     return env
 
 
+def _run_process_entrypoints(entrypoints, args, env):
+    def run(entrypoint):
+        completed = subprocess.run(
+            [*entrypoint, *args],
+            cwd=Path(__file__).parents[2],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        return entrypoint, completed
+
+    # Keep each CLI invocation in a fresh process; limit simultaneous startups
+    # to avoid excessive memory use on CI runners.
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        return list(executor.map(run, entrypoints))
+
+
 @pytest.mark.parametrize(
     ("request_result", "propagate_command_errors", "expected_status"),
     [
         ("false", "true", 1),
-        ("false", "false", 0),
+        ("false", "false", 1),
     ],
 )
 def test_process_entrypoints_map_request_status(
@@ -533,17 +624,8 @@ def test_process_entrypoints_map_request_status(
     env["PR_AGENT_TEST_RESULT"] = request_result
     env["PR_AGENT_TEST_PROPAGATE"] = propagate_command_errors
 
-    for entrypoint in process_entrypoints:
-        completed = subprocess.run(
-            [*entrypoint, "--pr_url=https://example.com/org/repo/pull/1", "review"],
-            cwd=Path(__file__).parents[2],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-
+    args = ["--pr_url=https://example.com/org/repo/pull/1", "review"]
+    for entrypoint, completed in _run_process_entrypoints(process_entrypoints, args, env):
         assert completed.returncode == expected_status, (
             entrypoint,
             completed.stdout,
@@ -555,19 +637,24 @@ def test_process_entrypoints_preserve_argparse_status(
     argparse_entrypoints,
     controlled_process_env,
 ):
-    for entrypoint in argparse_entrypoints:
-        completed = subprocess.run(
-            [*entrypoint, "not-a-command"],
-            cwd=Path(__file__).parents[2],
-            env=controlled_process_env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-
+    args = ["not-a-command"]
+    for entrypoint, completed in _run_process_entrypoints(argparse_entrypoints, args, controlled_process_env):
         assert completed.returncode == 2, (
             entrypoint,
             completed.stdout,
             completed.stderr,
         )
+
+
+def test_process_entrypoints_reject_target_option_after_command(
+    argparse_entrypoints,
+    controlled_process_env,
+):
+    args = ["review", "--pr_url=https://example.com/org/repo/pull/1"]
+    for entrypoint, completed in _run_process_entrypoints(argparse_entrypoints, args, controlled_process_env):
+        assert completed.returncode == 2, (
+            entrypoint,
+            completed.stdout,
+            completed.stderr,
+        )
+        assert f"error: {_MISPLACED_PR_URL}" in completed.stderr, (entrypoint, completed.stderr)

@@ -12,6 +12,8 @@ pattern on every provider.
 
 import copy
 import importlib
+import re
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -55,6 +57,7 @@ def _github_body(fields):
             "labels": [{"name": label} for label in fields["labels"]],
             "head": {"ref": fields["source_branch"]},
             "base": {"ref": fields["target_branch"]},
+            "user": {"login": fields["sender"]},
         },
         "sender": {"login": fields["sender"]},
         "repository": {"full_name": fields["repo_full_name"]},
@@ -66,6 +69,7 @@ def _bitbucket_payload(fields):
         "data": {
             "pullrequest": {
                 "title": fields["title"],
+                "author": {"nickname": fields["sender"]},
                 "source": {"branch": {"name": fields["source_branch"]}},
                 "destination": {
                     "branch": {"name": fields["target_branch"]},
@@ -151,6 +155,169 @@ def _assert_all(providers, fields, expected, reason, only_with_labels=False):
             continue
         result = should_process(build_payload(fields))
         assert result is expected, f"{name}: expected {expected} for {reason}, got {result}"
+
+
+def test_github_and_gitea_ignore_pr_author_not_event_sender(ignore_settings):
+    ignore_settings.set("CONFIG.IGNORE_PR_AUTHORS", ["blocked"])
+    data = _github_body(_fields(sender="allowed"))
+    data["sender"]["login"] = "blocked"
+    assert github_app.should_process_pr_logic(data) is True
+    assert gitea_app.should_process_pr_logic(data) is True
+
+    data["pull_request"]["user"]["login"] = "blocked"
+    data["sender"]["login"] = "allowed"
+    assert github_app.should_process_pr_logic(data) is False
+    assert gitea_app.should_process_pr_logic(data) is False
+
+    # A malformed or incomplete webhook cannot turn the missing author into
+    # the update actor, or pass None to regex matching.
+    data["pull_request"]["user"]["login"] = None
+    data["sender"]["login"] = "blocked"
+    assert github_app.should_process_pr_logic(data) is True
+    assert gitea_app.should_process_pr_logic(data) is True
+
+
+def test_bitbucket_cloud_ignores_pr_author_not_event_actor(ignore_settings):
+    ignore_settings.set("CONFIG.IGNORE_PR_AUTHORS", ["blocked"])
+    data = _bitbucket_payload(_fields(sender="allowed"))
+    data["data"]["actor"] = {"nickname": "blocked"}
+    assert bitbucket_app.should_process_pr_logic(data) is True
+
+    data["data"]["pullrequest"]["author"]["nickname"] = "blocked"
+    data["data"]["actor"] = {"nickname": "allowed"}
+    assert bitbucket_app.should_process_pr_logic(data) is False
+
+
+def test_bitbucket_cloud_prefers_author_display_name_over_nickname(ignore_settings):
+    ignore_settings.set("CONFIG.IGNORE_PR_AUTHORS", ["Blocked Author"])
+    data = _bitbucket_payload(_fields(sender="allowed"))
+    data["data"]["pullrequest"]["author"] = {
+        "display_name": "Blocked Author", "nickname": "different-nickname"
+    }
+    data["data"]["actor"] = {"display_name": "allowed"}
+    assert bitbucket_app.should_process_pr_logic(data) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["github", "gitlab", "gitea"])
+async def test_webhook_external_host_rules_deny_before_repository_settings(
+    monkeypatch, gitlab_webhook_module, tmp_path, provider,
+):
+    from starlette_context import request_cycle_context
+
+    external = tmp_path / "operator.toml"
+    external.write_text('[config]\nignore_pr_title = ["^Blocked"]\n')
+    settings = copy.deepcopy(get_settings())
+    settings.set("CONFIG.EXTRA_CONFIG_URL", str(external))
+    settings.set("CONFIG.IGNORE_PR_TITLE", [])
+    settings.set("CONFIG.INCLUDE_PR_LABELS", [])
+    dispatched = AsyncMock()
+
+    if provider == "github":
+        body = _github_body(_fields(title="Blocked change"))
+        body["action"] = "opened"
+        monkeypatch.setattr(github_app, "get_log_context", lambda *_: ({}, "alice", 1, "User"))
+        monkeypatch.setattr(github_app, "is_bot_user", lambda *_: False)
+        monkeypatch.setattr(github_app, "revoke_auto_approval_on_push", lambda _: None)
+        monkeypatch.setattr(github_app, "handle_new_pr_opened", dispatched)
+        execute = github_app._dispatch_request(body, "pull_request", "opened")
+    elif provider == "gitlab":
+        body = _gitlab_payload(_fields(title="Blocked change"))
+        body["object_kind"] = "merge_request"
+        body["object_attributes"].update(action="open", url="https://gitlab.com/org/repo/-/merge_requests/1")
+        monkeypatch.setattr(gitlab_webhook_module, "is_bot_user", lambda _: False)
+        monkeypatch.setattr(gitlab_webhook_module, "apply_new_mr_repo_settings", dispatched)
+        execute = gitlab_webhook_module.process_gitlab_event(body, {})
+    else:
+        body = _github_body(_fields(title="Blocked change"))
+        body["action"] = "opened"
+        monkeypatch.setattr(gitea_app, "handle_pr_event", dispatched)
+        execute = gitea_app.handle_request(body, "pull_request")
+
+    with request_cycle_context({"settings": settings, "git_provider": {}}):
+        await execute
+        assert get_settings().get("CONFIG.IGNORE_PR_TITLE") == ["^Blocked"]
+    dispatched.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("author", "actor", "dispatch"), [
+    ("blocked", "allowed", False),
+    ("allowed", "blocked", True),
+])
+async def test_gitlab_host_author_check_uses_mr_author_on_open(
+    gitlab_webhook_module, ignore_settings, monkeypatch, author, actor, dispatch,
+):
+    from starlette_context import request_cycle_context
+
+    ignore_settings.set("CONFIG.IGNORE_PR_AUTHORS", ["blocked"])
+    body = _gitlab_payload(_fields(sender=actor))
+    body["object_kind"] = "merge_request"
+    body["user"]["id"] = 22
+    body["object_attributes"].update(
+        author_id=11, action="open", url="https://gitlab.com/org/repo/-/merge_requests/7"
+    )
+    provider = SimpleNamespace(get_request_policy_metadata=lambda fields: {"sender": author})
+    monkeypatch.setattr(gitlab_webhook_module, "is_bot_user", lambda _data: False)
+    monkeypatch.setattr(gitlab_webhook_module, "get_git_provider", lambda: lambda _url: provider)
+    settings_read = AsyncMock()
+    commands = AsyncMock()
+    monkeypatch.setattr(gitlab_webhook_module, "apply_new_mr_repo_settings", settings_read)
+    monkeypatch.setattr(gitlab_webhook_module, "_perform_commands_gitlab", commands)
+
+    with request_cycle_context({"settings": ignore_settings, "git_provider": {}}):
+        await gitlab_webhook_module.process_gitlab_event(body, {})
+
+    assert settings_read.await_count == int(dispatch)
+    assert commands.await_count == int(dispatch)
+
+
+@pytest.mark.parametrize(("author", "actor", "allowed"), [
+    ("blocked", "collaborator", False),
+    ("collaborator", "blocked", True),
+])
+def test_gitlab_post_repo_author_filter_uses_mr_author(
+    gitlab_webhook_module, ignore_settings, monkeypatch, author, actor, allowed,
+):
+    from starlette_context import request_cycle_context
+
+    # Simulate a repository-only exclusion: the earlier host prefilter did not fetch the author.
+    payload = _gitlab_payload(_fields(sender=actor))
+    payload["user"]["id"] = 22
+    payload["object_attributes"].update(
+        author_id=11, action="update", url="https://gitlab.com/org/repo/-/merge_requests/7"
+    )
+    provider = SimpleNamespace(get_request_policy_metadata=lambda _fields: {"sender": author})
+    get_provider = Mock(return_value=provider)
+    monkeypatch.setattr(gitlab_webhook_module, "get_git_provider_with_context", get_provider)
+
+    with request_cycle_context({"settings": ignore_settings, "git_provider": {}}):
+        ignore_settings.set("CONFIG.IGNORE_PR_AUTHORS", ["blocked"])
+        assert gitlab_webhook_module.should_process_pr_logic(payload) is allowed
+    get_provider.assert_called_once_with(pr_url=payload["object_attributes"]["url"])
+
+
+async def test_gitlab_author_prefilter_uses_uncached_provider(
+    gitlab_webhook_module, ignore_settings, monkeypatch,
+):
+    from starlette_context import context, request_cycle_context
+
+    ignore_settings.set("CONFIG.IGNORE_PR_AUTHORS", ["blocked"])
+    payload = _gitlab_payload(_fields(sender="collaborator"))
+    payload["object_kind"] = "merge_request"
+    payload["user"]["id"] = 22
+    payload["object_attributes"].update(
+        author_id=11, action="open", url="https://gitlab.com/org/repo/-/merge_requests/7"
+    )
+    provider = SimpleNamespace(get_request_policy_metadata=lambda _fields: {"sender": "blocked"})
+    cached_provider = Mock()
+    monkeypatch.setattr(gitlab_webhook_module, "is_bot_user", lambda _data: False)
+    monkeypatch.setattr(gitlab_webhook_module, "get_git_provider", lambda: lambda _url: provider)
+    monkeypatch.setattr(gitlab_webhook_module, "get_git_provider_with_context", cached_provider)
+    with request_cycle_context({"settings": ignore_settings, "git_provider": {}}):
+        await gitlab_webhook_module.process_gitlab_event(payload, {})
+        assert context.get("git_provider") == {}
+    cached_provider.assert_not_called()
 
 
 def test_unfiltered_pr_is_processed_by_every_server(providers, ignore_settings):
@@ -341,6 +508,31 @@ def test_scalar_ignore_setting_is_one_pattern(providers, ignore_settings, settin
     _assert_all(providers, _fields(**non_matching), True, f"{setting} does not match", only_with_labels=labels_only)
 
 
+@pytest.mark.parametrize(
+    "setting, matching, non_matching",
+    [
+        ("CONFIG.IGNORE_REPOSITORIES", {"repo_full_name": "org/2024"}, {"repo_full_name": "org/repo"}),
+        ("CONFIG.IGNORE_PR_AUTHORS", {"sender": "user2024"}, {"sender": "alice"}),
+        ("CONFIG.IGNORE_PR_TITLE", {"title": "Release 2024"}, {"title": "Add cache"}),
+        ("CONFIG.IGNORE_PR_LABELS", {"labels": ("2024",)}, {"labels": ("ready",)}),
+        ("CONFIG.IGNORE_PR_SOURCE_BRANCHES", {"source_branch": "release/2024"}, {"source_branch": "feature/cache"}),
+        ("CONFIG.IGNORE_PR_TARGET_BRANCHES", {"target_branch": "2024"}, {"target_branch": "main"}),
+    ],
+)
+@pytest.mark.parametrize("value", [2024, [2024]])
+def test_numeric_ignore_setting_is_matched_as_text(ignore_settings, setting, matching, non_matching, value):
+    """An environment value such as CONFIG__IGNORE_PR_LABELS=2024 arrives as an int, not a string."""
+    ignore_settings.set(setting, value)
+    assert shared_should_process_pr_logic(**_fields(**matching)) is False
+    assert shared_should_process_pr_logic(**_fields(**non_matching)) is True
+
+
+def test_zero_ignore_label_is_not_dropped(ignore_settings):
+    ignore_settings.set("CONFIG.IGNORE_PR_LABELS", 0)
+    assert shared_should_process_pr_logic(labels=["0"]) is False
+    assert shared_should_process_pr_logic(labels=["ready"]) is True
+
+
 @pytest.mark.parametrize("setting", IGNORE_KEYS)
 def test_empty_scalar_ignore_setting_does_not_filter_any_pr(providers, ignore_settings, setting):
     ignore_settings.set(setting, "")
@@ -351,6 +543,46 @@ def test_an_invalid_pattern_does_not_filter_out_every_pull_request(providers, ig
     """Process the PR when a rule cannot be evaluated; the opposite silently disables the agent."""
     ignore_settings.set("CONFIG.IGNORE_PR_TITLE", ["("])
     _assert_all(providers, _fields(), True, "an unparsable ignore_pr_title regex")
+
+
+@pytest.mark.parametrize(
+    "setting, field",
+    [
+        ("CONFIG.IGNORE_REPOSITORIES", "repo_full_name"),
+        ("CONFIG.IGNORE_PR_AUTHORS", "sender"),
+        ("CONFIG.IGNORE_PR_TITLE", "title"),
+        ("CONFIG.IGNORE_PR_SOURCE_BRANCHES", "source_branch"),
+        ("CONFIG.IGNORE_PR_TARGET_BRANCHES", "target_branch"),
+    ],
+)
+def test_catastrophic_ignore_pattern_times_out_as_no_match(ignore_settings, setting, field):
+    """Bound a backtracking pattern from repository settings; a later pattern in the list still applies."""
+    slow_value = "a" * 40 + "!"
+    ignore_settings.set(setting, [r"(a|aa)+$"])
+    start = time.monotonic()
+    assert shared_should_process_pr_logic(**_fields(**{field: slow_value}), raise_on_error=True) is True
+    assert time.monotonic() - start < 3
+
+    ignore_settings.set(setting, [r"(a|aa)+$", "!$"])
+    assert shared_should_process_pr_logic(**_fields(**{field: slow_value}), raise_on_error=True) is False
+
+
+@pytest.mark.parametrize(
+    "setting, field",
+    [
+        ("CONFIG.IGNORE_REPOSITORIES", "repo_full_name"),
+        ("CONFIG.IGNORE_PR_AUTHORS", "sender"),
+        ("CONFIG.IGNORE_PR_TITLE", "title"),
+        ("CONFIG.IGNORE_PR_SOURCE_BRANCHES", "source_branch"),
+        ("CONFIG.IGNORE_PR_TARGET_BRANCHES", "target_branch"),
+    ],
+)
+def test_ignore_pattern_over_the_length_cap_is_an_invalid_pattern(ignore_settings, setting, field):
+    """Reject an oversized pattern before compiling it, the way an unparsable one is handled."""
+    ignore_settings.set(setting, ["x" * 1025])
+    assert shared_should_process_pr_logic(**_fields(**{field: "x" * 1025})) is True
+    with pytest.raises(re.error):
+        shared_should_process_pr_logic(**_fields(**{field: "x" * 1025}), raise_on_error=True)
 
 
 def test_shared_helper_defaults_to_processing(ignore_settings):

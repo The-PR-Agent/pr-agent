@@ -20,7 +20,7 @@ from pr_agent.algo.repo_context import build_repo_context
 from pr_agent.algo.run_details import init_run_details
 from pr_agent.algo.run_output import append_run_details
 from pr_agent.algo.skills_loader import get_skills_context
-from pr_agent.algo.token_budget import AttemptTokenBudget
+from pr_agent.algo.token_budget import AttemptTokenBudget, prepare_model_token_limits
 from pr_agent.algo.utils import ModelType, decode_user_text_args
 from pr_agent.commands.pr_questions import REPO_CONTEXT_OMITTED_NOTE, _sanitize_slash_commands
 from pr_agent.config_loader import get_settings, get_verbosity_level
@@ -100,6 +100,14 @@ class PR_LineQuestions:
         line_start = get_settings().get('line_start', '')
         line_end = get_settings().get('line_end', '')
         side = get_settings().get('side', 'RIGHT')
+        configured_start_side = get_settings().get('start_side', '')
+        if configured_start_side:
+            self._start_side = configured_start_side
+            get_settings().set('start_side', '')
+        start_side = getattr(self, '_start_side', '')
+        extract_kwargs = {"line_start": line_start, "line_end": line_end, "side": side}
+        if isinstance(start_side, str) and start_side and isinstance(side, str) and start_side.lower() != side.lower():
+            extract_kwargs["start_side"] = start_side
         file_name = get_settings().get('file_name', '')
         if get_settings().get("file_name_encoded", False):
             file_name = unquote(file_name)
@@ -108,21 +116,16 @@ class PR_LineQuestions:
             self.resolve_threads = False
             self.vars["resolve_threads"] = False
         if ask_diff:
-            self.patch_with_lines, self.selected_lines = extract_hunk_lines_from_patch(ask_diff,
-                                                                                       file_name,
-                                                                                       line_start=line_start,
-                                                                                       line_end=line_end,
-                                                                                       side=side
-                                                                                       )
+            self.patch_with_lines, self.selected_lines = extract_hunk_lines_from_patch(
+                ask_diff, file_name, **extract_kwargs
+            )
         else:
             diff_files = await run_diff_preparation(self.git_provider.get_diff_files)
             for file in diff_files:
                 if file.filename == file_name:
-                    self.patch_with_lines, self.selected_lines = extract_hunk_lines_from_patch(file.patch,
-                                                                                               file.filename,
-                                                                                               line_start=line_start,
-                                                                                               line_end=line_end,
-                                                                                               side=side)
+                    self.patch_with_lines, self.selected_lines = extract_hunk_lines_from_patch(
+                        file.patch, file.filename, **extract_kwargs
+                    )
         # A matched hunk always contributes its '@@' header; a miss leaves only the file
         # title. Gating on selected_lines instead would also silence the case where GitHub
         # truncates diff_hunk from the front but keeps the original header, which leaves the
@@ -228,6 +231,8 @@ class PR_LineQuestions:
             return ""
 
     async def _get_prediction(self, model: str):
+        self._ensure_ai_handler()
+        await prepare_model_token_limits(self.ai_handler, model)
         variables = copy.deepcopy(self.vars)
         variables["full_hunk"] = self.patch_with_lines  # update diff
         variables["selected_lines"] = self.selected_lines

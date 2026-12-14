@@ -71,8 +71,9 @@ check that provider's API documentation. For OpenAI-compatible endpoints, the se
 be supplied as `OPENAI__API_BASE` and `OPENAI__KEY`. For Anthropic-compatible endpoints, set
 `ANTHROPIC_API_BASE` (or `ANTHROPIC_BASE_URL`) for the endpoint and `ANTHROPIC__KEY` for
 authentication.
-For models absent from PR-Agent's token-limit table, set `config.custom_model_max_tokens` to
-the endpoint's supported input limit.
+If no reliable model limit can be resolved, set `config.custom_model_max_tokens` to
+the endpoint's supported input limit. Official OpenRouter routes can also use
+[model context discovery](#openrouter-model-context-discovery).
 
 :::note[Model-specific environment variables]
 See [litellm documentation](https://litellm.vercel.app/docs/proxy/quick_start#supported-llms) for the environment variables needed per model, as they may vary and change over time. Our documentation per-model may not always be up-to-date with the latest changes.
@@ -176,43 +177,58 @@ E.g. to use a new model locally via Ollama, set in `.secrets.toml` or in a confi
 
 ```toml
 [config]
-model = "ollama/qwen2.5-coder:32b"
+model = "ollama/qwen3.8:27b"
 fallback_models=[]
-custom_model_max_tokens=128000 # set the maximal input tokens for the model
+reasoning_effort = "none" # disable thinking for this example
+additional_reasoning_effort_models = ["ollama/qwen3.8:27b"]
+custom_model_max_tokens=32768 # match the Ollama server's effective context window
 duplicate_prompt_examples=true # will duplicate the examples in the prompt, to help the model to generate structured output
 
 [ollama]
 api_base = "http://localhost:11434" # or whatever port you're running Ollama on
 ```
 
-By default, Ollama uses a context window size of 2048 tokens. In most cases this is not enough to cover pr-agent prompt and pull-request diff. Context window size can be overridden with the `OLLAMA_CONTEXT_LENGTH` environment variable. For example, to set the default context length to 8K, use: `OLLAMA_CONTEXT_LENGTH=8192 ollama serve`. More information you can find on the [official ollama faq](https://docs.ollama.com/faq#how-can-i-specify-the-context-window-size).
+Ollama's context window may be too small for PR-Agent prompts and pull-request diffs. Set `OLLAMA_CONTEXT_LENGTH` to suit your model and available memory. For the [`qwen3.8:27b` tag](https://ollama.com/library/qwen3.8:27b) used above, start the server with `OLLAMA_CONTEXT_LENGTH=32768 ollama serve` to match the example's 32K budget rather than assuming the tag's full 256K context is available. [Ollama's context-length guide](https://docs.ollama.com/context-length) recommends at least 64K for coding and agent workloads when the model and available memory allow it.
 
-Please note that the `custom_model_max_tokens` setting should be configured in accordance with the `OLLAMA_CONTEXT_LENGTH`. Failure to do so may result in unexpected model output.
+Verify the effective context with `ollama ps` and set `custom_model_max_tokens` no higher than that context or the model's supported limit.
 
-:::note[Local models vs commercial models]
-PR-Agent is compatible with almost any AI model, but analyzing complex code repositories and pull requests requires a model specifically optimized for code analysis.
+Qwen3.8 enables thinking by default. The example explicitly registers the tagged model for `reasoning_effort` forwarding even when LiteLLM lacks matching metadata; `"none"` maps to Ollama's [`think: false`](https://docs.ollama.com/capabilities/thinking). If you enable thinking, allow additional time and output-token headroom.
 
-Commercial models such as GPT-5, Claude Sonnet, and Gemini have demonstrated robust capabilities in generating structured output for code analysis tasks with large input. In contrast, most open-source models currently available (as of January 2025) face challenges with these complex tasks.
+:::note[Evaluating local and hosted models]
+PR-Agent can use many AI models, but complex code analysis requires reliable instruction following,
+structured output, and sufficient context for the prompts and pull-request diffs.
 
-Based on our testing, local open-source models are suitable for experimentation and learning purposes (mainly for the `ask` command), but they are not suitable for production-level code analysis tasks.
+Earlier PR-Agent testing found that the local models tested were better suited to experimentation
+and learning (particularly the `ask` command) than to production-level code analysis. These findings
+reflect the models available at the time (January 2025), not every newer model or deployment.
 
-Hence, for production workflows and real-world usage, we recommend using commercial models.
+For production workflows, use a model that has demonstrated reliable results on your workload.
+Hosted commercial models such as GPT-5, Claude Sonnet, and Gemini are established options. Before
+using a local model in production, evaluate it on representative pull requests with the intended
+PR-Agent commands. Check the quality and correctness of findings, structured-output reliability,
+effective context budget, and latency. Local deployment also requires sufficient memory and compute;
+model size, quantization, and serving configuration can affect the results.
 :::
 
 ### Hugging Face
 
-To use a new model with Hugging Face Inference Endpoints, for example, set:
+To use a model deployed with Hugging Face Inference Endpoints, such as [Gemma 4 12B IT](https://huggingface.co/google/gemma-4-12B-it), set:
 
 ```toml
 [config] # in configuration.toml
-model = "huggingface/meta-llama/Llama-2-7b-chat-hf"
+model = "huggingface/google/gemma-4-12B-it"
 fallback_models=[]
-custom_model_max_tokens=... # set the maximal input tokens for the model
+reasoning_effort = "none" # avoid requesting thinking when forwarded
+custom_model_max_tokens=32768 # example; use your deployed endpoint's supported input-token limit
 
 [huggingface] # in .secrets.toml
-key = ... # your Hugging Face api key
-api_base = ... # the base url for your Hugging Face inference endpoint
+key = "..." # your Hugging Face API key
+api_base = "..." # the base URL for your Hugging Face inference endpoint
 ```
+
+Deploy the selected model first (see the [verified Inference Endpoints deployment recipe](https://endpoints.huggingface.co/new/google/gemma-4-12B-it)), accept its access terms if required, and adjust `custom_model_max_tokens` to the endpoint's supported input-token limit, not its total context window.
+
+Gemma 4's [vLLM reasoning mode](https://docs.vllm.ai/en/latest/features/reasoning_outputs/) is opt-in by default. PR-Agent only forwards `reasoning_effort` when reasoning support is recognized or explicitly configured; `"none"` avoids enabling thinking if the parameter is forwarded.
 
 (you can obtain a Hugging Face access token from [here](https://huggingface.co/settings/tokens))
 
@@ -226,7 +242,7 @@ model = "replicate/meta/meta-llama-3-8b-instruct"
 fallback_models=[]
 custom_model_max_tokens=8000 # Set an explicit limit because the locked LiteLLM version has no metadata for this model.
 [replicate] # in .secrets.toml
-key = ...
+key = "..."
 ```
 
 (you can obtain a Replicate API token from [here](https://replicate.com/account/api-tokens))
@@ -235,31 +251,31 @@ Also, review the [.secrets_template.toml](https://github.com/the-pr-agent/pr-age
 
 ### Groq
 
-To use Llama3 model with Groq, for example, set:
+To use a [GroqCloud model](https://console.groq.com/docs/models), prefix its model ID with `groq/`:
 
 ```toml
 [config] # in configuration.toml
-model = "llama3-70b-8192"
-fallback_models = ["groq/llama3-70b-8192"]
+model = "groq/openai/gpt-oss-120b"
+fallback_models = []
 [groq] # in .secrets.toml
-key = ... # your Groq api key
+key = "..." # your Groq API key
 ```
 
 (you can obtain a Groq key from [here](https://console.groq.com/keys))
 
 ### SambaNova
 
-To use MiniMax-M3 model with SambaNova, for example, set:
+To use an available model on SambaCloud, set:
 
 ```toml
 [config] # in configuration.toml
-model = "sambanova/MiniMax-M3"
-fallback_models = ["sambanova/MiniMax-M2.7"]
+model = "sambanova/<model-id>"
+fallback_models = []
 [sambanova] # in .secrets.toml
-key = ... # your SambaNova api key
+key = "..." # your SambaNova api key
 ```
 
-(you can obtain a SambaNova key from [here](https://cloud.sambanova.ai/apis))
+Replace `<model-id>` with an available chat model ID from the [SambaCloud model catalog](https://docs.sambanova.ai/docs/en/models/sambacloud-models), keeping the `sambanova/` prefix. If neither PR-Agent nor LiteLLM can resolve the model's input-token limit, set `config.custom_model_max_tokens` to its verified positive input-token limit. The empty fallback list disables fallback models; if you configure any, use models available through their respective providers and configure the required credentials and endpoints. You can obtain a SambaNova key from [here](https://cloud.sambanova.ai/apis).
 
 ### xAI
 
@@ -321,6 +337,8 @@ gemini_api_key = "..."
 ```
 
 If you don't want to set the API key in the .secrets.toml file, you can set the `GOOGLE_AI_STUDIO.GEMINI_API_KEY` environment variable.
+
+Gemini 4 Argon (`gemini/gemini-4-argon`, `vertex_ai/gemini-4-argon`) accepts the `config.reasoning_effort` levels `low`, `medium`, and `high`; `minimal` is normalized to `low` and `xhigh`/`max` are normalized to `high` before the request is sent. Gemini 4 Hydrogen (`gemini/gemini-4-hydrogen`, `vertex_ai/gemini-4-hydrogen`) accepts `low`, `medium`, `high`, and `xhigh`; `minimal` is normalized to `low` and `max` is normalized to `xhigh`. Both share a 1,048,576-token context window across input and output.
 
 ### Anthropic
 
@@ -587,7 +605,7 @@ and fill up your key
 
 ```toml
 [deepseek] # in .secrets.toml
-key = ...
+key = "..."
 ```
 
 (you can obtain a deepseek-v4 key from [here](https://platform.deepseek.com/api_keys))
@@ -611,10 +629,9 @@ deployment. This is required until the selected model's input limit is available
 in PR-Agent's registry or the installed LiteLLM metadata.
 CompactifAI's public model pages do not currently specify those limits.
 
-PR-Agent also caps the effective budget with `config.max_model_tokens`, which
-defaults to 256,000. To use a larger verified budget, raise both
-`config.custom_model_max_tokens` and `config.max_model_tokens`; the effective limit
-is the smaller of the two values.
+PR-Agent also caps the effective budget with `config.max_model_tokens`. To use a
+larger verified budget, raise both `config.custom_model_max_tokens` and
+`config.max_model_tokens` as needed; the effective limit is the smaller value.
 
 This budgeting limit is not the amount of space available for the changed-code diff.
 PR-Agent reserves output tokens and subtracts fixed prompt tokens before fitting
@@ -657,7 +674,7 @@ and fill up your key
 
 ```toml
 [zai] # in .secrets.toml
-key = ...
+key = "..."
 ```
 
 (you can obtain a Z.AI API key from [here](https://z.ai/))
@@ -676,7 +693,7 @@ and fill up your key
 
 ```toml
 [moonshot] # in .secrets.toml
-key = ...
+key = "..."
 ```
 
 (you can obtain a Moonshot API key from [here](https://platform.moonshot.ai/))
@@ -697,7 +714,7 @@ and fill up your key
 
 ```toml
 [dashscope] # in .secrets.toml
-key = ...
+key = "..."
 ```
 
 (you can obtain a DashScope API key from [here](https://dashscope.console.aliyun.com/))
@@ -716,7 +733,7 @@ and fill up your key
 
 ```toml
 [xiaomi_mimo] # in .secrets.toml
-key = ...
+key = "..."
 ```
 
 (you can obtain a Xiaomi MiMo API key from [here](https://platform.xiaomimimo.com/#/docs))
@@ -729,16 +746,25 @@ To use models from an [OpenCode Go](https://opencode.ai/docs/console/go/) subscr
 [config] # in configuration.toml
 model = "opencode_go/deepseek-v4.1-flash"
 fallback_models=[]
+
+[litellm] # in configuration.toml
+add_session_id_to_requests = true
 ```
+
+OpenCode Go rejects requests without an `x-opencode-session` header (`MissingSessionID`). `add_session_id_to_requests` sends one per PR, see [Grouping requests by PR in LiteLLM](./additional_configurations.md#grouping-requests-by-pr-in-litellm). To use a fixed session instead, set `extra_headers='{"x-opencode-session": "<session id>"}'` in the `[litellm]` section.
 
 and fill up your key
 
 ```toml
 [opencode_go] # in .secrets.toml
-key = ...
+key = "..."
 ```
 
 You can also set the `OPENCODE_API_KEY` (or `OPENCODE_GO_API_KEY`) environment variable instead.
+
+:::note[Reasoning models can stall on OpenCode Go]
+On large PRs, `deepseek-v4.1-flash` and `deepseek-v4-pro` have been seen streaming reasoning for over 10 minutes without returning an answer, so the request ends in `litellm.Timeout`. Using a different model such as `opencode_go/glm-5.3-flash`, or setting `reasoning_effort = "none"` in the `[config]` section, avoids it.
+:::
 
 ### DeepInfra
 
@@ -749,7 +775,7 @@ To use DeepSeek model with DeepInfra, for example, set:
 model = "deepinfra/deepseek-ai/DeepSeek-R1-Distill-Llama-70B"
 fallback_models = ["deepinfra/deepseek-ai/DeepSeek-R1-Distill-Qwen-32B"]
 [deepinfra] # in .secrets.toml
-key = ... # your DeepInfra api key
+key = "..." # your DeepInfra api key
 ```
 
 (you can obtain a DeepInfra key from [here](https://deepinfra.com/dash/api_keys))
@@ -775,7 +801,7 @@ To use Codestral model with Codestral, for example, set:
 ```toml
 [config] # in configuration.toml
 model = "codestral/codestral-latest"
-fallback_models = ["codestral/codestral-2405"]
+fallback_models = []
 [codestral] # in .secrets.toml
 key = "..." # your Codestral api key
 ```
@@ -788,14 +814,14 @@ To use a model hosted on Databricks (e.g. an Azure Databricks serving endpoint),
 
 ```toml
 [config] # in configuration.toml
-model = "databricks/databricks-claude-sonnet-4"
+model = "databricks/<endpoint-name>"
 fallback_models = []
 [databricks] # in .secrets.toml
 api_key = "..." # your Databricks personal access token (PAT)
 api_base = "https://adb-xxxx.azuredatabricks.net/serving-endpoints" # your workspace serving-endpoints URL
 ```
 
-The model name after the `databricks/` prefix is the name of your serving endpoint. See LiteLLM's [Databricks provider docs](https://docs.litellm.ai/docs/providers/databricks) for details.
+Replace `<endpoint-name>` with the name of an available chat model serving endpoint in your workspace. For Databricks-hosted models, consult the model catalog for your cloud ([Azure](https://learn.microsoft.com/en-us/azure/databricks/machine-learning/foundation-model-apis/supported-models), [AWS](https://docs.databricks.com/aws/en/machine-learning/foundation-model-apis/supported-models), or [Google Cloud](https://docs.databricks.com/gcp/en/machine-learning/foundation-model-apis/supported-models)) and confirm that the model can be queried through a serving endpoint in your workspace. If neither PR-Agent nor LiteLLM can resolve the endpoint's input-token limit, set `config.custom_model_max_tokens` to its verified positive input-token limit. See LiteLLM's [Databricks provider docs](https://docs.litellm.ai/docs/providers/databricks) for details.
 
 The configured PAT and endpoint are captured per handler. When both `DATABRICKS_CLIENT_ID` and `DATABRICKS_CLIENT_SECRET` are set, LiteLLM performs an OAuth M2M exchange even if a PAT is supplied. An exchange failure can abort the request; after a successful exchange, the supplied PAT replaces the OAuth token in the final Authorization header. Without OAuth M2M credentials or a PAT, optional Databricks SDK authentication remains available. These deployment-owned credentials and profile selection are not request-isolated. Do not change those sources between tenants in a shared process; use request-specific PATs with OAuth M2M credentials unset, or separate processes for distinct workload identities.
 
@@ -830,9 +856,45 @@ for the [Auto](https://openrouter.ai/docs/guides/routing/routers/auto-router),
 [Fusion](https://openrouter.ai/docs/guides/routing/routers/fusion-router), and
 [Pareto](https://openrouter.ai/docs/guides/routing/routers/pareto-router) routers.
 
+#### OpenRouter model context discovery
+
+The built-in LiteLLM handler can fill context-window metadata gaps on its captured
+official OpenRouter global route. Existing built-in, custom, alias and SDK limits
+take precedence; positive SDK limits are not corrected. Gateways, unproven routes
+and custom handler subclasses keep their existing behavior.
+
+**Network requests:** If no positive limit is resolved, PR-Agent makes an anonymous
+GET to OpenRouter's [public single-model endpoint](https://openrouter.ai/docs/api_reference/models).
+It sends no inference keys or custom headers, follows no redirects, and is limited
+to five seconds and one MiB. Completed lookups are reused within a command, not across commands.
+
+**How to opt out:** `LITELLM_OFFLINE_MODE=true` disables this public lookup.
+A verified positive `config.custom_model_max_tokens` avoids metadata lookup.
+`LITELLM_LOCAL_MODEL_COST_MAP` selects LiteLLM's cost-map source; it does not disable public discovery.
+`config.max_model_tokens` caps a resolved window but cannot supply a missing one.
+`/help` ignores this cap when fitting documentation.
+
+**Limits and failures:** If other sources fail and no API record matches the exact
+model ID, set a verified positive `config.custom_model_max_tokens`. Suffixes such as
+`:nitro` or `:floor` are not stripped to inherit a base model's window.
+
+Transport failures, HTTP 408/429/5xx and preparation timeouts try configured fallback
+models; without a working fallback, the command fails.
+
+`context_length` is the total window, not an independent input ceiling or a backend
+guarantee. Output headroom is reserved separately.
+
+With `custom_llm_provider = "openrouter"` in `[litellm]`, native-looking IDs such as
+`openai/...` may need OpenRouter metadata or a verified custom limit rather than
+native-provider SDK fallback. Offline mode does not restore that fallback.
+
+Programmatic callers can await `pr_agent.algo.token_budget.prepare_model_token_limits(handler, model)`
+before using `handler.get_model_token_limits(model)` or a handler-backed `AttemptTokenBudget`.
+The standalone `get_max_tokens(model)` does not use the handler cache.
+
 #### Openrouter provider routing, reasoning and output cap
 
-For `openrouter/...` models you can optionally restrict which upstream providers Openrouter uses, control reasoning, and cap the completion length. All keys live in the `[openrouter]` section of `configuration.toml`. Reasoning-capable models are those litellm's bundled reasoning metadata flags over the model id and its provider-prefixed/`xai/`-forms, the maintained Grok registry, or `config.additional_reasoning_effort_models`; they inherit `config.reasoning_effort` unless an Openrouter-specific effort or token budget is set.
+For `openrouter/...` models you can optionally restrict which upstream providers Openrouter uses, control reasoning, and cap the completion length. All keys live in the `[openrouter]` section of `configuration.toml`. Reasoning-capable models are those litellm's bundled reasoning metadata flags over the model id and its provider-prefixed/`xai/`-forms (plus `gemini/`/`vertex_ai/` for documented Gemini 4 `openrouter/google/...` models), the maintained Grok registry, or `config.additional_reasoning_effort_models`; they inherit `config.reasoning_effort` unless an Openrouter-specific effort or token budget is set.
 
 ```toml
 [openrouter]
@@ -845,7 +907,7 @@ For `openrouter/...` models you can optionally restrict which upstream providers
 # max_tokens = 16000                   # hard cap on completion tokens for the request
 ```
 
-`provider_only` and `reasoning_effort = "none"` are useful to pin a specific provider and to bound the cost of reasoning models. Because Openrouter treats effort and token budgets as mutually exclusive, an explicit Openrouter-specific `"none"` keeps reasoning disabled when the model supports disabling it. Grok 4.5/4.6, Gemini 3.7/3.8 Flash, and the GPT-6 models whose pages omit `"none"` (GPT-6 Astra and GPT-6.1 Sol) clamp it to `"low"` before precedence is applied, so a positive budget wins for those models; explicit Openrouter `"minimal"` remains unchanged for Gemini. Otherwise a positive `reasoning_max_tokens` value takes precedence over the global effort and other Openrouter-specific values. Invalid Openrouter-specific effort values are warned about and treated as unset, so registered reasoning models fall back to `config.reasoning_effort`. Openrouter normalizes `"max"` to `"xhigh"` in this path for LiteLLM/OpenRouter compatibility. Supported effort values vary by model. For models not covered by these clamps, do not assume `"none"` disables reasoning; check the selected model and provider's support. For Anthropic models using a reasoning budget, set the effective output `max_tokens` higher than `reasoning_max_tokens` so the final answer has output headroom. See the Openrouter [provider routing](https://openrouter.ai/docs/guides/routing/provider-selection) and [reasoning tokens](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens) docs.
+`provider_only` and `reasoning_effort = "none"` are useful to pin a specific provider and to bound the cost of reasoning models. Because Openrouter treats effort and token budgets as mutually exclusive, an explicit Openrouter-specific `"none"` keeps reasoning disabled when the model supports disabling it. Grok 4.5/4.6, Gemini 3.7/3.8 Flash, Gemini 4 Argon/Hydrogen, and the GPT-6 models whose pages omit `"none"` (GPT-6 Astra and GPT-6.1 Sol) clamp it to `"low"` before precedence is applied, so a positive budget wins for those models. For Gemini 3.7/3.8 Flash and Gemini 4 Argon, `"xhigh"` and `"max"` are clamped to `"high"`, and for Gemini 4 Hydrogen `"max"` is clamped to `"xhigh"`; explicit Openrouter `"minimal"` remains unchanged for Gemini. Otherwise a positive `reasoning_max_tokens` value takes precedence over the global effort and other Openrouter-specific values. Invalid Openrouter-specific effort values are warned about and treated as unset, so registered reasoning models fall back to `config.reasoning_effort`. After model-specific clamps, Openrouter normalizes any remaining `"max"` to `"xhigh"` in this path for LiteLLM/OpenRouter compatibility. Supported effort values vary by model. For models not covered by these clamps, do not assume `"none"` disables reasoning; check the selected model and provider's support. For Anthropic models using a reasoning budget, set the effective output `max_tokens` higher than `reasoning_max_tokens` so the final answer has output headroom. See the Openrouter [provider routing](https://openrouter.ai/docs/guides/routing/provider-selection) and [reasoning tokens](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens) docs.
 
 ### GitHub Copilot
 
@@ -853,11 +915,13 @@ Models under an active GitHub Copilot subscription are available through litellm
 
 ```toml
 [config]
-model = "github_copilot/gpt-4o"
-fallback_models = ["github_copilot/gpt-4.1"]
+model = "github_copilot/<model-id>"
+fallback_models = []
 ```
 
-The GitHub identity behind the model needs an active Copilot subscription. The token budgets for these models are resolved automatically from litellm's model metadata, so `custom_model_max_tokens` is not required. However, `get_max_tokens` clamps the effective window to `config.max_model_tokens`, which defaults to 256000 — above the input limits recorded for these Copilot routes (e.g., 64000 for gpt-4o, 128000 for gpt-4.1) — so those limits apply in full without changing it.
+Replace `<model-id>` with a model ID supported by the [LiteLLM GitHub Copilot provider](https://docs.litellm.ai/docs/providers/github_copilot) and available for your [Copilot plan and model policies](https://docs.github.com/en/copilot/reference/ai-models/supported-models). Optionally list other available `github_copilot/` model IDs in `fallback_models`.
+
+The GitHub identity behind the model needs an active Copilot subscription. LiteLLM resolves token budgets for models with known metadata automatically, so `custom_model_max_tokens` is not required for those models. PR-Agent still caps the effective window at `config.max_model_tokens`; raise that setting only if it is below the selected model's supported input limit.
 
 Authentication uses the [GitHub Copilot provider](https://docs.litellm.ai/docs/providers/github_copilot) flow:
 
@@ -879,11 +943,11 @@ If the relevant model doesn't appear [here](https://github.com/the-pr-agent/pr-a
    fallback_models=[]
    ```
 
-2. Set the maximal tokens for the model:
+2. Set the model or endpoint's supported input-token limit (replace the example value below):
 
    ```toml
    [config]
-   custom_model_max_tokens= ...
+   custom_model_max_tokens = 32000 # example; use the model or endpoint's supported input-token limit
    ```
 
 3. Go to [litellm documentation](https://litellm.vercel.app/docs/proxy/quick_start#supported-llms), find the model you want to use, and set the relevant environment variables.
@@ -900,7 +964,7 @@ If the relevant model doesn't appear [here](https://github.com/the-pr-agent/pr-a
 reasoning_effort = "medium" # "none", "minimal", "low", "medium", "high", "xhigh", "max"
 ```
 
-With the OpenAI models that support reasoning effort (eg: gpt-6-luna), you can specify its reasoning effort via `config` section. The default value is `medium`. You can change it to any supported value based on your usage. Available values depend on the model and provider. Where litellm marks minimal unsupported for a GPT-5 model, PR-Agent sends low instead. For native OpenAI GPT-6 requests, PR-Agent maps `minimal` to `low` for all supported GPT-6 models. It also maps `none` to `low` for GPT-6.1 Sol; GPT-6 Luna accepts `none`.
+With the OpenAI models that support reasoning effort (eg: gpt-6-luna), you can specify its reasoning effort via `config` section. The default value is `medium`. You can change it to any supported value based on your usage. Available values depend on the model and provider. Where litellm marks minimal unsupported for a GPT-5 model, PR-Agent sends low instead. For native OpenAI GPT-6 requests, PR-Agent maps `minimal` to `low` for all supported GPT-6 models. It also maps `none` to `low` for GPT-6.1 Sol; GPT-6 Luna and GPT-6.1 Terra accept `none`.
 
 For a model served through an OpenAI-compatible endpoint that litellm does not recognize as reasoning-capable, add its ID to `config.additional_reasoning_effort_models`. For known models support is decided by litellm's bundled reasoning metadata plus the maintained Grok registry (Grok ids resolve through their `xai/` prefix) with Claude models left out of the metadata path (their reasoning comes from the dedicated extended/adaptive thinking settings; an explicit entry in the list above still applies to them). Config IDs match exactly or through any provider prefix (e.g. `"deepseek-v4-flash-0731"` matches `"openai/deepseek-v4-flash-0731"`). When LiteLLM does not recognize the model, PR-Agent sets `allowed_openai_params = ["reasoning_effort"]` so the parameter reaches the endpoint. Note the default `"medium"` may be rejected by providers that accept a different subset (e.g. `"none"/"low"/"high"/"max"`); adding a custom model ID surfaces that provider-side error instead of silently dropping the setting.
 
@@ -965,6 +1029,9 @@ effort set.
 Its model page also requires the Responses API for tool calling and describes Chat Completions
 as supported without tool calling, so unlike GPT-6 Sol and Luna this model has no Chat
 Completions tool-calling path at any effort.
+
+[GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra) uses `model = "gpt-6.1-terra"` and shares Sol's native token limits.
+For custom gateways (including Ollama), set `config.custom_model_max_tokens` to the actual deployment limit unless LiteLLM has exact-model metadata; custom OpenRouter and Azure-compatible gateways require an explicit limit.
 
 To use [GPT-6 Astra](https://developers.openai.com/api/docs/models/gpt-6-astra):
 
@@ -1045,7 +1112,7 @@ configured output limit.
 ## Routing small pull requests to a cheaper model
 
 Without routing, regular-model calls use `config.model`, however small the pull request. In this example,
-the first rule selects the cheaper Luna model; the second deliberately keeps the default Sol model.
+the first rule selects Luna for smaller pull requests; the second selects Sol for larger ones.
 `config.fallback_models` still apply after the selected primary:
 
 ```toml
@@ -1084,12 +1151,12 @@ The retry chain starts as `[config.model] + config.fallback_models`, with a depl
 A matched rule replaces the first pair. If the routed `(model, deployment)` pair also appears among the
 configured fallbacks, the effective chain removes duplicate pairs while preserving their order and adds
 the displaced configured primary pair at the end, unless it is already present. This avoids retrying the
-same endpoint while retaining the configured primary in this collision case. With
+same endpoint while retaining the configured primary in this collision case. For example, with
 `config.model = "gpt-6.1-sol"`, no deployment configured, and the first rule above:
 
 | `config.fallback_models` | retry order if earlier attempts fail |
 | --- | --- |
-| `["gpt-6-luna"]` (shipped default) | `gpt-6-luna`, `gpt-6.1-sol` |
+| `["gpt-6-luna"]` | `gpt-6-luna`, `gpt-6.1-sol` |
 | `["gpt-6-luna", "other-model"]` | `gpt-6-luna`, `other-model`, `gpt-6.1-sol` |
 
 The first successful attempt returns immediately; later entries are attempted only after fallback-eligible

@@ -14,13 +14,11 @@ from requests.exceptions import HTTPError, Timeout
 from requests.utils import get_encoding_from_headers
 
 from pr_agent.algo.comment_identity import (
-    PRCodeSuggestionsHeader,
-    PRCodeSuggestionsIdentity,
     PRReviewHeader,
     PRReviewIdentity,
+    hidden_marker_forms,
 )
 from pr_agent.algo.types import EDIT_TYPE, FilePatchInfo
-from pr_agent.commands.pr_code_suggestions import PRCodeSuggestions
 from pr_agent.config_loader import global_settings
 from pr_agent.git_providers import BitbucketServerProvider
 from pr_agent.git_providers.bitbucket_provider import (
@@ -490,6 +488,22 @@ class TestBitbucketProvider:
         assert repo_slug == "MY_TEST_REPO"
         assert pr_number == 321
 
+    @pytest.mark.parametrize("pr_url", [
+        "https://bitbucket.org/WORKSPACE_XYZ/MY_TEST_REPO/pull-requests/321",
+        "https://bitbucket.org/WORKSPACE_XYZ/MY_TEST_REPO/pull-requests/321/",
+        "https://bitbucket.org/WORKSPACE_XYZ/MY_TEST_REPO/pull-requests/321/diff",
+        "https://bitbucket.org/WORKSPACE_XYZ/MY_TEST_REPO/pull-requests/321#comment-7",
+    ])
+    def test_get_line_link_uses_the_canonical_pr_url(self, pr_url):
+        provider = BitbucketProvider.__new__(BitbucketProvider)
+        provider.pr_url = pr_url
+        with patch.object(BitbucketProvider, "_get_pr"):
+            provider.set_pr(pr_url)
+        base = "https://bitbucket.org/WORKSPACE_XYZ/MY_TEST_REPO/pull-requests/321/#Lsrc/a%20b.py"
+
+        assert provider.get_line_link("src/a b.py", 12) == f"{base}T12"
+        assert provider.get_line_link("src/a b.py", -1) == base
+
     @pytest.mark.parametrize(
         (
             "status",
@@ -647,6 +661,67 @@ Binary files /dev/null and b/src/generated.py differ
 
         assert diff_file.patch == ""
         assert diff_file.edit_type == edit_type
+
+    def test_get_diff_files_real_content_read_failure_marks_unreadable(self):
+        provider = BitbucketProvider.__new__(BitbucketProvider)
+        provider.diff_files = None
+        provider.headers = {"Authorization": "Bearer token"}
+        provider.pr = MagicMock()
+
+        diffstat = MagicMock()
+        diffstat.new.path = diffstat.old.path = "src/example.py"
+        diffstat.old.get_data.return_value = {"self": {"href": "https://api.bitbucket.org/base"}}
+        diffstat.new.get_data.return_value = {"self": {"href": "https://api.bitbucket.org/head"}}
+        diffstat.data = {"status": "modified", "lines_added": 1, "lines_removed": 1}
+        provider.pr.diffstat.return_value = [diffstat]
+        provider.pr.diff.return_value = (
+            "diff --git a/src/example.py b/src/example.py\n"
+            "--- a/src/example.py\n+++ b/src/example.py\n@@ -1 +1 @@\n-old\n+new\n"
+        )
+
+        settings = MagicMock()
+        settings.get.return_value = False
+        with (
+            patch("pr_agent.git_providers.bitbucket_provider.filter_ignored", return_value=[diffstat]),
+            patch("pr_agent.git_providers.bitbucket_provider.get_settings", return_value=settings),
+            patch(
+                "pr_agent.git_providers.bitbucket_provider.requests.request",
+                side_effect=RequestsConnectionError("connection refused"),
+            ),
+        ):
+            diff_file = provider.get_diff_files()[0]
+
+        assert diff_file.content_fetch_failed is True
+        assert diff_file.base_file == ""
+        assert diff_file.head_file == ""
+        assert diff_file.patch == ""
+
+    def test_get_diff_files_marks_content_fetch_failure_unreadable(self):
+        provider = BitbucketProvider.__new__(BitbucketProvider)
+        provider.diff_files = None
+        provider.pr = MagicMock()
+
+        diffstat = MagicMock()
+        diffstat.new.path = diffstat.old.path = "src/example.py"
+        diffstat.data = {"status": "modified", "lines_added": 1, "lines_removed": 1}
+        provider.pr.diffstat.return_value = [diffstat]
+        provider.pr.diff.return_value = (
+            "diff --git a/src/example.py b/src/example.py\n"
+            "--- a/src/example.py\n+++ b/src/example.py\n@@ -1 +1 @@\n-old\n+new\n"
+        )
+        provider._get_pr_file_content = MagicMock(side_effect=RuntimeError("boom"))
+
+        settings = MagicMock()
+        settings.get.return_value = False
+        with (
+            patch("pr_agent.git_providers.bitbucket_provider.filter_ignored", return_value=[diffstat]),
+            patch("pr_agent.git_providers.bitbucket_provider.get_settings", return_value=settings),
+        ):
+            diff_file = provider.get_diff_files()[0]
+
+        assert diff_file.content_fetch_failed is True
+        assert diff_file.base_file == ""
+        assert diff_file.head_file == ""
 
     def test_get_diff_files_warns_for_nonempty_change_without_hunks(self):
         raw_diff = """diff --git a/src/example.py b/src/example.py
@@ -1025,7 +1100,76 @@ index 1111111..2222222 100644
         )
 
         assert diff_file.filename == "new name.py"
+        assert diff_file.old_filename == "old name.py"
         assert diff_file.edit_type == EDIT_TYPE.RENAMED
+
+    def test_get_diff_files_preserves_old_filename_for_risk_checks_and_omits_for_non_renames(self):
+        from pr_agent.algo.deterministic_risk import build_risk_checks
+
+        renamed = self._get_single_diff_file(
+            "diff --git a/.pr_agent.toml b/notes.py\n"
+            "similarity index 90%\n"
+            "rename from .pr_agent.toml\n"
+            "rename to notes.py\n"
+            "--- a/.pr_agent.toml\n"
+            "+++ b/notes.py\n"
+            "@@ -1 +1 @@\n"
+            "-old\n"
+            "+new\n",
+            "renamed",
+            1,
+            1,
+            "notes.py",
+            ".pr_agent.toml",
+        )
+        added = self._get_single_diff_file(
+            "diff --git a/added.py b/added.py\n"
+            "new file mode 100644\n"
+            "--- /dev/null\n"
+            "+++ b/added.py\n"
+            "@@ -0,0 +1 @@\n"
+            "+x = 1\n",
+            "added",
+            1,
+            0,
+            "added.py",
+            None,
+        )
+        removed = self._get_single_diff_file(
+            "diff --git a/removed.py b/removed.py\n"
+            "deleted file mode 100644\n"
+            "--- a/removed.py\n"
+            "+++ /dev/null\n"
+            "@@ -1 +0,0 @@\n"
+            "-x = 1\n",
+            "removed",
+            0,
+            1,
+            None,
+            "removed.py",
+        )
+        modified = self._get_single_diff_file(
+            "diff --git a/app.py b/app.py\n"
+            "--- a/app.py\n"
+            "+++ b/app.py\n"
+            "@@ -1 +1 @@\n"
+            "-old\n"
+            "+new\n",
+            "modified",
+            1,
+            1,
+            "app.py",
+            "app.py",
+        )
+
+        assert renamed.old_filename == ".pr_agent.toml"
+        assert added.old_filename is None
+        assert removed.old_filename is None
+        assert modified.old_filename is None
+
+        risk = build_risk_checks([renamed])
+        assert risk is not None
+        assert any(entry["file"] == ".pr_agent.toml" for entry in risk["sensitive_paths"])
 
     @pytest.mark.parametrize("patch_paths", [
         ["src/first.py", "src/other.py"],
@@ -1176,7 +1320,7 @@ index 1111111..2222222 100644
 
         response.raise_for_status.assert_not_called()
 
-    @pytest.mark.parametrize("comment", [{"id": 123}, 123])
+    @pytest.mark.parametrize("comment", [{"id": 123}, 123, "123"])
     def test_remove_comment_accepts_returned_comment_or_stored_id(self, comment):
         provider = BitbucketProvider.__new__(BitbucketProvider)
         provider.pr = MagicMock()
@@ -1184,6 +1328,38 @@ index 1111111..2222222 100644
         provider.remove_comment(comment)
 
         provider.pr.delete.assert_called_once_with("comments/123")
+
+    def test_remove_comment_deletes_issue_comment_through_the_client(self):
+        provider = BitbucketProvider.__new__(BitbucketProvider)
+        cloud_comment = MagicMock()
+        cloud_comment.raw = "failure notice"
+        provider.pr = MagicMock()
+        provider.pr.comments.return_value = [cloud_comment]
+
+        [comment] = provider.get_issue_comments()
+        provider.remove_comment(comment)
+
+        cloud_comment.delete.assert_called_once_with()
+        provider.pr.delete.assert_not_called()
+
+    def test_remove_comment_deletes_unwrapped_cloud_comment_through_the_client(self):
+        provider = BitbucketProvider.__new__(BitbucketProvider)
+        provider.pr = MagicMock()
+        cloud_comment = MagicMock()
+
+        provider.remove_comment(cloud_comment)
+
+        cloud_comment.delete.assert_called_once_with()
+        provider.pr.delete.assert_not_called()
+
+    @pytest.mark.parametrize("comment", [None, True, ""])
+    def test_remove_comment_does_not_delete_invalid_reference(self, comment):
+        provider = BitbucketProvider.__new__(BitbucketProvider)
+        provider.pr = MagicMock()
+
+        provider.remove_comment(comment)
+
+        provider.pr.delete.assert_not_called()
 
     def test_persistent_review_update_does_not_duplicate_when_status_message_fails(self):
         provider = BitbucketProvider.__new__(BitbucketProvider)
@@ -1397,14 +1573,21 @@ index 1111111..2222222 100644
         for response in responses:
             response.raise_for_status.assert_called_once_with()
 
-    def test_publish_code_suggestions_preserves_backslashes_in_diff(self):
+    @pytest.mark.parametrize(
+        ("separator", "suffix"),
+        [("", ""), ("\f", ""), ("\u2028", ""), ("", "\f"), ("", "\u2028")],
+        ids=["backslashes", "form-feed", "unicode-separator", "trailing-form-feed", "trailing-unicode-separator"],
+    )
+    def test_publish_code_suggestions_preserves_source_characters_in_diff(self, separator, suffix):
         provider = self._provider_for_code_suggestions()
         provider.publish_inline_comments = MagicMock(return_value=True)
         suggestion = self._code_suggestion(2)
-        suggestion["body"] = '```suggestion\npattern = r"\\d+"\n```'
+        existing_code = f'pattern = r"\\w+{separator}"{suffix}'
+        improved_code = f'pattern = r"\\d+{separator}"{suffix}'
+        suggestion["body"] = f"```suggestion\n{improved_code}\n```"
         suggestion["original_suggestion"] = {
-            "existing_code": 'pattern = r"\\w+"',
-            "improved_code": 'pattern = r"\\d+"',
+            "existing_code": existing_code,
+            "improved_code": improved_code,
         }
 
         result = provider.publish_code_suggestions([suggestion])
@@ -1412,8 +1595,8 @@ index 1111111..2222222 100644
         assert result is True
         post_parameters = provider.publish_inline_comments.call_args.args[0]
         assert len(post_parameters) == 1
-        assert r"\w+" in post_parameters[0]["body"]
-        assert r"\d+" in post_parameters[0]["body"]
+        assert f"-{existing_code}" in post_parameters[0]["body"]
+        assert f"+{improved_code}" in post_parameters[0]["body"]
 
     def test_publish_code_suggestions_reports_http_failures(self):
         provider = self._provider_for_code_suggestions()
@@ -2008,6 +2191,8 @@ class TestBitbucketServerProvider:
             legacy_initial_header=f"{PRReviewHeader.REGULAR.value} 🔍",
         )
         first_body = provider.bitbucket_client.add_pull_request_comment.call_args.args[3]
+        html_marker, *_, markdown_marker = hidden_marker_forms(PRReviewIdentity.REGULAR.value)
+        assert first_body == f"{header}\n\n{markdown_marker}\n\nfirst review"
         provider.bitbucket_client.get_pull_requests_activities.return_value = [
             self._comment_activity(first_body),
         ]
@@ -2026,13 +2211,18 @@ class TestBitbucketServerProvider:
         update_args = provider.bitbucket_client.update_pull_request_comment.call_args.args
         assert update_args[:4] == ("AAA", "my-repo", 1, 7)
         assert update_args[5] == 3
-        assert PRReviewIdentity.REGULAR.value in update_args[4]
+        assert markdown_marker in update_args[4]
+        assert html_marker not in update_args[4]
         assert "second review" in update_args[4]
 
-    def test_persistent_review_migrates_legacy_heading_to_stable_identity(self):
+    @pytest.mark.parametrize("previous_body", [
+        "## PR Reviewer Guide 🔍\n\nprevious review",
+        f"## Custom Review 🔍\n\n{PRReviewIdentity.REGULAR.value}\n\nprevious review",
+    ], ids=["legacy-heading", "html-marker"])
+    def test_persistent_review_migrates_to_markdown_identity(self, previous_body):
         provider = self._persistent_provider()
         provider.bitbucket_client.get_pull_requests_activities.return_value = [
-            self._comment_activity("## PR Reviewer Guide 🔍\n\nprevious review"),
+            self._comment_activity(previous_body),
         ]
 
         provider.publish_persistent_comment(
@@ -2044,9 +2234,15 @@ class TestBitbucketServerProvider:
         )
 
         provider.bitbucket_client.add_pull_request_comment.assert_not_called()
-        updated_body = provider.bitbucket_client.update_pull_request_comment.call_args.args[4]
-        assert updated_body.startswith("## Team Review 🔍\n\n")
-        assert PRReviewIdentity.REGULAR.value in updated_body
+        provider.bitbucket_client.update_pull_request_comment.assert_called_once()
+        project, repo, pr_id, comment_id, updated_body, version = (
+            provider.bitbucket_client.update_pull_request_comment.call_args.args
+        )
+        html_marker, *_, markdown_marker = hidden_marker_forms(PRReviewIdentity.REGULAR.value)
+        assert (project, repo, pr_id, comment_id, version) == ("AAA", "my-repo", 1, 7, 3)
+        assert updated_body.startswith(f"## Team Review 🔍\n\n{markdown_marker}\n\n")
+        assert html_marker not in updated_body
+        assert updated_body.endswith("\n\nnew review")
 
     def test_edit_comment_retries_once_with_refreshed_version_after_conflict(self):
         provider = self._persistent_provider()
@@ -2107,35 +2303,6 @@ class TestBitbucketServerProvider:
         assert provider.get_comment_url(comment) == f"{expected_repo_url}/pull-requests/1/overview?commentId=7"
         assert provider.get_latest_commit_url() == f"{expected_repo_url}/commits/deadbeef12345678"
 
-    def test_improve_history_updates_existing_bitbucket_server_comment(self):
-        provider = self._persistent_provider()
-        existing_body = (
-            f"{PRCodeSuggestionsHeader.SUMMARY.value}\n\n"
-            f"{PRCodeSuggestionsIdentity.SUMMARY.value}\n\n"
-            "<!-- abc1234 -->\n\n<table>previous suggestions</table>"
-        )
-        provider.bitbucket_client.get_pull_requests_activities.return_value = [
-            self._comment_activity(existing_body),
-        ]
-
-        updated = PRCodeSuggestions.publish_persistent_comment_with_history(
-            provider,
-            f"{PRCodeSuggestionsHeader.SUMMARY.value}\n\n<table>new suggestions</table>",
-            initial_header=PRCodeSuggestionsHeader.SUMMARY.value,
-            name="suggestions",
-            final_update_message=False,
-            max_previous_comments=4,
-            identity_marker=PRCodeSuggestionsIdentity.SUMMARY.value,
-            legacy_initial_header=PRCodeSuggestionsHeader.SUMMARY.value,
-        )
-
-        assert updated.id == 7
-        provider.bitbucket_client.add_pull_request_comment.assert_not_called()
-        updated_body = provider.bitbucket_client.update_pull_request_comment.call_args.args[4]
-        assert PRCodeSuggestionsIdentity.SUMMARY.value in updated_body
-        assert "new suggestions" in updated_body
-        assert "Previous suggestions" in updated_body
-
     def test_publish_inline_comment_maps_payload_correctly(self):
         provider = self._provider_for_code_suggestions()
 
@@ -2190,14 +2357,21 @@ class TestBitbucketServerProvider:
         assert result is True
         assert provider.bitbucket_client.post.call_count == 2
 
-    def test_publish_code_suggestions_preserves_backslashes_in_diff(self):
+    @pytest.mark.parametrize(
+        ("separator", "suffix"),
+        [("", ""), ("\f", ""), ("\u2028", ""), ("", "\f"), ("", "\u2028")],
+        ids=["backslashes", "form-feed", "unicode-separator", "trailing-form-feed", "trailing-unicode-separator"],
+    )
+    def test_publish_code_suggestions_preserves_source_characters_in_diff(self, separator, suffix):
         provider = self._provider_for_code_suggestions()
         provider.publish_inline_comments = MagicMock(return_value=True)
         suggestion = self._code_suggestion(2)
-        suggestion["body"] = '```suggestion\npattern = r"\\d+"\n```'
+        existing_code = f'pattern = r"\\w+{separator}"{suffix}'
+        improved_code = f'pattern = r"\\d+{separator}"{suffix}'
+        suggestion["body"] = f"```suggestion\n{improved_code}\n```"
         suggestion["original_suggestion"] = {
-            "existing_code": 'pattern = r"\\w+"',
-            "improved_code": 'pattern = r"\\d+"',
+            "existing_code": existing_code,
+            "improved_code": improved_code,
         }
 
         result = provider.publish_code_suggestions([suggestion])
@@ -2205,8 +2379,8 @@ class TestBitbucketServerProvider:
         assert result is True
         post_parameters = provider.publish_inline_comments.call_args.args[0]
         assert len(post_parameters) == 1
-        assert r"\w+" in post_parameters[0]["body"]
-        assert r"\d+" in post_parameters[0]["body"]
+        assert f"-{existing_code}" in post_parameters[0]["body"]
+        assert f"+{improved_code}" in post_parameters[0]["body"]
 
     def test_publish_code_suggestions_reports_failures_and_continues(self):
         provider = self._provider_for_code_suggestions()

@@ -40,15 +40,15 @@ dependencies = [
   "GitPython>=3.1.62,<4",
   "starlette>=1.6.0,<2",
   "Jinja2==3.1.6",
-  "litellm==1.109.1",
+  "litellm==1.110.1",
   # filelock arrives through litellm and huggingface-hub, whose ranges still allow releases
   # before 4.2.1. Declare the floor so pip installs get the patched lock as well; it follows
   # the >=patched,<next-major convention above.
   "filelock>=4.2.1,<5",
-  "loguru==0.7.3",
+  "loguru==0.8.0",
   "openai>=1.55.3",
   "PyJWT>=2.15.1,<3",
-  "PyYAML==6.0.3",
+  "PyYAML==6.0.4",
   "starlette-context==0.5.1",
   "tiktoken==0.14.0",
   "ujson>=5.13.0,<7",
@@ -149,7 +149,7 @@ integration-dev = ["pr-agent[all]"]
 # Keep this a dependency group rather than a published extra so the vector
 # database drivers stay out of the base install.
 similar-issue = [
-  "pandas",  # imported directly by the qdrant indexing path
+  "pandas",  # imported directly by the LanceDB indexing path
   "pinecone==10.3.0",
   "lancedb==0.41.0",
   "qdrant-client==1.20.0",
@@ -167,7 +167,7 @@ dev = [
 
 [tool.uv]
 # Keep the floor aligned with the patched uv release used by Docker and CI.
-required-version = ">=0.13.8"
+required-version = ">=0.13.10"
 
 [tool.ruff]
 line-length = 120

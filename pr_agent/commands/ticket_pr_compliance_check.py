@@ -11,6 +11,7 @@ import aiohttp
 from pr_agent.algo.pr_processing import OUTPUT_BUFFER_TOKENS_SOFT_THRESHOLD
 from pr_agent.algo.token_budget import AttemptTokenBudget, FallbackEligibleError
 from pr_agent.algo.token_handler import TokenHandler
+from pr_agent.algo.user_regex import UserRegexBudget, compile_user_regex
 from pr_agent.config_loader import get_settings
 from pr_agent.git_providers.git_provider import GitProvider
 from pr_agent.log import get_logger
@@ -466,7 +467,7 @@ _ASANA_TASK_URL_PATTERN = re.compile(
 )
 # Security boundary: keep the token-bearing request target fixed to Asana rather than making it configurable.
 ASANA_TASK_API_URL = "https://app.asana.com/api/1.0/tasks/{task_gid}"
-ASANA_TASK_OPT_FIELDS = "gid,name,notes,permalink_url,tags.name"
+ASANA_TASK_OPT_FIELDS = "gid,name,notes,permalink_url,tags.name,projects.gid"
 DEFAULT_ASANA_REQUEST_TIMEOUT = 10
 MAX_ASANA_REQUEST_TIMEOUT = 60
 MAX_ASANA_TICKETS = 3
@@ -486,6 +487,8 @@ _LINEAR_ISSUE_PATH_PATTERN = re.compile(
     r"/([A-Za-z0-9_-]+)/issue/([A-Za-z][A-Za-z0-9]*-[0-9]+)(?:/[^/]+)?/?"
 )
 _LINEAR_URL_PATTERN = re.compile(r"(?<![\w@/])https://linear\.app/[^\s<>\[\]()`\"']+")
+_LINEAR_TEAM_KEY_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9]*")
+_ASANA_PROJECT_GID_PATTERN = re.compile(r"[0-9]+")
 MAX_GITHUB_TICKETS = 3
 MAX_GITHUB_TICKET_LOOKUPS = 30
 MAX_SUB_ISSUES_PER_TICKET = 10
@@ -592,6 +595,37 @@ def fit_related_tickets_to_prompt_budget(
     return prompt_vars, best_budget.token_handler
 
 
+def _external_ticket_scope(setting: str, pattern: re.Pattern, *, numeric: bool = False) -> set[str] | None:
+    """Read a host allowlist; only an explicit wildcard (or the default) allows all."""
+    configured = get_settings().get(setting, ["*"])
+    if isinstance(configured, str):
+        configured = configured.split(",")
+    elif numeric and type(configured) is int:
+        # Dynaconf can parse a single numeric environment value as an integer.
+        configured = [configured]
+    elif not isinstance(configured, (list, tuple)):
+        get_logger().warning(f"Invalid {setting}; skipping ticket lookups")
+        return set()
+
+    allowed = set()
+    for item in configured:
+        if numeric and type(item) is int:
+            item = str(item)
+        if isinstance(item, str):
+            item = item.strip()
+            if item == "*":
+                return None
+            if pattern.fullmatch(item):
+                allowed.add(item.upper())
+                continue
+        get_logger().warning(f"Ignoring invalid entry in {setting}")
+    return allowed
+
+
+def _asana_project_gids() -> set[str] | None:
+    return _external_ticket_scope("asana.project_gids", _ASANA_PROJECT_GID_PATTERN, numeric=True)
+
+
 def find_asana_tickets(text: str | None) -> list:
     """Extract Asana task references from text.
 
@@ -635,7 +669,10 @@ def _get_asana_request_timeout() -> float:
     return min(timeout, MAX_ASANA_REQUEST_TIMEOUT)
 
 
-async def _fetch_asana_ticket_content(session, ticket_url: str, max_body_characters: int) -> dict:
+async def _fetch_asana_ticket_content(session, ticket_url: str, max_body_characters: int) -> dict | None:
+    allowed_projects = _asana_project_gids()
+    if allowed_projects == set():
+        return None
     task_gid = _get_asana_task_gid(ticket_url)
     request_url = ASANA_TASK_API_URL.format(task_gid=task_gid)
     async with session.get(request_url, params={"opt_fields": ASANA_TASK_OPT_FIELDS}) as response:
@@ -646,6 +683,15 @@ async def _fetch_asana_ticket_content(session, ticket_url: str, max_body_charact
     task = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(task, dict):
         raise ValueError("Asana API response did not contain task data")
+
+    # URL project segments are not authoritative; use only the API's task memberships.
+    if allowed_projects is not None:
+        projects = task.get("projects")
+        if not isinstance(projects, list) or not any(
+            isinstance(project, dict) and isinstance(gid := project.get("gid"), str) and gid in allowed_projects
+            for project in projects
+        ):
+            return None
 
     body = task.get("notes") if isinstance(task.get("notes"), str) else ""
     if len(body) > max_body_characters:
@@ -670,7 +716,7 @@ async def _fetch_asana_ticket_contents(
     max_tickets: int,
     max_body_characters: int,
 ) -> list:
-    if not ticket_urls or max_tickets <= 0:
+    if not ticket_urls or max_tickets <= 0 or _asana_project_gids() == set():
         return []
 
     api_token = get_settings().get("asana.api_token", "")
@@ -712,7 +758,8 @@ async def _fetch_asana_ticket_contents(
         if error is not None:
             get_logger().warning(f"Failed to fetch Asana task {task_gid}: {error}")
             continue
-        tickets_content.append(ticket_content)
+        if ticket_content is not None:
+            tickets_content.append(ticket_content)
     return tickets_content
 
 
@@ -794,6 +841,19 @@ async def _fetch_linear_ticket_content(session, ticket_url: str, max_body_charac
 async def _fetch_linear_ticket_contents(ticket_urls: list, max_tickets: int, max_body_characters: int) -> list:
     if not ticket_urls or max_tickets <= 0:
         return []
+    allowed_teams = _external_ticket_scope("linear.team_keys", _LINEAR_TEAM_KEY_PATTERN)
+    if allowed_teams is not None:
+        scoped_urls = []
+        for url in ticket_urls:
+            try:
+                _, identifier = _get_linear_issue_identity(url)
+            except ValueError:
+                continue
+            if identifier.split("-", 1)[0] in allowed_teams:
+                scoped_urls.append(url)
+        ticket_urls = scoped_urls
+        if not ticket_urls:
+            return []
     api_token = get_settings().get("linear.api_token", "")
     if not isinstance(api_token, str) or not api_token.strip():
         get_logger().warning("Linear issue references found, but linear.api_token is not configured")
@@ -1062,6 +1122,13 @@ def extract_ticket_links_from_pr_description(pr_description, repo_path, base_url
     return github_tickets
 
 
+def _branch_issue_extraction_enabled(settings):
+    enabled = settings.get("extract_issue_from_branch", settings.get("config.extract_issue_from_branch", True))
+    if isinstance(enabled, str):
+        return enabled.strip().casefold() in ("true", "1", "yes", "on")
+    return bool(enabled)
+
+
 def extract_ticket_links_from_branch_name(branch_name, repo_path, base_url_html="https://github.com"):
     """
     Extract GitHub issue URLs from branch name. Numbers are matched at start of branch or after /,
@@ -1074,14 +1141,14 @@ def extract_ticket_links_from_branch_name(branch_name, repo_path, base_url_html=
     if not isinstance(branch_name, str):
         return []
     settings = get_settings()
-    if not settings.get("extract_issue_from_branch", settings.get("config.extract_issue_from_branch", True)):
+    if not _branch_issue_extraction_enabled(settings):
         return []
     seen = set()
     github_tickets = []
     custom_regex_str = settings.get("branch_issue_regex") or settings.get("config.branch_issue_regex", "") or ""
     if custom_regex_str:
         try:
-            pattern = re.compile(custom_regex_str)
+            pattern = compile_user_regex(custom_regex_str)
             if pattern.groups < 1:
                 get_logger().error(
                     "branch_issue_regex must contain at least one capturing group for the issue number; "
@@ -1093,7 +1160,11 @@ def extract_ticket_links_from_branch_name(branch_name, repo_path, base_url_html=
             return []
     else:
         pattern = BRANCH_ISSUE_PATTERN
-    for match in pattern.finditer(branch_name):
+    if pattern is BRANCH_ISSUE_PATTERN:
+        matches = pattern.finditer(branch_name)
+    else:
+        matches = UserRegexBudget().run(pattern, "finditer", branch_name, "config.branch_issue_regex") or []
+    for match in matches:
         try:
             issue_number = match.group(1)
         except IndexError:
@@ -1373,49 +1444,95 @@ async def extract_tickets(git_provider):
                         'sub_issues': sub_issues_content  # Store sub-issues content
                     })
 
-            tickets_content.extend(asana_tickets_content)
-            # Provider-agnostic Jira lookup (see add_jira_tickets); no-op when Jira is unconfigured.
-            await _run_ticket_io(add_jira_tickets, git_provider, tickets_content)
-            tickets_content.extend(linear_tickets_content)
-            return tickets_content
-
         elif _provider_supports(git_provider, "supports_issue_reference_tickets"):
+            own_project = str(getattr(git_provider, "id_project", "") or "")
             description_references = extract_gitlab_ticket_references(
                 user_description,
-                git_provider.id_project,
+                own_project,
                 git_provider.gitlab_url,
                 max_tickets=MAX_GITLAB_TICKET_LOOKUPS,
             )
             title = _get_pr_title(git_provider)
             title_references = extract_gitlab_ticket_references(
-                title if isinstance(title, str) else "", git_provider.id_project, git_provider.gitlab_url,
+                title if isinstance(title, str) else "", own_project, git_provider.gitlab_url,
                 max_tickets=MAX_GITLAB_TICKET_LOOKUPS, source="title",
             )
+            branch_references = []
+            settings = get_settings()
+            if _branch_issue_extraction_enabled(settings):
+                mr = getattr(git_provider, "mr", None)
+                source_project_id = getattr(mr, "source_project_id", None)
+                target_project_id = getattr(mr, "target_project_id", None)
+                if source_project_id is not None and target_project_id is not None \
+                        and str(source_project_id) == str(target_project_id):
+                    try:
+                        branch_name = git_provider.get_pr_branch()
+                    except Exception as e:
+                        get_logger().warning(f"Skipping GitLab branch issue inference: {e}")
+                        branch_name = None
+                    # Reuse the GitHub date-prefix guard while keeping GitLab's start-only <IID>- rule.
+                    match = BRANCH_ISSUE_PATTERN.match(branch_name) if isinstance(branch_name, str) else None
+                    if match and match.group(1).isascii() and match.group(1)[0] != "0" \
+                            and branch_name[match.end():].startswith("-") and own_project:
+                        branch_references.append((own_project, int(match.group(1))))
+            own_aliases = {own_project.casefold()}
+            if own_project.isascii() and own_project.isdigit():
+                try:
+                    gitlab_base = urlparse(git_provider.gitlab_url)
+                    gitlab_origin = _gitlab_web_origin(gitlab_base)
+                    mr_url = urlparse(getattr(getattr(git_provider, "mr", None), "web_url", ""))
+                    if gitlab_origin and _gitlab_web_origin(mr_url) == gitlab_origin:
+                        normalized_mr_url = mr_url._replace(netloc=gitlab_base.netloc).geturl()
+                        canonical_project, _ = git_provider._parse_merge_request_url(normalized_mr_url)
+                        if "/" in canonical_project:
+                            own_aliases.add(canonical_project.casefold())
+                except (AttributeError, TypeError, ValueError):
+                    # Keep the numeric project ID when the MR URL cannot provide a canonical path.
+                    pass
+
+            def reference_key(project_path, issue_iid):
+                path = project_path.casefold()
+                return (own_project.casefold() if path in own_aliases else path, issue_iid)
+
+            explicit_references = description_references + title_references
+            explicit_keys = {
+                reference_key(project_path, issue_iid)
+                for project_path, issue_iid in explicit_references
+            }
+            explicit_local_iids = {
+                issue_iid for project_path, issue_iid in explicit_references
+                if project_path.casefold() == own_project.casefold()
+            }
             references = []
             seen = set()
-            for project_path, issue_iid in description_references + title_references:
-                key = (project_path.casefold(), issue_iid)
+            branch_only_keys = set()
+            for project_path, issue_iid in explicit_references + branch_references:
+                key = reference_key(project_path, issue_iid)
                 if key not in seen:
                     seen.add(key)
+                    # Prefer an explicitly referenced local issue over its project-path alias when deduplicating.
+                    if issue_iid in explicit_local_iids and project_path.casefold() in own_aliases:
+                        project_path = own_project
                     references.append((project_path, issue_iid))
+                    if key not in explicit_keys:
+                        branch_only_keys.add(key)
             tickets_content = []
-            own_project = str(getattr(git_provider, "id_project", "") or "")
             project_cache = {}
 
             async def get_ticket_project(project_path):
-                key = project_path.casefold()
+                key = own_project.casefold() if project_path.casefold() in own_aliases else project_path.casefold()
                 if key not in project_cache:
                     # Cache failures too, but only for this extraction.
                     project_cache[key] = None
                     if key == own_project.casefold():
-                        project_cache[key] = await _run_ticket_io(git_provider.gl.projects.get, project_path)
+                        project_cache[key] = await _run_ticket_io(git_provider.gl.projects.get, own_project)
                     else:
                         project_cache[key] = await _run_ticket_io(git_provider.get_sibling_repo, project_path)
                 return project_cache[key]
 
             for project_path, issue_iid in references[:MAX_GITLAB_TICKET_LOOKUPS]:
                 try:
-                    is_own_project = project_path.casefold() == own_project.casefold()
+                    is_own_project = project_path.casefold() in own_aliases
                     project = await get_ticket_project(project_path)
                     if project is None:
                         continue
@@ -1425,6 +1542,14 @@ async def extract_tickets(git_provider):
                             f"Ignoring GitLab issues with insufficient or unknown visibility: {project_path}"
                         )
                         continue
+                    if reference_key(project_path, issue_iid) in branch_only_keys:
+                        # Require known MR feature visibility for branch-only references as well.
+                        mr_access = getattr(project, "merge_requests_access_level", None)
+                        if mr_access not in ("enabled", "private"):
+                            get_logger().info(
+                                "Skipping branch-only GitLab issue with restricted or unknown visibility"
+                            )
+                            continue
                     issue = await _run_ticket_io(project.issues.get, issue_iid)
                     if getattr(issue, "confidential", False):
                         get_logger().warning(f"Ignoring confidential GitLab issue: {project_path}#{issue_iid}")
@@ -1452,12 +1577,6 @@ async def extract_tickets(git_provider):
 
                 if len(tickets_content) >= MAX_GITLAB_TICKETS:
                     break
-
-            tickets_content.extend(asana_tickets_content)
-            # Provider-agnostic Jira lookup (see add_jira_tickets); no-op when Jira is unconfigured.
-            await _run_ticket_io(add_jira_tickets, git_provider, tickets_content)
-            tickets_content.extend(linear_tickets_content)
-            return tickets_content
 
         elif _provider_supports(git_provider, "supports_linked_work_item_tickets"):
             try:
@@ -1497,30 +1616,29 @@ async def extract_tickets(git_provider):
                         f"Error processing Azure DevOps ticket: {e}",
                         artifact={"traceback": traceback.format_exc()},
                     )
-            # Preserve the existing Azure work-item result set. The independently bounded
-            # Asana results add context without imposing a new cap on Azure's established behaviour.
-            tickets_content.extend(asana_tickets_content)
-            # Provider-agnostic Jira lookup (see add_jira_tickets); no-op when Jira is unconfigured.
-            await _run_ticket_io(add_jira_tickets, git_provider, tickets_content)
+        else:
+            # Providers with no ticket integration of their own still reach Jira: keys are
+            # usually referenced in the PR title, description or branch name rather than by a
+            # provider-native link. The Asana results seed the list so they count against
+            # MAX_TICKETS, as on the provider-specific paths. Returning None when nothing at
+            # all was found keeps the "provider unsupported" contract intact.
+            tickets_content = await _run_ticket_io(add_jira_tickets, git_provider, list(asana_tickets_content))
             tickets_content.extend(linear_tickets_content)
-            return tickets_content
+            if asana_ticket_urls or linear_ticket_urls or tickets_content:
+                return tickets_content
+            return None
 
-        # Providers with no ticket integration of their own still reach Jira: keys are
-        # usually referenced in the PR title, description or branch name rather than by a
-        # provider-native link. The Asana results seed the list so they count against
-        # MAX_TICKETS, as on the provider-specific paths. Returning None when nothing at
-        # all was found keeps the "provider unsupported" contract intact.
-        tickets_content = await _run_ticket_io(add_jira_tickets, git_provider, list(asana_tickets_content))
+        # Preserve each provider's native tickets, then add the independently bounded Asana results
+        # before Jira calculates its remaining budget. Linear remains last.
+        tickets_content.extend(asana_tickets_content)
+        await _run_ticket_io(add_jira_tickets, git_provider, tickets_content)
         tickets_content.extend(linear_tickets_content)
-        if asana_ticket_urls or linear_ticket_urls or tickets_content:
-            return tickets_content
+        return tickets_content
 
     except Exception as e:
         get_logger().error(f"Error extracting tickets error= {e}",
                            artifact={"traceback": traceback.format_exc()})
         return []
-
-    return None
 
 
 async def extract_and_cache_pr_tickets(git_provider, vars, *, enabled: bool | None = None, use_cache: bool = True):

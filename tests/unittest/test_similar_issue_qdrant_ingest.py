@@ -9,36 +9,6 @@ import pytest
 import pr_agent.commands.pr_similar_issue as psi
 
 
-class _PandasSeries(list):
-    @property
-    def values(self):
-        return list(self)
-
-    def to_list(self):
-        return list(self)
-
-
-class _PandasDataFrame:
-    def __init__(self, records):
-        self._records = list(records)
-        self._overrides = {}
-
-    def __getitem__(self, column):
-        if column in self._overrides:
-            return _PandasSeries(self._overrides[column])
-        return _PandasSeries([row[column] for row in self._records])
-
-    def __setitem__(self, column, values):
-        self._overrides[column] = list(values)
-
-    def to_dict(self, orient="records"):
-        rows = [dict(record) for record in self._records]
-        for column, values in self._overrides.items():
-            for row, value in zip(rows, values, strict=True):
-                row[column] = value
-        return rows
-
-
 def _make_issue(number):
     return SimpleNamespace(
         pull_request=False,
@@ -143,11 +113,6 @@ class _StatefulQdrantClient:
 
 
 def _install_fakes(monkeypatch, client):
-    monkeypatch.setitem(
-        sys.modules,
-        "pandas",
-        SimpleNamespace(DataFrame=_PandasDataFrame),
-    )
     fake_qdrant_client = types.ModuleType("qdrant_client")
     fake_qdrant_client.QdrantClient = lambda *args, **kwargs: client
     monkeypatch.setitem(sys.modules, "qdrant_client", fake_qdrant_client)
@@ -225,15 +190,42 @@ def test_qdrant_sentinel_is_the_final_point_of_a_full_ingest(monkeypatch):
     """Submit the completion sentinel in a separate call after every issue point."""
     client = FakeQdrantClient()
     command = _make_command(monkeypatch, client)
+    del command._process_issue
+    monkeypatch.setattr(psi, "get_settings", lambda: _CommentsEnabledSettings)
+    comment = "This comment has enough words to be included in the index."
+    issue = _make_issue(2)
+    issue.get_comments = lambda: [SimpleNamespace(body=None), SimpleNamespace(body=comment)]
+    texts = []
+    embeddings = [[float(i), 0.5] for i in range(4)]
 
-    command._update_qdrant_with_issues([_make_issue(2), _make_issue(1)], "example-repo", ingest=True)
+    def embed(inputs):
+        texts.extend(inputs)
+        return embeddings
+
+    monkeypatch.setattr(psi, "_embed_with_fallback", embed)
+
+    command._update_qdrant_with_issues([issue, _make_issue(1)], "example-repo", ingest=True)
 
     assert client.deletes == ["example_issue_example-repo"]
     assert len(client.upserts) == 2
-    _, issue_points = client.upserts[0]
-    assert [point.payload["id"] for point in issue_points] == ["issue_2.issue", "issue_1.issue"]
-    _, sentinel_points = client.upserts[1]
+    collection_name, issue_points = client.upserts[0]
+    assert collection_name == command.qdrant_collection_name
+    assert [point.payload["id"] for point in issue_points] == ["issue_2.issue", "issue_2.comment_1", "issue_1.issue"]
+    collection_name, sentinel_points = client.upserts[1]
+    assert collection_name == command.qdrant_collection_name
     assert [point.payload["id"] for point in sentinel_points] == ["example_issue_example-repo"]
+    assert texts == [
+        'Issue Header: "Issue 2"\n\nIssue Body:\nBody', comment,
+        'Issue Header: "Issue 1"\n\nIssue Body:\nBody', "example_issue",
+    ]
+    metadata = dict(repo="example-repo", username="user", created_at="2020-01-01", level="issue")
+    expected_metadata = [metadata, {**metadata, "level": "comment"}, metadata, dict(
+        repo="example-repo", username="@codium", created_at="01-01-1970 00:00:00.00000", level="issue",
+    )]
+    for i, point in enumerate(issue_points + sentinel_points):
+        assert point.id == uuid.uuid5(uuid.NAMESPACE_DNS, f"example-repo:{point.payload['id']}").hex
+        assert point.vector == embeddings[i]
+        assert point.payload == dict(id=point.payload["id"], text=texts[i], metadata=expected_metadata[i])
 
 
 def test_qdrant_oversized_issues_do_not_burn_the_scan_budget(monkeypatch):

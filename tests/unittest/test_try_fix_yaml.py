@@ -14,6 +14,26 @@ class TestTryFixYaml:
         expected_output = {"key": "value"}
         assert try_fix_yaml(review_text) == expected_output
 
+    @pytest.mark.parametrize(("response", "expected"), [
+        ("false", False),
+        ("0", 0),
+        ("[]", []),
+        ("{}", {}),
+    ])
+    def test_falsy_values_are_successful_repairs(self, response, expected, monkeypatch):
+        from unittest.mock import Mock
+
+        from pr_agent.algo import utils
+
+        parse = Mock(wraps=utils.yaml.safe_load)
+        monkeypatch.setattr(utils.yaml, "safe_load", parse)
+
+        result = try_fix_yaml(response)
+
+        assert type(result) is type(expected)
+        assert result == expected
+        parse.assert_called_once_with(response)
+
     # The function adds '|-' to 'relevant line:' if it is not already present and successfully parses the YAML string.
     def test_add_relevant_line(self):
         review_text = "relevant line: value: 3\n"

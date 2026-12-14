@@ -1,5 +1,7 @@
 import subprocess
 import sys
+import tomllib
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -55,6 +57,8 @@ def test_normalize_file_path():
     [
         (".github/workflows/deploy.yml", True),
         (".github/workflows/sub/ci.yaml", True),
+        (".github/actions/setup/action.yml", True),
+        (".github/actions/deploy/action.yaml", True),
         (".gitlab-ci.yml", True),
         ("Jenkinsfile", True),
         ("Jenkinsfile.deploy", True),
@@ -96,12 +100,55 @@ def test_matches_sensitive_path_defaults(path, expected_match):
     assert bool(matched) is expected_match
 
 
+def test_default_sensitive_paths_match_shipped_configuration():
+    config_path = Path(dr.__file__).parents[1] / "settings" / "configuration.toml"
+    config = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    assert config["pr_reviewer"]["sensitive_paths"] == list(dr.DEFAULT_SENSITIVE_PATHS)
+
+
 def test_matches_sensitive_path_custom():
     custom = ["config/secrets/**", "*.pem"]
     assert dr.matches_sensitive_path("config/secrets/prod.json", custom) == "config/secrets/**"
     assert dr.matches_sensitive_path("certs/server.pem", custom) == "*.pem"
     assert dr.matches_sensitive_path(".github/workflows/ci.yml", custom) is None
     assert dr.matches_sensitive_path("config/secrets/prod.json", ["prod.json", "config/**"]) == "prod.json"
+
+
+@pytest.mark.parametrize(
+    ("path", "patterns", "expected"),
+    [
+        # Default ** globs must match nested subdirectories in monorepos too.
+        ("services/api/alembic/versions/001_init.py", None, "alembic/**"),
+        ("apps/web/db/migrate/2026/001_users.rb", None, "db/migrate/**"),
+        ("packages/ci/.github/actions/setup/action.yml", None, ".github/actions/**"),
+        ("packages/ci/.github/workflows/sub/deploy.yml", None, ".github/workflows/**"),
+        ("services/app/.circleci/orbs/build.yml", None, ".circleci/**"),
+        # Custom ** globs must match zero directories and arbitrary nesting depth.
+        ("auth/login.py", ["**/auth/**"], "**/auth/**"),
+        ("auth/jwt/verify.py", ["**/auth/**"], "**/auth/**"),
+        ("services/api/auth/jwt/verify.py", ["**/auth/**"], "**/auth/**"),
+        ("secrets/prod.yaml", ["**/secrets/*.yaml"], "**/secrets/*.yaml"),
+        ("config/secrets.yml", ["config/**/secrets.yml"], "config/**/secrets.yml"),
+        ("services/api/config/prod/us/secrets.yml", ["config/**/secrets.yml"], "config/**/secrets.yml"),
+        ("alembic/versions/001_init.py", ["./alembic/**"], "./alembic/**"),
+        ("alembic/versions/001_init.py", ["alembic/**/"], "alembic/**/"),
+        ("lib/fixtures/data.json", ["**/fixtures/"], "**/fixtures/"),
+        ("services/a/b/c.py", ["a/**/**/c.py"], "a/**/**/c.py"),
+        # Root-anchored globs (leading '/') only match from repository root.
+        ("alembic/versions/001_init.py", ["/alembic/**"], "/alembic/**"),
+        ("services/api/alembic/versions/001_init.py", ["/alembic/**"], None),
+        # Preserve existing full-path fnmatch matches so host configs never lose coverage on upgrade.
+        ("app/secrets/sub/prod.yaml", ["**/secrets/*.yaml"], "**/secrets/*.yaml"),
+        # Non-matching boundaries: trailing /** requires a child, and segment names stay exact.
+        ("alembic", ["alembic/**"], None),
+        ("services/alembic", ["alembic/**"], None),
+        ("lib/fixtures", ["/**/fixtures/"], None),
+        ("services/my-alembic/versions/001_init.py", ["alembic/**"], None),
+        ("services/oauth/login.py", ["**/auth/**"], None),
+    ],
+)
+def test_matches_sensitive_path_globstar_nesting_and_boundaries(path, patterns, expected):
+    assert dr.matches_sensitive_path(path, patterns) == expected
 
 
 def test_matches_sensitive_path_ignores_oversized_globs():
@@ -197,6 +244,18 @@ def test_scan_file_diff_removed_functions(line, expected_cat):
     f = _file("auth.py", patch)
     findings = dr.scan_file_diff(f)
     assert any(item["category"] == expected_cat for item in findings), f"Failed for {line}"
+
+
+@pytest.mark.parametrize(
+    ("patch", "expected_categories"),
+    [
+        ("@@ -1 +1 @@\n+const sql = \"safe\u2028DROP TABLE users;\";", ["destructive_sql"]),
+        ("@@ -1 +1 @@\n+const s = \"x\u2028-def calculate_discount(price, user):", []),
+    ],
+)
+def test_scan_file_diff_uses_git_line_boundaries(patch, expected_categories):
+    findings = dr.scan_file_diff(_file("service.js", patch))
+    assert [item["category"] for item in findings] == expected_categories
 
 
 def test_scan_file_diff_removed_config_defaults():

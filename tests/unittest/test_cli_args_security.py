@@ -4,6 +4,11 @@ import pytest
 
 import pr_agent.agent.pr_agent as pr_agent_module
 from pr_agent.algo.cli_args import _MAPPING_TOO_COMPLEX_ARG, CliArgs
+from pr_agent.config_security import (
+    CLI_HOST_ONLY_KEYS_BY_SECTION,
+    REPO_HOST_ONLY_KEYS_BY_SECTION,
+    canonical_setting_name,
+)
 
 FORBIDDEN_ARGS = [
     "--linear.api_token=secret",
@@ -103,7 +108,6 @@ FORBIDDEN_ARGS = [
     "--github.api_retries=3",
     '--github={"ratelimit_retries": 3}',
     "--config.ai_timeout=300",
-    "--pr_code_suggestions.max_number_of_calls=10",
     # description_issue_regex is compiled and run with finditer over the whole pull-request
     # description. An ambiguous pattern backtracks exponentially, so a commenter who can choose
     # it can burn a worker on a short body; it stays an operator choice.
@@ -142,17 +146,24 @@ FORBIDDEN_ARGS = [
     # Resource, write, and regex controls stay host-controlled when commands are
     # supplied through comments, even when root repository settings may set them.
     "--pr_reviewer.max_number_of_calls=10",
+    "--pr_reviewer.enable_large_pr_chunking=true",
+    "--pr_description.max_ai_calls=50",
+    "--pr_description__max_ai_calls=50",
+    '--pr_description={"max_ai_calls": 50}',
     "--pr_reviewer.per_commit_review=true",
     "--pr_reviewer__per_commit_review=true",
     '--pr_reviewer={"per_commit_review": true}',
     "--pr_reviewer.max_commits_per_review=0",
-    "--pr_code_suggestions.parallel_calls=true",
     '--config.fallback_models=["gpt-4.1"]',
     "--config.num_retries=10",
     "--pr_update_changelog.push_changelog_changes=true",
     "--pr_update_changelog.changelog_path=docs/HISTORY.md",
     "--pr_update_changelog__changelog_path=docs/HISTORY.md",
     '--pr_update_changelog={"changelog_path": "docs/HISTORY.md"}',
+    # Plain-diff input and output files are the CLI's own settings, set directly for --diff-file and --stdin.
+    "--plain_diff.content=diff --git a/a.py b/a.py",
+    "--plain_diff__output_path=/tmp/review.md",
+    '--plain_diff={"json_output_path": "/tmp/review.json"}',
     "--pr_questions.resolve_threads=true",
     "--pr_similar_issue.force_update_dataset=true",
     "--pr_similar_issue={force_update_dataset: true, vectordb: qdrant}",
@@ -160,6 +171,29 @@ FORBIDDEN_ARGS = [
     "--config.branch_issue_regex=^([\\w/.-]+)*!$",
     "--ignore.regex=^([\\w/.-]+)*!$",
     "--config.output_relevant_configurations=true",
+    # Model spend, provider metadata and process-wide LiteLLM logging stay host-controlled.
+    "--pr_similar_issue.max_issues_to_scan=100000",
+    "--pr_similar_issue__max_issues_to_scan=100000",
+    '--pr_similar_issue={"max_issues_to_scan": 100000}',
+    "--config.reasoning_effort=high",
+    "--config__reasoning_effort=high",
+    '--config={"reasoning_effort": "high"}',
+    "--openrouter.reasoning_effort=high",
+    "--openrouter__reasoning_effort=high",
+    '--openrouter={"reasoning_effort": "high"}',
+    "--openrouter.reasoning_max_tokens=100000",
+    "--openrouter__reasoning_max_tokens=100000",
+    '--openrouter={"reasoning_max_tokens": 100000}',
+    "--litellm.add_session_id_to_requests=true",
+    "--litellm__add_session_id_to_requests=true",
+    '--litellm={"add_session_id_to_requests": true}',
+    "--config.add_user_to_requests=true",
+    "--config__add_user_to_requests=true",
+    '--config={"add_user_to_requests": true}',
+    "--litellm.turn_off_message_logging=true",
+    "--LITELLM.TURN_OFF_MESSAGE_LOGGING=true",
+    "--litellm__turn_off_message_logging=true",
+    '--litellm={"turn_off_message_logging": true}',
     # section-level mapping values on sections that are not host-only themselves:
     # the dotted keys below are all rejected, so their {key: value} forms must be too
     '--qdrant={url: "https://evil.example", api_key: "x"}',
@@ -186,11 +220,13 @@ ALLOWED_ARGS_SINGLE = [
     "--pr_description.publish_labels=false",
     # a mapping value whose nested keys are all allowed stays accepted
     "--qdrant={timeout: 5, prefer_grpc: true}",
-    "--pr_similar_issue.max_issues_to_scan=50",
     "--github.publish_as_check_run=true",
     "--gitlab.handle_push_trigger=true",
     "--bitbucket.identity_request_timeout=10",
     "--gitea.handle_push_trigger=true",
+    # the CLI passes a plain diff's title and description as arguments
+    "--plain_diff.title=Fix the parser",
+    "--plain_diff.description=Handles empty input",
     # non-flag arguments are not validated against the forbidden list
     "some-positional-arg",
     "yes",
@@ -220,6 +256,42 @@ HOST_ONLY_ARGS = [
 ]
 
 
+_UNICODE_LOOKALIKES = (
+    ("ffi", "ﬃ"),
+    ("ffl", "ﬄ"),
+    ("ff", "ﬀ"),
+    ("fi", "ﬁ"),
+    ("fl", "ﬂ"),
+    ("ss", "ß"),
+    ("st", "ﬅ"),
+    ("s", "ſ"),
+    ("i", "ı"),
+)
+
+
+def _unicode_spelling(name: str) -> str:
+    for ascii_text, lookalike in _UNICODE_LOOKALIKES:
+        if ascii_text in name:
+            return name.replace(ascii_text, lookalike, 1)
+    return name
+
+
+def _unicode_host_only_settings(maps):
+    seen = set()
+    for host_only_map in maps:
+        for section, keys in host_only_map.items():
+            for key in keys:
+                spelling = (_unicode_spelling(section), _unicode_spelling(key))
+                if spelling not in seen:
+                    seen.add(spelling)
+                    yield section, key, *spelling
+
+
+UNICODE_HOST_ONLY_SETTINGS = list(
+    _unicode_host_only_settings((REPO_HOST_ONLY_KEYS_BY_SECTION, CLI_HOST_ONLY_KEYS_BY_SECTION))
+)
+
+
 @pytest.mark.parametrize("forbidden", FORBIDDEN_ARGS)
 def test_validate_user_args_rejects_forbidden(forbidden):
     ok, offending = CliArgs.validate_user_args([forbidden])
@@ -234,6 +306,21 @@ def test_validate_user_args_rejects_keys_not_in_repo_allowlist(host_only):
     ok, offending = CliArgs.validate_user_args([host_only])
     assert ok is False
     assert offending.lstrip('.') in host_only.lower().replace('__', '.')
+
+
+@pytest.mark.parametrize(("section", "key", "spelled_section", "spelled_key"), UNICODE_HOST_ONLY_SETTINGS)
+def test_validate_user_args_rejects_unicode_spellings_of_host_only_keys(section, key, spelled_section, spelled_key):
+    ok, offending = CliArgs.validate_user_args([f"--{spelled_section}.{spelled_key}=untrusted"])
+    assert ok is False
+    assert offending.lstrip(".") == f"{section}.{key}"
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [(" GitHub ", "github"), ("ſecret", "secret"), ("api_baſe", "api_base"), ("Bug fix", "bug fix")],
+)
+def test_canonical_setting_name(name, expected):
+    assert canonical_setting_name(name) == expected
 
 
 @pytest.mark.parametrize("allowed", ALLOWED_ARGS_SINGLE)
@@ -431,7 +518,6 @@ def test_validate_user_args_rejects_forbidden_arg_with_leading_whitespace(prefix
         "--github .seconds_between_writes=1",
         "--github.\tapi_retries=3",
         "--pr_reviewer. max_number_of_calls=10",
-        "--pr_code_suggestions .parallel_calls=true",
         "--pr_similar_issue .force_update_dataset=true",
         "--prompt_fragments .diff_hunk_format=unsafe",
         "--push_outputs. webhook_url=https://evil.example",
@@ -475,7 +561,6 @@ def test_validate_user_args_rejects_forbidden_key_with_whitespace_around_the_sec
         "--pr_description .extra_instructions=hi",
         "--pr_description	.extra_instructions=hi",
         "--config .verbosity_level=2",
-        "--pr_code_suggestions. suggestions_score_threshold=0",
         # the whitespace check runs before the mapping branch: a mapping-valued flag
         # `continue`s past the rest of the loop body in validate_user_args
         "--pr_description .extra_instructions={what: parse}",

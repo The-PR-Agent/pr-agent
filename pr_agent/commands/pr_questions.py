@@ -8,7 +8,8 @@ from starlette_context import context
 from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
 from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
 from pr_agent.algo.artifacts import get_artifact_context
-from pr_agent.algo.comment_identity import format_pr_questions_header
+from pr_agent.algo.comment_identity import escape_hidden_markers, format_pr_questions_header
+from pr_agent.algo.git_patch_processing import quote_diff_filename
 from pr_agent.algo.pr_processing import (
     OUTPUT_BUFFER_TOKENS_HARD_THRESHOLD,
     OUTPUT_BUFFER_TOKENS_SOFT_THRESHOLD,
@@ -23,7 +24,7 @@ from pr_agent.algo.run_details import get_run_details, init_run_details, record_
 from pr_agent.algo.run_output import append_run_details, push_outputs_async
 from pr_agent.algo.setting_utils import _as_bool_setting
 from pr_agent.algo.skills_loader import get_skills_context
-from pr_agent.algo.token_budget import AttemptTokenBudget
+from pr_agent.algo.token_budget import AttemptTokenBudget, ModelContextPreparationError, prepare_model_token_limits
 from pr_agent.algo.utils import ModelType, decode_user_text_args
 from pr_agent.commands.ticket_pr_compliance_check import (
     extract_and_cache_pr_tickets,
@@ -56,7 +57,8 @@ FILE_QUESTION_BUDGET_NOTE = (
 
 def _sanitize_slash_commands(text: str) -> str:
     # make sure no line starts with "/", so the published comment cannot trigger quick actions
-    sanitized = text.replace("\n/", "\n /").replace("\r/", "\r /")
+    # and no line is a hidden marker, so it cannot pass for another PR-Agent comment
+    sanitized = escape_hidden_markers(text).replace("\n/", "\n /").replace("\r/", "\r /")
     if sanitized.startswith("/"):
         sanitized = " " + sanitized
     return sanitized
@@ -68,7 +70,7 @@ def _get_question_diff(git_provider, *args, **kwargs):
         return get_pr_diff(git_provider, *args, **kwargs)
     diff_files = git_provider.get_diff_files()
     patch = next((file.patch for file in diff_files if file.filename == file_name), "")
-    return f"## File: '{file_name}'\n\n{patch}" if patch and patch.strip() else ""
+    return f"## File: {quote_diff_filename(file_name)}\n\n{patch}" if patch and patch.strip() else ""
 
 
 class PRQuestions:
@@ -133,6 +135,7 @@ class PRQuestions:
         return decode_user_text_args(args)
 
     async def run(self):
+        self._model_context_preparation_failures: set[str] = set()
         # A fresh collector so the run-details section reports only this command's model.
         init_run_details()
         get_logger().info(f'Answering a PR question about the PR {self.pr_url} ')
@@ -154,9 +157,10 @@ class PRQuestions:
                 await retry_with_fallback_models(self._prepare_prediction, model_type=ModelType.WEAK)
             except Exception as error:
                 file_name = context.get("file_question_path") if context.exists() else None
-                # A fitted diff survives later retries, so transport failures remain errors.
+                # An exhausted chain with an unrecovered metadata failure is not fit-only.
                 if not (file_name and self.patches_diff is None
-                        and isinstance(error.__cause__, FallbackEligibleError)):
+                        and isinstance(error.__cause__, FallbackEligibleError)
+                        and not self._model_context_preparation_failures):
                     raise
                 if get_settings().config.publish_output:
                     await self._publish_answer_with_sinks(
@@ -276,6 +280,15 @@ class PRQuestions:
         return ''
 
     async def _prepare_prediction(self, model: str):
+        failures = getattr(self, "_model_context_preparation_failures", None)
+        try:
+            await prepare_model_token_limits(self.ai_handler, model)
+        except (ModelContextPreparationError, TimeoutError):
+            if failures is not None:
+                failures.add(model)
+            raise
+        if failures:
+            failures.discard(model)
         variables = copy.deepcopy(self.vars)
         repo_context_omitted = False
         # Select the same history, diff and repository instructions before spending room on tickets.

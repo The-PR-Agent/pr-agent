@@ -9,32 +9,6 @@ import pr_agent.commands.pr_similar_issue as psi
 BASE_INDEX_NAME = "codium-ai-pr-agent-issues"
 
 
-class _PandasSeries(list):
-    def to_list(self):
-        return list(self)
-
-
-class _PandasDataFrame:
-    def __init__(self, records):
-        self._records = list(records)
-        self._overrides = {}
-
-    def __getitem__(self, column):
-        if column in self._overrides:
-            return _PandasSeries(self._overrides[column])
-        return _PandasSeries([row[column] for row in self._records])
-
-    def __setitem__(self, column, values):
-        self._overrides[column] = list(values)
-
-    def to_dict(self, orient="records"):
-        rows = [dict(record) for record in self._records]
-        for column, values in self._overrides.items():
-            for row, value in zip(rows, values, strict=True):
-                row[column] = value
-        return rows
-
-
 class _PointStruct:
     def __init__(self, **kwargs):
         self.__dict__.update(kwargs)
@@ -61,11 +35,6 @@ def test_qdrant_upload_points_uses_batching(monkeypatch):
     )
     fake_qdrant_client = SimpleNamespace(models=fake_qdrant_models)
 
-    monkeypatch.setitem(
-        sys.modules,
-        "pandas",
-        SimpleNamespace(DataFrame=_PandasDataFrame),
-    )
     monkeypatch.setitem(
         sys.modules,
         "qdrant_client",

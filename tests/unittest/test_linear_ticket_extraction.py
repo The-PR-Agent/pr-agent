@@ -18,7 +18,8 @@ URL = "https://linear.app/acme/issue/ENG-123/old-title"
 
 @pytest.fixture(autouse=True)
 def linear_settings():
-    snapshot = snapshot_settings(["linear.api_token", "linear.request_timeout", "config.max_ticket_count"])
+    snapshot = snapshot_settings(["linear.api_token", "linear.request_timeout", "linear.team_keys",
+                                  "config.max_ticket_count"])
     get_settings().set("linear.api_token", "test-linear-token")
     yield
     restore_settings(snapshot)
@@ -112,6 +113,36 @@ async def test_fixed_graphql_request_and_normalized_result():
         "ticket_id": "ENG-123", "ticket_url": "https://linear.app/acme/issue/ENG-123/new-title",
         "title": "Fix race", "body": "x" * 20 + "...", "labels": "bug, urgent",
     }
+
+
+@pytest.mark.parametrize(("scope", "expected_ids"), [
+    pytest.param([" ENG "], ["ENG-123"], id="restricted"),
+    pytest.param("ENG,OPS", ["OPS-1", "ENG-123"], id="environment-string"),
+    pytest.param(["*"], ["OPS-1", "ENG-123"], id="wildcard"),
+    pytest.param([], [], id="disabled"),
+    pytest.param(True, [], id="invalid"),
+])
+async def test_linear_team_scope_at_ticket_context_entrypoint(monkeypatch, scope, expected_ids):
+    get_settings().set("linear.team_keys", scope)
+    other_url = "https://linear.app/acme/issue/OPS-1"
+    provider = _BaseStubProvider()
+    provider.get_user_description = lambda: f"{other_url} {URL}"
+    responses = {
+        "ENG-123": Response(issue_payload()),
+        "OPS-1": Response(issue_payload(identifier="OPS-1", url=other_url, title="Ops item")),
+    }
+    session = Session()
+    session.post.side_effect = lambda _url, *, json, **_kwargs: responses[json["variables"]["id"]]
+    monkeypatch.setattr(tpc.aiohttp, "ClientSession", lambda **_kwargs: session)
+    monkeypatch.setattr(tpc, "add_jira_tickets", lambda _provider, tickets: tickets)
+    prompt_vars = {"related_tickets": []}
+
+    await tpc.extract_and_cache_pr_tickets(provider, prompt_vars, enabled=True, use_cache=False)
+
+    assert [t["ticket_id"] for t in prompt_vars["related_tickets"]] == expected_ids
+    assert [c.kwargs["json"]["variables"]["id"] for c in session.post.call_args_list] == expected_ids
+    if "ENG-123" in expected_ids:
+        assert prompt_vars["related_tickets"][-1]["body"] == "x" * 25
 
 
 async def test_optional_fields_and_malformed_labels_are_not_stringified():

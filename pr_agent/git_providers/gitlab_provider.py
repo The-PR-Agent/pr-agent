@@ -5,7 +5,6 @@ import posixpath
 import re
 import time
 import urllib.parse
-from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from http.client import HTTPException
@@ -43,6 +42,7 @@ from pr_agent.git_providers.diff_parsing import to_hunk_only_patch
 from ..algo.comment_identity import (
     PRCodeSuggestionsHeader,
     PRCodeSuggestionsIdentity,
+    PRCommandNoticeIdentity,
     comment_matches_any_identity,
     get_pr_review_comment_identifiers,
 )
@@ -58,8 +58,10 @@ from ..algo.inline_comment_dedup import (
     marker_fingerprints,
 )
 from ..algo.language_handler import is_valid_file
+from ..algo.mentions import neutralize_gitlab_mentions as _neutralize_gitlab_mentions
+from ..algo.review_finding_state import split_review_state_marker
 from ..algo.token_budget import clip_tokens
-from ..algo.utils import load_large_diff
+from ..algo.utils import get_suggestion_fence, load_large_diff
 from ..config_loader import get_settings
 from ..log import get_logger
 from .git_provider import (
@@ -95,7 +97,7 @@ class IncompleteGitLabDiffError(DiffNotFoundError, IncompleteProviderPullRequest
         "split an unusually large merge request into smaller ones."
     )
     notice = notice_template.format(bot_name="PR-Agent")
-    notice_marker = "<!-- pr-agent:gitlab-incomplete-diff -->"
+    notice_marker = PRCommandNoticeIdentity.INCOMPLETE_GITLAB_DIFF.value
 
 
 class GitLabDiffNotReadyError(IncompleteGitLabDiffError):
@@ -108,6 +110,13 @@ class GitLabDiffNotReadyError(IncompleteGitLabDiffError):
 # counts and mid-collection metadata movement fail immediately.
 _DIFF_READY_RETRY_DELAYS = (2, 5, 10)
 _diff_ready_sleep = time.sleep
+
+# GitLab rejects a merge request title longer than this (HTTP 400).
+MAX_PR_TITLE_GITLAB_LENGTH = 255
+# Official create and update MR API: "Description of the merge request.
+# Limited to 1,048,576 characters." The application setting default is
+# 1.megabyte; exceeding it fails the whole update with HTTP 400.
+MAX_PR_DESCRIPTION_GITLAB_LENGTH = 1_048_576
 
 # Keep requests small: GitLab limits multi-blob GraphQL responses to 20 MB.
 # The wall-clock budget is best-effort while Requests waits for response headers.
@@ -126,315 +135,6 @@ query($project: ID!, $ref: String!, $paths: [String!]!) {
   }
 }
 """
-
-
-# GitLab matches references after an ASCII-only boundary (Ruby's \w), and decodes entities for @ first.
-# Underscores before the mention can open emphasis (`_@user_`), which leaves the mention live.
-_GITLAB_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])_*(?:@|&#0{0,5}64;|&#[xX]0{0,4}40;|&commat;)(?=[\w-])")
-_GITLAB_ZERO_WIDTH_SPACE = "\u200b"
-# Autolinked URLs render as links, which GitLab never scans for references. The span stops at Markdown
-# delimiters, so a mention right after a link, code span, quote, emphasis, table cell or escape is still neutralised.
-_GITLAB_AUTOLINK_RE = re.compile(r"(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{1,31}://[^\s<>`()\[\]\"'*~|\\]+")
-_GITLAB_TICK_RUN_RE = re.compile(r"`+")
-_GITLAB_FENCE_RE = re.compile(r" {0,3}(`{3,}|~{3,})")
-_GITLAB_ATX_RE = re.compile(r" {0,3}#{1,6}(?:\s|$)")
-_GITLAB_THEMATIC_RE = re.compile(r" {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
-_GITLAB_SETEXT_RE = re.compile(r" {0,3}(?:=+|-+)[ \t]*$")
-_GITLAB_QUOTE_RE = re.compile(r" {0,3}>")
-_GITLAB_LIST_RE = re.compile(r"( *)([-+*]|\d{1,9}[.)])( +|$)")
-_GITLAB_TABLE_CELL_RE = re.compile(r":?-+:?")
-_GITLAB_HTML_BLOCK_TAGS = (
-    "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|"
-    "dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|"
-    "header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|"
-    "param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul"
-)
-# CommonMark HTML blocks that can interrupt paragraph
-# An empty tuple means block ends at a blank line
-_GITLAB_HTML_BLOCK_STARTS = (
-    (re.compile(r"<(?:pre|script|style|textarea)(?:[\s>]|$)", re.IGNORECASE),
-     ("</pre>", "</script>", "</style>", "</textarea>")),
-    (re.compile(r"<!--"), ("-->",)),
-    (re.compile(r"<\?"), ("?>",)),
-    (re.compile(r"<![A-Za-z]"), (">",)),
-    (re.compile(r"<!\[CDATA\["), ("]]>",)),
-    (re.compile(rf"</?(?:{_GITLAB_HTML_BLOCK_TAGS})(?:[\s>]|/>|$)", re.IGNORECASE), ()),
-)
-
-
-def _gitlab_html_block_ends(line: str) -> tuple[str, ...] | None:
-    """Return the end markers of the HTML block the line starts, or None."""
-    for start, ends in _GITLAB_HTML_BLOCK_STARTS:
-        if start.match(line):
-            return ends
-    return None
-
-
-def _is_gitlab_table_delimiter(line: str) -> bool:
-    """Return True when the line is a GFM table delimiter row."""
-    if "|" not in line:
-        return False
-    cells = line.strip()
-    cells = cells.removeprefix("|")
-    cells = cells.removesuffix("|")
-    parts = cells.split("|")
-    if len(parts) < 2:
-        return False
-    return all(_GITLAB_TABLE_CELL_RE.fullmatch(part.strip()) for part in parts)
-
-
-def _gitlab_line_flags(text: str) -> tuple[dict[int, bool], list[int], set[int]]:
-    """Classify each line as code and collect offsets where a new block or an HTML block line starts."""
-    code_by_start: dict[int, bool] = {}
-    html_starts: set[int] = set()
-    boundaries: list[int] = []
-    fence_char = None
-    fence_size = 0
-    html_ends: tuple[str, ...] | None = None
-    indented_code = False
-    list_indents: list[int] = []
-    in_table = False
-    prev_blank = True
-    prev_paragraph = False
-    boundary_next = False
-    prev_start = None
-    offset = 0
-
-    for raw_line in text.split("\n"):
-        line = raw_line.removesuffix("\r")
-        stripped = line.strip()
-        is_code = False
-        boundary = boundary_next
-        boundary_next = False
-        paragraph = False
-        in_html = html_ends is not None
-
-        if in_html:
-            boundary = True
-            if html_ends and any(end in line.lower() for end in html_ends):
-                html_ends = None
-                boundary_next = True
-            elif not html_ends and not stripped:
-                html_ends = None
-        elif fence_char is not None:
-            is_code = True
-            fence = _GITLAB_FENCE_RE.match(line)
-            if (fence and fence.group(1)[0] == fence_char and len(fence.group(1)) >= fence_size
-                    and not line[fence.end():].strip()):
-                fence_char = None
-                fence_size = 0
-        else:
-            fence = _GITLAB_FENCE_RE.match(line)
-            if fence and not (fence.group(1)[0] == "`" and "`" in line[fence.end():]):
-                marker = fence.group(1)
-                fence_char, fence_size = marker[0], len(marker)
-                is_code = True
-                boundary = True
-
-        if not in_html and not is_code and fence_char is None:
-            indent = 0
-            for char in line:
-                if char == " ":
-                    indent += 1
-                elif char == "\t":
-                    indent += 4 - (indent % 4)
-                else:
-                    break
-
-            if stripped:
-                while list_indents and indent < list_indents[-1]:
-                    list_indents.pop()
-            base_indent = list_indents[-1] if list_indents else 0
-            relative_indent = indent - base_indent
-
-            if indented_code:
-                if not stripped:
-                    is_code = True
-                elif relative_indent >= 4:
-                    is_code = True
-                else:
-                    indented_code = False
-
-            if (not is_code and not indented_code and stripped and prev_blank
-                    and relative_indent >= 4):
-                indented_code = True
-                is_code = True
-                boundary = True
-
-            html_block = None
-            if not is_code and stripped and relative_indent <= 3:
-                html_block = _gitlab_html_block_ends(line.lstrip(" \t"))
-            if html_block is not None:
-                in_html = True
-                boundary = True
-                in_table = False
-                if not html_block:
-                    html_ends = html_block
-                elif any(end in line.lstrip(" \t")[1:].lower() for end in html_block):
-                    boundary_next = True
-                else:
-                    html_ends = html_block
-            elif not is_code:
-                list_match = _GITLAB_LIST_RE.match(line)
-                is_list_item = bool(list_match) and relative_indent <= 3
-                single_line_block = False
-                if not stripped:
-                    boundary = True
-                    in_table = False
-                elif _is_gitlab_table_delimiter(line):
-                    boundary = True
-                    in_table = True
-                    if prev_start is not None and (not boundaries or boundaries[-1] != prev_start):
-                        boundaries.append(prev_start)
-                elif in_table and "|" in line and not (
-                        _GITLAB_ATX_RE.match(line) or _GITLAB_QUOTE_RE.match(line) or is_list_item):
-                    boundary = True
-                else:
-                    in_table = False
-                    single_line_block = bool(
-                        _GITLAB_ATX_RE.match(line) or _GITLAB_THEMATIC_RE.match(line)
-                        or (prev_paragraph and _GITLAB_SETEXT_RE.match(line)))
-                    if single_line_block:
-                        boundary = True
-                        boundary_next = True
-                    elif _GITLAB_QUOTE_RE.match(line):
-                        boundary = True
-                    else:
-                        paragraph = True
-                        if is_list_item:
-                            boundary = True
-
-                if is_list_item and not single_line_block:
-                    leading = len(list_match.group(1))
-                    marker = list_match.group(2)
-                    spaces = len(list_match.group(3))
-                    content_indent = leading + len(marker) + (spaces if 1 <= spaces <= 4 else 1)
-                    list_indents.append(content_indent)
-
-        code_by_start[offset] = is_code
-        if in_html:
-            html_starts.add(offset)
-        if boundary:
-            boundaries.append(offset)
-        prev_blank = not stripped
-        prev_paragraph = paragraph
-        prev_start = offset
-        offset += len(raw_line) + 1
-
-    return code_by_start, boundaries, html_starts
-
-
-def _gitlab_autolink_spans(text: str) -> tuple[list[int], list[int]]:
-    """Return the sorted start and end offsets of bare URLs that GitLab autolinks."""
-    spans = [(match.start(), match.end()) for match in _GITLAB_AUTOLINK_RE.finditer(text)]
-    return [start for start, _ in spans], [end for _, end in spans]
-
-
-def _in_gitlab_autolink(position: int, url_spans: tuple[list[int], list[int]]) -> bool:
-    """Return True when the offset sits inside an autolinked URL."""
-    starts, ends = url_spans
-    span_index = bisect_right(starts, position) - 1
-    return span_index >= 0 and position < ends[span_index]
-
-
-def _neutralize_gitlab_mentions(text: str) -> str:
-    """Disable GitLab notifications while leaving Markdown code spans untouched."""
-    if not text:
-        return text
-
-    tick_runs: dict[int, list[int]] = {}
-    for run in _GITLAB_TICK_RUN_RE.finditer(text):
-        tick_runs.setdefault(len(run.group()), []).append(run.start())
-
-    code_by_start, boundaries, html_starts = _gitlab_line_flags(text)
-    url_spans = _gitlab_autolink_spans(text)
-
-    output = []
-    index = 0
-    inline_ticks = 0
-    line_start = True
-    line_offset = 0
-
-    while index < len(text):
-        if text[index] == "\n":
-            output.append("\n")
-            index += 1
-            line_start = True
-            line_offset = index
-            continue
-
-        if line_start and not inline_ticks and code_by_start.get(index):
-            line_end = text.find("\n", index)
-            if line_end < 0:
-                line_end = len(text)
-            output.append(text[index:line_end])
-            index = line_end
-            line_start = False
-            continue
-
-        if text[index] == "`":
-            end = index + 1
-            while end < len(text) and text[end] == "`":
-                end += 1
-            ticks = end - index
-            if not inline_ticks:
-                backslashes = 0
-                while index - backslashes > 0 and text[index - backslashes - 1] == "\\":
-                    backslashes += 1
-                if backslashes % 2:
-                    output.append("`")
-                    index += 1
-                    line_start = False
-                    continue
-
-                runs = tick_runs.get(ticks)
-                # Backticks inside a raw HTML block are literal text, not code spans
-                if runs and line_offset not in html_starts:
-                    closer_index = bisect_left(runs, end)
-                    boundary_index = bisect_left(boundaries, end)
-                    boundary = boundaries[boundary_index] if boundary_index < len(boundaries) else len(text)
-                    if closer_index < len(runs) and runs[closer_index] < boundary:
-                        inline_ticks = ticks
-            elif ticks == inline_ticks:
-                inline_ticks = 0
-            output.append(text[index:end])
-            index = end
-            line_start = False
-            continue
-
-        if inline_ticks:
-            char = text[index]
-            output.append(char)
-            index += 1
-            line_start = char == "\n"
-            if line_start:
-                line_offset = index
-            continue
-
-        next_special = index + 1
-        while next_special < len(text) and text[next_special] not in "@`\n":
-            next_special += 1
-        search_start = index
-        while search_start and text[search_start - 1] == "_":
-            search_start -= 1
-        copied = index
-        for mention in _GITLAB_MENTION_RE.finditer(text, search_start, next_special):
-            if _in_gitlab_autolink(mention.start(), url_spans):
-                continue
-            output.append(text[copied:mention.end()])
-            output.append(_GITLAB_ZERO_WIDTH_SPACE)
-            copied = mention.end()
-        output.append(text[copied:next_special])
-        index = next_special
-        if index < len(text) and text[index] == "\n":
-            output.append("\n")
-            index += 1
-            line_start = True
-            line_offset = index
-        else:
-            line_start = False
-
-    return "".join(output)
 
 
 def _is_stale_file_update_error(error: GitlabUpdateError) -> bool:
@@ -682,6 +382,10 @@ class GitLabProvider(GitProvider):
         self.temp_comments = []
         self._published_inline_comment_bodies: list[str] = []
         self._submodule_cache: dict[tuple[str, str, str], list[dict]] = {}
+        # Expanded submodule path -> web address in the submodule's own project.
+        self._submodule_links: dict[str, str] = {}
+        # Submodule project path -> the web address GitLab reported when the project was resolved.
+        self._submodule_web_urls: dict[str, str] = {}
         self.pr_url = merge_request_url
         self._set_merge_request(merge_request_url)
         self.RE_HUNK_HEADER = re.compile(
@@ -902,6 +606,8 @@ class GitLabProvider(GitProvider):
                 get_logger().warning(f"[submodule] skipping {proj_path}: not an authorized sibling repository")
                 self._submodule_cache[key] = []
                 return []
+            if isinstance(web_url := getattr(proj, "web_url", None), str):
+                self._submodule_web_urls[proj_path] = web_url.rstrip("/")
             cmp = proj.repository_compare(old_sha, new_sha)
             if isinstance(cmp, dict):
                 diffs = cmp.get("diffs", []) or []
@@ -977,10 +683,20 @@ class GitLabProvider(GitProvider):
 
             get_logger().info(f"[submodule] {sub_path} url={repo_url} -> proj_path={proj_path}")
             sub_diffs = self._compare_submodule(proj_path, old_sha, new_sha)
+            # gitlab.url is the API address, which need not be the one people browse; it is only the fallback.
+            sub_web_url = self._submodule_web_urls.get(proj_path) or f"{self.gl.url}/{quote(proj_path, safe='/')}"
+            if sub_diffs:
+                self._submodule_links[sub_path] = f"{sub_web_url}/-/compare/{old_sha}...{new_sha}"
             for sd in sub_diffs:
                 sd_diff = sd.get("diff") or ""
                 sd_old = sd.get("old_path") or sd.get("a_path") or ""
                 sd_new = sd.get("new_path") or sd.get("b_path") or sd_old
+                if sd_new:
+                    # A file deleted by the bump only exists at the old commit.
+                    sd_sha = old_sha if sd.get("deleted_file") else new_sha
+                    self._submodule_links[f"{sub_path}/{sd_new}"] = (
+                        f"{sub_web_url}/-/blob/{sd_sha}/{quote(sd_new, safe='/')}"
+                    )
                 out.append({
                     "old_path": f"{sub_path}/{sd_old}" if sd_old else sub_path,
                     "new_path": f"{sub_path}/{sd_new}" if sd_new else sub_path,
@@ -1078,8 +794,6 @@ class GitLabProvider(GitProvider):
             return False
         return True
 
-    def supports_incremental_kind(self, kind: str) -> bool:
-        return kind in self._INCREMENTAL_ANCHOR_PREFIXES
 
     def supports_issue_reference_tickets(self) -> bool:
         return True
@@ -1186,12 +900,6 @@ class GitLabProvider(GitProvider):
         self._latest_commit_url = None
         self.id_project, self.id_mr = self._parse_merge_request_url(merge_request_url)
         self.mr = self._get_merge_request()
-        try:
-            # the versions endpoint is ordered newest-first, so the latest diff is the first entry
-            self.last_diff = self.mr.diffs.list(page=1, per_page=1, get_all=False)[0]
-        except IndexError as e:
-            get_logger().error(f"Could not get diff for merge request {self.id_mr}")
-            raise DiffNotFoundError(f"Could not get diff for merge request {self.id_mr}") from e
 
     # Match the most recent prior note for each incremental kind against any accepted identity,
     # then use its timestamp as the timeline anchor.
@@ -1982,8 +1690,18 @@ class GitLabProvider(GitProvider):
     def publish_description(self, pr_title: str, pr_body: str) -> None:
         try:
             if pr_title is not None:
-                self.mr.title = _neutralize_gitlab_mentions(pr_title)
-            self.mr.description = _neutralize_gitlab_mentions(pr_body)
+                # Neutralization can insert a zero-width space after @, so apply
+                # the 255-character title cap after that rewrite. An overlong AI
+                # title would fail the whole publish, including a body that fits.
+                pr_title = _neutralize_gitlab_mentions(pr_title)
+                pr_title = self.limit_title_characters(pr_title, MAX_PR_TITLE_GITLAB_LENGTH)
+                self.mr.title = pr_title
+            # Neutralization can grow the body the same way; cap after that
+            # rewrite so an overlong description cannot fail a title update.
+            pr_body = self.limit_description_characters(
+                _neutralize_gitlab_mentions(pr_body), MAX_PR_DESCRIPTION_GITLAB_LENGTH
+            )
+            self.mr.description = pr_body
             self.mr.save()
         except (GitlabError, RequestException) as e:
             get_logger().exception(f"Could not update merge request {self.id_mr} description: {e}")
@@ -2356,9 +2074,6 @@ class GitLabProvider(GitProvider):
     def should_publish_review_as_thread(self) -> bool:
         return _as_bool_setting(get_settings().get("GITLAB.PUBLISH_REVIEW_AS_THREAD", False))
 
-    def should_publish_improve_as_thread(self) -> bool:
-        return _as_bool_setting(get_settings().get("GITLAB.PUBLISH_IMPROVE_AS_THREAD", False))
-
     def should_reply_to_trigger_comment(self) -> bool:
         return _as_bool_setting(get_settings().get("GITLAB.REPLY_TO_TRIGGER_COMMENT", False))
 
@@ -2368,8 +2083,6 @@ class GitLabProvider(GitProvider):
     def supports_review_finding_state(self) -> bool:
         return True
 
-    def supports_code_suggestion_state(self) -> bool:
-        return True
 
     def _iter_code_suggestion_threads(self) -> Iterator[CodeSuggestionThread]:
         try:
@@ -2442,8 +2155,7 @@ class GitLabProvider(GitProvider):
         if is_temporary and not get_settings().config.publish_output_progress:
             get_logger().debug(f"Skipping publish_comment for temporary comment: {mr_comment}")
             return None
-        mr_comment = self.limit_output_characters(
-            _neutralize_gitlab_mentions(mr_comment), self.max_comment_chars)
+        note_body = self._publishable_note(mr_comment)
         # Reply to the triggering GitLab discussion only when explicitly enabled and available.
         if (not is_temporary and self.should_reply_to_trigger_comment()
                 and (comment_id := get_settings().get("comment_id", ""))):
@@ -2456,7 +2168,7 @@ class GitLabProvider(GitProvider):
         # thread (discussion) instead of a plain note. Temporary progress comments are never threaded.
         if as_thread and not is_temporary:
             try:
-                discussion = self.mr.discussions.create({'body': mr_comment})
+                discussion = self.mr.discussions.create({'body': note_body})
             except (GitlabError, RequestException) as e:
                 get_logger().warning(f"Failed to publish comment as a thread, falling back to a note: {e}")
             else:
@@ -2468,14 +2180,22 @@ class GitLabProvider(GitProvider):
                 except (GitlabError, RequestException, KeyError, IndexError, TypeError) as e:
                     get_logger().warning(f"Published review thread but failed to fetch its note: {e}")
                     return None
-        comment = self.mr.notes.create({'body': mr_comment})
+        comment = self.mr.notes.create({'body': note_body})
         if is_temporary:
             self.temp_comments.append(comment)
         return comment
 
     def edit_comment(self, comment, body: str):
-        body = self.limit_output_characters(_neutralize_gitlab_mentions(body), self.max_comment_chars)
-        self.mr.notes.update(comment.id,{'body': body} )
+        self.mr.notes.update(comment.id, {'body': self._publishable_note(body)})
+
+    def _publishable_note(self, body: str) -> str:
+        text, marker = split_review_state_marker(body)
+        text = _neutralize_gitlab_mentions(text)
+        if not marker:
+            return self.limit_output_characters(text, self.max_comment_chars)
+        # the state marker is hidden and must stay byte for byte, or the next run sees changed findings
+        text = self.limit_output_characters(text, max(self.max_comment_chars - len(marker) - 3, 0))
+        return "\n\n".join(part for part in (text, marker) if part) + "\n"
 
     def unresolve_comment_thread(self, comment):
         try:
@@ -2793,7 +2513,7 @@ class GitLabProvider(GitProvider):
         return comments
 
     def reply_to_comment_from_comment_id(self, comment_id: int, body: str):
-        body = self.limit_output_characters(_neutralize_gitlab_mentions(body), self.max_comment_chars)
+        body = self._publishable_note(body)
         discussion = self.mr.discussions.get(comment_id)
         return discussion.notes.create({'body': body})
 
@@ -2842,7 +2562,8 @@ class GitLabProvider(GitProvider):
         if body and body not in recent:
             recent.append(body)
 
-    def _record_if_unconfirmed_suggestion_write(self, error, body, store, body_fp, code_fp, as_draft) -> bool:
+    @staticmethod
+    def _suggestion_write_may_have_landed(error) -> bool:
         if isinstance(error, (ConnectTimeout, InvalidHeader, InvalidSchema, InvalidURL, MissingSchema)):
             return False  # The request never reached GitLab.
         if isinstance(error, RequestsConnectionError):
@@ -2856,7 +2577,10 @@ class GitLabProvider(GitProvider):
         status = getattr(error, "response_code", None)
         if status is None:
             status = getattr(getattr(error, "response", None), "status_code", None)
-        if isinstance(status, int) and 400 <= status < 500 and status != 408:
+        return not (isinstance(status, int) and 400 <= status < 500 and status != 408)
+
+    def _record_if_unconfirmed_suggestion_write(self, error, body, store, body_fp, code_fp, as_draft) -> bool:
+        if not self._suggestion_write_may_have_landed(error):
             return False
         get_logger().warning(
             f"GitLab did not confirm suggestion creation for MR {self.id_mr}; "
@@ -2931,6 +2655,42 @@ class GitLabProvider(GitProvider):
                                                         original_suggestion, store, body_fp, code_fp)
             return created
 
+    def _post_file_level_fallback(self, as_draft: bool, body_fallback: str, diff, target_file) -> None:
+        """Post the general file note as a resolvable file-level thread (position_type 'file').
+
+        The notes endpoint ignores a position, so a note posted there is standalone and cannot be
+        resolved. If GitLab rejects the file position (e.g. an older self-managed version), post the
+        plain note instead. Only a failure that cannot have created the thread (a 4xx, or one before
+        the request reached GitLab) falls back; any other propagates so the caller does not post a
+        duplicate."""
+        new_path = target_file.filename
+        file_position = {
+            'base_sha': diff.base_commit_sha,
+            'start_sha': diff.start_commit_sha,
+            'head_sha': diff.head_commit_sha,
+            'position_type': 'file',
+            'new_path': new_path,
+            'old_path': getattr(target_file, 'old_filename', None) or new_path,
+        }
+        try:
+            if as_draft:
+                self.mr.draft_notes.create({'note': body_fallback, 'position': file_position})
+            else:
+                self.mr.discussions.create({'body': body_fallback, 'position': file_position})
+        except (GitlabError, RequestException) as error:
+            if self._suggestion_write_may_have_landed(error):
+                raise
+            get_logger().debug(f"File-level position not accepted for {new_path} in MR {self.id_mr}; "
+                               f"posting a plain note: {error}")
+            if as_draft:
+                self.mr.draft_notes.create({'note': body_fallback})
+            else:
+                self.mr.notes.create({'body': body_fallback})
+        if as_draft:
+            self._code_suggestion_draft_queued = True
+        else:
+            self._remember_published_inline_comment_body(body_fallback)
+
     def _create_suggestion_note(self, as_draft: bool, body: str, pos_obj: dict, diff, target_file,
                                 relevant_file: str, original_suggestion, store, body_fp, code_fp) -> bool:
         """Creates the anchored suggestion comment, falling back to a general file note if GitLab
@@ -2938,7 +2698,14 @@ class GitLabProvider(GitProvider):
         attempt succeeded."""
         try:
             if as_draft:
-                self.mr.draft_notes.create({'note': body, 'position': pos_obj})
+                draft = self.mr.draft_notes.create({'note': body, 'position': pos_obj})
+                if self._is_unanchored_line_draft(draft):
+                    # draft_notes.create accepts a line position outside the diff (line_code null) where
+                    # discussions.create returns 400; bulk_publish then fails on it or leaves it pending.
+                    self._delete_unanchored_draft(draft)
+                    # A 4xx keeps _record_if_unconfirmed_suggestion_write from treating this as a landed write.
+                    raise GitlabCreateError("GitLab could not anchor the draft note to a diff line",
+                                            response_code=400)
                 self._code_suggestion_draft_queued = True
             else:
                 self.mr.discussions.create({'body': body, 'position': pos_obj})
@@ -2988,8 +2755,9 @@ class GitLabProvider(GitProvider):
                 diff_patch = difflib.unified_diff(old_code_snippet.split('\n'),
                                             new_code_snippet.split('\n'), n=999)
                 patch_orig = "\n".join(diff_patch)
-                patch = "\n".join(patch_orig.splitlines()[5:]).strip('\n')
-                diff_code = f"\n\n```diff\n{patch.rstrip()}\n```"
+                patch = "\n".join(split_diff_lines(patch_orig)[5:]).strip('\n').rstrip(" \t\r\n")
+                fence = get_suggestion_fence(patch)
+                diff_code = f"\n\n{fence}diff\n{patch}\n{fence}"
                 body_fallback += diff_code
                 body_fallback = _neutralize_gitlab_mentions(body_fallback)
 
@@ -2999,21 +2767,9 @@ class GitLabProvider(GitProvider):
                 # A review finding's markers let the reviewer verify this note and skip it on the next run.
                 body_fallback = body_with_carried_markers(
                     body_fallback, body, getattr(self, "max_comment_chars", None))
-                # Create a general note on the file in the MR
-                fallback_position = {
-                    'base_sha': diff.base_commit_sha,
-                    'start_sha': diff.start_commit_sha,
-                    'head_sha': diff.head_commit_sha,
-                    'position_type': 'text',
-                    'file_path': f'{target_file.filename}',
-                }
+                # Post a resolvable file-level thread; a plain note is the fallback (see _post_file_level_fallback)
                 fallback_create_attempted = True
-                if as_draft:
-                    self.mr.draft_notes.create({'note': body_fallback, 'position': fallback_position})
-                    self._code_suggestion_draft_queued = True
-                else:
-                    self.mr.notes.create({'body': body_fallback, 'position': fallback_position})
-                    self._remember_published_inline_comment_body(body_fallback)
+                self._post_file_level_fallback(as_draft, body_fallback, diff, target_file)
                 get_logger().debug(f"Created fallback comment in MR {self.id_mr} with position {pos_obj}")
                 if store is not None:
                     store.add(body_fp)
@@ -3050,13 +2806,51 @@ class GitLabProvider(GitProvider):
             return None
         return latest_diff
 
+    @staticmethod
+    def _is_unanchored_line_draft(draft) -> bool:
+        if getattr(draft, 'line_code', '') is not None:
+            return False
+        position = getattr(draft, 'position', None)
+        return isinstance(position, dict) and (position.get('new_line') is not None
+                                               or position.get('old_line') is not None)
+
+    def _delete_unanchored_draft(self, draft) -> bool:
+        try:
+            draft.delete()
+            return True
+        except (GitlabError, RequestException) as e:
+            get_logger().error(f"Could not delete unanchored draft note {getattr(draft, 'id', None)} in MR "
+                               f"{self.id_mr}; it may stay pending: {e}")
+            return False
+
+    def _remember_published_draft(self, draft) -> None:
+        body = getattr(draft, "note", "") or ""
+        if body:
+            self._remember_published_inline_comment_body(body)
+
     def _publish_suggestion_drafts(self, pending) -> None:
-        if pending:
+        # Drafts GitLab could not anchor never publish, so drop them rather than record them as published.
+        unanchored = [draft for draft in pending if self._is_unanchored_line_draft(draft)]
+        all_deleted = all([self._delete_unanchored_draft(draft) for draft in unanchored])
+        pending = [draft for draft in pending if draft not in unanchored]
+        if not pending:
+            return
+        if all_deleted:
             self.mr.draft_notes.bulk_publish()
             for draft in pending:
-                body = getattr(draft, "note", "") or ""
-                if body:
-                    self._remember_published_inline_comment_body(body)
+                self._remember_published_draft(draft)
+            return
+        # bulk_publish would include the undeletable draft, and GitLab before 19.6 fails the whole batch on it.
+        first_error = None
+        for draft in pending:
+            try:
+                draft.publish()
+            except (GitlabError, RequestException) as e:
+                first_error = first_error or e
+                continue
+            self._remember_published_draft(draft)
+        if first_error is not None:
+            raise first_error
 
     def publish_code_suggestions(self, code_suggestions: list) -> bool:
         # Runs first so the fingerprints it frees are in the store before any dedup lookup.
@@ -3152,9 +2946,9 @@ class GitLabProvider(GitProvider):
                     if relevant_line_in_file is None:
                         get_logger().warning(f"Skipping suggestion: no source line for '{relevant_file}'")
                         continue
-                    # Keep the existing fallback path for anchors outside the diff. GitLab will
-                    # reject the optimistic addition position and _create_suggestion_note will
-                    # publish the general file note instead.
+                    # Keep the existing fallback path for anchors outside the diff. GitLab rejects
+                    # the optimistic addition position (a draft comes back without a line_code) and
+                    # _create_suggestion_note publishes the general file note instead.
                     source_line_no = -1
                     target_line_no = relevant_lines_start + 1
                     found = True
@@ -3826,19 +3620,15 @@ class GitLabProvider(GitProvider):
         relevant_line_start, relevant_line_end = self._normalize_line_range(
             relevant_line_start, relevant_line_end
         )
+        # A file expanded from a submodule is not in this project, so link into the submodule's own.
+        link = getattr(self, "_submodule_links", {}).get(relevant_file) or (
+            f"{project_web_url}/-/blob/{quote(self.mr.source_branch)}/{encoded_file}?ref_type=heads"
+        )
         if relevant_line_start == -1:
-            link = f"{project_web_url}/-/blob/{quote(self.mr.source_branch)}/{encoded_file}?ref_type=heads"
-        elif relevant_line_end:
-            link = (
-                f"{project_web_url}/-/blob/{quote(self.mr.source_branch)}/{encoded_file}?ref_type=heads"
-                f"#L{relevant_line_start}-{relevant_line_end}"
-            )
-        else:
-            link = (
-                f"{project_web_url}/-/blob/{quote(self.mr.source_branch)}/{encoded_file}?ref_type=heads"
-                f"#L{relevant_line_start}"
-            )
-        return link
+            return link
+        if relevant_line_end:
+            return f"{link}#L{relevant_line_start}-{relevant_line_end}"
+        return f"{link}#L{relevant_line_start}"
 
 
     #Clone related

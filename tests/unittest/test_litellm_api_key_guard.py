@@ -5,7 +5,7 @@ import atexit
 import inspect
 import json
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import unquote, urlparse
@@ -14,6 +14,7 @@ import httpx
 import litellm
 import openai
 import pytest
+from dynaconf import Dynaconf
 
 import pr_agent.algo.ai_handlers.litellm_ai_handler as litellm_handler
 from pr_agent.algo.ai_handlers import litellm_helpers
@@ -4290,6 +4291,28 @@ async def test_azure_environment_base_keeps_environment_version_in_azure_mode(mo
     assert kwargs["api_version"] == "azure-environment-version"
 
 
+@pytest.mark.parametrize(
+    ("api_type", "model"),
+    (("azure", "azure/gpt-4o"), ("azure", "gpt-4o"), (None, "openai/gpt-4o")),
+)
+@pytest.mark.asyncio
+async def test_date_shaped_api_version_from_environment_is_sent_as_text(monkeypatch, api_type, model):
+    # Read the value the way config_loader does: an unquoted date-shaped version is a TOML date.
+    monkeypatch.setenv("OPENAI__API_VERSION", "2024-06-01")
+    api_version = Dynaconf(envvar_prefix=False, load_dotenv=False).get("OPENAI.API_VERSION")
+    assert isinstance(api_version, date)
+    overrides = {
+        "OPENAI.API_TYPE": api_type,
+        "OPENAI.API_BASE": "https://configured.example",
+        "OPENAI.API_VERSION": api_version,
+    }
+    monkeypatch.setattr(litellm_handler, "get_settings", lambda: _make_settings(overrides))
+
+    kwargs = await _call(LiteLLMAIHandler(), model)
+
+    assert kwargs["api_version"] == "2024-06-01"
+
+
 @pytest.mark.asyncio
 async def test_azure_ad_endpoint_keeps_configured_api_version(monkeypatch):
     overrides = {
@@ -5912,6 +5935,7 @@ async def test_openai_sdk_request_blocks_residual_organization_and_headers(monke
         "openrouter/model",
         "deepseek/model",
         "groq/model",
+        "opencode_go/deepseek-v4.1-flash",
         "gpt-5-pro",
         "azure/codex-mini",
         "azure/responses/custom-deployment",
@@ -5941,6 +5965,7 @@ async def test_raw_http_request_rejects_residual_headers_without_omit_values(mon
         "openrouter/model",
         "deepseek/model",
         "groq/model",
+        "opencode_go/deepseek-v4.1-flash",
         "gpt-5-pro",
         "azure/codex-mini",
         "azure/responses/custom-deployment",
@@ -7592,7 +7617,7 @@ def header_only_native_auth(monkeypatch):
 
 
 @pytest.mark.parametrize("route", (
-    "neosantara", "tensormesh", "parasail", "meta", "pinstripes",
+    "neosantara", "tensormesh", "parasail", "empiriolabs", "meta", "pinstripes",
     "xai", "ragflow", "ragflow_agent", "azure_ai", "azure_ai_key",
 ))
 @pytest.mark.parametrize("entrypoint", ("chat", "probe"))
@@ -7693,9 +7718,7 @@ def test_json_responses_native_config_contract():
         "cortecs", "prism", "sail", "coralbricks", "inferenceapis", "aiand", "openinfer",
         "refuseless", "zerogpu",
     }
-    # Pinned native HTTP client selection rejects this registry-only provider
-    # before authentication; do not claim transport coverage for that path.
-    assert providers - {provider.value for provider in litellm.LlmProviders} == {"empiriolabs"}
+    assert providers <= {provider.value for provider in litellm.LlmProviders}
     for provider in providers:
         # The native manager checks Python overrides before the JSON registry.
         selected = ProviderConfigManager.get_provider_responses_api_config(provider, model="test-model")

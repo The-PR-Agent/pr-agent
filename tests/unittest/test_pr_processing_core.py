@@ -859,6 +859,78 @@ def test_multi_packing_clips_with_exact_single_patch_count(monkeypatch, stored_t
     assert observed_counts == [100]
 
 
+@pytest.mark.parametrize("add_line_numbers", [False, True])
+def test_multi_packing_skips_clipped_context_to_review_later_files(monkeypatch, add_line_numbers):
+    handler = pr_processing.TokenHandler(model="gpt-4o")
+    monkeypatch.setitem(get_settings().config, "large_patch_policy", "clip")
+    context = "".join(f" IDS_{index} = {list(range(100))!r}\n" for index in range(3))
+    patches = {
+        "large.py": f"@@ -1,4 +1,4 @@\n{context}-enabled = False\n+enabled = True\n",
+        "small.py": "@@ -1 +1,40 @@\n-old = True\n" + "".join(f"+value_{i} = {i}\n" for i in range(40)),
+    }
+    file_dict = {}
+    for filename, patch in patches.items():
+        if add_line_numbers:
+            patch = pr_processing.decouple_and_convert_to_hunks_with_lines_numbers(
+                patch, FilePatchInfo("", "", patch, filename, edit_type=EDIT_TYPE.MODIFIED),
+            )
+        else:
+            patch = f"\n\n## File: '{filename}'\n\n{patch}"
+        file_dict[filename] = {"patch": patch, "tokens": handler.count_tokens(patch)}
+
+    result = pr_processing._pack_pr_multi_diffs(
+        file_dict, handler, 1, False, 600, return_coverage=True,
+    )
+
+    assert len(result.chunks) == 1
+    assert "small.py" in result.chunks[0]
+    assert "value_39" in result.chunks[0]
+    assert "large.py" not in result.chunks[0]
+    assert result.remaining_files_list == ["large.py"]
+    assert result.partial_files_list == []
+    assert handler.count_tokens(result.chunks[0]) <= 600
+
+
+@pytest.mark.parametrize("include_context", [False, True])
+def test_multi_packing_does_not_count_clipped_metadata_as_source(monkeypatch, include_context):
+    monkeypatch.setitem(get_settings().config, "large_patch_policy", "clip")
+    file = FilePatchInfo(
+        "context\nold\n", "context\nnew\n", "@@ -1,2 +1,2 @@\n context\n-old\n+new\n", "large.py",
+        edit_type=EDIT_TYPE.MODIFIED,
+        ai_file_summary={"long_summary": "+Summary\n@@ -1 +1 @@\n+Example"},
+    )
+    patch = pr_processing.decouple_and_convert_to_hunks_with_lines_numbers(file.patch, file)
+    patch = pr_processing.add_ai_summary_top_patch(file, patch)
+    end = patch.index("\n2 +new" if include_context else "\n@@ -1,2")
+    clipped = patch[:end] + "\n...(truncated)"
+    monkeypatch.setattr(pr_processing, "clip_tokens", lambda *args, **kwargs: clipped)
+
+    result = pr_processing._pack_pr_multi_diffs(
+        {"large.py": {"patch": patch, "tokens": 1_000}},
+        CharacterTokenHandler(), 1, False, 200, return_coverage=True,
+    )
+
+    assert result.chunks == []
+    assert result.remaining_files_list == ["large.py"]
+    assert result.partial_files_list == []
+
+
+@pytest.mark.parametrize("change", ["+added", "1 +added", "-removed"])
+def test_multi_packing_retains_clipped_additions_and_deletions(monkeypatch, change):
+    monkeypatch.setitem(get_settings().config, "large_patch_policy", "clip")
+    clipped = f"## File: 'large.py'\n@@ -1 +1 @@\n{change}\n...(truncated)"
+    monkeypatch.setattr(pr_processing, "clip_tokens", lambda *args, **kwargs: clipped)
+
+    result = pr_processing._pack_pr_multi_diffs(
+        {"large.py": {"patch": clipped + "\n+unseen", "tokens": 1_000}},
+        CharacterTokenHandler(), 1, False, 200, return_coverage=True,
+    )
+
+    assert result.chunks == [clipped]
+    assert result.remaining_files_list == []
+    assert result.partial_files_list == ["large.py"]
+
+
 def test_multi_packing_reports_only_emitted_clipped_files_in_source_order(monkeypatch):
     settings = get_settings()
     monkeypatch.setitem(settings.config, "large_patch_policy", "clip")
@@ -926,7 +998,9 @@ def test_fresh_and_prepared_multi_diffs_fit_the_same_rendered_boundary(monkeypat
     limit = handler.prompt_tokens + input_budget + reserve
     if clip_patch:
         monkeypatch.setitem(get_settings().config, "large_patch_policy", "clip")
-        monkeypatch.setattr(pr_processing, "clip_tokens", lambda patch, *args, **kwargs: "clipped")
+        monkeypatch.setattr(
+            pr_processing, "clip_tokens", lambda patch, *args, **kwargs: patch.split("\n__old hunk__", 1)[0],
+        )
     monkeypatch.setattr(token_budget, "get_max_tokens", lambda model, ignore_max_model_tokens=False: limit)
     monkeypatch.setattr(pr_processing, "sort_files_by_main_languages", lambda langs, files: [{"files": files}])
     monkeypatch.setattr(pr_processing, "extend_patch", lambda original, patch, *args, **kwargs: patch)
@@ -951,7 +1025,7 @@ def test_fresh_and_prepared_multi_diffs_fit_the_same_rendered_boundary(monkeypat
     assert prepared_chunks.remaining_files_list == []
     assert prepared_chunks.partial_files_list == (list(prepared.file_dict) if clip_patch else [])
     if clip_patch:
-        assert len(chunks) == 1
+        assert len(chunks) == len(files)
     else:
         assert len(chunks) > 1
     assert all(handler.prompt_tokens + handler.count_tokens(chunk) + reserve <= limit for chunk in chunks)
@@ -2052,7 +2126,7 @@ def test_get_pr_multi_diffs_clips_large_patch_with_legacy_and_dynamic_reserve(
 
     def clip_patch(patch, token_budget, **kwargs):
         clip_budgets.append(token_budget)
-        return "clipped patch"
+        return patch.split("\n+", 1)[0]
 
     monkeypatch.setattr(pr_processing, "clip_tokens", clip_patch)
 
@@ -2069,7 +2143,7 @@ def test_get_pr_multi_diffs_clips_large_patch_with_legacy_and_dynamic_reserve(
             **reserve_kwargs,
         )
 
-        assert diffs == ["clipped patch"]
+        assert diffs == ["## File: 'large.py'\n\n@@ -1 +1 @@\n-old"]
         expected_reserve = reserve if reserve is not None else pr_processing.OUTPUT_BUFFER_TOKENS_SOFT_THRESHOLD
         assert clip_budgets == [context_limit - expected_reserve - token_handler.prompt_tokens]
     finally:

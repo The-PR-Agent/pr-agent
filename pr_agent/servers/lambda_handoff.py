@@ -165,6 +165,8 @@ async def _run_github_handoff(handoff: dict) -> dict:
         context["installation_id"] = body.get("installation", {}).get("id")
         context["settings"] = copy.deepcopy(global_settings)
         context["git_provider"] = {}
+        # Apply the final trusted Host policy after any external settings load.
+        context["authenticated_provider_settings"] = {"github.deployment_type": "app"}
         await github_app.handle_request(
             body,
             event=headers.get("x-github-event"),
@@ -186,6 +188,6 @@ async def _run_gitlab_handoff(handoff: dict) -> dict:
         # webhook already authenticated it; restore credentials by reference.
         context["settings"] = copy.deepcopy(global_settings)
         log_context = {"server_type": "gitlab_app"}
-        await gitlab_webhook.restore_gitlab_handoff_auth(handoff.get("gitlab_auth"), log_context)
+        await gitlab_webhook.restore_gitlab_handoff_auth(handoff.get("gitlab_auth"), log_context, body=body)
         await gitlab_webhook.process_gitlab_event(body, log_context)
     return {}
