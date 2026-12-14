@@ -2,6 +2,8 @@ import asyncio
 import copy
 import json
 import os
+import signal
+import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -675,7 +677,7 @@ def _action_settings_scope():
         yield
 
 
-async def _run_action_and_drain():
+async def _run_action_and_drain(action_finished=None):
     """
     Run the action, then flush litellm's deferred callbacks before the loop closes.
 
@@ -692,6 +694,8 @@ async def _run_action_and_drain():
             try:
                 await run_action()
             finally:
+                if action_finished is not None:
+                    action_finished.set()
                 if litellm_callbacks_registered():
                     await drain_litellm_callbacks(
                         get_settings().litellm.get(
@@ -706,11 +710,65 @@ async def _run_action_and_drain():
         raise SystemExit(1)
 
 
+async def _run_action_with_signals(*, handle_sigint=False):
+    # Leave caller-owned signal handlers alone, and only register in the main thread.
+    if threading.current_thread() is not threading.main_thread():
+        await _run_action_and_drain()
+        return
+
+    signals = (signal.SIGTERM, signal.SIGINT) if handle_sigint else (signal.SIGTERM,)
+    previous_handlers = {signum: signal.getsignal(signum) for signum in signals}
+    previous_handlers = {
+        signum: handler for signum, handler in previous_handlers.items()
+        if handler is not None and (signum != signal.SIGTERM or handler == signal.SIG_DFL)
+    }
+    if not previous_handlers:
+        await _run_action_and_drain()
+        return
+
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    action_finished = asyncio.Event()
+    exit_signal = None
+
+    def cancel_action():
+        # Do not interrupt teardown, even if the action finished after the signal arrived.
+        if not action_finished.is_set() and not task.cancelling():
+            task.cancel()
+
+    def terminate(signum, _frame):
+        nonlocal exit_signal
+        first_signal = exit_signal is None
+        # Preserve the SIGTERM exit status when both signals are received.
+        if first_signal or signum == signal.SIGTERM:
+            exit_signal = signum
+        if first_signal:
+            loop.call_soon_threadsafe(cancel_action)
+
+    try:
+        for signum in previous_handlers:
+            signal.signal(signum, terminate)
+        await _run_action_and_drain(action_finished)
+    except (asyncio.CancelledError, SystemExit):
+        if exit_signal is None:
+            raise
+    finally:
+        for signum, handler in previous_handlers.items():
+            signal.signal(signum, handler)
+
+    if exit_signal == signal.SIGINT:
+        raise KeyboardInterrupt
+    if exit_signal is not None:
+        raise SystemExit(128 + exit_signal)
+
+
 def main():
     # github_app is no longer imported here, so its JSON logging setup does not
     # run; configure logging explicitly so the level and analytics filter work.
     setup_logger(level=get_settings().get("CONFIG.LOG_LEVEL", "INFO"))
-    asyncio.run(_run_action_and_drain())
+    # Coordinate the default SIGINT behavior with SIGTERM without replacing a caller's custom handler.
+    handle_sigint = signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    asyncio.run(_run_action_with_signals(handle_sigint=handle_sigint))
 
 
 if __name__ == '__main__':
