@@ -342,9 +342,27 @@ def _should_retry_same_model(exc: BaseException) -> bool:
     return isinstance(exc, openai.APIError)
 
 
+def _provider_error(exc: BaseException) -> BaseException:
+    """The provider's own error behind a stream that failed before its first chunk, else exc itself.
+
+    A lazily opened stream sends the request on its first read, so LiteLLM wraps a 429, a 5xx, a
+    connection error or a timeout there in a MidStreamFallbackError. With nothing streamed yet, the
+    request is judged like an unstreamed one. An error after data has streamed stays wrapped.
+    """
+    if (
+        isinstance(exc, MidStreamFallbackError)
+        and exc.is_pre_first_chunk
+        and not exc.generated_content
+        and exc.original_exception is not None
+    ):
+        return exc.original_exception
+    return exc
+
+
 def _is_rejected_request(exc: BaseException) -> bool:
     """A 429, a 5xx answer or a connection error, worth replaying after a wait. A 200 that failed to
     parse also reaches here as a 5xx or APIConnectionError, but with no answer and no transport error."""
+    exc = _provider_error(exc)
     if not isinstance(exc, openai.APIError):
         return False
     if isinstance(exc, (openai.APITimeoutError, MidStreamFallbackError)):
@@ -365,7 +383,7 @@ def _is_rejected_request(exc: BaseException) -> bool:
 
 def _retry_after_seconds(exc: BaseException) -> float | None:
     """A finite, positive Retry-After of at most MAX_RETRY_AFTER_SECONDS, in seconds, or None."""
-    headers = getattr(exc, "litellm_response_headers", None)
+    headers = getattr(_provider_error(exc), "litellm_response_headers", None)
     if not headers:
         return None
     value = next((v for k, v in headers.items() if k.lower() == "retry-after"), None)

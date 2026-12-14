@@ -7,11 +7,17 @@ malformed num_retries is ignored rather than raised — it is read on the reques
 an escaping ValueError would be wrapped and retried as an API error.
 """
 
+import datetime
+
 import httpx
 import litellm
 import openai
 import pytest
 from litellm.exceptions import MidStreamFallbackError
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.llms.vertex_ai.common_utils import VertexAIError
+from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
 from tenacity import RetryCallState
 
 from pr_agent.algo.ai_handlers.litellm_ai_handler import (
@@ -81,6 +87,41 @@ def _retry_state(error, attempt_number=1):
     state.attempt_number = attempt_number
     state.set_exception((type(error), error, None))
     return state
+
+
+def _vertex_error(status, headers=None):
+    # What LiteLLM's Vertex Gemini make_call raises when the provider answers a stream request with an error.
+    headers = httpx.Headers({"content-type": "application/json", **(headers or {})})
+    return VertexAIError(status_code=status, message="fake", headers=headers)
+
+
+async def _streamed_error(failure, partial=None):
+    """Read a LiteLLM stream whose request goes out on the first read, and return the error it raises.
+
+    Without partial, the request itself fails (make_call raises), before any chunk. With partial, that text
+    streams first and then the failure is raised.
+    """
+    async def chunks():
+        yield ModelResponseStream(choices=[StreamingChoices(delta=Delta(content=partial))])
+        raise failure
+
+    async def make_call(client=None):
+        if partial is None:
+            raise failure
+        return chunks()
+
+    logging_obj = Logging(
+        model="gemini-x", messages=[], stream=True, call_type="acompletion",
+        start_time=datetime.datetime.now(), litellm_call_id="test", function_id="test",
+    )
+    stream = CustomStreamWrapper(
+        completion_stream=None, model="gemini-x", logging_obj=logging_obj, custom_llm_provider="vertex_ai",
+        make_call=make_call,
+    )
+    with pytest.raises(openai.APIError) as caught:
+        async for _ in stream:
+            pass
+    return caught.value
 
 
 class TestShouldRetrySameModel:
@@ -251,4 +292,56 @@ class TestSameModelRetrySchedule:
     def test_timeout_keeps_model_retries(self, num_retries):
         get_settings().set("config.num_retries", num_retries)
         stops = [_stop_same_model_retries(_retry_state(_timeout_error(), n)) for n in range(1, 8)]
+        assert stops.index(True) + 1 == MODEL_RETRIES
+
+
+_REQUEST = httpx.Request("POST", "http://model.invalid")
+
+
+class TestStreamedRejections:
+    """A lazily opened stream raises its request's error on the first read, wrapped in MidStreamFallbackError."""
+
+    @pytest.mark.parametrize("failure", [
+        pytest.param(_vertex_error(429, {"retry-after": "5"}), id="429"),
+        pytest.param(_vertex_error(500), id="500"),
+        pytest.param(_vertex_error(503), id="503"),
+        pytest.param(httpx.ReadError("connection reset", request=_REQUEST), id="connection-error"),
+    ])
+    async def test_rejected_before_first_chunk(self, failure):
+        error = await _streamed_error(failure)
+        assert isinstance(error, MidStreamFallbackError) and error.is_pre_first_chunk
+        assert _should_retry_same_model(error) is True
+        assert _is_rejected_request(error) is True
+
+    @pytest.mark.parametrize("failure,partial", [
+        pytest.param(httpx.ReadTimeout("slow", request=_REQUEST), None, id="timeout"),
+        # A first chunk that fails to parse: no answer and no transport error behind it.
+        pytest.param(ValueError("unparsable chunk"), None, id="unparsed-before-first-chunk"),
+        pytest.param(httpx.ReadError("connection reset", request=_REQUEST), "```yaml\n", id="after-data"),
+    ])
+    async def test_not_rejected(self, failure, partial):
+        error = await _streamed_error(failure, partial)
+        assert isinstance(error, MidStreamFallbackError)
+        assert _is_rejected_request(error) is False
+
+    def test_wrapper_without_original_is_not_rejected(self):
+        error = MidStreamFallbackError("cut off", model="m", llm_provider="vertex_ai", is_pre_first_chunk=True)
+        assert _is_rejected_request(error) is False
+
+    async def test_rate_limit_waits_retry_after(self):
+        error = await _streamed_error(_vertex_error(429, {"retry-after": "5"}))
+        assert _retry_after_seconds(error) == 5.0
+        assert _same_model_retry_wait(_retry_state(error)) == 5.0
+
+    async def test_rejected_request_stops_after_num_retries(self):
+        get_settings().set("config.num_retries", 6)
+        error = await _streamed_error(_vertex_error(503))
+        stops = [_stop_same_model_retries(_retry_state(error, n)) for n in range(1, 9)]
+        assert stops.index(True) + 1 == 7
+
+    async def test_error_after_data_is_replayed_once_at_once(self):
+        get_settings().set("config.num_retries", 6)
+        error = await _streamed_error(httpx.ReadError("connection reset", request=_REQUEST), "```yaml\n")
+        assert _same_model_retry_wait(_retry_state(error)) == 0
+        stops = [_stop_same_model_retries(_retry_state(error, n)) for n in range(1, 9)]
         assert stops.index(True) + 1 == MODEL_RETRIES
