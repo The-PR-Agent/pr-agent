@@ -191,7 +191,8 @@ class TestVerbDetection:
 # ---------------------------------------------------------------------------
 class TestPathPrUrl:
     @pytest.mark.asyncio
-    async def test_pr_url_runs_handle_request_and_returns_artifact(self, monkeypatch, restore_settings):
+    @pytest.mark.parametrize("handler", [None, object()], ids=["shipping", "native"])
+    async def test_pr_url_runs_handle_request_and_returns_artifact(self, monkeypatch, restore_settings, handler):
         captured = {}
 
         async def fake_fetch_public_diff(pr_url):
@@ -200,6 +201,7 @@ class TestPathPrUrl:
         async def fake_handle_request(self, pr_url, request, notify=None):
             captured["pr_url"] = pr_url
             captured["request"] = request
+            assert self.ai_handler is (handler or PRAgent().ai_handler)
             _set_artifact("REVIEW MARKDOWN")
             return True
 
@@ -207,8 +209,8 @@ class TestPathPrUrl:
         from pr_agent.agent.pr_agent import PRAgent
         monkeypatch.setattr(PRAgent, "handle_request", fake_handle_request)
 
-        out = (await route_and_run_result(f"review {PR_URL}")).text
-        assert out == "REVIEW MARKDOWN"
+        out = (await route_and_run_result(f"review {PR_URL}", ai_handler=handler)).text
+        assert out == "REVIEW MARKDOWN" and dispatch._ai_handler.get() is None
         # After Fix B path (a) routes through the supplied-diff target, not the raw PR URL.
         assert captured["pr_url"] == "mosaico://supplied-diff"
         assert global_settings.get("CONFIG.GIT_PROVIDER") == "mosaico_diff"

@@ -36,6 +36,7 @@ from pr_agent.mosaico.auth import MosaicoAuthenticationBackend, MosaicoCallConte
 from pr_agent.mosaico.card import build_agent_card
 from pr_agent.mosaico.env_bridge import apply_mosaico_env, langfuse_env_present
 from pr_agent.mosaico.executor import PRAgentExecutor, health_check
+from pr_agent.mosaico.native import NativeRoute
 from pr_agent.mosaico.task_store import MosaicoTaskStore
 from pr_agent.servers.request_body_limit import RequestBodyLimitMiddleware, get_max_request_body_size
 
@@ -53,14 +54,17 @@ class MosaicoRequestHandler(DefaultRequestHandler):
         return await super().on_cancel_task(params, context)
 
 
-async def _health(request: Request) -> JSONResponse:
-    health = await health_check()
-    is_healthy = health == "OK"
-    status_code = 200 if is_healthy else 503
-    content = {"is_healthy": is_healthy, "status": health}
-    if not is_healthy:
-        content["detail"] = health
-    return JSONResponse(content, status_code=status_code)
+def _health_route(native: NativeRoute | None):
+    async def route(request: Request) -> JSONResponse:
+        health = await (health_check() if native is None else health_check(native.health_handler))
+        is_healthy = health == "OK"
+        status_code = 200 if is_healthy else 503
+        content = {"is_healthy": is_healthy, "status": health}
+        if not is_healthy:
+            content["detail"] = health
+        return JSONResponse(content, status_code=status_code)
+
+    return route
 
 
 def _configure_runtime() -> None:
@@ -94,12 +98,14 @@ def _configure_langfuse() -> None:
         get_logger().warning(f"MOSAICO: Langfuse client init failed (continuing untraced): {e}")
 
 
-def build_app():
-    """Build the Starlette app: A2A card + JSONRPC routes + /health, with
-    RawContextMiddleware on the same app (A2A 1.0)."""
+def build_app(native_handler=None):
+    """Build the Starlette app: A2A card + JSONRPC routes + /health, with RawContextMiddleware on it (A2A 1.0).
+
+    ``native_handler(tracing)`` is the staged native handler factory, and None keeps the shipping handler."""
+    native = None if native_handler is None else NativeRoute(native_handler)
     auth_backend = MosaicoAuthenticationBackend(get_settings().get("MOSAICO.BEARER_TOKENS", {}))
     card = build_agent_card(require_auth=auth_backend.enabled)
-    executor = PRAgentExecutor()
+    executor = PRAgentExecutor(native=native)
     task_store = MosaicoTaskStore(
         max_tasks_per_owner=get_settings().get("MOSAICO.TASK_STORE_MAX_TASKS_PER_OWNER", 1000),
         on_task_evicted=executor.forget_task,
@@ -113,9 +119,9 @@ def build_app():
     routes = [
         *create_agent_card_routes(card),          # GET /.well-known/agent-card.json
         *create_jsonrpc_routes(handler, rpc_url="/", context_builder=MosaicoCallContextBuilder()),
-        Route(HEALTH_PATH, _health, methods=["GET"]),
+        Route(HEALTH_PATH, _health_route(native), methods=["GET"]),
     ]
-    return Starlette(routes=routes, middleware=[
+    return Starlette(routes=routes, lifespan=None if native is None else native.lifespan, middleware=[
         Middleware(AuthenticationMiddleware, backend=auth_backend, on_error=authentication_error),
         Middleware(RequestBodyLimitMiddleware, max_body_size=get_max_request_body_size()),
         Middleware(RawContextMiddleware),

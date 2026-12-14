@@ -2,7 +2,6 @@ import asyncio
 import contextlib
 import sys
 import types
-from time import monotonic
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -12,10 +11,10 @@ from opentelemetry.context import attach, detach
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from opentelemetry.trace import StatusCode
 
+from pr_agent.mosaico import native
 from pr_agent.mosaico.observability import AGENT_NAME, langfuse_parent, langfuse_span, parse_observability_metadata
-from pr_agent.telemetry import langfuse_exporter
+from pr_agent.telemetry import langfuse_exporter, model_attempt
 from pr_agent.telemetry.langfuse_attempt import LangfuseBinding
-from pr_agent.telemetry.langfuse_lifecycle import LangfuseTracerOwner
 from tests.unittest._telemetry_helpers import build_in_memory_tracer, capture_loguru
 
 ROOT, SUPER, MARKER = "123e4567-e89b-12d3-a456-426614174000", "00112233-4455-6677-8899-aabbccddeeff", "private-marker"
@@ -159,19 +158,27 @@ def test_parent_infrastructure_failure_logs_type_only(failing):
     assert "RuntimeError" in "".join(logs) and MARKER not in "".join(logs)
 
 
-def test_parent_and_child_drain_through_private_owner(monkeypatch):
+async def test_native_route_drains_parent_and_child_through_the_private_app_owner(monkeypatch):
     global_provider = trace.get_tracer_provider()
     connection = MagicMock()
     connection.getresponse.return_value.__enter__.return_value.status = 200
     monkeypatch.setattr(langfuse_exporter, "HTTPSConnection", MagicMock(return_value=connection))
     exporter = langfuse_exporter.LangfuseSpanExporter("sink.invalid", "pk-test", "sk-test", timeout=1)
-    owner = LangfuseTracerOwner(exporter)
-    with langfuse_parent(owner.tracer, IDS, "ctx") as parent, _attempt(owner.tracer, parent):
-        pass
-    connection.request.assert_not_called()
-    assert owner.close(monotonic() + 1)
+    monkeypatch.setattr(langfuse_exporter.LangfuseSpanExporter, "from_host_environment", lambda *_a, **_kw: exporter)
+    monkeypatch.setattr(native, "global_settings", {"LITELLM.SUCCESS_CALLBACK": ["langfuse_otel"]})
+    monkeypatch.setattr(model_attempt, "message_logging_disabled", lambda: True)
+    route = native.NativeRoute(lambda tracing: tracing)
+    with capture_loguru() as logs:
+        async with route.lifespan(None):
+            messages = [{"role": "user", "content": MARKER}]
+            with route.task(IDS, "ctx") as binding, binding.model_attempt("openai", "gpt-4o", messages):
+                pass
+            connection.request.assert_not_called()
+    with route.task(IDS, "ctx") as tracing:
+        assert tracing is None
     payload = ExportTraceServiceRequest.FromString(connection.request.call_args.kwargs["body"])
     spans = {span.name: span for scope in payload.resource_spans for s in scope.scope_spans for span in s.spans}
     assert len(spans) == 2 and spans["litellm_request"].parent_span_id == spans[AGENT_NAME].span_id
     assert spans[AGENT_NAME].trace_id == TRACE.to_bytes(16, "big") and MARKER not in str(payload)
     assert connection.request.call_count == 1 and trace.get_tracer_provider() is global_provider
+    assert "did not finish draining" not in "".join(logs)

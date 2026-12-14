@@ -10,7 +10,7 @@ PR-Agent's LiteLLMAIHandler never sends 'stop'."""
 import asyncio
 from contextlib import asynccontextmanager, suppress
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, call
+from unittest.mock import DEFAULT, AsyncMock, MagicMock, call
 
 import httpx
 import litellm
@@ -26,15 +26,6 @@ from pr_agent.mosaico.server import build_app
 from tests.unittest._settings_helpers import restore_settings, snapshot_settings
 
 
-def _app(monkeypatch, health_value):
-    async def fake_health_check():
-        return health_value
-
-    # health_check is imported into server_mod's namespace and called by _HealthApp._health.
-    monkeypatch.setattr(server_mod, "health_check", fake_health_check)
-    return build_app()
-
-
 async def _get_health(app):
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
@@ -42,22 +33,20 @@ async def _get_health(app):
 
 
 class TestHealthRoute:
-    @pytest.mark.asyncio
-    async def test_healthy_returns_200(self, monkeypatch):
-        resp = await _get_health(_app(monkeypatch, "OK"))
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["is_healthy"] is True
-        assert body["status"] == "OK"
-
-    @pytest.mark.asyncio
-    async def test_unhealthy_returns_503(self, monkeypatch):
-        resp = await _get_health(_app(monkeypatch, "Unhealthy: connection refused"))
-        assert resp.status_code == 503
-        body = resp.json()
-        assert body["is_healthy"] is False
-        assert "Unhealthy" in body["status"]
-        assert "Unhealthy" in body["detail"]
+    @pytest.mark.parametrize("native", [False, True], ids=["shipping", "native"])
+    @pytest.mark.parametrize("healthy", [True, False])
+    async def test_route_reports_probe_success_and_factory_failure(self, monkeypatch, healthy, native):
+        health = "OK" if healthy else "Unhealthy: LLM probe failed"
+        factory = MagicMock(return_value=lambda: SimpleNamespace(probe_completion=AsyncMock()),
+                            side_effect=None if healthy else ValueError("private factory detail"))
+        monkeypatch.setitem(get_settings().config, "model", "gpt-6.1-sol")
+        probe = AsyncMock(return_value=DEFAULT if native else health, wraps=health_check if native else None)
+        monkeypatch.setattr(server_mod, "health_check", probe)
+        resp = await _get_health(build_app(native_handler=factory if native else None))
+        assert resp.status_code == (200 if healthy else 503)
+        detail = {} if healthy else {"detail": health}
+        assert resp.json() == {"is_healthy": healthy, "status": health, **detail}
+        assert len(probe.await_args.args) == int(native) and factory.call_args_list == ([call(None)] if native else [])
 
 
 # A model id whose litellm-reported supported params genuinely LACK 'stop' (verified

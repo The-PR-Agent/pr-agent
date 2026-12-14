@@ -18,6 +18,8 @@ from pr_agent.telemetry.langsmith_attempt import LangSmithBinding, open_langsmit
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 
+    from opentelemetry.context import Context
+
 
 class _SharedAttempt:
     """Hand the response, first chunk and cost the handler sets to the attempt of each destination."""
@@ -42,6 +44,19 @@ class TracingGroup:
         """Share this group's destinations and owners, with the LangSmith run name and tags set for one command."""
         return TracingGroup(*(
             replace(binding, run_name=run_name, tags=tags) if isinstance(binding, LangSmithBinding) else binding
+            for binding in self._bindings
+        ))
+
+    @property
+    def langfuse(self) -> LangfuseBinding | None:
+        """The group's Langfuse binding, whose private tracer starts the parent of a task."""
+        return next((binding for binding in self._bindings if isinstance(binding, LangfuseBinding)), None)
+
+    def with_langfuse_parent(self, context: Context, attributes: Mapping[str, str]) -> TracingGroup:
+        """Share this group's destinations and owners, with the Langfuse generations of one task under ``context``."""
+        return TracingGroup(*(
+            replace(binding, parent_context=context, parent_attributes=attributes)
+            if isinstance(binding, LangfuseBinding) else binding
             for binding in self._bindings
         ))
 
