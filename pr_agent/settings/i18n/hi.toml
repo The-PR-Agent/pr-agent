@@ -40,6 +40,11 @@ high = "अधिक"
 medium = "मध्यम"
 low = "कम"
 
+[chunk_progress]
+analyzed = "विश्लेषण किए गए खंड: {completed}/{total}"
+with_one_failure = "{progress}, असफल खंड: {failed}"
+with_failures = "{progress}, असफल खंड: {failed}"
+
 [run_details]
 title = "एजेंट के निष्पादन का विवरण"
 model = "मॉडल"

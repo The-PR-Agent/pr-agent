@@ -40,6 +40,11 @@ high = "สูง"
 medium = "ปานกลาง"
 low = "ต่ำ"
 
+[chunk_progress]
+analyzed = "วิเคราะห์แล้ว {completed} จาก {total} ส่วน"
+with_one_failure = "{progress} วิเคราะห์ไม่สำเร็จ {failed} ส่วน"
+with_failures = "{progress} วิเคราะห์ไม่สำเร็จ {failed} ส่วน"
+
 [run_details]
 title = "รายละเอียดการทำงานของเอเจนต์"
 model = "โมเดล"

@@ -40,6 +40,11 @@ high = "Hög"
 medium = "Medelhög"
 low = "Låg"
 
+[chunk_progress]
+analyzed = "analyserat {completed} av {total} delar"
+with_one_failure = "{progress}, {failed} del kunde inte analyseras"
+with_failures = "{progress}, {failed} delar kunde inte analyseras"
+
 [run_details]
 title = "Information om agentkörningen"
 model = "Modell"

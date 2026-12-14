@@ -40,6 +40,11 @@ high = "גבוהה"
 medium = "בינונית"
 low = "נמוכה"
 
+[chunk_progress]
+analyzed = "מספר המקטעים שנותחו: {completed} מתוך {total}"
+with_one_failure = "{progress}, מספר המקטעים שנכשלו: {failed}"
+with_failures = "{progress}, מספר המקטעים שנכשלו: {failed}"
+
 [run_details]
 title = "פרטי הרצת הסוכן"
 model = "מודל"

@@ -40,6 +40,11 @@ high = "Hoog"
 medium = "Gemiddeld"
 low = "Laag"
 
+[chunk_progress]
+analyzed = "{completed} van {total} delen geanalyseerd"
+with_one_failure = "{progress}, analyse van {failed} deel mislukt"
+with_failures = "{progress}, analyse van {failed} delen mislukt"
+
 [run_details]
 title = "Details van de agentuitvoering"
 model = "Model"

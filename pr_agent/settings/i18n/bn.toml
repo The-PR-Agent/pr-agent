@@ -40,6 +40,11 @@ high = "উচ্চ"
 medium = "মাঝারি"
 low = "কম"
 
+[chunk_progress]
+analyzed = "বিশ্লেষণ করা অংশ: {completed}/{total}"
+with_one_failure = "{progress}, বিশ্লেষণে ব্যর্থ অংশ: {failed}"
+with_failures = "{progress}, বিশ্লেষণে ব্যর্থ অংশ: {failed}"
+
 [run_details]
 title = "এজেন্টের কাজ চালানোর বিবরণ"
 model = "মডেল"

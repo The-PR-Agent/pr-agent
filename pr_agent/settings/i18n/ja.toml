@@ -40,6 +40,11 @@ high = "高"
 medium = "中"
 low = "低"
 
+[chunk_progress]
+analyzed = "{completed}/{total} チャンクを分析済み"
+with_one_failure = "{progress}、{failed} チャンクの分析に失敗"
+with_failures = "{progress}、{failed} チャンクの分析に失敗"
+
 [run_details]
 title = "エージェントの実行詳細"
 model = "モデル"
