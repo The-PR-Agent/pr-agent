@@ -186,7 +186,10 @@ def _redacted_openai_status_error(
         )):
             message += ": maximum context length exceeded"
     elif (
-        endpoint == "/responses" and provider == "openai" and status in (408, 409, 413, 429, 500, 502, 503, 504)
+        provider == "openai" and (
+            (endpoint == "/responses" and status in (408, 409, 413, 429, 500, 502, 503, 504))
+            or (status == 503 and error.response.request.url == "https://api.openai.com/v1/chat/completions")
+        )
         and error.type == "invalid_request_error" and _classify_openai_status_error(error, provider) is BadRequestError
     ):
         # A validation envelope is terminal for this model even if its HTTP status is normally retryable.

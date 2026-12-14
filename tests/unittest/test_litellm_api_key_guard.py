@@ -3056,6 +3056,9 @@ async def test_agent_chat_result_preserves_openai_finish_and_empty_cases(monkeyp
     *((None, status, detail, "Chat Completions request failed", 5) for status, detail in product(
         (400, 409, 413), ("Rate limit reached", "Request too large", "Service tier capacity exceeded"),
     )),
+    (None, 503, "invalid_request_error", "Chat Completions request failed", 1),
+    (None, 503, "server_error", "Chat Completions request failed", 5),
+    (None, 503, "gateway_invalid_request_error", "Chat Completions request failed", 5),
     (None, 409, "Request too large. A timeout occurred", "Chat Completions request failed", 2),
     (None, 413, "Request too large. Maximum context length is 10", "maximum context length exceeded", 1),
     (None, 200, "deep-json", "OpenAI Responses request failed", 2),
@@ -3074,6 +3077,8 @@ async def test_prepared_chat_status_preserves_safe_classification(monkeypatch, v
     if status == 200:
         target = body["output"][0] if detail == "content" else body
         target[detail] = {"code": "unknown", "message": "fixture-secret"} if detail == "error" else "fixture-secret"
+    if status == 503:
+        body["error"]["type"] = detail.removeprefix("gateway_")
     headers = {"Retry-After": "7", "X-Private": "fixture-secret"}
     headers |= {"Location": "https://other.invalid"} if detail == "redirect" else {}
     headers |= {"Content-Type": "application/json"} if detail in ("json", "deep-json") else {}
@@ -3091,7 +3096,8 @@ async def test_prepared_chat_status_preserves_safe_classification(monkeypatch, v
                                 reasoning_effort="high" if name == "gpt-6-luna" else None)
     complete = completion_retry.retry_sdk_completion(agent_ai_handler.get_settings)(complete_prepared_chat)
     monkeypatch.setattr(complete.retry, "sleep", wait)
-    endpoint = "https://api.openai.com/v1" if detail == "deep-json" else "https://model.invalid"
+    direct = detail in ("deep-json", "invalid_request_error", "server_error")
+    endpoint = "https://api.openai.com/v1" if direct else "https://model.invalid"
     factory = partial(httpx.AsyncClient, transport=httpx.MockTransport(respond), follow_redirects=True)
     with pytest.raises(openai.APIError if sends else ValueError, match=marker) as caught:
         await complete(request, route, base_url=endpoint, api_key="fixture-key", api_version=version,
@@ -3104,7 +3110,7 @@ async def test_prepared_chat_status_preserves_safe_classification(monkeypatch, v
     if is_transport or detail == "timeout":
         assert isinstance(error, openai.APIConnectionError if is_transport else openai.APITimeoutError)
     else:
-        assert error.status_code == (429 if sends == 5 else status) and not error.response.content
+        assert error.status_code == (429 if sends == 5 and status != 503 else status) and not error.response.content
         assert dict(error.response.headers) == ({} if status == 200 else {"retry-after": "7.0"})
     assert error.__cause__ is error.__context__ is error.body is None
     assert str(error.request.url) == ("/responses" if responses else "/chat/completions") and not error.request.content
