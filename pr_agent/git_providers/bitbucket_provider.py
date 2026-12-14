@@ -16,7 +16,7 @@ from ..algo.file_filter import filter_ignored
 from ..algo.git_patch_processing import count_patch_lines, decode_if_bytes, split_diff_lines
 from ..algo.language_handler import is_valid_file
 from ..algo.types import EDIT_TYPE, FilePatchInfo
-from ..algo.utils import find_line_number_of_relevant_line_in_file, replace_suggestion_blocks
+from ..algo.utils import find_line_number_of_relevant_line_in_file, get_diff_fence, replace_suggestion_blocks
 from ..config_loader import get_settings, get_verbosity_level
 from ..log import get_logger
 from .diff_parsing import to_hunk_only_patch
@@ -343,7 +343,8 @@ class BitbucketProvider(GitProvider):
                 diff = difflib.unified_diff(existing_code.split('\n'), improved_code.split('\n'), n=999)
                 patch_orig = "\n".join(diff)
                 patch = "\n".join(split_diff_lines(patch_orig)[5:]).strip('\n').rstrip(" \t\r\n")
-                diff_code = f"\n\n```diff\n{patch}\n```"
+                fence = get_diff_fence(patch, python_markdown=True)
+                diff_code = f"\n\n{fence}diff\n{patch}\n{fence}"
                 body = replace_suggestion_blocks(body, diff_code)
             except Exception as e:
                 get_logger().exception(f"Bitbucket failed to get diff code for publishing, error: {e}")
