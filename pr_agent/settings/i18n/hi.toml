@@ -60,3 +60,8 @@ ai_calls = "AI कॉल"
 estimated_cost = "अनुमानित API लागत"
 cost_unavailable = "उपलब्ध नहीं (किसी भी कॉल की लागत की गणना नहीं हो सकी)"
 cost_partial = "आंशिक: लागत गणना वाली सफल कॉल की संख्या: {priced}; कुल सफल कॉल की संख्या: {calls}"
+
+[description_sections]
+user_description = "उपयोगकर्ता का विवरण"
+type = "पुल रिक्वेस्ट का प्रकार"
+description = "विवरण"

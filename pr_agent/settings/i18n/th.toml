@@ -60,3 +60,8 @@ ai_calls = "จำนวนครั้งที่เรียก AI"
 estimated_cost = "ค่าใช้จ่าย API โดยประมาณ"
 cost_unavailable = "ไม่มีข้อมูล (ไม่สามารถคำนวณค่าใช้จ่ายของการเรียกใดได้)"
 cost_partial = "บางส่วน: คำนวณค่าใช้จ่ายแล้ว {priced} ครั้ง จากการเรียกที่สำเร็จทั้งหมด {calls} ครั้ง"
+
+[description_sections]
+user_description = "คำอธิบายจากผู้ใช้"
+type = "ประเภทพูลรีเควสต์"
+description = "คำอธิบาย"
