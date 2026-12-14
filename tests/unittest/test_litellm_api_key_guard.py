@@ -105,8 +105,8 @@ def _sdk_responses_response(request, *, content="ok", reason=None, output_tokens
     })
 
 
-def _sdk_chat_event(delta=None, finish=None, counts=None, *, model="gpt-4o", cost=None):
-    data = {"id": "fixture", "object": "chat.completion.chunk", "created": 0, "model": model, "choices": []}
+def _sdk_chat_event(delta=None, finish=None, counts=None, *, model="gpt-4o", cost=None, chunk_id="fixture"):
+    data = {"id": chunk_id, "object": "chat.completion.chunk", "created": 0, "model": model, "choices": []}
     if delta is not None:
         data["choices"] = [{"index": 0, "delta": delta, "finish_reason": finish}]
     if counts is not None:

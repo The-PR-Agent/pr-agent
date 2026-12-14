@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import AsyncIterator
 from contextlib import aclosing
+from contextvars import ContextVar
 from json import JSONDecodeError
 from traceback import walk_tb
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar
@@ -719,6 +720,8 @@ class AzureStreamingProbeChatModel(OpenAIStreamingChatModel):
 
 
 _COUNT = TypeAdapter(int)
+_RESPONSE_ID = re.compile(r"chatcmpl-[A-Za-z0-9]{1,119}")
+_STREAM_RESPONSE_ID: ContextVar[list[str | None] | None] = ContextVar("stream_response_id", default=None)
 
 
 def _stream_interruption(status: int = 500) -> InterruptedStreamError:
@@ -779,8 +782,13 @@ class OpenAIDirectStreamingChatModel(OpenAIStreamingChatModel):
 
     # LiteLLM reports a rate-limit error event before any text as a 429 for OpenAI, and as a 500 for Azure.
     RATE_LIMIT_EVENT_STATUS: ClassVar[int] = 429
+    RETAIN_RESPONSE_ID: ClassVar[bool] = True  # the verified first-party route reports its provider response id
 
     def _convert_chunk_to_generation_chunk(self, chunk, default_chunk_class, base_generation_info):
+        # Inspect the wire ID even if LangChain drops the chunk without a generation.
+        if (captured := _STREAM_RESPONSE_ID.get()) is not None and (raw_id := chunk.get("id")) is not None:
+            valid_id = raw_id if isinstance(raw_id, str) and _RESPONSE_ID.fullmatch(raw_id) else ""
+            captured[0] = valid_id if captured[0] in (None, valid_id) else ""
         report = chunk.get("usage")
         choices = chunk.get("choices") or []
         if choices and isinstance(choice := choices[0], dict):
@@ -800,13 +808,21 @@ class OpenAIDirectStreamingChatModel(OpenAIStreamingChatModel):
     async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
         usage: dict | None = None
         seen: dict = {}
+        response_id: list[str | None] = [None]  # "" marks a malformed or conflicting ID
         text: list[str] = []
         pending = None
         failure = 0
         cut = False
         try:
             async with aclosing(super()._astream(messages, stop, run_manager, **kwargs)) as stream:
-                async for chunk in stream:
+                while True:
+                    token = _STREAM_RESPONSE_ID.set(response_id if self.RETAIN_RESPONSE_ID else None)
+                    try:
+                        chunk = await anext(stream, None)
+                    finally:
+                        _STREAM_RESPONSE_ID.reset(token)
+                    if chunk is None:
+                        break
                     info = chunk.generation_info or {}
                     report = info.pop("_seen", None) or {}
                     seen = {key: value for key, value in report.items() if key != "usage"} | seen
@@ -850,6 +866,7 @@ class OpenAIDirectStreamingChatModel(OpenAIStreamingChatModel):
             usage = _estimate_stream_usage(self._get_request_payload(messages, stop=stop)["messages"], "".join(text))
         meta = {"finish_reason": seen.get("finish") if cut else (pending.generation_info or {}).get("finish_reason")}
         meta["model_name"] = seen.get("model")
+        meta["id"] = response_id[0] or None  # once, so the chunks' metadata merge never concatenates it
         if usage:
             meta["token_usage"] = usage
         yield ChatGenerationChunk(
@@ -864,3 +881,4 @@ class AzureStreamingChatModel(OpenAIDirectStreamingChatModel):
     """Stream Azure Chat Completions with the direct OpenAI parsing and Azure's LiteLLM error statuses."""
 
     RATE_LIMIT_EVENT_STATUS: ClassVar[int] = 500
+    RETAIN_RESPONSE_ID: ClassVar[bool] = False

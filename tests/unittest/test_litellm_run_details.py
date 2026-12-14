@@ -20,7 +20,7 @@ from pr_agent.algo.run_details import init_run_details
 from pr_agent.telemetry import model_attempt
 from pr_agent.telemetry.langfuse_attempt import LangfuseBinding
 from tests.unittest._telemetry_helpers import build_in_memory_meter
-from tests.unittest.test_litellm_api_key_guard import _sdk_chat_event, _sdk_chat_response
+from tests.unittest.test_litellm_api_key_guard import _sdk_chat_event, _sdk_chat_response, _sdk_responses_response
 
 
 @dataclass(eq=False)
@@ -154,8 +154,10 @@ async def test_agent_chat_collects_only_finalized_provider_usage_cost(monkeypatc
         ("priority", 272001, "2.420008", 12000), ("ultrafast", 272001, None, 12000),
     )),
     ("responses/gpt-6-luna", "default", None, 272001, None, False, None, 12000),
-    ("gpt-6.1-sol", None, None, 2000, None, "stream", "0.104", None),
-    ("gpt-6-luna", None, None, 2000, None, "stream", "0.0052", None),
+    ("gpt-6.1-sol", None, None, 2000, None, (("chatcmpl-a1", "chatcmpl-a1"), "chatcmpl-a1"), "0.104", None),
+    ("gpt-6-luna", None, None, 2000, None, (("chatcmpl-a1", None), "chatcmpl-a1"), "0.0052", None),
+    *(("gpt-6.1-sol", None, None, 2000, None, (ids, None), "0.104", None) for ids in (
+        (None, None), ("chatcmpl-a1", "chatcmpl-b2"), ("sk-fixture", "sk-fixture"), ("chatcmpl-a1", "sk-fixture"))),
 ))
 async def test_prepared_openai_text_cost(monkeypatch, model, tier, requested, prompt, inline_cost, direct,
                                          expected, long_writes, report_cost):
@@ -169,30 +171,28 @@ async def test_prepared_openai_text_cost(monkeypatch, model, tier, requested, pr
     monkeypatch.setenv(model_attempt.METRICS_ENV, str(report_cost).lower())
     monkeypatch.setattr(model_attempt, "time", SimpleNamespace(time_ns=lambda: 1_700_000_000_000_000_000))
     endpoint = "https://api.openai.com/v1" if direct else "https://pricing-gateway.invalid/v1"
-    responses, streaming = model.startswith("responses/"), direct == "stream"
+    responses, streaming = model.startswith("responses/"), isinstance(direct, tuple)
     transport_model = f"openai/{model}" if responses else model
-    billed_model = model.removeprefix("responses/")
     tracer = Mock()
     tracing = (LangfuseBinding(tracer=tracer, environment=None, record_success=True, record_failure=True)
                if direct and model in ("gpt-6.1-sol", "gpt-6-luna") else None)
     details = {"cached_tokens": 30000, "cache_write_tokens": 20000}
     if long_writes is not None:
         details["cache_write_tokens_details"] = {"ttl_30m_tokens": 20000 - long_writes, "ttl_12h_tokens": long_writes}
-    common = {"model": billed_model} | ({"service_tier": tier} if tier is not None else {})
+    common = {"model": model.removeprefix("responses/")} | ({"service_tier": tier} if tier is not None else {})
 
     def send(request):
         assert str(request.url) == f"{endpoint}/{'responses' if responses else 'chat/completions'}"
         if responses:
-            return httpx.Response(200, json={
-                "id": "resp_cost", "created_at": 0, "object": "response", "status": "completed", **common,
-                "output": [{"id": "msg_cost", "type": "message", "role": "assistant", "status": "completed",
-                            "content": [{"type": "output_text", "text": "  answer  ", "annotations": []}]}],
-                "usage": {"input_tokens": prompt, "output_tokens": 10000, "total_tokens": prompt + 10000,
-                          "input_tokens_details": details, "output_tokens_details": {"reasoning_tokens": 5000}},
-            })
+            body = _sdk_responses_response(request, content="  answer  ").json()
+            body["usage"] = dict(input_tokens=prompt, output_tokens=10000, total_tokens=prompt + 10000,
+                                 input_tokens_details=details, output_tokens_details={"reasoning_tokens": 5000})
+            return httpx.Response(200, json=body | common)
         if streaming:
-            events = (_sdk_chat_event({"role": "assistant", "content": "  answer  "}, "stop", model=model),
-                      _sdk_chat_event(counts=(prompt, 10000, prompt + 10000), model=model), b"data: [DONE]\n\n")
+            events = (_sdk_chat_event({"role": "assistant", "content": "  answer  "}, "stop", model=model,
+                                      chunk_id=direct[0][0]),
+                      _sdk_chat_event(counts=(prompt, 10000, prompt + 10000), model=model, chunk_id=direct[0][1]),
+                      b"data: [DONE]\n\n")
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=b"".join(events))
         chat = _sdk_chat_response(request, content="  answer  ", completion_tokens=10000, prompt_tokens=prompt,
                                   total_tokens=prompt + 10000, prompt_tokens_details=details,
@@ -209,15 +209,15 @@ async def test_prepared_openai_text_cost(monkeypatch, model, tier, requested, pr
     assert actual_usage["total_tokens"] == prompt + 10000
     assert result.cost_usd == (Decimal(expected) if report_cost and expected is not None else None)
     attributes = [call.kwargs["attributes"] for call in tracer.start_span.call_args_list]
-    span_costs = [float(expected) if expected else None] if tracing else []
-    assert [attr.get("llm.cost.total") for attr in attributes] == span_costs
+    assert [attr.get("llm.cost.total") for attr in attributes] == ([expected and float(expected)] if tracing else [])
     if streaming:
         (span,) = attributes
         assert span["llm.is_streaming"] == "True"
         assert json.loads(span["llm.invocation_parameters"]) == {
             "stream": True, "stream_options": {"include_usage": True}}
         start = datetime.fromisoformat(json.loads(span["langfuse.observation.completion_start_time"]))
-        assert start.timestamp() == 1.7e9
+        assert (start.timestamp(), span.get("llm.response.id")) == (1.7e9, direct[1])
+        assert not any(i in str(span) for i in direct[0] if i not in (None, direct[1]))
     data = reader.get_metrics_data()
     points = [(m.name, p) for r in (data.resource_metrics if data else ()) for s in r.scope_metrics
               for m in s.metrics for p in m.data.data_points]
