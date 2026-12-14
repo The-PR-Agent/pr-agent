@@ -37,7 +37,12 @@ from pr_agent.git_providers.git_provider import IncompleteProviderPullRequestFil
 from pr_agent.git_providers.git_provider import IncompletePullRequestFilesError as _IncompletePullRequestFilesError
 from pr_agent.git_providers.utils import apply_repo_settings
 from pr_agent.log import get_logger
-from pr_agent.telemetry.meter import get_ai_calls_counter, get_commands_counter, get_tokens_counter
+from pr_agent.telemetry.meter import (
+    get_ai_calls_counter,
+    get_commands_counter,
+    get_commands_in_flight_counter,
+    get_tokens_counter,
+)
 from pr_agent.telemetry.shutdown import flush_telemetry
 from pr_agent.telemetry.tracer import get_tracer
 
@@ -515,6 +520,12 @@ class PRAgent:
                 settings.set("CONFIG.RESPONSE_LANGUAGE", previous_response_language)
             raise
 
+        # Count this command as in flight until the finally below runs, so a
+        # scale-to-zero controller can tell when pr-agent is busy. The add sits
+        # after validation: unknown commands and bad arguments never leak a count.
+        in_flight_labels = {"pr_agent.command": action, "vcs.provider.name": _git_provider}
+        get_commands_in_flight_counter().add(1, in_flight_labels)
+
         try:
             with response_language_instructions(), get_logger().contextualize(command=action, pr_url=pr_url):
                 get_logger().info("PR-Agent request handler started", analytics=True)
@@ -541,6 +552,7 @@ class PRAgent:
         finally:
             if language_overridden:
                 settings.set("CONFIG.RESPONSE_LANGUAGE", previous_response_language)
+            get_commands_in_flight_counter().add(-1, in_flight_labels)
             _record_token_metrics(action, _git_provider)
             if propagate_command_errors is not None:
                 settings.set("CONFIG.PROPAGATE_COMMAND_ERRORS", previous_propagation)
