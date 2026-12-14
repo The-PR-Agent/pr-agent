@@ -376,7 +376,10 @@ See [GitHub](../installation/github.md#run-as-a-github-app).
 
 See [GitHub Actions](../usage-guide/automations_and_usage.md#github-action).
 
-_This section only documents commented-out examples; see the [TOML source](https://github.com/the-pr-agent/pr-agent/blob/main/pr_agent/settings/configuration.toml) for details._
+| Key | Default | Description |
+| --- | --- | --- |
+| `allow_comment_commands_without_write_access` | false | Set true in the workflow env to let commenters without write access run commands; see GitHub installation docs. |
+
 
 ## `[github_app]` {#github_app}
 

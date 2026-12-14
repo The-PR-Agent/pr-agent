@@ -2,9 +2,11 @@ import copy
 import io
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
+import aiohttp
 import pytest
+from dynaconf.loaders import env_loader
 from github import GithubException
 from starlette_context import context, request_cycle_context
 
@@ -458,6 +460,12 @@ def _write_review_comment_event_with_body(tmp_path, body):
     return event_path
 
 
+@pytest.fixture
+def authorized_comment(monkeypatch):
+    """Stub the new authorization prerequisite in tests of downstream behavior."""
+    monkeypatch.setattr(github_action_runner, "_commenter_has_write_access", AsyncMock(return_value=True))
+
+
 def _patch_issue_comment_deps(monkeypatch, handled):
     monkeypatch.setattr(github_action_runner, "apply_repo_settings", lambda pr_url: None)
 
@@ -475,6 +483,95 @@ def _patch_issue_comment_deps(monkeypatch, handled):
             handled.append((url, body))
 
     monkeypatch.setattr(github_action_runner, "PRAgent", FakeAgent)
+
+
+@pytest.mark.parametrize("event_name", ["issue_comment", "pull_request_review_comment"])
+@pytest.mark.parametrize("role_data,status,allowed", [
+    pytest.param({"permission": "admin", "role_name": "admin"}, 200, True, id="admin"),
+    pytest.param({"permission": "write", "role_name": "maintain"}, 200, True, id="maintainer"),
+    pytest.param({"permission": "write", "role_name": "write"}, 200, True, id="writer"),
+    pytest.param({"permission": "write", "role_name": "release-engineer"}, 200, True, id="custom-writer"),
+    pytest.param({"permission": "read", "role_name": "triage"}, 200, False, id="triage"),
+    pytest.param({"permission": "read", "role_name": "read"}, 200, False, id="reader"),
+    pytest.param({"permission": "read", "role_name": "issue-coordinator"}, 200, False, id="custom-reader"),
+    pytest.param({"permission": "none", "role_name": "none"}, 200, False, id="no-access"),
+    pytest.param({"role_name": "write"}, 200, False, id="missing-permission"),
+    pytest.param(None, 200, False, id="invalid-response"),
+    pytest.param({"permission": "write", "role_name": "write"}, 403, False, id="lookup-forbidden"),
+])
+async def test_comment_command_permissions(monkeypatch, tmp_path, event_name, role_data, status, allowed):
+    handled = []
+    _patch_issue_comment_deps(monkeypatch, handled)
+    monkeypatch.setattr(github_action_runner, "litellm_callbacks_registered", lambda: False)
+    event_path = (
+        _write_issue_comment_event(tmp_path, "User") if event_name == "issue_comment"
+        else _write_review_comment_event_with_body(tmp_path, "/review")
+    )
+    payload = json.loads(event_path.read_text())
+    payload["repository"] = {"full_name": "org/repo"}
+    payload["comment"].update(user={"login": "commenter"}, author_association="COLLABORATOR")
+    event_path.write_text(json.dumps(payload))
+    _install_action_env(monkeypatch, tmp_path, event_path, event_name)
+    monkeypatch.setenv("GITHUB_API_URL", "https://github.example/api/v3")
+
+    session = MagicMock()
+    response = Mock(status=status, json=AsyncMock(return_value=role_data))
+    session.get.return_value.__aenter__.return_value = response
+    client_session = MagicMock()
+    client_session.return_value.__aenter__.return_value = session
+    monkeypatch.setattr(aiohttp, "ClientSession", client_session)
+
+    await github_action_runner._run_action_and_drain()
+
+    assert handled == ([("https://api.github.com/repos/org/repo/pulls/1", "/review")] if allowed else [])
+    session.get.assert_called_once_with(
+        "https://github.example/api/v3/repos/org/repo/collaborators/commenter/permission", allow_redirects=False,
+    )
+    assert client_session.call_args.kwargs["headers"]["Authorization"] == "Bearer token"
+
+
+@pytest.mark.parametrize("opt_out", ["false", "true"])
+async def test_action_workflow_can_opt_out_of_comment_permissions(monkeypatch, tmp_path, opt_out):
+    handled = []
+    _patch_issue_comment_deps(monkeypatch, handled)
+    event_path = _write_plain_issue_comment_event(tmp_path)
+    _install_action_env(monkeypatch, tmp_path, event_path, "issue_comment")
+    monkeypatch.setenv("GITHUB_ACTION_CONFIG__ALLOW_COMMENT_COMMANDS_WITHOUT_WRITE_ACCESS", opt_out)
+    settings = copy.deepcopy(get_settings())
+    env_loader.load(settings, key="GITHUB_ACTION_CONFIG__ALLOW_COMMENT_COMMANDS_WITHOUT_WRITE_ACCESS")
+    monkeypatch.setattr(config_loader, "global_settings", settings)
+    client_session = Mock(side_effect=AssertionError("Missing identity or explicit opt-out must not make an API call"))
+    monkeypatch.setattr(aiohttp, "ClientSession", client_session)
+
+    await github_action_runner._run_action_and_drain()
+
+    assert handled == ([
+        ("https://api.github.com/repos/org/repo/issues/1", "/ask what is this issue about?"),
+    ] if opt_out == "true" else [])
+    client_session.assert_not_called()
+
+
+async def test_action_skips_unverified_inline_ask_before_setup(monkeypatch, tmp_path):
+    event_path = _write_review_comment_event_with_body(tmp_path, "/ask Why?")
+    payload = json.loads(event_path.read_text())
+    payload["action"] = "edited"
+    payload["repository"] = {"full_name": "org/repo"}
+    payload["comment"]["user"] = {"login": "commenter"}
+    event_path.write_text(json.dumps(payload))
+    _install_action_env(monkeypatch, tmp_path, event_path, "pull_request_review_comment")
+    session = MagicMock()
+    session.get.return_value.__aenter__.side_effect = TimeoutError
+    client_session = MagicMock()
+    client_session.return_value.__aenter__.return_value = session
+    monkeypatch.setattr(aiohttp, "ClientSession", client_session)
+    setup = Mock()
+    for name in ("apply_repo_settings", "missing_provider_key_env_vars", "handle_line_comments", "PRAgent"):
+        monkeypatch.setattr(github_action_runner, name, setup)
+
+    await github_action_runner._run_action_and_drain()
+
+    session.get.assert_called_once()
+    setup.assert_not_called()
 
 
 async def _run_review_action_with_settings(
@@ -698,6 +795,7 @@ async def test_issue_comment_from_bot_sender_is_skipped(monkeypatch, tmp_path, r
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authorized_comment")
 async def test_issue_comment_calls_inject_artifact_context(monkeypatch, tmp_path, restore_github_settings):
     """_inject_artifact_context must be called for comment-triggered runs."""
     handled = []
@@ -715,6 +813,7 @@ async def test_issue_comment_calls_inject_artifact_context(monkeypatch, tmp_path
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authorized_comment")
 async def test_action_keeps_the_whole_question_in_a_quote_reply_with_two_asks(
         monkeypatch, tmp_path, restore_github_settings):
     """Apply the #3670 quote-reply fix in the Action too, keeping the text after a second /ask."""
@@ -732,6 +831,7 @@ async def test_action_keeps_the_whole_question_in_a_quote_reply_with_two_asks(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authorized_comment")
 async def test_review_comment_with_review_command_mentioning_ask_stays_review(
     monkeypatch, tmp_path, restore_github_settings
 ):
@@ -755,6 +855,7 @@ async def test_review_comment_with_review_command_mentioning_ask_stays_review(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authorized_comment")
 @pytest.mark.parametrize("action", ["created", "edited"])
 @pytest.mark.parametrize("subject_type,command", [
     ("file", "/ask"), ("line", "/ask"), (None, "/ask"), ("file", "/ask_line"),
@@ -802,6 +903,7 @@ async def test_review_comment_ask_routes_by_subject_type(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authorized_comment")
 @pytest.mark.parametrize("command,file_line", [("/ask", 1), ("/ask_question", None)])
 @pytest.mark.parametrize("question,file_path,in_reply_to_id", [
     ('Why is `"` escaped here?', "src/Other File.py", None),
@@ -1183,6 +1285,7 @@ def test_fresh_collector_per_command_when_gate_off(monkeypatch, tmp_path, restor
     assert command_failed() is False
 
 
+@pytest.mark.usefixtures("authorized_comment")
 def test_recorded_command_failure_fails_action_with_default_gate(monkeypatch, tmp_path, restore_github_settings):
     handled = []
     _patch_issue_comment_deps(monkeypatch, handled)
@@ -1203,6 +1306,7 @@ def test_recorded_command_failure_fails_action_with_default_gate(monkeypatch, tm
     assert exc_info.value.code == 1
 
 
+@pytest.mark.usefixtures("authorized_comment")
 def test_comment_argument_cannot_disable_recorded_failure_check(monkeypatch, tmp_path, restore_github_settings):
     ran = []
 
@@ -1302,6 +1406,7 @@ def test_successful_auto_command_run_stays_green(monkeypatch, tmp_path, restore_
     assert captured["status"].failed is False
 
 
+@pytest.mark.usefixtures("authorized_comment")
 def test_successful_dispatched_command_stays_green(monkeypatch, tmp_path, restore_github_settings):
     handled = []
     _patch_issue_comment_deps(monkeypatch, handled)
@@ -1564,7 +1669,8 @@ async def test_synchronize_uses_github_action_config_push_commands(monkeypatch, 
 
 
 @pytest.mark.asyncio
-async def test_issue_comment_from_user_is_processed(monkeypatch, tmp_path, restore_github_settings):
+@pytest.mark.usefixtures("authorized_comment")
+async def test_issue_comment_from_writer_is_processed(monkeypatch, tmp_path, restore_github_settings):
     """The bot guard must not over-skip: a human comment is still handled."""
     handled = []
     _patch_issue_comment_deps(monkeypatch, handled)
@@ -1596,6 +1702,7 @@ async def test_issue_comment_not_starting_with_slash_is_skipped(
     assert handled == []  # non-command comment skipped; action run stays green
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authorized_comment")
 async def test_issue_comment_on_plain_issue_is_dispatched(monkeypatch, tmp_path, restore_github_settings):
     handled = []
     _patch_issue_comment_deps(monkeypatch, handled)
@@ -1773,6 +1880,7 @@ def _write_issue_comment_event_with_body(tmp_path, body, sender_type="User"):
     ("pull_request", ""),
     ("pull_request", "  "),
 ])
+@pytest.mark.usefixtures("authorized_comment")
 async def test_run_action_scopes_language_after_repo_and_command_settings(monkeypatch, tmp_path, event_name, language):
     observed = []
 
@@ -1886,6 +1994,7 @@ def test_missing_github_token_fails_before_repository_access(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authorized_comment")
 async def test_issue_comment_body_reaches_the_agent_with_its_case_preserved(
         monkeypatch, tmp_path, restore_github_settings):
     """Pass the comment body to the agent unchanged, as the webhook server does, so
@@ -2051,6 +2160,7 @@ async def test_direct_action_and_workflow_run_keep_artifact_separate_from_ci_con
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authorized_comment")
 async def test_non_pr_action_routes_do_not_read_artifacts(
     monkeypatch, tmp_path, restore_github_settings, restore_artifact_action_settings,
 ):
@@ -2223,6 +2333,7 @@ def test_push_commands_skip_a_command_whose_pull_request_cannot_be_read(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authorized_comment")
 async def test_comment_command_builds_one_provider_for_settings_reaction_and_command(
     monkeypatch, tmp_path, restore_github_settings
 ):
@@ -2499,6 +2610,7 @@ async def test_disable_auto_feedback_string_false_allows_pr_auto_commands(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authorized_comment")
 async def test_disable_auto_feedback_still_allows_manual_comment_commands(
     monkeypatch, tmp_path, restore_github_settings
 ):

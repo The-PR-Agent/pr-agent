@@ -62,6 +62,25 @@ You can use our pre-built GitHub Action Docker image to run PR-Agent as a GitHub
 
 See detailed usage instructions in the [USAGE GUIDE](../usage-guide/automations_and_usage.md#github-action)
 
+### Comment command permissions
+
+For `issue_comment` and `pull_request_review_comment` events, PR-Agent uses `GITHUB_TOKEN`
+to check the comment author's effective repository permissions. It runs commands only when
+the author has write access or higher, including maintainers and custom roles that grant
+write access. If GitHub cannot verify the permissions, PR-Agent skips the command.
+Automatic commands on `pull_request` and `pull_request_target` are unaffected.
+
+If you intentionally want commenters without write access to run commands, add this to the
+PR-Agent step's workflow environment. Those commands can use your configured model key
+and publish changes using the workflow's GitHub permissions.
+
+```yaml
+env:
+  GITHUB_ACTION_CONFIG__ALLOW_COMMENT_COMMANDS_WITHOUT_WRITE_ACCESS: "true"
+```
+
+### Automatic pull request commands
+
 When a PR opens with a reviewer already requested, GitHub can send both `opened` and
 `review_requested`. With both actions enabled, the Action skips the initial
 `review_requested` event when the PR's creation and update timestamps match, so the

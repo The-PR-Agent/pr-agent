@@ -269,6 +269,8 @@ Adding `"synchronize"` to this list enables auto commands on new commits pushed 
 
 `github_action_config.fail_on_command_errors` (default `true`) makes the Action exit non-zero when a command recorded a swallowed failure (the default `propagate_command_errors = false` case), instead of finishing green on a pull request that got no review. Set it to `false` to restore the previous behavior of ignoring recorded command failures. Set it in the workflow configuration; comment arguments such as `/review --github_action_config.fail_on_command_errors=false` are rejected.
 
+`github_action_config.allow_comment_commands_without_write_access` (default `false`) opts out of the [repository role check for comment commands](../installation/github.md#comment-command-permissions). Set it in the workflow environment.
+
 #### Automatic commands after a submitted GitHub review
 
 The GitHub App can run configured commands after a human reviewer submits a native GitHub review. This is opt-in: `review_commands` is empty by default. By default, only reviews submitted with the `changes_requested` state by a `User` review author trigger the commands. This conservative default avoids running on the repository's high-volume `commented` reviews; set `review_states` or `review_author_types` explicitly when a different workflow is needed.

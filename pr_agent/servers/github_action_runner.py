@@ -5,7 +5,9 @@ import os
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from urllib.parse import quote
 
+import aiohttp
 import dynaconf
 from starlette_context import context
 
@@ -268,6 +270,38 @@ async def _run_review_commands(event_payload):
             return
 
 
+async def _commenter_has_write_access(event_payload, token):
+    repository = event_payload.get("repository") or {}
+    author = (event_payload["comment"].get("user") or {})
+    full_name = repository.get("full_name") if isinstance(repository, dict) else None
+    login = author.get("login") if isinstance(author, dict) else None
+    repo_parts = full_name.split("/") if isinstance(full_name, str) else []
+    if len(repo_parts) != 2 or not all(
+        isinstance(part, str) and part.strip() and part not in (".", "..") for part in (*repo_parts, login)
+    ):
+        return False
+
+    owner, repo, commenter = (quote(part, safe="") for part in (*repo_parts, login))
+    api_url = (os.environ.get("GITHUB_API_URL") or "https://api.github.com").rstrip("/")
+    url = f"{api_url}/repos/{owner}/{repo}/collaborators/{commenter}/permission"
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+    try:
+        async with (
+            aiohttp.ClientSession(headers=headers, timeout=aiohttp.ClientTimeout(total=10)) as session,
+            session.get(url, allow_redirects=False) as response,
+        ):
+            if response.status != 200:
+                get_logger().warning(f"GitHub collaborator permission lookup returned HTTP {response.status}")
+                return False
+            permission = await response.json()
+    except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+        get_logger().warning(f"GitHub collaborator permission lookup failed: {type(exc).__name__}")
+        return False
+
+    # GitHub reports effective base access in "permission", including maintainers as "write".
+    return isinstance(permission, dict) and permission.get("permission") in ("admin", "write")
+
+
 async def run_action():
     # Get environment variables
     GITHUB_EVENT_NAME = os.environ.get('GITHUB_EVENT_NAME')
@@ -310,7 +344,8 @@ async def run_action():
         return
 
     # Skip ignored comments before loading repository settings or checking a model API key.
-    if GITHUB_EVENT_NAME in ("issue_comment", "pull_request_review_comment"):
+    is_comment_event = GITHUB_EVENT_NAME in ("issue_comment", "pull_request_review_comment")
+    if is_comment_event:
         if event_payload.get("action") not in ("created", "edited"):
             return
         # Skip comments authored by bots (including pr-agent's own
@@ -343,6 +378,14 @@ async def run_action():
             raise SystemExit("GITHUB_TOKEN not set; provide it in this workflow's env before running PR-Agent.")
         return
 
+    if is_comment_event:
+        # Read the workflow's opt-out before applying repository settings or comment arguments.
+        setting = "github_action_config.allow_comment_commands_without_write_access"
+        allow_without_write = is_true(get_setting_or_env(setting.upper(), False), setting_name=setting)
+        if not allow_without_write and not await _commenter_has_write_access(event_payload, GITHUB_TOKEN):
+            get_logger().info("Skipping comment command: the comment author must have write access to the repository")
+            return
+
     if GITHUB_EVENT_NAME in ("pull_request", "pull_request_target"):
         revoke_auto_approval_on_push(event_payload)
 
@@ -370,7 +413,7 @@ async def run_action():
     # Keyless providers defer to the run, as in `pr-agent doctor`; so do events with no
     # PR, which have no repo settings to judge from. Bare static commands need no model key.
     static_comment_command = (
-        GITHUB_EVENT_NAME in ("issue_comment", "pull_request_review_comment")
+        is_comment_event
         and isinstance(comment_body, str)
         and comment_body.strip().lower() in {"/help", "/config", "/settings"}
     )
@@ -518,7 +561,7 @@ async def run_action():
         return await _run_review_commands(event_payload)
 
     # Handle issue comment event
-    elif GITHUB_EVENT_NAME == "issue_comment" or GITHUB_EVENT_NAME == "pull_request_review_comment":
+    elif is_comment_event:
         action = event_payload.get("action")
         if action in ["created", "edited"]:
             try:
