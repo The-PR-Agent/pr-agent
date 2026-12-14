@@ -2717,6 +2717,13 @@ class GitLabProvider(GitProvider):
         except (GitlabError, RequestException) as error:
             if self._record_if_unconfirmed_suggestion_write(error, body, store, body_fp, code_fp, as_draft):
                 return True
+            if (isinstance(original_suggestion, dict) and 'suggestion_orig_location' not in original_suggestion
+                    and 'existing_code' not in original_suggestion):
+                # A /review finding without a committable fix has no code to build the file note from.
+                # It stays in the review summary, as documented for findings that cannot be anchored.
+                get_logger().info(f"GitLab did not anchor a review finding on {relevant_file} in MR {self.id_mr}, "
+                                  f"keeping it in the summary: {error}")
+                return False
             fallback_create_attempted = False
             try:
                 # fallback - create a general note on the file in the MR
