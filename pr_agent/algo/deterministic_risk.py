@@ -101,10 +101,26 @@ _DESTRUCTIVE_SQL_PATTERNS: list[tuple[str, str, re.Pattern]] = [
         "Privilege revocation",
         re.compile(r"(?i)\bREVOKE\s+[A-Za-z0-9_,]+(?:\s+[A-Za-z0-9_,]+)*?\s+(?:ON|FROM)\b"),
     ),
+    # `truncate` is also an English verb ("does not truncate a long address"), so a bare
+    # `TRUNCATE name` must be written in upper case or look like a finished statement: a `;`, or one
+    # of the clauses that can only follow the table list.
     (
         "destructive_sql",
         "Table truncation",
-        re.compile(r"(?i)\bTRUNCATE\s+(?:TABLE\s+)?[A-Za-z0-9_.]+\b"),
+        re.compile(r"(?i)\bTRUNCATE\s+TABLE\s+[A-Za-z0-9_.\"`]+"),
+    ),
+    (
+        "destructive_sql",
+        "Table truncation",
+        re.compile(r"\bTRUNCATE\s+(?:ONLY\s+)?[A-Za-z_\"`][A-Za-z0-9_.\"`]*"),
+    ),
+    (
+        "destructive_sql",
+        "Table truncation",
+        re.compile(
+            r"(?i)\bTRUNCATE\s+(?:ONLY\s+)?[A-Za-z0-9_.\"`]+(?:\s*,\s*[A-Za-z0-9_.\"`]+)*\s*"
+            r"(?:;|\b(?:RESTART|CONTINUE)\s+IDENTITY\b|\b(?:CASCADE|RESTRICT)\b)"
+        ),
     ),
 ]
 
