@@ -195,7 +195,7 @@ async def test_private_tracer_owner_closes_once_and_drains_in_isolation(monkeypa
     if smith:
         tracer = Mock()
         group = TracingGroup(binding, LangfuseBinding(tracer=tracer, environment=None, record_success=True,
-                                                     record_failure=False))
+                                                     record_failure=False)).labelled("review", ["github"])
         with group.model_attempt("openai", "gpt-6.1-sol", [{"role": "user", "content": "private-content"}]) as attempt:
             attempt.response = SimpleNamespace(text="private-answer", usage_metadata={}, response_metadata={})
             attempt.cost_usd = 0.01
@@ -220,7 +220,8 @@ async def test_private_tracer_owner_closes_once_and_drains_in_isolation(monkeypa
         assert kwargs["headers"] == {"x-api-key": "fixture-key", "x-tenant-id": "fixture-tenant",
                                      "Content-Type": "application/json"}
         (run,) = json.loads(kwargs["body"])["post"]
-        assert run["session_name"] == "fixture-project" and b"private-" not in kwargs["body"]
+        assert (run["session_name"], run["name"], run["tags"]) == ("fixture-project", "review", ["github"])
+        assert b"private-" not in kwargs["body"]
         assert run["outputs"]["usage_metadata"]["total_cost"] == 0.01
     else:
         payload = ExportTraceServiceRequest.FromString(kwargs["body"])

@@ -50,7 +50,8 @@ def test_package_level_provider_import_stays_compatible_and_lazy():
 
 def test_injected_ai_factory_does_not_import_the_shipping_handler():
     _assert_loaded(
-        "from pr_agent import cli\ncli.PRAgent(ai_handler=object)\nassert not cli.litellm_callbacks_registered()", [],
+        "from pr_agent import cli\nfrom pr_agent.servers import github_action_runner\ncli.PRAgent(ai_handler=object)\n"
+        "assert not (cli.litellm_callbacks_registered() or github_action_runner.litellm_callbacks_registered())", [],
         modules=("litellm", "pr_agent.algo.ai_handlers.litellm_ai_handler"),
     )
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, asynccontextmanager, contextmanager
+from dataclasses import replace
 from math import isfinite
 from time import monotonic
 from typing import TYPE_CHECKING
@@ -36,6 +37,13 @@ class TracingGroup:
         if not bindings:
             raise ValueError("A tracing group requires a binding")
         self._bindings = tuple(bindings)
+
+    def labelled(self, run_name: str, tags: Sequence[str]) -> TracingGroup:
+        """Share this group's destinations and owners, with the LangSmith run name and tags set for one command."""
+        return TracingGroup(*(
+            replace(binding, run_name=run_name, tags=tags) if isinstance(binding, LangSmithBinding) else binding
+            for binding in self._bindings
+        ))
 
     @property
     def record_success(self) -> bool:

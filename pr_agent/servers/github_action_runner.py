@@ -2,6 +2,7 @@ import asyncio
 import copy
 import json
 import os
+import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -12,23 +13,19 @@ from starlette_context import context
 from pr_agent.agent.pr_agent import (
     PRAgent,
     _normalize_boolean_settings,
+    command2class,
     parse_command,
     publish_incomplete_files_comment,
     response_language_instructions,
 )
 from pr_agent.agent.request_policy import RequestOutcome, enforce_request_policy
-from pr_agent.algo.ai_handlers.litellm_helpers import (
-    DEFAULT_CALLBACK_TIMEOUT_SECONDS,
-    drain_litellm_callbacks,
-    litellm_callbacks_registered,
-)
 from pr_agent.algo.artifacts import inject_artifact_context as _inject_artifact_context
 from pr_agent.algo.run_details import command_failed, init_run_details
+from pr_agent.algo.run_output import get_version
 from pr_agent.algo.setting_utils import _as_bool_setting, normalize_setting_list
 from pr_agent.commands.pr_description import PRDescription
 from pr_agent.commands.pr_reviewer import PRReviewer
 from pr_agent.config_loader import get_settings, safe_request_cycle_context
-from pr_agent.doctor import PROVIDER_AUTH_CORRECTIONS, missing_provider_key_env_vars
 from pr_agent.git_providers import get_git_provider_with_context
 from pr_agent.git_providers.github_provider import IncompletePullRequestFilesError
 from pr_agent.git_providers.utils import apply_host_settings, apply_repo_settings
@@ -50,6 +47,56 @@ class _ActionStatus:
 
 
 _action_status: ContextVar[_ActionStatus | None] = ContextVar("pr_agent_action_status", default=None)
+
+
+@dataclass(frozen=True)
+class _NativeRun:
+    """The staged native handler factory, the tracing the commands share and whether LangSmith runs are labelled."""
+
+    handler: object
+    tracing: object
+    labelled: bool
+
+
+_native_run: ContextVar[_NativeRun | None] = ContextVar("pr_agent_action_native_run", default=None)
+
+
+def litellm_callbacks_registered():
+    if "litellm" not in sys.modules:
+        return False
+    from pr_agent.algo.ai_handlers.litellm_helpers import litellm_callbacks_registered as registered
+
+    return registered()
+
+
+async def drain_litellm_callbacks(timeout):
+    from pr_agent.algo.ai_handlers.litellm_helpers import drain_litellm_callbacks as drain
+
+    await drain(timeout)
+
+
+def missing_provider_key_env_vars():
+    from pr_agent.doctor import missing_provider_key_env_vars as missing
+
+    return missing()
+
+
+def _native_handler(command):
+    """The handler factory for ``command`` when the run is staged onto the native route, else None (LiteLLM)."""
+    native = _native_run.get()
+    if native is None:
+        return None
+    tracing = native.tracing
+    if tracing is not None and native.labelled:
+        command = command if command in command2class else "unknown"
+        tracing = tracing.labelled(command, (get_settings().config.git_provider, command, f"version:{get_version()}"))
+    return native.handler(tracing)
+
+
+def _command_name(body):
+    """The action ``PRAgent`` dispatches a command string or argv to, or empty."""
+    tokens = body if isinstance(body, list | tuple) else str(body or "").split(None, 1)
+    return str(tokens[0]).lstrip("/").lower() if tokens else ""
 
 
 def is_true(value: str | bool | int, default: bool = False, setting_name: str | None = None) -> bool:
@@ -118,7 +165,9 @@ async def _handle_request(url, body, notify=None):
         get_logger().exception("Failed to refresh the pull request, not running the command.")
         _mark_action_failed()
         return
-    result = await PRAgent().handle_request(url, body, notify=notify)
+    handler = _native_handler(_command_name(body))
+    agent = PRAgent() if handler is None else PRAgent(ai_handler=handler)
+    result = await agent.handle_request(url, body, notify=notify)
     if result is RequestOutcome.SKIPPED:
         return RequestOutcome.SKIPPED
     if result is False:
@@ -187,7 +236,10 @@ async def _run_auto_command(command_class, pr_url):
         # Like PRAgent.handle_request: the LiteLLM handler reads pr_url from the log
         # context to build the session id.
         with response_language_instructions(), get_logger().contextualize(pr_url=pr_url):
-            result = await command_class(pr_url).run()
+            # LiteLLM's callbacks carry no command on this path, so the native runs are labelled alike.
+            handler = _native_handler("unknown")
+            command = command_class(pr_url) if handler is None else command_class(pr_url, ai_handler=handler)
+            result = await command.run()
     except IncompletePullRequestFilesError as error:
         await asyncio.to_thread(publish_incomplete_files_comment, pr_url, error)
         raise
@@ -374,7 +426,9 @@ async def run_action():
         and isinstance(comment_body, str)
         and comment_body.strip().lower() in {"/help", "/config", "/settings"}
     )
-    missing_key = missing_provider_key_env_vars() if pr_url and not static_comment_command else None
+    # The key preflight builds LiteLLM's handler, so the staged native route does not run it.
+    staged = _native_run.get() is not None
+    missing_key = missing_provider_key_env_vars() if pr_url and not static_comment_command and not staged else None
     if missing_key is not None:
         # Skip ignored automatic PR batches before enforcing a model key they do not need.
         if (GITHUB_EVENT_NAME in ("pull_request", "pull_request_target", "workflow_run")
@@ -384,6 +438,8 @@ async def run_action():
         # Raised, not printed, and rendered only from constant-table env var names and
         # static text: CodeQL's clear-text-logging sinks (logging/print/stderr) never
         # see anything derived near key handling, and the raise is not a sink itself.
+        from pr_agent.doctor import PROVIDER_AUTH_CORRECTIONS
+
         correction = PROVIDER_AUTH_CORRECTIONS.get(env_var_names)
         if correction is not None:
             raise SystemExit(
@@ -675,24 +731,43 @@ def _action_settings_scope():
         yield
 
 
-async def _run_action_and_drain():
+async def _run_native_action(native_handler):
+    """Run the action with the host's tracing opened once, shared by its commands and closed on every exit."""
+    from pr_agent.telemetry.attempt_tracing import host_attempt_tracing
+
+    host = get_settings(use_context=False)
+    labelled = _as_bool_setting(host.get("LITELLM.ENABLE_CALLBACKS", False), setting_name="LITELLM.ENABLE_CALLBACKS")
+    async with host_attempt_tracing(os.environ, host) as tracing:
+        token = _native_run.set(_NativeRun(native_handler, tracing, labelled))
+        try:
+            await run_action()
+        finally:
+            _native_run.reset(token)
+
+
+async def _run_action_and_drain(native_handler=None):
     """
     Run the action, then flush litellm's deferred callbacks before the loop closes.
 
     Wrapping here rather than at the end of run_action() covers its many early
     returns too, and keeps run_action() itself free of teardown concerns.
+    ``native_handler(tracing)`` is the staged native handler factory and the default None keeps LiteLLM. The native
+    route closes the tracing its handlers record with instead, and never drains LiteLLM's callbacks.
     """
     status = _ActionStatus()
     token = _action_status.set(status)
+    native_token = _native_run.set(None)
 
     try:
         # One request scope per run, as in the webhook servers and CLI, lets the run's commands share the
         # GitHub provider and its PR, commit and file-content caches instead of rebuilding them per command.
         with _action_settings_scope():
             try:
-                await run_action()
+                await (run_action() if native_handler is None else _run_native_action(native_handler))
             finally:
-                if litellm_callbacks_registered():
+                if native_handler is None and litellm_callbacks_registered():
+                    from pr_agent.algo.ai_handlers.litellm_helpers import DEFAULT_CALLBACK_TIMEOUT_SECONDS
+
                     await drain_litellm_callbacks(
                         get_settings().litellm.get(
                             "callback_timeout_seconds",
@@ -700,6 +775,7 @@ async def _run_action_and_drain():
                         )
                     )
     finally:
+        _native_run.reset(native_token)
         _action_status.reset(token)
 
     if status.failed:
