@@ -75,7 +75,7 @@ def _documented_keys(text: str) -> Counter:
 
 def test_config_reference_covers_every_active_key():
     keys = _toml_keys(CONFIG_TOML.read_text(encoding="utf-8"))
-    assert sum(keys.values()) == 305
+    assert sum(keys.values()) == 306
 
     assert {
         "model",
@@ -84,6 +84,7 @@ def test_config_reference_covers_every_active_key():
         "enable_auto_approval",
         "reaction_on_start",
         "reaction_on_failure",
+        "publish_auto_command_progress",
         "telegram_bot_token",
         "telegram_chat_id",
         "teams_webhook_url",
