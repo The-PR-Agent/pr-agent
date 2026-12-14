@@ -6,6 +6,7 @@ with no exception escaping.
 
 asyncio_mode=auto."""
 import asyncio
+from unittest.mock import ANY, AsyncMock, Mock, call
 
 import aiohttp
 import pytest
@@ -191,32 +192,31 @@ class TestVerbDetection:
 # ---------------------------------------------------------------------------
 class TestPathPrUrl:
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("handler", [None, object()], ids=["shipping", "native"])
-    async def test_pr_url_runs_handle_request_and_returns_artifact(self, monkeypatch, restore_settings, handler):
-        captured = {}
-
-        async def fake_fetch_public_diff(pr_url):
-            return SAMPLE_RAW_DIFF
+    @pytest.mark.parametrize("mode", ["shipping", "native", "labelled"])
+    async def test_pr_url_runs_handle_request_and_returns_artifact(self, monkeypatch, restore_settings, mode):
+        captured, tracing = {}, Mock()
+        handler = None if mode == "shipping" else object()
 
         async def fake_handle_request(self, pr_url, request, notify=None):
-            captured["pr_url"] = pr_url
-            captured["request"] = request
+            captured.update(pr_url=pr_url, request=request)
             assert self.ai_handler is (handler or PRAgent().ai_handler)
             _set_artifact("REVIEW MARKDOWN")
             return True
 
-        monkeypatch.setattr(dispatch, "_fetch_public_diff", fake_fetch_public_diff)
+        monkeypatch.setattr(dispatch, "_fetch_public_diff", AsyncMock(return_value=SAMPLE_RAW_DIFF))
         from pr_agent.agent.pr_agent import PRAgent
         monkeypatch.setattr(PRAgent, "handle_request", fake_handle_request)
 
-        out = (await route_and_run_result(f"review {PR_URL}", ai_handler=handler)).text
+        factory = dispatch.LabelledTaskHandler(handler, tracing.labelled) if mode == "labelled" else handler
+        out = (await route_and_run_result(f"review {PR_URL}", ai_handler=factory)).text
+        expected = [call("review", ("mosaico_diff", "review", ANY))] if mode == "labelled" else []
+        assert tracing.labelled.call_args_list == expected
         assert out == "REVIEW MARKDOWN" and dispatch._ai_handler.get() is None
         # After Fix B path (a) routes through the supplied-diff target, not the raw PR URL.
         assert captured["pr_url"] == "mosaico://supplied-diff"
         assert global_settings.get("CONFIG.GIT_PROVIDER") == "mosaico_diff"
         # _run_pr_agent must inject the no-publish flags.
-        assert "--config.publish_output=false" in captured["request"]
-        assert "--config.publish_output_progress=false" in captured["request"]
+        assert {"--config.publish_output=false", "--config.publish_output_progress=false"} <= set(captured["request"])
         assert "/review" in captured["request"]
 
     @pytest.mark.asyncio

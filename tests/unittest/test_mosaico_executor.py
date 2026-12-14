@@ -18,7 +18,7 @@ import pr_agent.mosaico.executor as executor_mod
 from pr_agent.config_loader import get_settings, global_settings
 from pr_agent.mosaico.dispatch import RouteResult
 from pr_agent.mosaico.executor import PRAgentExecutor
-from pr_agent.mosaico.native import NativeRoute
+from pr_agent.mosaico.native import LabelledTaskHandler, NativeRoute
 
 
 def _make_message(text: str) -> Message:
@@ -152,26 +152,26 @@ class TestExecute:
         assert _artifact_text(spy_updater.last) == "ROUTED"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("native", [False, True], ids=["shipping", "native"])
-    async def test_completes_with_artifact(self, monkeypatch, spy_updater, native):
-        """ok=True path: result goes into add_artifact (RISK 2), then complete()."""
+    @pytest.mark.parametrize("mode", ["shipping", "native", "unlabelled", "labelled"])
+    async def test_completes_with_artifact(self, monkeypatch, spy_updater, mode):
+        """Publish the artifact and select command labels only for the opted-in native handler."""
         route, span = AsyncMock(return_value=RouteResult("RENDERED", True)), MagicMock(wraps=executor_mod.langfuse_span)
         monkeypatch.setattr(executor_mod, "route_and_run_result", route)
         monkeypatch.setattr(executor_mod, "langfuse_span", span)
-
-        eq = _RecordingEventQueue()
-        ctx = _FakeRequestContext("review this", metadata={})
+        native = None if mode == "shipping" else NativeRoute(lambda tracing: "factory")
+        enabled = mode == "labelled"
+        if mode in ("labelled", "unlabelled"):
+            native._tracing = MagicMock(langfuse=None, with_deferred_labels=MagicMock(return_value=(None, None)))
+            monkeypatch.setattr("pr_agent.mosaico.native.global_settings", {"LITELLM.ENABLE_CALLBACKS": enabled})
         with request_cycle_context({}):
-            await PRAgentExecutor(native=NativeRoute(lambda tracing: "factory") if native else None).execute(ctx, eq)
-        options = {"ai_handler": "factory"} if native else {}
-        assert route.await_args_list == [call("review this", **options)]
-        assert span.called is not native
-
+            await PRAgentExecutor(native=native).execute(_FakeRequestContext("review this"), _RecordingEventQueue())
+        handler = route.await_args.kwargs.get("ai_handler")
+        assert route.await_args_list == [call("review this", **({"ai_handler": handler} if native else {}))]
+        assert span.called is (native is None)
+        assert isinstance(handler, LabelledTaskHandler) if enabled else handler == ("factory" if native else None)
         spy = spy_updater.last
-        # The review text must be in the artifact (RISK 2: reference agent reads artifacts).
         assert _artifact_text(spy) == "RENDERED"
-        assert spy.completed is True
-        assert spy.failed_with is None
+        assert (spy.completed, spy.failed_with) == (True, None)
 
     @pytest.mark.asyncio
     async def test_empty_render_artifact_has_placeholder(self, monkeypatch, spy_updater):

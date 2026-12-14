@@ -9,10 +9,25 @@ import os
 from functools import partial
 from time import monotonic
 
-from pr_agent.config_loader import global_settings
+from pr_agent.algo.run_output import get_version
+from pr_agent.algo.setting_utils import _as_bool_setting
+from pr_agent.config_loader import get_settings, global_settings
 from pr_agent.mosaico.observability import langfuse_parent
 from pr_agent.telemetry.attempt_tracing import host_attempt_tracing
 from pr_agent.telemetry.langfuse_lifecycle import wait_pending
+
+
+class LabelledTaskHandler:
+    """Bind the shared task tracing after MOSAICO resolves the command and provider."""
+
+    def __init__(self, handler, set_labels):
+        self._handler = handler
+        self._set_labels = set_labels
+
+    def for_command(self, command: str):
+        tags = (get_settings().config.git_provider, command, f"version:{get_version()}")
+        self._set_labels(command, tags)
+        return self._handler
 
 
 class NativeRoute:
@@ -72,15 +87,24 @@ class NativeRoute:
             running.discard(done)
             done.set_result(None)
 
+    def _task_handler(self, tracing):
+        if tracing is not None and tracing.langsmith is not None and _as_bool_setting(
+            global_settings.get("LITELLM.ENABLE_CALLBACKS", False), setting_name="LITELLM.ENABLE_CALLBACKS"
+        ):
+            task, set_labels = tracing.with_deferred_labels()
+            handler = self._handler(task)
+            return None if handler is None else LabelledTaskHandler(handler, set_labels)
+        return self._handler(tracing)
+
     @contextlib.contextmanager
     def task(self, meta, context_id):
         """Yield the handler factory for one task, its generations under a parent private to the task."""
         tracing = self._tracing
         binding = None if tracing is None else tracing.langfuse
         if binding is None:
-            yield self._handler(tracing)
+            yield self._task_handler(tracing)
             return
         with langfuse_parent(binding.tracer, meta, context_id, environment=binding.environment) as parent:
             if parent is not None:
                 tracing = tracing.with_langfuse_parent(parent.context, parent.attributes)
-            yield self._handler(tracing)
+            yield self._task_handler(tracing)

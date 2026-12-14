@@ -35,6 +35,7 @@ from pr_agent.algo.utils import encode_user_text_arg
 from pr_agent.config_loader import get_settings
 from pr_agent.log import get_logger
 from pr_agent.mosaico.diff_provider import parse_unified_diff
+from pr_agent.mosaico.native import LabelledTaskHandler
 
 _VALID_VERBS = ("review", "improve", "describe", "ask")
 _DEFAULT_VERB = "review"
@@ -82,8 +83,10 @@ _QUESTION_OPENER_RE = re.compile(
 _ai_handler: ContextVar = ContextVar("mosaico_ai_handler", default=None)
 
 
-def _new_agent(agent_class):
+def _new_agent(agent_class, command):
     handler = _ai_handler.get()
+    if isinstance(handler, LabelledTaskHandler):
+        handler = handler.for_command(command)
     return agent_class() if handler is None else agent_class(ai_handler=handler)
 
 
@@ -334,7 +337,7 @@ async def _run_pr_agent(target: str, verb: str) -> "RouteResult":
     settings = get_settings()
     propagate_before = settings.get("CONFIG.PROPAGATE_COMMAND_ERRORS", False)
     try:
-        ok = await _new_agent(PRAgent).handle_request(
+        ok = await _new_agent(PRAgent, verb).handle_request(
             target,
             ["/" + verb, "--config.publish_output=false", "--config.publish_output_progress=false",
              "--config.propagate_command_errors=true"],
@@ -356,7 +359,7 @@ async def _run_ask(target: str, question: str) -> "RouteResult":
     settings.set("data.answer", "")
     propagate_before = settings.get("CONFIG.PROPAGATE_COMMAND_ERRORS", False)
     try:
-        ok = await _new_agent(PRAgent).handle_request(
+        ok = await _new_agent(PRAgent, "ask").handle_request(
             target, ["ask", encode_user_text_arg(question), "--config.publish_output=false",
                      "--config.publish_output_progress=false", "--config.propagate_command_errors=true"],
         )

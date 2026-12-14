@@ -47,10 +47,24 @@ class TracingGroup:
             for binding in self._bindings
         ))
 
+    def with_deferred_labels(self) -> tuple[TracingGroup, Callable[[str, Sequence[str]], None]]:
+        """Fork task-local bindings that can receive labels after handler construction."""
+        task = TracingGroup(*self._bindings)
+
+        def set_labels(name: str, tags: Sequence[str]) -> None:
+            task._bindings = task.labelled(name, tags)._bindings
+
+        return task, set_labels
+
     @property
     def langfuse(self) -> LangfuseBinding | None:
         """The group's Langfuse binding, whose private tracer starts the parent of a task."""
         return next((binding for binding in self._bindings if isinstance(binding, LangfuseBinding)), None)
+
+    @property
+    def langsmith(self) -> LangSmithBinding | None:
+        """The group's LangSmith binding, if selected by the host."""
+        return next((binding for binding in self._bindings if isinstance(binding, LangSmithBinding)), None)
 
     def with_langfuse_parent(self, context: Context, attributes: Mapping[str, str]) -> TracingGroup:
         """Share this group's destinations and owners, with the Langfuse generations of one task under ``context``."""
