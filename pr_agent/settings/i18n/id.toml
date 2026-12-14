@@ -60,3 +60,11 @@ ai_calls = "Panggilan AI"
 estimated_cost = "Perkiraan biaya API"
 cost_unavailable = "tidak tersedia (biaya tidak dapat dihitung untuk panggilan mana pun)"
 cost_partial = "sebagian: biaya telah dihitung untuk {priced} dari {calls} panggilan yang berhasil"
+
+[description_text]
+diagram_walkthrough = "Penjelasan diagram"
+files_heading = "berkas:"
+help_heading = "Perlu bantuan?"
+help_command = "Ketik {command} di utas komentar jika ada pertanyaan tentang penggunaan {bot}."
+documentation = "dokumentasi"
+help_docs = "Baca {documentation} untuk informasi selengkapnya."

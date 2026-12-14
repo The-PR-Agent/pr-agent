@@ -16,6 +16,7 @@ _TRACKED_SETTINGS = (
     "config.is_auto_command",
     "config.propagate_command_errors",
     "config.publish_output",
+    "config.response_language",
     "pr_description.enable_help_comment",
     "pr_description.enable_help_text",
     "pr_description.enable_semantic_files_types",
@@ -61,6 +62,7 @@ def configured_settings():
     settings.config.is_auto_command = True
     settings.config.propagate_command_errors = True
     settings.config.publish_output = True
+    settings.config.response_language = "en-US"
     settings.pr_description.enable_help_comment = True
     settings.pr_description.enable_help_text = False
     settings.pr_description.enable_semantic_files_types = False
@@ -132,3 +134,18 @@ async def test_description_help_rendering_uses_configured_bot_display_name(
 def test_providers_declare_html_list_capability():
     assert GithubProvider.__new__(GithubProvider).supports_inline_help_footer() is True
     assert GitLabProvider.__new__(GitLabProvider).supports_inline_help_footer() is False
+
+
+@pytest.mark.parametrize(("html_lists", "quote"), [(True, '"'), (False, "'")])
+async def test_description_help_rendering_localizes_visible_text(configured_settings, monkeypatch, html_lists, quote):
+    settings = get_settings()
+    settings.config.response_language = "zh-TW"
+    settings.config.bot_display_name = "Acme Bot"
+    provider = StubProvider(html_lists)
+
+    body = await render_description_help(provider, monkeypatch)
+
+    assert "需要協助？</summary>" in body
+    assert "在留言中輸入 <code>/help how to ...</code>，即可詢問 Acme Bot 的用法。" in body
+    docs_link = f"<a href={quote}https://docs.pr-agent.ai/usage-guide/{quote}>使用說明</a>"
+    assert f"請參閱{docs_link}，瞭解更多資訊。" in body
