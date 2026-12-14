@@ -185,6 +185,19 @@ def test_invalid_changed_lines_cap_fails_the_check(monkeypatch):
         restore_settings(snapshot)
 
 
+def test_disabled_risk_checks_are_left_out_of_the_verdict():
+    snapshot = snapshot_settings(["pr_reviewer.enable_risk_checks"])
+    try:
+        get_settings().set("pr_reviewer.enable_risk_checks", False)
+        # build_risk_checks returns None when the checks are disabled
+        result = _verdict(risk_checks=None)
+        assert result["recommendation"] == "no_concerns_found"
+        assert result["decided_by"] == []
+        assert "No sensitive paths or risky changes" not in [check["name"] for check in result["checks"]]
+    finally:
+        restore_settings(snapshot)
+
+
 def test_render_checks_for_gfm_and_plain_markdown():
     checks = [
         {"name": "CI on reviewed head", "passed": True, "detail": "passed"},

@@ -15,6 +15,7 @@ from typing import Any
 
 from pr_agent.algo.deterministic_risk import build_risk_checks
 from pr_agent.algo.git_patch_processing import count_patch_lines, to_hunk_only_patch
+from pr_agent.algo.setting_utils import _as_bool_setting
 from pr_agent.config_loader import get_settings
 
 MERGE_RECOMMENDATIONS = ("no_concerns_found", "needs_review", "changes_required")
@@ -67,6 +68,10 @@ def _authors_check(git_provider: Any) -> dict:
     if human is False:
         return _check("Human authors", False, "bot or unlinked author")
     return _check("Human authors", False, "status unavailable")
+
+
+def _risk_checks_enabled() -> bool:
+    return _as_bool_setting(get_settings().pr_reviewer.get("enable_risk_checks", True), default=True)
 
 
 def _risk_check(diff_files: list | None, risk_checks: Any) -> dict:
@@ -163,15 +168,17 @@ def compute_merge_verdict(git_provider: Any,
     """Return the deterministic recommendation plus the checks that decided it.
 
     `risk_checks` lets the caller reuse the row already built for the review, so the diff
-    is not scanned twice. Passing `max_changed_lines` overrides the configured cap.
+    is not scanned twice. Passing `max_changed_lines` overrides the configured cap. When
+    `enable_risk_checks` is off, the risk check is left out instead of failing as unavailable.
     """
     checks = [
         _ci_check(git_provider),
         _staleness_check(git_provider),
         _authors_check(git_provider),
-        _risk_check(diff_files, risk_checks),
-        _changed_lines_check(diff_files, max_changed_lines),
     ]
+    if _risk_checks_enabled():
+        checks.append(_risk_check(diff_files, risk_checks))
+    checks.append(_changed_lines_check(diff_files, max_changed_lines))
     failures = [check["name"] for check in checks if not check["passed"]]
     base_rank = 0 if not failures else _RECOMMENDATION_RANK["needs_review"]
 

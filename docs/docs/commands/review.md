@@ -734,7 +734,8 @@ The model can only make the verdict more cautious: it can lower a clean verdict,
 - `Human authors` (deterministic): requires all authors to be human. Bot/unlinked or unavailable author data fails
   closed.
 - `No sensitive paths or risky changes` (deterministic): requires no findings from deterministic risk checks
-  (`sensitive_paths`, risky diff shapes, deleted files). Unavailable risk-check data fails closed.
+  (`sensitive_paths`, risky diff shapes, deleted files). Unavailable risk-check data fails closed. Left out
+  when `enable_risk_checks` is false.
 - `Changed lines within cap` (deterministic): requires total added/removed lines within
   `pr_reviewer.max_changed_lines`. Unavailable line counts fail closed.
 - `Model merge recommendation` (model, veto only): if the model returns `needs_review` or `changes_required`, the
