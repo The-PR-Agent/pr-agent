@@ -19,6 +19,8 @@ PINECONE_UPSERT_READY_TIMEOUT_SECONDS = 30
 PINECONE_UPSERT_READY_POLL_SECONDS = 0.5
 # 32 inputs at 8,192 tokens each stay under the embedding API's 300,000-token request limit.
 EMBEDDING_BATCH_SIZE = 32
+# The embeddings endpoint accepts at most 2,048 inputs in one request.
+EMBEDDING_REQUEST_INPUT_LIMIT = 2048
 ISSUE_LOOKUP_BATCH_SIZE = 100
 # Reserve one token within the 8,192-token model context (OpenAI Cookbook).
 EMBEDDING_INPUT_TOKEN_LIMIT = MAX_TOKENS[MODEL] - 1
@@ -66,11 +68,18 @@ def _embed(texts: list[str | list[int]]) -> list[list[float]]:
 
 def _embed_with_fallback(texts: list[str]) -> list[list[float]]:
     """Keep successful bulk requests intact; batch retries before falling back to individual items."""
+    original_error = None
     try:
-        embeddings = _embed(texts)
-        if len(embeddings) != len(texts):
-            raise ValueError("Embedding response count does not match input")
-        return embeddings
+        # Compatible endpoints may accept larger requests; only apply the documented OpenAI limit.
+        if (len(texts) > EMBEDDING_REQUEST_INPUT_LIMIT
+                and str(_get_embedding_client(get_settings().openai.key).base_url).rstrip("/")
+                == "https://api.openai.com/v1"):
+            get_logger().info("Embedding input count exceeds the API limit, using bounded batches...")
+        else:
+            embeddings = _embed(texts)
+            if len(embeddings) != len(texts):
+                raise ValueError("Embedding response count does not match input")
+            return embeddings
     except (openai.AuthenticationError, openai.PermissionDeniedError):
         raise
     except Exception as e:
@@ -92,6 +101,8 @@ def _embed_with_fallback(texts: list[str]) -> list[list[float]]:
             except (openai.AuthenticationError, openai.PermissionDeniedError):
                 raise
             except Exception as e:
+                if original_error is None:
+                    original_error = e
                 get_logger().warning("Embedding batch failed, retrying its items...",
                                      artifact={"error": str(e)})
         for text in batch:
@@ -99,12 +110,16 @@ def _embed_with_fallback(texts: list[str]) -> list[list[float]]:
                 embeds.append(_embed([text])[0])
             except (openai.AuthenticationError, openai.PermissionDeniedError):
                 raise
-            except Exception:
+            except Exception as e:
+                if original_error is None:
+                    original_error = e
                 failures += 1
                 embeds.append([0] * 1536)
     if failures == len(texts):
         raise RuntimeError(
             "Failed to embed any issue text; refusing to index all-zero vectors") from original_error
+    if failures:
+        get_logger().warning(f"Failed to embed {failures} of {len(texts)} inputs; substituted zero vectors")
     return embeds
 
 
