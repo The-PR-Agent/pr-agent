@@ -1607,6 +1607,8 @@ async def count_prepared_input_tokens(
             "Expected a resolved OpenAI, Anthropic, Gemini, Vertex, Azure AI, or Bedrock input count route"
         )
     model = route.transport_model.removeprefix(f"{route.transport}/")
+    if route.transport == "openai":
+        model = model.removeprefix("responses/")
     if route.transport == "bedrock":
         from pr_agent.algo.ai_handlers.providers.bedrock_token_count import count_bedrock_input_tokens
 

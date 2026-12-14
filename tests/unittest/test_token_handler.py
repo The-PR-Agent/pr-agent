@@ -369,6 +369,20 @@ def test_bedrock_count_refuses_unverified_models_regions_and_auth(model, region,
         ))
 
 
+@pytest.mark.parametrize("model", ("gpt-6.1-sol", "gpt-6-luna"))
+async def test_openai_responses_token_count_sends_the_provider_model(model):
+    def send(request):
+        assert request.url.path == "/v1/responses/input_tokens"
+        assert json.loads(request.content)["model"] == model
+        return httpx.Response(200, json={"input_tokens": 42})
+
+    route = CompletionRoute("openai", "openai", f"openai/responses/{model}")
+    assert await count_prepared_input_tokens(
+        route, "patch", base_url="https://api.openai.com/v1", api_key="owned-key", timeout=1,
+        http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(send)),
+    ) == 42
+
+
 @pytest.mark.parametrize("outcome", ["local", "azure", "failure", "timeout", "oversized"])
 def test_force_accurate_falls_back_to_local_count(monkeypatch, outcome):
     model = {"azure": "gpt-4o", "oversized": "claude-sonnet-4-6"}.get(outcome, "claude-opus-4-8")
