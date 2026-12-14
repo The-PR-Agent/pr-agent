@@ -910,6 +910,7 @@ class TestPRDescriptionCore:
     @patch('pr_agent.commands.pr_description.get_settings')
     def test_refresh_markers_empty_a_stale_walkthrough_and_keep_its_slot(self, mock_get_settings):
         obj, settings = self._marker_instance(refresh=True)
+        settings.pr_description.enable_semantic_files_types = False
         mock_get_settings.return_value = settings
         obj.data.pop("pr_files", None)
         obj.user_description = (
