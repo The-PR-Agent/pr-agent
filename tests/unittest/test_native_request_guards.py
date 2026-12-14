@@ -391,7 +391,8 @@ def _text_completion_prepared(azure, plan_options=None):
         {"api_key": ""}, {"api_key": "dummy_key"}, {"api_key": "non-ascii-☃"},
         {"azure_ad_token": "t"}, {"azure_oidc": object()},
         {"api_version": "v1"}, {"base_url": "https://u:p@text.invalid/v1"}, {"base_url": "https://text.invalid/v1?x=1"},
-        {"base_url": "https://a.gateway.ai.cloudflare.com/v1"}, {"auth_token": "t"}, {"mantle_region": "us-east-1"},
+        {"base_url": "https://a.gateway.ai.cloudflare.com./v1"},
+        {"base_url": "https://gateway.ai.cloudflare.com/v1"}, {"auth_token": "t"}, {"mantle_region": "us-east-1"},
     )),
 ))
 async def test_prepared_text_completion_rejects_unverified_requests(azure, plan, extra):
@@ -1567,12 +1568,15 @@ def test_configured_openrouter_controls_keep_provider_and_reasoning_precedence(c
     ({"usage": None}, (" ok ", "stop", None)),
     ({"usage": {"prompt_tokens": 5, "completion_tokens": 7}}, (" ok ", "stop", 12)),
     ({"usage": {}}, (" ok ", "stop", 0)),
+    ({"endpoint_path": "/v1/gateway.ai.cloudflare.com"}, (" ok ", "stop", 12)),
     ({"choices": [{"text": " ", "finish_reason": "length"}]}, EmptyTruncatedResponseError),
     *(({"choices": choices}, openai.APIError) for choices in ([], None, "x", ["x"], [{"text": None}], [{"text": 5}])),
     ({"status": 429}, openai.RateLimitError), ({"status": 500}, openai.InternalServerError),
     ({"body": b"<"}, openai.APIError),
 ))
 async def test_prepared_text_completion_response_contract(azure, response, expected):
+    response = response.copy()
+    endpoint_path = response.pop("endpoint_path", None)
     sent, body = [], {
         "id": "x", "object": "text_completion", "created": 0, "model": "gpt-3.5-turbo-instruct",
         "usage": {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12},
@@ -1589,6 +1593,8 @@ async def test_prepared_text_completion_response_contract(azure, response, expec
         return httpx.Response(200, json=body)
 
     plan, route, kwargs = _text_completion_prepared(azure)
+    if endpoint_path:
+        kwargs["base_url"] = "https://text.invalid" + endpoint_path
     attempt = complete_prepared_chat(
         plan, route, http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(send)), **kwargs,
     )
@@ -1604,3 +1610,4 @@ async def test_prepared_text_completion_response_contract(azure, response, expec
         result, usage = await attempt
         assert (result.text, result.finish_reason, usage and usage["total_tokens"]) == expected
     assert len(sent) == 1 and json.loads(sent[0].content)["prompt"] == ("sysusr" if azure else ["sys", "usr"])
+    assert sent[0].url.host == "text.invalid"

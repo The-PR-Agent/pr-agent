@@ -188,7 +188,7 @@ def build_openai_text_completions_model(
     if (
         endpoint.scheme not in ("https", "http") or not endpoint.hostname or endpoint.username is not None
         or endpoint.password is not None or endpoint.query or endpoint.fragment
-        or "gateway.ai.cloudflare.com" in base_url.lower()
+        or f".{endpoint.hostname.rstrip('.')}".endswith(".gateway.ai.cloudflare.com")
     ):
         raise ValueError("Expected a direct HTTP endpoint for text completions")
 

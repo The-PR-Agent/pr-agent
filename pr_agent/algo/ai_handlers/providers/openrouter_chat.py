@@ -110,6 +110,7 @@ class _OpenRouterHTTPClient:
         )
 
     async def send(self, request: httpx.Request, *, stream: bool = False) -> httpx.Response:
+        response = None
         failure = cause = None
         try:
             try:
@@ -125,7 +126,8 @@ class _OpenRouterHTTPClient:
                 failure = openai.APIConnectionError(request=clean_request)
                 failure.status_code = 500
                 cause = type(error)("OpenRouter transport failed", request=clean_request)
-        if failure is not None:
+        if response is None:
+            assert failure is not None
             raise failure from cause
 
         if not response.is_success:
