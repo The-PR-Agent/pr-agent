@@ -3615,15 +3615,33 @@ class GitLabProvider(GitProvider):
         return f"{self.gl.url}/{project_path}"
 
     def get_line_link(self, relevant_file: str, relevant_line_start: int, relevant_line_end: int = None) -> str:
-        project_web_url = self._get_project_web_url()
-        encoded_file = quote(relevant_file, safe="/")
         relevant_line_start, relevant_line_end = self._normalize_line_range(
             relevant_line_start, relevant_line_end
         )
         # A file expanded from a submodule is not in this project, so link into the submodule's own.
-        link = getattr(self, "_submodule_links", {}).get(relevant_file) or (
-            f"{project_web_url}/-/blob/{quote(self.mr.source_branch)}/{encoded_file}?ref_type=heads"
-        )
+        link = getattr(self, "_submodule_links", {}).get(relevant_file)
+        if not link:
+            source_id = getattr(self.mr, "source_project_id", None)
+            target_id = getattr(self.mr, "target_project_id", None)
+            source_known = isinstance(source_id, (int, str)) and str(source_id).isascii() and str(source_id).isdigit()
+            target_known = isinstance(target_id, (int, str)) and str(target_id).isascii() and str(target_id).isdigit()
+            if target_known and source_id is None:
+                return ""
+            if source_known and target_known and str(source_id) != str(target_id):
+                if getattr(self, "_source_project_web_url_id", None) != source_id:
+                    try:
+                        self._source_project_web_url = self.gl.projects.get(source_id).web_url or ""
+                    except (GitlabError, RequestException, AttributeError):
+                        get_logger().warning("Cannot resolve the source project for GitLab file links")
+                        self._source_project_web_url = ""
+                    self._source_project_web_url_id = source_id
+                project_web_url = self._source_project_web_url
+            else:
+                project_web_url = self._get_project_web_url()
+            if not project_web_url:
+                return ""
+            encoded_file = quote(relevant_file, safe="/")
+            link = f"{project_web_url}/-/blob/{quote(self.mr.source_branch)}/{encoded_file}?ref_type=heads"
         if relevant_line_start == -1:
             return link
         if relevant_line_end:
