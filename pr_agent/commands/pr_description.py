@@ -5,6 +5,7 @@ import re
 import traceback
 from functools import partial
 from graphlib import TopologicalSorter
+from hashlib import sha256
 
 import yaml
 from pydantic import ValidationError
@@ -14,7 +15,8 @@ from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
 from pr_agent.algo.artifacts import get_artifact_context
 from pr_agent.algo.chunk_runner import run_chunk_batch
 from pr_agent.algo.code_fence import strip_wrapping_code_fence
-from pr_agent.algo.comment_identity import PRDescriptionHeader
+from pr_agent.algo.comment_identity import MR_TYPE_DOCUMENT_MARKER, MR_TYPE_HEADING_MARKER, PRDescriptionHeader
+from pr_agent.algo.i18n import t
 from pr_agent.algo.language_handler import filter_bad_extensions
 from pr_agent.algo.markdown_span import _markdown_code_span
 from pr_agent.algo.output_models import PRDescriptionAssembled
@@ -118,6 +120,19 @@ class PRDescription:
     description_failed_chunk_count = 0
     _description_degraded = False
     _description_output_touched = False
+    _mr_type_heading_end: int | None = None
+
+    def _describe_text(self, key: str, pull_request_text: str) -> str:
+        if getattr(self.git_provider, "uses_merge_request_terminology", False) is True:
+            return t(f"describe_mr.{key}")
+        return pull_request_text
+
+    def _mark_stored_mr_type(self, body: str) -> str:
+        end = self._mr_type_heading_end
+        if end is None:
+            return body
+        token = sha256(body.encode()).hexdigest()[:24]
+        return f"{MR_TYPE_DOCUMENT_MARKER}{token} -->\n{body[:end]} {MR_TYPE_HEADING_MARKER}{token} -->{body[end:]}"
 
     def __init__(self, pr_url: str, args: list = None,
                  ai_handler: partial[BaseAiHandler,] = LiteLLMAIHandler):
@@ -235,7 +250,7 @@ class PRDescription:
             get_logger().debug("Relevant configs", artifact=relevant_configs)
             if get_settings().config.publish_output and not get_settings().config.get('is_auto_command', False):
                 self.progress_response = self.git_provider.publish_comment(
-                    DESCRIBE_PROGRESS_COMMENT, is_temporary=True)
+                    self._describe_text("progress", DESCRIBE_PROGRESS_COMMENT), is_temporary=True)
 
             # PyGithub fetches diff files synchronously; keep large fetches off the webhook event loop.
             diff_files = await asyncio.to_thread(self.git_provider.get_diff_files)
@@ -290,6 +305,7 @@ class PRDescription:
 
             # Preserve labels before rendering can remove them from model data.
             label_data = {"labels": self.data["labels"]} if "labels" in (self.data or {}) else {}
+            self._mr_type_heading_end = None
             if get_settings().pr_description.use_description_markers:
                 pr_title, pr_body = self._prepare_pr_answer_with_markers()
             else:
@@ -388,13 +404,15 @@ class PRDescription:
                     # Prepend a hidden HTML comment so recognition can match it
                     # anywhere in the body without depending on visible section
                     # headers that a human might quote.
-                    pr_body = '<!-- pr-agent-generated -->\n' + pr_body
+                    pr_body = '<!-- pr-agent-generated -->\n' + self._mark_stored_mr_type(pr_body)
                     self._description_output_touched = True
                     try:
                         self.git_provider.publish_description(title_to_publish, pr_body)
                     except Exception:
                         try:
-                            self.git_provider.publish_command_failure("describe", "Failed to update PR description")
+                            self.git_provider.publish_command_failure(
+                                "describe", self._describe_text("update_failed", "Failed to update PR description"),
+                            )
                         except Exception as publication_error:
                             get_logger().exception(
                                 f"Failed to publish PR description failure result, error: {publication_error}"
@@ -410,10 +428,12 @@ class PRDescription:
                             latest_commit_url = self.git_provider.get_latest_commit_url()
                             if latest_commit_url:
                                 pr_url = self.git_provider.get_pr_url()
-                                update_comment = (
-                                    f"**[PR Description]({pr_url})** "
-                                    f"updated to latest commit ({latest_commit_url})"
-                                )
+                                label = self._describe_text("description_link", "PR Description")
+                                link = f"**[{label}]({pr_url})**"
+                                if getattr(self.git_provider, "uses_merge_request_terminology", False) is True:
+                                    update_comment = t("describe_mr.updated", link=link, commit=latest_commit_url)
+                                else:
+                                    update_comment = f"{link} updated to latest commit ({latest_commit_url})"
                                 self.git_provider.publish_comment(update_comment)
                         except Exception as feedback_error:
                             get_logger().exception(
@@ -437,7 +457,7 @@ class PRDescription:
             if self.progress_response is not None:
                 try:
                     self.git_provider.edit_comment(
-                        self.progress_response, "PR description generation finished.")
+                        self.progress_response, self._describe_text("finished", "PR description generation finished."))
                 except Exception as e:
                     get_logger().exception(
                         f"Failed to update PR description progress comment, "
@@ -945,7 +965,8 @@ class PRDescription:
 
     def _describe_progress_body(self, line: str) -> str:
         """Render the temporary description placeholder plus the current chunk progress line."""
-        return f"{DESCRIBE_PROGRESS_COMMENT} {line}" if line else DESCRIBE_PROGRESS_COMMENT
+        progress = self._describe_text("progress", DESCRIBE_PROGRESS_COMMENT)
+        return f"{progress} {line}" if line else progress
 
     def _chunk_progress_reporter(self, total: int) -> ChunkProgressReporter | None:
         """Report chunk progress by rewriting the temporary description comment in place.
@@ -966,7 +987,7 @@ class PRDescription:
         return ChunkProgressReporter.create(
             self.git_provider,
             comment,
-            DESCRIBE_PROGRESS_COMMENT,
+            self._describe_text("progress", DESCRIBE_PROGRESS_COMMENT),
             total=total,
             body_builder=self._describe_progress_body,
             label="description",
@@ -1220,6 +1241,7 @@ class PRDescription:
         # Iterate over the remaining dictionary items and append the key and value to 'pr_body' in a markdown format,
         # except for the items containing the word 'walkthrough'
         pr_body, changes_walkthrough = "", ""
+        self._mr_type_heading_end = None
         for idx, (key, value) in enumerate(self.data.items()):
             if key == 'changes_diagram':
                 pr_body += f"### {PRDescriptionHeader.DIAGRAM_WALKTHROUGH.value}\n\n"
@@ -1230,9 +1252,10 @@ class PRDescription:
             else:
                 key_publish = key.rstrip(':').replace("_", " ").capitalize()
                 if key_publish == "Type":
-                    key_publish = "PR Type"
-                # elif key_publish == "Description":
-                #     key_publish = "PR Description"
+                    key_publish = self._describe_text("type", "PR Type")
+                    if (self._mr_type_heading_end is None
+                            and getattr(self.git_provider, "uses_merge_request_terminology", False) is True):
+                        self._mr_type_heading_end = len(pr_body) + len(f"### **{key_publish}**")
                 pr_body += f"### **{key_publish}**\n"
             if 'walkthrough' in key.lower():
                 if self.git_provider.is_supported("gfm_markdown"):

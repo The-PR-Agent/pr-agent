@@ -60,3 +60,11 @@ ai_calls = "Panggilan AI"
 estimated_cost = "Perkiraan biaya API"
 cost_unavailable = "tidak tersedia (biaya tidak dapat dihitung untuk panggilan mana pun)"
 cost_partial = "sebagian: biaya telah dihitung untuk {priced} dari {calls} panggilan yang berhasil"
+
+[describe_mr]
+progress = "Menyiapkan deskripsi MR..."
+finished = "Proses pembuatan deskripsi MR telah berakhir."
+update_failed = "Gagal memperbarui deskripsi MR"
+description_link = "Deskripsi MR"
+updated = "{link} diperbarui hingga commit terbaru {commit}"
+type = "Jenis merge request"

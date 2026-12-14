@@ -60,3 +60,11 @@ ai_calls = "Yapay zekâ çağrıları"
 estimated_cost = "Tahmini API maliyeti"
 cost_unavailable = "kullanılamıyor (hiçbir çağrının maliyeti hesaplanamadı)"
 cost_partial = "kısmi: {calls} başarılı çağrının {priced} tanesinin maliyeti hesaplandı"
+
+[describe_mr]
+progress = "MR açıklaması hazırlanıyor..."
+finished = "MR açıklaması oluşturma işlemi sona erdi."
+update_failed = "MR açıklaması güncellenemedi"
+description_link = "MR açıklaması"
+updated = "{link} en son commit'e kadar güncellendi {commit}"
+type = "Birleştirme isteği türü"

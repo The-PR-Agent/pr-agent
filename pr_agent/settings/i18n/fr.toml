@@ -60,3 +60,11 @@ ai_calls = "Appels à l’IA"
 estimated_cost = "Coût estimé de l’API"
 cost_unavailable = "indisponible (aucun appel n’a pu être chiffré)"
 cost_partial = "partiel : appels réussis dont le coût a été calculé : {priced} ; total des appels réussis : {calls}"
+
+[describe_mr]
+progress = "Préparation de la description de la demande de fusion..."
+finished = "La génération de la description de la demande de fusion est terminée."
+update_failed = "Impossible de mettre à jour la description de la demande de fusion"
+description_link = "Description de la demande de fusion"
+updated = "{link} mise à jour jusqu’au dernier commit {commit}"
+type = "Type de demande de fusion"
