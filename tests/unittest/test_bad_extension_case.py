@@ -97,3 +97,8 @@ def test_filter_normalizes_once_without_mutating_configured_extensions(monkeypat
     assert [file.filename for file in filter_bad_extensions(files)] == ["main.py"] * 20
     assert extension.calls == 1
     assert defaults == [extension]
+
+
+@pytest.mark.parametrize("filename", ["bin", "app", "db", "scripts/bin", "src\\app"])
+def test_extensionless_file_named_like_a_bad_extension_is_kept(filename):
+    assert is_valid_file(filename) is True
