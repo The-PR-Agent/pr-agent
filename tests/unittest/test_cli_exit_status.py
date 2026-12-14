@@ -142,7 +142,7 @@ def test_run_reads_effective_setting_after_dispatch(monkeypatch):
 @pytest.mark.parametrize("native", [False, True])
 def test_run_drains_callbacks_before_returning_failure_status(monkeypatch, native):
     events, tracing = [], object()
-    settings = SimpleNamespace(config={"propagate_command_errors": True}, litellm={}, set=MagicMock())
+    settings = SimpleNamespace(config={"propagate_command_errors": True}, litellm={}, set=MagicMock(), get={}.get)
 
     async def handle_request(*args, **kwargs):
         events.append("request")

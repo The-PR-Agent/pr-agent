@@ -106,10 +106,33 @@ def _open_langfuse(environment: Mapping[str, str], host_settings, *, timeout: fl
         raise
 
 
+async def callback_control_settings(host_settings):
+    """Capture callback controls from the deployment and explicit fields in its pinned extra settings."""
+    from starlette_context import context
+
+    from pr_agent.config_loader import get_settings
+    from pr_agent.servers.utils import apply_pinned_host_settings, pin_host_settings_source_for_webhook
+
+    controls = {key: host_settings.get(key) for key in ("LITELLM.ENABLE_CALLBACKS", "LITELLM.CALLBACK_TIMEOUT_SECONDS")}
+    if not pin_host_settings_source_for_webhook():
+        return controls
+    context["native_callback_host_settings"] = True
+    trusted = await apply_pinned_host_settings()
+    scoped = get_settings()
+    for section, values in (trusted or {}).items():
+        if section.lower() == "litellm" and isinstance(values, dict):
+            for name in values:
+                key = f"LITELLM.{name.upper()}"
+                if key in controls:
+                    controls[key] = scoped.get(key)
+    return controls
+
+
 @asynccontextmanager
 async def host_attempt_tracing(
     environment: Mapping[str, str], host_settings, *, run_name: str | None = None, tags: Sequence[str] = (),
     quiesce: Callable[[float], Awaitable[None]] | None = None,
+    callback_timeout_seconds: float | str | None = None,
 ) -> AsyncIterator[TracingGroup | None]:
     """Open the LangSmith and Langfuse destinations the host selected and close each on every exit of the block.
 
@@ -117,10 +140,13 @@ async def host_attempt_tracing(
     one absolute deadline, so neither the event loop nor the other destination waits on a slow one. A destination that
     cannot be opened is logged by error type and skipped, so the command result is unchanged. Nothing selected yields
     ``None``. A host with work still recording passes ``quiesce``, awaited with that same deadline before the owners
-    close, so the work and the drain share one budget.
+    close, so the work and the drain share one budget. A trusted request host layer can supply the callback timeout
+    separately from the deployment settings that select destinations.
     """
     try:
-        seconds = float(host_settings.get("LITELLM.CALLBACK_TIMEOUT_SECONDS", 30))
+        if callback_timeout_seconds is None:
+            callback_timeout_seconds = host_settings.get("LITELLM.CALLBACK_TIMEOUT_SECONDS", 30)
+        seconds = float(callback_timeout_seconds)
     except (TypeError, ValueError, OverflowError):
         seconds = 30.0
     seconds = max(0.0, seconds) if isfinite(seconds) else 30.0

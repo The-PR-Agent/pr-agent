@@ -262,15 +262,21 @@ async def _agent_scope(native_handler, command):
         yield PRAgent()
         return
     from pr_agent.algo.setting_utils import _as_bool_setting
-    from pr_agent.telemetry.attempt_tracing import host_attempt_tracing
+    from pr_agent.telemetry.attempt_tracing import callback_control_settings, host_attempt_tracing
 
+    context.pop("automatic_host_settings_source", None)
+    context.pop("native_callback_host_settings", None)
+    controls = await callback_control_settings(global_settings)
     labels = {}
     if _as_bool_setting(
-        global_settings.get("LITELLM.ENABLE_CALLBACKS", False), setting_name="LITELLM.ENABLE_CALLBACKS"
+        controls.get("LITELLM.ENABLE_CALLBACKS", False), setting_name="LITELLM.ENABLE_CALLBACKS"
     ):
         provider = get_settings().config.git_provider
         labels = {"run_name": command, "tags": (provider, command, f"version:{get_version()}")}
-    async with host_attempt_tracing(os.environ, global_settings, **labels) as tracing:
+    async with host_attempt_tracing(
+        os.environ, global_settings,
+        callback_timeout_seconds=controls.get("LITELLM.CALLBACK_TIMEOUT_SECONDS"), **labels,
+    ) as tracing:
         yield PRAgent(ai_handler=native_handler(tracing))
 
 

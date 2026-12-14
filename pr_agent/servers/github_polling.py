@@ -238,15 +238,19 @@ def _polled_command(request):
 async def _native_agent(native_handler, request):
     """Yield the comment's agent; the staged native route opens, and on every exit closes, the host's tracing."""
     from pr_agent.algo.setting_utils import _as_bool_setting
-    from pr_agent.telemetry.attempt_tracing import host_attempt_tracing
+    from pr_agent.telemetry.attempt_tracing import callback_control_settings, host_attempt_tracing
 
+    controls = await callback_control_settings(global_settings)
     labels = {}
     if _as_bool_setting(
-        global_settings.get("LITELLM.ENABLE_CALLBACKS", False), setting_name="LITELLM.ENABLE_CALLBACKS"
+        controls.get("LITELLM.ENABLE_CALLBACKS", False), setting_name="LITELLM.ENABLE_CALLBACKS"
     ):
         command, provider = _polled_command(request), get_settings().config.git_provider
         labels = {"run_name": command, "tags": (provider, command, f"version:{get_version()}")}
-    async with host_attempt_tracing(os.environ, global_settings, **labels) as tracing:
+    async with host_attempt_tracing(
+        os.environ, global_settings,
+        callback_timeout_seconds=controls.get("LITELLM.CALLBACK_TIMEOUT_SECONDS"), **labels,
+    ) as tracing:
         yield PRAgent(ai_handler=native_handler(tracing))
 
 

@@ -7,6 +7,7 @@ import re
 import tempfile
 import tomllib
 import traceback
+from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import Request, url2pathname, urlopen
 
@@ -353,6 +354,21 @@ def _apply_settings_from_bytes(data: bytes, label: str):
                 context.setdefault("extra_config_payloads", {})[source] = None
 
 
+def _apply_frozen_host_settings(payload: bytes):
+    if not context.get("native_callback_host_settings"):
+        return _apply_settings_from_bytes(payload, label="extra")
+    # CLI and polling keep the file loader's merge semantics for their pinned snapshot.
+    trusted_settings = None
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "host.toml"
+            path.write_bytes(payload)
+            trusted_settings = _apply_settings_from_file(str(path), label="extra")
+    except OSError as error:
+        get_logger().warning(f"Failed to replay cached host settings: {type(error).__name__}")
+    return trusted_settings
+
+
 def _extra_config_disables_message_logging(contents: dict | None) -> bool:
     """Check the trusted extra config, not the mutable request settings."""
     if not contents:
@@ -367,7 +383,7 @@ def _extra_config_disables_message_logging(contents: dict | None) -> bool:
 
 
 def apply_host_settings():
-    """Merge CONFIG.EXTRA_CONFIG_URL before provider initializers read connection settings."""
+    """Merge and return trusted extra settings before provider initializers read connection settings."""
     os.environ["AUTO_CAST_FOR_DYNACONF"] = "false"
     extra_source = (
         context.get("automatic_host_settings_source")
@@ -379,14 +395,14 @@ def apply_host_settings():
     # The loaded file may clear its own URL; keep the original selection for this request.
     if context.exists() and isinstance(extra_source, str) and extra_source.strip():
         context["extra_config_source_seen"] = True
+    trusted_settings = None
     try:
         if isinstance(extra_source, str) and extra_source.strip():
             extra_path, extra_is_temp = _resolve_extra_config_to_file(extra_source)
-            trusted_settings = None
             if context.exists() and context.get("automatic_host_settings_source") == extra_source.strip():
                 payload = context.get("extra_config_payloads", {}).get(extra_source.strip())
                 if payload is not None:
-                    trusted_settings = _apply_settings_from_bytes(payload, label="extra")
+                    trusted_settings = _apply_frozen_host_settings(payload)
             elif extra_path:
                 try:
                     trusted_settings = _apply_settings_from_file(extra_path, label="extra")
@@ -408,6 +424,7 @@ def apply_host_settings():
             get_logger().warning(f"Ignoring CONFIG.EXTRA_CONFIG_URL: expected str, got {type(extra_source).__name__}")
     finally:
         _restore_authenticated_provider_settings()
+    return trusted_settings
 
 
 def apply_repo_settings(pr_url):

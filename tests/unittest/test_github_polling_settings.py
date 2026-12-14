@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import os
+from contextlib import nullcontext
 from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 
 import pytest
@@ -45,13 +46,13 @@ def test_consecutive_comments_do_not_share_state():
     assert global_settings.get("related_tickets", None) == tickets_before
 
 
-@pytest.mark.parametrize("native, request_text, label", [
-    (False, "/review", None), (True, "/review", None), (True, '"/Review" --x', "review"), (True, "/nope", "unknown"),
+@pytest.mark.parametrize("native, request_text, label, budget", [
+    (False, "/ask", None, 7), (True, "/ask", None, 7), (True, '"/Review"', "review", 0), (True, "/nope", "unknown", 7),
 ])
 @pytest.mark.parametrize("outcome", [True, RequestOutcome.SKIPPED, RuntimeError("boom"), asyncio.CancelledError()])
-def test_polled_comment_scopes_callback_ownership_and_settings(native, request_text, label, outcome):
+def test_polled_comment_scopes_callback_ownership_and_settings(native, request_text, label, budget, outcome, tmp_path):
     provider, agent, drain, factory, scope = MagicMock(), MagicMock(), AsyncMock(), Mock(return_value="h"), MagicMock()
-    host_tracing, settings_before, raised = Mock(return_value=scope), get_settings(), None
+    host_tracing, settings_before = Mock(return_value=scope), get_settings()
 
     async def handle(pr_url, command, notify):
         settings = get_settings()
@@ -66,9 +67,10 @@ def test_polled_comment_scopes_callback_ownership_and_settings(native, request_t
         return outcome
 
     agent.handle_request = AsyncMock(side_effect=handle)
-    global_settings.set("config.git_provider", "github")
-    global_settings.set("litellm.enable_callbacks", label is not None)
-    global_settings.set("litellm.callback_timeout_seconds", 7)
+    host_file = tmp_path / "host.toml"
+    host_file.write_text('plain = 1\n[litellm]\nenable_callbacks = true\ncallback_timeout_seconds = 0\n')
+    global_settings.update({"config.git_provider": "github", "config.extra_config_url": not budget and str(host_file),
+                            "litellm.callback_timeout_seconds": 7, "litellm.enable_callbacks": label == "unknown"})
     with (
         patch.object(github_polling, "get_git_provider", side_effect=AssertionError("eager provider")),
         patch.object(github_polling, "get_git_provider_with_context", return_value=provider) as getter,
@@ -78,23 +80,21 @@ def test_polled_comment_scopes_callback_ownership_and_settings(native, request_t
         patch.object(github_polling, "get_version", return_value="1.2.3"),
         patch("pr_agent.telemetry.attempt_tracing.host_attempt_tracing", host_tracing),
     ):
-        try:
+        with pytest.raises(type(outcome)) if isinstance(outcome, asyncio.CancelledError) else nullcontext():
             github_polling.process_comment_sync("https://example/pr/6", request_text, 6,
                                                 native_handler=factory if native else None)
-        except asyncio.CancelledError as error:
-            raised = error
 
     getter.assert_called_once_with("https://example/pr/6")
     provider.add_eyes_reaction.assert_called_once_with(6)
     # request_cycle_context has no try/finally, so a failure or BaseException must still leave the scope reset.
-    assert get_settings() is settings_before and (raised is not None) == isinstance(outcome, asyncio.CancelledError)
+    assert get_settings() is settings_before
     assert global_settings.get("config.leaky_test_key", None) is None
     assert drain.await_args_list == ([] if native else [call(7)])
     assert host_tracing.call_count == scope.__aexit__.await_count == int(native)
     if native:
         labels = {"run_name": label, "tags": ("github", label, "version:1.2.3")} if label else {}
-        (environment, host), options = host_tracing.call_args
-        assert environment is os.environ and host is global_settings and options == labels
+        (env, host), opts = host_tracing.call_args
+        assert env is os.environ and host is global_settings and opts == dict(callback_timeout_seconds=budget, **labels)
         factory.assert_called_once_with(scope.__aenter__.return_value)
         pr_agent.assert_called_once_with(ai_handler="h")
     else:
