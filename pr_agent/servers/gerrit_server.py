@@ -11,12 +11,15 @@ from starlette.middleware import Middleware
 from starlette_context import context
 from starlette_context.middleware import RawContextMiddleware
 
-from pr_agent.agent.pr_agent import PRAgent
+from pr_agent.agent.pr_agent import PRAgent, load_default_ai_handler
 from pr_agent.config_loader import get_settings, global_settings
 from pr_agent.git_providers.gerrit_provider import GerritProvider
 from pr_agent.log import get_logger, setup_logger
 from pr_agent.servers.request_body_limit import create_server_app
 from pr_agent.servers.utils import basic_auth_matches
+
+# Load the default handler at server startup, including before Gunicorn forks.
+load_default_ai_handler()
 
 setup_logger()
 router = APIRouter()

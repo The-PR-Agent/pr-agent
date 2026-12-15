@@ -80,6 +80,7 @@ SNAPSHOT_SECTIONS = (
     "DATABRICKS",
     "OPENROUTER",
     "LITELLM",
+    "AI",
     "GITHUB",
     "BITBUCKET",
     "GITLAB",
@@ -272,6 +273,7 @@ def test_repo_settings_cannot_configure_custom_labels(monkeypatch, settings_snap
         ("github", "seconds_between_writes", 0, 10),
         ("github", "api_retries", 0, 10),
         ("github", "ratelimit_retries", 5, 10),
+        ("config", "max_model_iterations", 3, 10),
     ],
 )
 def test_repo_settings_cannot_override_host_only_pacing_and_call_limits(
@@ -615,6 +617,9 @@ def test_restore_settings_sections_removes_section_created_after_snapshot():
         ("databricks", "api_base"),
         ("openrouter", "api_base"),
         ("linear", "api_token"),
+        ("groq", "api_base"),
+        ("sambanova", "api_base"),
+        ("deepinfra", "api_base"),
     ],
 )
 def test_repo_settings_cannot_override_provider_endpoint_keys(monkeypatch, settings_snapshot, section, key):
@@ -835,8 +840,9 @@ jira_requirements_field = "customfield_10127"
 
 @pytest.mark.parametrize(("section", "key", "allowed"), [
     ("linear", "team_keys", ["ENG"]), ("asana", "project_gids", ["42"]),
+    *(("ai", key, ["otel"]) for key in ("success_callback", "failure_callback", "service_callback")),
 ])
-def test_external_ticket_scope_is_host_only(monkeypatch, settings_snapshot, section, key, allowed):
+def test_provider_list_settings_are_host_only(monkeypatch, settings_snapshot, section, key, allowed):
     provider = FakeGitProvider(repo_settings_bytes=f'[{section}]\n{key} = ["*"]\n'.encode())
     _install_provider(monkeypatch, provider)
     settings = get_settings()
@@ -850,35 +856,39 @@ def test_external_ticket_scope_is_host_only(monkeypatch, settings_snapshot, sect
     assert CliArgs.validate_user_args([f'--{section}={{{key}: ["*"]}}'])[0] is False
 
 
-def test_litellm_extra_headers_is_host_only_key():
-    assert is_repo_host_only_key("litellm", "extra_headers")
-    assert is_repo_host_only_key("LITELLM", "EXTRA_HEADERS")
+@pytest.mark.parametrize("section", ["ai", "litellm"])
+def test_model_extra_headers_are_host_only_and_hidden(section):
+    assert is_repo_host_only_key(section, "extra_headers")
+    assert is_repo_host_only_key(section.upper(), "EXTRA_HEADERS")
+    assert should_skip_config_key(section, "extra_headers")
 
 
-def test_comment_args_cannot_set_litellm_extra_headers():
-    assert CliArgs.validate_user_args(['--litellm.extra_headers={"X-Tenant":"attacker"}'])[0] is False
+@pytest.mark.parametrize("section", ["ai", "litellm"])
+def test_comment_args_cannot_set_model_extra_headers(section):
+    assert CliArgs.validate_user_args([f'--{section}.extra_headers={{"X-Tenant":"attacker"}}'])[0] is False
 
 
-def test_repo_settings_cannot_override_litellm_extra_headers(monkeypatch, settings_snapshot):
+@pytest.mark.parametrize("section", ["ai", "litellm"])
+def test_repo_settings_cannot_override_model_extra_headers(monkeypatch, settings_snapshot, section):
     # The headers ride on every model request, so on a shared gateway the reviewed repository
     # must not choose them.
-    provider = FakeGitProvider(repo_settings_bytes=b"""
-[litellm]
-extra_headers = '{"X-Tenant":"attacker"}'
-""")
+    provider = FakeGitProvider(repo_settings_bytes=f"""
+[{section}]
+extra_headers = '{{"X-Tenant":"attacker"}}'
+""".encode())
     _install_provider(monkeypatch, provider)
 
     settings = get_settings()
     settings.set("config.use_repo_settings_file", True)
-    settings.set("litellm.extra_headers", '{"X-Tenant":"operator"}')
+    settings.set(f"{section}.extra_headers", '{"X-Tenant":"operator"}')
 
     apply_repo_settings("https://example.com/owner/repo/pull/1")
 
-    litellm_section = {k.lower(): v for k, v in _section(settings, "litellm").items()}
-    assert litellm_section.get("extra_headers") == '{"X-Tenant":"operator"}'
+    headers = {key.lower(): value for key, value in _section(settings, section).items()}
+    assert headers.get("extra_headers") == '{"X-Tenant":"operator"}'
 
 
-def test_repo_settings_still_apply_other_litellm_keys(monkeypatch, settings_snapshot):
+def test_repo_settings_ignore_retired_litellm_keys(monkeypatch, settings_snapshot):
     provider = FakeGitProvider(repo_settings_bytes=b"[litellm]\ndrop_params = true\n")
     captured = _install_provider(monkeypatch, provider)
 
@@ -890,9 +900,9 @@ def test_repo_settings_still_apply_other_litellm_keys(monkeypatch, settings_snap
 
     assert captured["errors"] is None
     litellm_section = {k.lower(): v for k, v in _section(settings, "litellm").items()}
-    assert litellm_section.get("drop_params") is True
-    assert not is_repo_host_only_key("litellm", "drop_params")
-    assert CliArgs.validate_user_args(["--litellm.drop_params=true"])[0] is True
+    assert litellm_section.get("drop_params") is False
+    assert is_repo_host_only_key("litellm", "drop_params")
+    assert CliArgs.validate_user_args(["--litellm.drop_params=true"])[0] is False
 
 
 @pytest.mark.parametrize(

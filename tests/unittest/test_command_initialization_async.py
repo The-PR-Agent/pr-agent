@@ -2,6 +2,7 @@ import asyncio
 import copy
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -9,6 +10,8 @@ import pytest
 from starlette_context import request_cycle_context
 
 from pr_agent.agent import pr_agent as agent
+from pr_agent.algo.ai_handlers.agent_ai_handler import AgentAIHandler
+from pr_agent.commands.pr_help_docs import PRHelpDocs
 from pr_agent.config_loader import get_settings, global_settings
 from pr_agent.git_providers import _GIT_PROVIDERS
 
@@ -18,6 +21,7 @@ URL = "https://example.test/owner/repo/pull/1"
 def _settings():
     settings = copy.deepcopy(get_settings(use_context=False))
     settings.set("CONFIG.GIT_PROVIDER", "initialization-test")
+    settings.set("OPENAI.KEY", "fixture-key")
     settings.set("CONFIG.RESPONSE_LANGUAGE", "en-us")
     settings.set("CONFIG.REPO_CONTEXT_FILES", [])
     settings.set("CONFIG.PUBLISH_OUTPUT", False)
@@ -212,19 +216,25 @@ async def test_cancellation_waits_for_initialization_before_restoring_settings(m
 
 
 @pytest.mark.parametrize("command", ["review", "ask"])
-async def test_injected_ai_factory_keeps_its_running_loop(monkeypatch, providers, command):
-    loop = asyncio.get_running_loop()
-    calls = []
+@pytest.mark.parametrize("handler", ["custom", "default", "explicit_native"])
+async def test_only_the_default_handler_initializes_off_the_running_loop(monkeypatch, providers, command, handler):
+    loop, calls = asyncio.get_running_loop(), []
 
-    def factory():
-        calls.append(asyncio.get_running_loop())
+    def initialize(**_kwargs):
+        try:
+            calls.append(asyncio.get_running_loop())
+        except RuntimeError:  # a worker thread has no running loop
+            calls.append(None)
         return SimpleNamespace()
 
+    monkeypatch.setattr(AgentAIHandler, "from_settings", initialize)
     if command == "ask":
         monkeypatch.setattr(agent.command2class["ask"], "run", AsyncMock(return_value=""))
+    kwargs = {"custom": {"ai_handler": initialize}, "default": {},
+              "explicit_native": {"ai_handler": agent.native_handler_factory(None)}}[handler]
     with request_cycle_context({"settings": _settings()}):
-        assert await agent.PRAgent(ai_handler=factory).handle_request(URL, f"/{command}") is True
-    assert calls == [loop]
+        assert await agent.PRAgent(**kwargs).handle_request(URL, f"/{command}") is True
+    assert calls == [None if handler == "default" else loop]
 
 
 @pytest.mark.parametrize("context_kind", ["absent", "shared", "other_command"])
@@ -243,3 +253,51 @@ async def test_shared_settings_and_other_commands_keep_initialization_on_the_loo
             assert isinstance(await agent.PRAgent()._create_command(LoopBoundCommand, URL), LoopBoundCommand)
     else:
         assert isinstance(await agent.PRAgent()._create_command(LoopBoundCommand, URL), LoopBoundCommand)
+
+
+@pytest.mark.parametrize("command_class", [*(agent.command2class[name] for name in (
+    "review", "describe", "ask", "ask_line", "add_docs", "update_changelog", "generate_labels")), PRHelpDocs])
+def test_direct_construction_uses_the_pr_agent_default_factory(monkeypatch, providers, command_class):
+    handler = SimpleNamespace()
+    monkeypatch.setattr(agent, "PRAgent", lambda: SimpleNamespace(ai_handler=lambda: handler))
+    with request_cycle_context({"settings": _settings()}):
+        command = command_class(URL)
+        getattr(command, "_ensure_ai_handler", lambda: None)()
+    assert command.ai_handler is handler
+
+
+@pytest.mark.parametrize("host_labels", [False, True])
+async def test_default_command_tracing_preserves_injected_scope(monkeypatch, providers, host_labels):
+    tracer = object()
+    opened, handlers = [], []
+    monkeypatch.setitem(global_settings.ai, "enable_callbacks", host_labels)
+    monkeypatch.setattr(agent, "get_version", lambda: "0.0-test")
+
+    @asynccontextmanager
+    async def scope(_environment, settings, **labels):
+        assert settings is global_settings
+        opened.append(labels)
+        try:
+            yield tracer
+        finally:
+            opened.append("closed")
+
+    def initialize(*, tracing):
+        handlers.append(tracing)
+        return SimpleNamespace()
+
+    monkeypatch.setattr("pr_agent.telemetry.attempt_tracing.host_attempt_tracing", scope)
+    monkeypatch.setattr(AgentAIHandler, "from_settings", initialize)
+
+    scoped = _settings()
+    scoped.set("AI.ENABLE_CALLBACKS", not host_labels)
+    with request_cycle_context({"settings": scoped}):
+        assert await agent.PRAgent().handle_request(URL, "/review") is True
+        injected = agent.PRAgent(ai_handler=agent.native_handler_factory(tracer))
+        assert await injected.handle_request(URL, "/review") is True
+
+    assert handlers == [tracer, tracer]
+    assert opened == [
+        {"run_name": "review", "tags": ("initialization-test", "review", "version:0.0-test")} if host_labels else {},
+        "closed",
+    ]

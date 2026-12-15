@@ -5,20 +5,15 @@ import os
 import stat
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from urllib.parse import urlsplit
 
 import yaml
 from starlette_context import context
 
 from pr_agent.agent.command_registry import COMMAND_SPECS
-from pr_agent.agent.pr_agent import PRAgent, commands, parse_command
+from pr_agent.agent.pr_agent import PRAgent, commands, native_handler_factory, parse_command
 from pr_agent.agent.request_policy import RequestOutcome
-from pr_agent.algo.ai_handlers.litellm_helpers import (
-    DEFAULT_CALLBACK_TIMEOUT_SECONDS,
-    drain_litellm_callbacks,
-    litellm_callbacks_registered,
-)
 from pr_agent.algo.artifacts import inject_artifact_context
 from pr_agent.algo.review_json_output import (
     hosted_markdown_artifact,
@@ -30,9 +25,10 @@ from pr_agent.algo.review_json_output import (
 from pr_agent.algo.run_details import command_failed, init_run_details
 from pr_agent.algo.run_output import get_version
 from pr_agent.command_descriptions import COMMAND_DESCRIPTIONS
-from pr_agent.config_loader import get_settings, safe_request_cycle_context
-from pr_agent.doctor import DOCTOR_COMMANDS, run_doctor_checks
+from pr_agent.config_loader import get_settings, global_settings, safe_request_cycle_context
 from pr_agent.log import get_logger, setup_logger
+
+DOCTOR_COMMANDS = ("doctor",)
 
 log_level = os.environ.get("LOG_LEVEL", "INFO")
 setup_logger(log_level)
@@ -239,6 +235,34 @@ def set_parser():
     return parser
 
 
+async def run_doctor_checks():
+    from pr_agent.doctor import run_doctor_checks as checks
+
+    return await checks()
+
+
+@asynccontextmanager
+async def _agent_scope(native_handler, command):
+    """Own the command's model tracing for the duration of the agent scope."""
+    from pr_agent.algo.setting_utils import _as_bool_setting
+    from pr_agent.telemetry.attempt_tracing import callback_control_settings, host_attempt_tracing
+
+    context.pop("automatic_host_settings_source", None)
+    context.pop("native_callback_host_settings", None)
+    controls = await callback_control_settings(global_settings)
+    labels = {}
+    if _as_bool_setting(
+        controls.get("AI.ENABLE_CALLBACKS", False), setting_name="AI.ENABLE_CALLBACKS"
+    ):
+        provider = get_settings().config.git_provider
+        labels = {"run_name": command, "tags": (provider, command, f"version:{get_version()}")}
+    async with host_attempt_tracing(
+        os.environ, global_settings,
+        callback_timeout_seconds=controls.get("AI.CALLBACK_TIMEOUT_SECONDS"), **labels,
+    ) as tracing:
+        yield PRAgent(ai_handler=native_handler(tracing))
+
+
 def run_command(pr_url, command):
     # Preparing the command
     command_args = parse_command(command.lstrip('/'))
@@ -248,7 +272,8 @@ def run_command(pr_url, command):
     return run(args=args)
 
 
-def run(inargs=None, args=None):
+def run(inargs=None, args=None, *, native_handler=native_handler_factory):
+    """Run one command with the native handler factory."""
     parser = set_parser()
     if not args:
         args = parser.parse_args(inargs)
@@ -335,23 +360,15 @@ def run(inargs=None, args=None):
                 # Repo settings and user arguments are applied inside PRAgent. The final
                 # override keeps the review unpublished regardless of their values.
                 command_args.append("--config.publish_output=false")
-            if args.issue_url:
-                result = await PRAgent().handle_request(args.issue_url, [command] + command_args)
-            else:
-                target = args.pr_url or "local_diff"
-                result = await PRAgent().handle_request(target, [command] + command_args)
+            async with _agent_scope(native_handler, command) as agent:
+                if args.issue_url:
+                    result = await agent.handle_request(args.issue_url, [command] + command_args)
+                else:
+                    target = args.pr_url or "local_diff"
+                    result = await agent.handle_request(target, [command] + command_args)
             if result is RequestOutcome.SKIPPED:
                 # No command ran, so there are no command callbacks or failures to drain.
                 return RequestOutcome.SKIPPED, False, None
-
-            # litellm defers its success/failure callbacks onto the event loop, which
-            # asyncio.run() below tears down the moment this coroutine returns. Give
-            # them a chance to run first, or they are silently dropped.
-            if litellm_callbacks_registered():
-                get_logger().debug("Waiting for event queue to complete")
-                await drain_litellm_callbacks(
-                    get_settings().litellm.get("callback_timeout_seconds", DEFAULT_CALLBACK_TIMEOUT_SECONDS)
-                )
 
             return (
                 result,

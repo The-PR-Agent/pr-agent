@@ -19,7 +19,7 @@ from starlette.responses import JSONResponse
 from starlette_context import context
 from starlette_context.middleware import RawContextMiddleware
 
-from pr_agent.agent.pr_agent import PRAgent, command2class, prepare_command
+from pr_agent.agent.pr_agent import PRAgent, command2class, load_default_ai_handler, prepare_command
 from pr_agent.agent.request_policy import RequestOutcome
 from pr_agent.algo.utils import encode_user_text_arg
 from pr_agent.config_loader import get_settings, global_settings
@@ -36,6 +36,9 @@ from pr_agent.servers.utils import (
     preload_host_settings_for_new_automatic_event,
 )
 from pr_agent.telemetry.prometheus import attach_metrics_endpoint, prometheus_metrics_enabled
+
+# Load the default handler at server startup, including before Gunicorn forks.
+load_default_ai_handler()
 
 setup_logger(fmt=LoggingFormat.JSON, level=get_settings().get("CONFIG.LOG_LEVEL", "INFO"))
 security = HTTPBasic(auto_error=False)

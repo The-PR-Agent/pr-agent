@@ -7,6 +7,7 @@ import re
 import tempfile
 import tomllib
 import traceback
+from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import Request, url2pathname, urlopen
 
@@ -28,6 +29,10 @@ from pr_agent.custom_merge_loader import MAX_TOML_SIZE_IN_BYTES, validate_file_s
 from pr_agent.git_providers import get_git_provider_with_context
 from pr_agent.git_providers.git_provider import get_config_branch
 from pr_agent.log import get_logger
+from pr_agent.telemetry.message_logging import (
+    HOST_MESSAGE_LOGGING_DISABLED_CONTEXT_KEY,
+    MESSAGE_LOGGING_DISABLED_SETTINGS,
+)
 
 _MAX_EXTRA_CONFIG_BYTES = 1 * 1024 * 1024  # 1 MB cap for a remote .toml
 _FETCH_TIMEOUT_SECONDS = 10
@@ -349,21 +354,37 @@ def _apply_settings_from_bytes(data: bytes, label: str):
                 context.setdefault("extra_config_payloads", {})[source] = None
 
 
-def _extra_config_disables_message_logging(contents: dict | None) -> bool:
-    """Check the trusted extra config, not the mutable request settings."""
-    if not contents:
-        return False
-    disabled = False
-    for section, values in contents.items():
-        if section.lower() == "litellm" and isinstance(values, dict):
-            for key, value in values.items():
-                if key.lower() == "turn_off_message_logging":
-                    disabled = _as_bool_setting(value, setting_name="LITELLM.TURN_OFF_MESSAGE_LOGGING")
-    return disabled
+def _apply_frozen_host_settings(payload: bytes):
+    if not context.get("native_callback_host_settings"):
+        return _apply_settings_from_bytes(payload, label="extra")
+    # CLI and polling keep the file loader's merge semantics for their pinned snapshot.
+    trusted_settings = None
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "host.toml"
+            path.write_bytes(payload)
+            trusted_settings = _apply_settings_from_file(str(path), label="extra")
+    except OSError as error:
+        get_logger().warning(f"Failed to replay cached host settings: {type(error).__name__}")
+    return trusted_settings
+
+
+def _extra_config_disables_message_logging(contents: dict | None, settings) -> bool:
+    """Check that an effective opt-out originated in the trusted extra config."""
+    configured = {
+        f"{section.upper()}.{key.upper()}": value
+        for section, values in (contents or {}).items() if isinstance(values, dict)
+        for key, value in values.items()
+    }
+    return any(
+        _as_bool_setting(configured.get(key, False), setting_name=key)
+        and _as_bool_setting(settings.get(key, False), setting_name=key)
+        for key in MESSAGE_LOGGING_DISABLED_SETTINGS
+    )
 
 
 def apply_host_settings():
-    """Merge CONFIG.EXTRA_CONFIG_URL before provider initializers read connection settings."""
+    """Merge and return trusted extra settings before provider initializers read connection settings."""
     os.environ["AUTO_CAST_FOR_DYNACONF"] = "false"
     extra_source = (
         context.get("automatic_host_settings_source")
@@ -375,14 +396,14 @@ def apply_host_settings():
     # The loaded file may clear its own URL; keep the original selection for this request.
     if context.exists() and isinstance(extra_source, str) and extra_source.strip():
         context["extra_config_source_seen"] = True
+    trusted_settings = None
     try:
         if isinstance(extra_source, str) and extra_source.strip():
             extra_path, extra_is_temp = _resolve_extra_config_to_file(extra_source)
-            trusted_settings = None
             if context.exists() and context.get("automatic_host_settings_source") == extra_source.strip():
                 payload = context.get("extra_config_payloads", {}).get(extra_source.strip())
                 if payload is not None:
-                    trusted_settings = _apply_settings_from_bytes(payload, label="extra")
+                    trusted_settings = _apply_frozen_host_settings(payload)
             elif extra_path:
                 try:
                     trusted_settings = _apply_settings_from_file(extra_path, label="extra")
@@ -393,17 +414,13 @@ def apply_host_settings():
                         except Exception as error:
                             get_logger().error(f"Failed to remove temp extra config {extra_path}: {error}")
             # Only elevate an effective opt-out that originated in trusted host TOML.
-            key = "LITELLM.TURN_OFF_MESSAGE_LOGGING"
-            if (
-                context.exists()
-                and _extra_config_disables_message_logging(trusted_settings)
-                and _as_bool_setting(get_settings().get(key, False), setting_name=key)
-            ):
-                context["_pr_agent_host_message_logging_disabled"] = True
+            if context.exists() and _extra_config_disables_message_logging(trusted_settings, get_settings()):
+                context[HOST_MESSAGE_LOGGING_DISABLED_CONTEXT_KEY] = True
         elif extra_source is not None and not isinstance(extra_source, str):
             get_logger().warning(f"Ignoring CONFIG.EXTRA_CONFIG_URL: expected str, got {type(extra_source).__name__}")
     finally:
         _restore_authenticated_provider_settings()
+    return trusted_settings
 
 
 def apply_repo_settings(pr_url):

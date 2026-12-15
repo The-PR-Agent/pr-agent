@@ -991,40 +991,13 @@ model_reasoning = "reasoning-model"
 
         assert get_settings().get("pr_description.collapsible_file_list_threshold") == 6
 
-    def test_per_directory_config_drops_fallback_models(self, per_dir_settings, monkeypatch):
+    def test_per_directory_config_drops_call_and_token_budget_keys(self, per_dir_settings, monkeypatch):
         config = b"""
 [config]
 model = "nested-model"
 temperature = 0.5
 fallback_models = ["m-one", "m-two", "m-three", "m-four", "m-five"]
-"""
-        monkeypatch.setattr(
-            "pr_agent.git_providers.utils.get_git_provider_with_context",
-            lambda url: _provider(
-                root_settings=ROOT_TOML,
-                tree_paths=["services/.pr_agent.toml"],
-                contents={"services/.pr_agent.toml": config},
-                files=["services/api.py"],
-            ),
-        )
-
-        git_utils.apply_repo_settings("https://github.com/org/repo/pull/1")
-
-        # Fallback routing stays root-/host-controlled: the retry helper turns each
-        # entry into one more routed attempt per failing model, so a nested file must
-        # not be able to multiply AI calls with an arbitrarily long list. The root fixture
-        # carries its own list so this also fails if merging silently swaps a configured
-        # root or host fallback for the shipped default.
-        assert list(get_settings().config.fallback_models) == ["root-fallback-one", "root-fallback-two"]
-        # Other model-routing and output knobs still apply.
-        assert get_settings().config.model == "nested-model"
-        assert get_settings().config.temperature == 0.5
-
-    def test_per_directory_config_drops_token_budget_keys(self, per_dir_settings, monkeypatch):
-        config = b"""
-[config]
-model = "nested-model"
-temperature = 0.5
+max_model_iterations = 50
 max_model_tokens = 999999
 custom_model_max_tokens = 999999
 max_output_tokens = 999999
@@ -1041,14 +1014,14 @@ max_output_tokens = 999999
 
         git_utils.apply_repo_settings("https://github.com/org/repo/pull/1")
 
-        # Token budgets are root-/host-controlled because they directly size request
-        # and completion limits; a nested file cannot inflate the cost of every call.
-        assert get_settings().config.max_model_tokens != 999999
-        assert get_settings().config.custom_model_max_tokens != 999999
-        assert get_settings().config.max_output_tokens != 999999
-        # Model-routing and output knobs still apply.
-        assert get_settings().config.model == "nested-model"
-        assert get_settings().config.temperature == 0.5
+        applied_config = get_settings().config
+        assert list(applied_config.fallback_models) == ["root-fallback-one", "root-fallback-two"]
+        assert applied_config.max_model_iterations == 1
+        assert applied_config.max_model_tokens != 999999
+        assert applied_config.custom_model_max_tokens != 999999
+        assert applied_config.max_output_tokens != 999999
+        assert applied_config.model == "nested-model"
+        assert applied_config.temperature == 0.5
 
     def test_malformed_per_directory_config_reports_error(self, per_dir_settings, monkeypatch):
         malformed = b"[pr_reviewer\nnum_max_findings = 2\n"

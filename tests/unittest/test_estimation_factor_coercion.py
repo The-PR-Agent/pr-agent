@@ -1,4 +1,7 @@
+import copy
+
 import pytest
+from starlette_context import request_cycle_context
 
 from pr_agent.algo.token_handler import TokenHandler
 from pr_agent.config_loader import get_settings
@@ -6,14 +9,8 @@ from pr_agent.config_loader import get_settings
 
 @pytest.fixture
 def restore_config():
-    import copy
-    settings = get_settings(use_context=False)
-    original = copy.deepcopy(settings.get("CONFIG", None))
-    yield settings
-    if original is None:
-        settings.set("CONFIG", {})
-    else:
-        settings.set("CONFIG", original)
+    with request_cycle_context({"settings": copy.deepcopy(get_settings())}):
+        yield get_settings()
 
 
 def _handler():

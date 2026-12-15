@@ -9,8 +9,7 @@ from uuid import uuid4
 from jinja2 import StrictUndefined
 from jinja2.sandbox import SandboxedEnvironment
 
-from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
-from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
+from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler, resolve_ai_handler_factory
 from pr_agent.algo.comment_identity import escape_hidden_markers
 from pr_agent.algo.pr_processing import (
     OUTPUT_BUFFER_TOKENS_HARD_THRESHOLD,
@@ -435,7 +434,7 @@ class PredictionPreparator:
 
 
 class PRHelpDocs:
-    def __init__(self, ctx_url, ai_handler: partial[BaseAiHandler,] = LiteLLMAIHandler,
+    def __init__(self, ctx_url, ai_handler: partial[BaseAiHandler,] | None = None,
              args: tuple[str] = None, return_as_string: bool = False):
         try:
             self.ctx_url = ctx_url
@@ -470,7 +469,7 @@ class PRHelpDocs:
                 get_logger().debug(f"deduced repo url: {self.repo_url}")
                 self.repo_desired_branch = None #Inferred from the repo provider.
 
-            self.ai_handler = ai_handler()
+            self.ai_handler = resolve_ai_handler_factory(ai_handler)()
             self.vars = {
                 "docs_url": self.repo_url,
                 "question": self.question,

@@ -4,7 +4,7 @@ Drives an HTTP POST through the whole server (Starlette + DefaultRequestHandler 
 executor + RawContextMiddleware + route_and_run_result + real PRReviewer with publish_output
 forced False -> A2A 1.0 response). Tier 0b: load-bearing interop proof.
 
-Only the LLM is stubbed (LiteLLMAIHandler.chat_completion -> canned review YAML);
+Only the LLM is stubbed (native completion factory returns canned review YAML);
 everything above it runs real and unmocked.
 
 1.0 WIRE CONTRACT:
@@ -24,6 +24,7 @@ import asyncio
 import json
 import os
 from contextlib import suppress
+from types import SimpleNamespace
 
 import pr_agent.config_loader  # noqa: F401  (import-order load; see module docstring)
 import pr_agent.mosaico.executor as executor_mod
@@ -405,7 +406,7 @@ class TestA2ARoundTripStubbedLLM:
         cancelled = asyncio.Event()
         release = asyncio.Event()
 
-        async def blocking_route(_text):
+        async def blocking_route(_text, *, ai_handler):
             started.set()
             try:
                 await release.wait()
@@ -461,17 +462,12 @@ class TestA2ARoundTripStubbedLLM:
     @pytest.mark.asyncio
     async def test_warmup_health_and_card(self, monkeypatch):
         """Warm-up: /health and the agent card respond over the same transport."""
-        import litellm
-
-        # health_check() issues a direct, non-retry litellm.acompletion probe (NOT
-        # LiteLLMAIHandler.chat_completion), so stub acompletion here to keep /health
-        # healthy offline — no LLM/network in CI.
-        async def fake_acompletion(**kwargs):
-            return {"choices": [{"message": {"content": "ping"}}]}
-        monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
-
         from pr_agent.mosaico.server import build_app
-        app = build_app()
+
+        async def probe(_model, *, timeout):
+            assert timeout > 0
+
+        app = build_app(native_handler=lambda _tracing: lambda: SimpleNamespace(probe_completion=probe))
         async with _build_client(app) as client:
             health = await client.get("/health")
             assert health.status_code == 200
@@ -502,16 +498,12 @@ class TestA2ARoundTripStubbedLLM:
           1. state == TASK_STATE_COMPLETED
           2. artifacts contains our canned-review marker text
         A revert of the add_artifact() call would break assertion 2 (non-vacuity)."""
-        import pr_agent.algo.ai_handlers.litellm_ai_handler as litellm_mod
+        from pr_agent.mosaico.server import build_app
 
-        async def fake_chat_completion(self, model, system, user, temperature=0.2, **kwargs):
+        async def fake_chat_completion(model, system, user, temperature=0.2, **kwargs):
             return _CANNED_REVIEW_YAML, "stop"
 
-        # Stub ONLY the LLM. Everything above it runs real.
-        monkeypatch.setattr(litellm_mod.LiteLLMAIHandler, "chat_completion", fake_chat_completion)
-
-        from pr_agent.mosaico.server import build_app
-        app = build_app()
+        app = build_app(native_handler=lambda _tracing: lambda: SimpleNamespace(chat_completion=fake_chat_completion))
         async with _build_client(app) as client:
             resp = await client.post("/", json=_message_send_body(_DIFF_TEXT))
 
@@ -538,15 +530,17 @@ class TestA2ARoundTripStubbedLLM:
 
         Non-vacuity: reverting Fix C (completing instead of failing on ok=False) would
         change this result to TASK_STATE_COMPLETED, flipping this test red."""
-        import pr_agent.algo.ai_handlers.litellm_ai_handler as litellm_mod
-
-        async def fake_chat_completion(self, model, system, user, temperature=0.2, **kwargs):
-            return _CANNED_REVIEW_YAML, "stop"
-
-        monkeypatch.setattr(litellm_mod.LiteLLMAIHandler, "chat_completion", fake_chat_completion)
-
+        from pr_agent.mosaico import dispatch
         from pr_agent.mosaico.server import build_app
-        app = build_app()
+
+        async def unavailable_diff(_url):
+            return None
+
+        async def unexpected_completion(*args, **kwargs):
+            pytest.fail("an unfetchable PR reached the model")
+
+        monkeypatch.setattr(dispatch, "_fetch_public_diff", unavailable_diff)
+        app = build_app(native_handler=lambda _tracing: lambda: SimpleNamespace(chat_completion=unexpected_completion))
         async with _build_client(app) as client:
             resp = await client.post("/", json=_message_send_body(f"review {_BAD_URL}"))
 
@@ -633,7 +627,7 @@ class TestMosaicoRequestBoundaries:
 
         calls = []
 
-        async def healthy():
+        async def healthy(_factory):
             calls.append("probe")
             return "OK"
 
@@ -682,7 +676,7 @@ class TestMosaicoRequestBoundaries:
         body = json.dumps(_message_send_body("review this")).encode()
         mosaico_boundary_settings.set("CONFIG.MAX_WEBHOOK_REQUEST_BODY_BYTES", len(body))
 
-        async def route(text):
+        async def route(text, *, ai_handler):
             assert text == "review this"
             return RouteResult("review output", True)
 
@@ -753,7 +747,7 @@ class TestMosaicoRequestBoundaries:
 
         started, release = asyncio.Event(), asyncio.Event()
 
-        async def route(text):
+        async def route(text, *, ai_handler):
             started.set()
             await release.wait()
             return RouteResult("finished", True)

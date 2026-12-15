@@ -17,8 +17,9 @@ TaskStatusUpdateEvent), then failed().  The first event to the ActiveTask MUST b
 TaskArtifactUpdateEvent (not a TaskStatusUpdateEvent), otherwise the SDK raises
 "Agent should enqueue Task before TaskStatusUpdateEvent event".
 
-health_check issues a single, NON-retry-wrapped litellm probe."""
+health_check issues a single native probe."""
 import asyncio
+import contextlib
 import copy
 from collections import deque
 from math import isfinite
@@ -42,8 +43,9 @@ _MAX_CONTEXT_HISTORY_TASKS = 1000
 class PRAgentExecutor(AgentExecutor):
     """Turns a MOSAICO message/send into a pr-agent run and returns a Task."""
 
-    def __init__(self, task_store=None):
+    def __init__(self, task_store=None, native=None):
         self.task_store = task_store
+        self.native = native  # the app's staged native route; None keeps the shipping handler and its ambient span
         self._recent_task_ids: dict[tuple[str, str], deque[str]] = {}
 
     def forget_task(self, owner: str, task_id: str, context_id: str) -> None:
@@ -95,6 +97,10 @@ class PRAgentExecutor(AgentExecutor):
         return list(reversed(turns))
 
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
+        with contextlib.nullcontext() if self.native is None else self.native.running():
+            await self._execute(context, event_queue)
+
+    async def _execute(self, context: RequestContext, event_queue: EventQueue) -> None:
         # In A2A 1.0 DefaultRequestHandler sets task_id/context_id on the context before
         # execute() is reached (the SDK also rejects non-1.0 requests upstream).  We still
         # build the updater INSIDE the try and validate the fields explicitly: a context
@@ -131,12 +137,16 @@ class PRAgentExecutor(AgentExecutor):
             user_text = context.get_user_input() or ""
             history = await self._history_for_context(context)
             meta = parse_observability_metadata(context.metadata)
-            with mosaico_log_context(meta, context.context_id), \
-                    langfuse_span(meta, context.context_id):
+            with mosaico_log_context(meta, context.context_id), (
+                langfuse_span(meta, context.context_id) if self.native is None
+                else self.native.task(meta, context.context_id)
+            ) as ai_handler:
+                if self.native is not None and ai_handler is None:
+                    raise RuntimeError("MOSAICO native handler unavailable")
+                options = {} if ai_handler is None else {"ai_handler": ai_handler}
                 if history:
-                    result = await route_and_run_result(user_text, context_history=history)
-                else:
-                    result = await route_and_run_result(user_text)
+                    options["context_history"] = history
+                result = await route_and_run_result(user_text, **options)
 
             output_text = result.text or "(no output produced)"
             # ALWAYS add_artifact first: the SDK requires a TaskArtifactUpdateEvent
@@ -151,12 +161,15 @@ class PRAgentExecutor(AgentExecutor):
                 msg = updater.new_agent_message([Part(text=output_text)])
                 await updater.failed(msg)
         except Exception as e:
-            get_logger().exception("MOSAICO task failed")
+            if self.native is None:
+                get_logger().exception("MOSAICO task failed")
+            else:
+                get_logger().warning(f"MOSAICO native task failed: {type(e).__name__}")
             if updater is None:
                 # task_id/context_id were missing, so we cannot create a Task to fail.
                 # Re-raise so the handler returns a controlled JSON-RPC error.
                 raise
-            error_text = f"Error: {e}"
+            error_text = f"Error: {e}" if self.native is None else "Error: MOSAICO task failed"
             # Must add_artifact first to initialise the task before failed().
             await updater.add_artifact([Part(text=error_text)])
             msg = updater.new_agent_message([Part(text=error_text)])
@@ -172,31 +185,24 @@ class PRAgentExecutor(AgentExecutor):
         await updater.cancel()
 
 
-async def health_check() -> str:
-    """LLM-connectivity probe for /health. Bypasses pr-agent's retry-wrapped
-    LiteLLMAIHandler.chat_completion and issues a single isolated completion,
-    after applying the MOSAICO LLM settings."""
+async def health_check(ai_handler=None) -> str:
+    """LLM-connectivity probe for /health. Bypasses pr-agent's retry-wrapped chat_completion and issues a single
+    isolated completion after applying the MOSAICO LLM settings. ``ai_handler`` supplies the app's untraced handler."""
     try:
-        import litellm
-
-        # Construct the handler to snapshot request-local provider credentials and
-        # routing without using its retry-wrapped chat_completion.
-        from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
-
-        handler = LiteLLMAIHandler()
-
         model = get_settings().get("CONFIG.MODEL", None)
         if not model:
             return "Unhealthy: no model configured"
         timeout = get_settings().get("MOSAICO.HEALTH_TIMEOUT_SECONDS", 10)
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not isfinite(timeout) or timeout <= 0:
+        if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not isfinite(timeout) or timeout <= 0:
             raise ValueError("MOSAICO health timeout must be a finite positive number")
+        # Capture credentials and routing without using the retry-wrapped completion.
+        from pr_agent.agent.pr_agent import PRAgent
+
+        handler = (PRAgent() if ai_handler is None else PRAgent(ai_handler=ai_handler)).ai_handler()
         # Bound cooperative waits, including request preparation, not just HTTP I/O.
         # Synchronous handler construction and blocking SDK work cannot be interrupted.
         async with asyncio.timeout(timeout):
-            await handler.probe_completion(
-                model, timeout=timeout, _completion=litellm.acompletion,
-            )
+            await handler.probe_completion(model, timeout=timeout)
         return "OK"
     except Exception as e:
         get_logger().warning(f"MOSAICO health_check unhealthy: {type(e).__name__}")

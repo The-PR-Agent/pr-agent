@@ -9,8 +9,7 @@ from functools import partial
 from openai import APIError
 from pydantic import ValidationError
 
-from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
-from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
+from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler, resolve_ai_handler_factory
 from pr_agent.algo.artifacts import get_artifact_context, prompt_boundary_markers, resolve_artifact_path
 from pr_agent.algo.auto_approval import approval_allowed
 from pr_agent.algo.chunk_runner import run_chunk_batch
@@ -363,7 +362,7 @@ class PRReviewer:
     _keep_review_failure_notices = False
 
     def __init__(self, pr_url: str, args: list = None,
-                 ai_handler: partial[BaseAiHandler,] = LiteLLMAIHandler, alias_notice: str = ""):
+                 ai_handler: partial[BaseAiHandler,] | None = None, alias_notice: str = ""):
         """
         Initialize the PRReviewer object with the necessary attributes and objects to review a pull request.
 
@@ -384,7 +383,7 @@ class PRReviewer:
             self.git_provider.get_languages(), self.git_provider.get_files()
         )
         self.pr_url = pr_url
-        self.ai_handler = ai_handler()
+        self.ai_handler = resolve_ai_handler_factory(ai_handler)()
         self.ai_handler.main_pr_language = self.main_language
         self.patches_diff = None
         self.remaining_files_list = []

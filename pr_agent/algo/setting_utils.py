@@ -20,6 +20,20 @@ def _as_bool_setting(value, default: bool = False, *, setting_name: str | None =
     return default
 
 
+def _as_bool(value, default: bool) -> bool:
+    """Preserve the old invalid-string fallback while accepting integer flags."""
+    return _as_bool_setting(value, default=False if isinstance(value, str) else default)
+
+
+def _as_list(value) -> list:
+    """Parse a config value that may arrive as an list[str] (toml) or a string (env override)."""
+    if isinstance(value, (list, tuple)):
+        return [str(v).strip() for v in value if str(v).strip()]
+    if isinstance(value, str):
+        return [v.strip() for v in value.split(",") if v.strip()]
+    return []
+
+
 def _as_ssl_verify_setting(value, default=True):
     """Interpret an SSL verify setting, leaving a custom CA bundle path unchanged.
 

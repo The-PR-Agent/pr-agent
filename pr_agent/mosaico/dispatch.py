@@ -17,6 +17,7 @@ route_and_run_result NEVER raises; on failure/empty it returns an honest fallbac
 import asyncio
 import re
 from collections import deque
+from contextvars import ContextVar
 from typing import NamedTuple
 
 import aiohttp
@@ -34,6 +35,7 @@ from pr_agent.algo.utils import encode_user_text_arg
 from pr_agent.config_loader import get_settings
 from pr_agent.log import get_logger
 from pr_agent.mosaico.diff_provider import parse_unified_diff
+from pr_agent.mosaico.native import LabelledTaskHandler
 
 _VALID_VERBS = ("review", "improve", "describe", "ask")
 _DEFAULT_VERB = "review"
@@ -75,6 +77,17 @@ _NEGATION_RE = re.compile(
 _QUESTION_OPENER_RE = re.compile(
     r"\s*(what|why|how|when|where|who|which|is|are|does|do|can|should)\b(?!\s+not\b)", re.IGNORECASE
 )
+
+
+# The staged native handler factory of the request being routed; None keeps the shipping handler.
+_ai_handler: ContextVar = ContextVar("mosaico_ai_handler", default=None)
+
+
+def _new_agent(agent_class, command):
+    handler = _ai_handler.get()
+    if isinstance(handler, LabelledTaskHandler):
+        handler = handler.for_command(command)
+    return agent_class() if handler is None else agent_class(ai_handler=handler)
 
 
 class RouteResult(NamedTuple):
@@ -324,7 +337,7 @@ async def _run_pr_agent(target: str, verb: str) -> "RouteResult":
     settings = get_settings()
     propagate_before = settings.get("CONFIG.PROPAGATE_COMMAND_ERRORS", False)
     try:
-        ok = await PRAgent().handle_request(
+        ok = await _new_agent(PRAgent, verb).handle_request(
             target,
             ["/" + verb, "--config.publish_output=false", "--config.publish_output_progress=false",
              "--config.propagate_command_errors=true"],
@@ -346,7 +359,7 @@ async def _run_ask(target: str, question: str) -> "RouteResult":
     settings.set("data.answer", "")
     propagate_before = settings.get("CONFIG.PROPAGATE_COMMAND_ERRORS", False)
     try:
-        ok = await PRAgent().handle_request(
+        ok = await _new_agent(PRAgent, "ask").handle_request(
             target, ["ask", encode_user_text_arg(question), "--config.publish_output=false",
                      "--config.publish_output_progress=false", "--config.propagate_command_errors=true"],
         )
@@ -396,8 +409,20 @@ async def _run_on_diff(diff_body: str, verb: str, text: str, title: str, empty_o
     return await _run_pr_agent("mosaico://supplied-diff", verb)
 
 
-async def route_and_run_result(user_text: str, *, context_history: list[str] | None = None) -> "RouteResult":
-    """Route inbound text; keep A2A context_history as literal user messages. Never raises."""
+async def route_and_run_result(
+    user_text: str, *, context_history: list[str] | None = None, ai_handler=None,
+) -> "RouteResult":
+    """Route inbound text; keep A2A context_history as literal user messages. Never raises.
+
+    ``ai_handler`` is the staged native handler factory for this request alone, and None keeps the shipping one."""
+    token = _ai_handler.set(ai_handler)
+    try:
+        return await _route_text(user_text, context_history)
+    finally:
+        _ai_handler.reset(token)
+
+
+async def _route_text(user_text: str, context_history: list[str] | None) -> "RouteResult":
     try:
         text = user_text or ""
         # Keep A2A message boundaries explicit; only parse role labels for a
