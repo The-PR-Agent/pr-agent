@@ -243,10 +243,16 @@ def reconcile_review_findings(
         else:
             record = copy.deepcopy(previous)
             old_state = record.get("state")
+            # Optional fields absent from the current finding must not linger from the previous record.
+            for key in ("line_start", "line_end"):
+                if key not in current_finding:
+                    record.pop(key, None)
             record.update(current_finding)
             record["state"] = "ACTIVE"
             record["last_seen"] = now
             if old_state == "RESOLVED":
+                for key in ("resolved_at", "resolved_head_sha", "resolution_run_id"):
+                    record.pop(key, None)
                 record["reopened_at"] = now
                 record["reopened_count"] = int(record.get("reopened_count", 0)) + 1
                 reopened_ids.append(finding_id)
