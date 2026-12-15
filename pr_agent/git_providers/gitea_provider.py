@@ -1397,12 +1397,40 @@ class RepoApi(giteapy.RepositoryApi):
             id=comment_id
         )
 
-    def list_all_comments(self, owner: str, repo: str, index: int):
-        return self.issue.issue_get_comments(
-            owner=owner,
-            repo=repo,
-            index=index
-        )
+    def list_all_comments(self, owner: str, repo: str, index: int, page_size: int = 50):
+        """Collect every page of comments on an issue or pull request.
+
+        Uses ``call_api`` with ``response_type='list[Comment]'`` because
+        ``giteapy.IssueApi.issue_get_comments`` does not expose ``page`` or
+        ``limit``. Errors propagate so a partial listing is never returned.
+        """
+        comments = []
+        page = 1
+        while True:
+            response = self.api_client.call_api(
+                '/repos/{owner}/{repo}/issues/{index}/comments',
+                'GET',
+                path_params={'owner': owner, 'repo': repo, 'index': index},
+                query_params=[('page', page), ('limit', page_size)],
+                header_params={'Accept': 'application/json', 'Content-Type': 'application/json'},
+                response_type='list[Comment]',
+                auth_settings=['AuthorizationHeaderToken'],
+                _return_http_data_only=False,
+                _preload_content=True,
+            )
+            page_comments = response[0] if isinstance(response, tuple) else response
+            if not isinstance(page_comments, list):
+                raise RuntimeError("Failed to get comments")
+            comments.extend(page_comments)
+            total = self._advertised_total(response)
+            if total is None:
+                if not page_comments:
+                    return comments
+            elif len(comments) >= total or not page_comments:
+                if len(comments) != total:
+                    raise RuntimeError("Gitea comments count does not match X-Total-Count")
+                return comments
+            page += 1
 
     def list_pull_review_comment_bodies(self, owner: str, repo: str, pr_number: int) -> list[str]:
         """Get the body of every review comment on the pull request.
