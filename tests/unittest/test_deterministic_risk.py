@@ -410,6 +410,46 @@ def test_build_risk_checks_renamed_sensitive_file(risk_settings):
     assert any(".github/workflows/ci.yml" in s["file"] for s in res["sensitive_paths"])
 
 
+def _provider_file(filename, status="renamed", patch=None, additions=0, deletions=0, previous_filename=None):
+    """Minimal raw GitHub File-like object, as returned by get_verdict_diff_files()."""
+    return SimpleNamespace(
+        filename=filename,
+        previous_filename=previous_filename,
+        status=status,
+        patch=patch,
+        additions=additions,
+        deletions=deletions,
+    )
+
+
+def test_build_risk_checks_ignores_missing_patch_for_pure_rename(risk_settings):
+    files = [
+        _provider_file("new/crop.tsx", previous_filename="old/crop.tsx"),
+        _file("src/utils.py", "@@ -1,2 +1,2 @@\n context\n+a = 1"),
+    ]
+    res = dr.build_risk_checks(files, include_clean=True)
+    assert res is not None
+    assert res["has_findings"] is False
+
+
+def test_build_risk_checks_pure_rename_still_flags_sensitive_old_path(risk_settings):
+    f = _provider_file("scripts/temp.yml", previous_filename=".github/workflows/ci.yml")
+    res = dr.build_risk_checks([f], include_clean=True)
+    assert res is not None
+    assert res["has_findings"] is True
+    assert any(".github/workflows/ci.yml" in s["file"] for s in res["sensitive_paths"])
+
+
+def test_build_risk_checks_missing_patch_on_edited_rename_still_unavailable(risk_settings):
+    f = _provider_file("new/crop.tsx", patch=None, additions=3, deletions=0, previous_filename="old/crop.tsx")
+    assert dr.build_risk_checks([f], include_clean=True) is None
+
+
+def test_build_risk_checks_missing_patch_on_modified_file_still_unavailable(risk_settings):
+    f = _provider_file("src/app.py", status="modified", patch=None, additions=1, deletions=0)
+    assert dr.build_risk_checks([f], include_clean=True) is None
+
+
 def test_build_risk_checks_unfiltered_lockfiles(risk_settings):
     # Lockfiles dropped by get_diff_files should still be flagged via unfiltered_files
     clean_diff = [_file("src/utils.py", "@@ -1,2 +1,2 @@\n context\n+a = 1")]
