@@ -394,7 +394,7 @@ def _capture_azure_route(settings, models: tuple[str, ...], attempts: int = 1) -
 
 def _openai_responses_name(model: object) -> str | None:
     name = model.removeprefix(_OPENAI_RESPONSES_PREFIX) if isinstance(model, str) else ""
-    return name if model != name and name in DIRECT_OPENAI_CHAT_MODELS else None
+    return name if model != name and name in ("gpt-6.1-sol", "gpt-6-luna") else None
 
 
 def _capture_openai_responses_route(settings, models: tuple[str, ...], request_headers: Mapping) -> dict:
@@ -1731,7 +1731,8 @@ class AgentAIHandler(BaseAiHandler):
         model_name = model.removeprefix("openai/") if isinstance(model, str) else None
         reasoning_model = model_name in DIRECT_OPENAI_CHAT_MODELS
         if model_name != "gpt-4o" and not reasoning_model:
-            raise ValueError("AgentAIHandler requires gpt-4o, gpt-6.1-sol, or gpt-6-luna, with optional openai/ prefix")
+            raise ValueError(f"AgentAIHandler requires one of {('gpt-4o', *DIRECT_OPENAI_CHAT_MODELS)}, "
+                             "with optional openai/ prefix")
         if not base_url or not base_url.strip() or not api_key or not api_key.strip():
             raise ValueError("AgentAIHandler requires an explicit base URL and API key")
         if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not isfinite(timeout) or timeout <= 0:
@@ -1956,7 +1957,9 @@ class AgentAIHandler(BaseAiHandler):
         elif not (responses or direct_openai_models or (
             gateway and all("/" not in model or model.startswith("openai/") for model in models)
         )):
-            raise ValueError("Configured AgentAIHandler requires direct GPT-6.1 Sol or GPT-6 Luna models")
+            raise ValueError(
+                f"Configured AgentAIHandler requires direct OpenAI Chat models: {DIRECT_OPENAI_CHAT_MODELS}"
+            )
         if (service_tier or "").lower() == "ultrafast" and any(
             model.removeprefix("openai/").removeprefix("responses/") != "gpt-6.1-sol" for model in models
         ):

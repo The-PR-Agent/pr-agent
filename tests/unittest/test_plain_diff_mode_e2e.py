@@ -559,6 +559,31 @@ async def test_configured_agent_reads_string_attribution_flags(flag, sent, pr_ur
     assert session_headers == [session if sent else None] * 2
 
 
+@pytest.mark.parametrize("prefix", ("", "openai/"))
+@pytest.mark.parametrize(("effort", "sent_effort"), (
+    ("none", "low"), ("minimal", "low"), ("xhigh", "xhigh"), ("max", "max"),
+))
+async def test_configured_astra_sends_native_chat_request(prefix, effort, sent_effort):
+    model = f"{prefix}gpt-6.3-astra"
+
+    def send(request):
+        assert str(request.url) == "https://api.openai.com/v1/chat/completions"
+        body = json.loads(request.content)
+        assert body["model"] == "gpt-6.3-astra"
+        assert body["reasoning_effort"] == sent_effort
+        assert body["max_completion_tokens"] == 4096
+        assert "temperature" not in body and "max_tokens" not in body
+        return _sdk_chat_response(request, model="gpt-6.3-astra", content="ok")
+
+    with _local_diff_request(DIFF, {
+        "config.model": model, "config.model_weak": None, "config.reasoning_effort": effort,
+        "config.max_output_tokens": 4096, "openai.key": "fixture-key",
+        "openai.api_type": None, "openai.api_base": "https://api.openai.com/v1",
+    }):
+        handler = AgentAIHandler.from_settings(lambda: httpx.AsyncClient(transport=httpx.MockTransport(send)))
+        assert await handler.chat_completion(model, "system", "user", 0.2) == ("ok", "stop")
+
+
 @pytest.mark.parametrize(("version", "path", "token"), (
     ("2025-04-01-preview", "/openai/responses", None), ("v1", "/openai/v1/responses", "entra-token"),
 ))

@@ -49,7 +49,7 @@ COMPATIBLE_CHAT_BASE_URLS = {
     "llamafile": "http://127.0.0.1:8080/v1",
     "docker_model_runner": "http://localhost:22088/engines/llama.cpp",
 }
-DIRECT_OPENAI_CHAT_MODELS = ("gpt-6.1-sol", "gpt-6-luna")
+DIRECT_OPENAI_CHAT_MODELS = ("gpt-6.1-sol", "gpt-6-luna", "gpt-6.3-astra")
 DIRECT_OPENAI_CHAT_BASE_URL = "https://api.openai.com/v1"
 MISTRAL_CHAT_MODELS = ("mistral-small-latest", "mistral-medium-latest")
 DEEPSEEK_CHAT_MODELS = ("deepseek-v4-pro", "deepseek-v4-flash")

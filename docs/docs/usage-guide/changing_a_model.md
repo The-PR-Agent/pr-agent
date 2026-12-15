@@ -37,7 +37,7 @@ To send small pull requests to a cheaper model, see [Routing small pull requests
 PR-Agent uses native model adapters with provider-specific routes. The model ID,
 endpoint and authentication method must match a supported route. The primary and fallback
 models can use different supported providers, each with its own host credentials. The default OpenAI Chat route
-supports `gpt-6.1-sol` and `gpt-6-luna` with the first-party OpenAI endpoint.
+supports `gpt-6.1-sol`, `gpt-6-luna`, and `gpt-6.3-astra` with the first-party OpenAI endpoint.
 
 Move retained model settings from `[litellm]` to `[ai]` and change environment keys
 from `LITELLM__*` to `AI__*`. Keep provider credentials in their provider sections.
@@ -48,8 +48,8 @@ Fireworks serverless GPT-OSS 120B and Vertex AI Gemini 2.5 Pro are excluded from
 this cutover. Choose an approved route in the host's model configuration before
 upgrading.
 
-For first-party OpenAI, use `gpt-6.1-sol` or `gpt-6-luna`. Add
-`openai/responses/` to choose the Responses API for a model.
+For first-party OpenAI Chat, use `gpt-6.1-sol`, `gpt-6-luna`, or `gpt-6.3-astra`.
+Add `openai/responses/` to choose the Responses API for Sol or Luna.
 Set `OPENAI_API_KEY` or `openai.key` in the host configuration.
 
 For an OpenAI-compatible Chat Completions gateway, set the host's `openai.api_base`
@@ -886,6 +886,18 @@ The default reasoning effort is `medium`. The native adapter maps
 to `low`. Both models have a 1,050,000-token context window, a
 922,000-token input ceiling and a 128,000-token output ceiling.
 `config.max_model_tokens` can further cap prompt size.
+
+To use [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra):
+
+```toml
+[config]
+model = "gpt-6.3-astra"
+reasoning_effort = "medium" # "low", "medium", "high", "xhigh", "max"
+```
+
+The native OpenAI Chat adapter omits temperature for GPT-6.3 Astra and maps `none` and `minimal` reasoning effort to `low`.
+Its 1,050,000-token context window and 922,000-token input ceiling remain subject to `config.max_model_tokens`.
+Run details report cost as unavailable when the provider does not supply it.
 
 ### Anthropic models
 

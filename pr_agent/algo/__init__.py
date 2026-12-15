@@ -244,7 +244,7 @@ _claude_tokens, _claude_extended_thinking = (
 )
 
 
-GPT6_MODELS = ('gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-6.1-sol', 'gpt-6.1-terra')
+GPT6_MODELS = ('gpt-6-astra', 'gpt-6.3-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-6.1-sol', 'gpt-6.1-terra')
 GPT6_OPENROUTER_ROUTING_SUFFIXES = (":nitro", ":floor", ":online", ":exacto")
 # Sol-tier models share the OpenAI-compatible bridge: a non-native provider gets max_tokens
 # instead of max_completion_tokens. On such a provider the id is a custom model, so reasoning
@@ -256,12 +256,13 @@ GPT6_SOL_TIER_MODELS = ('gpt-6-sol', 'gpt-6-luna', 'gpt-6.1-sol')
 GPT6_PROVIDER_BRIDGE_MODELS = (*GPT6_SOL_TIER_MODELS, 'gpt-6.1-terra')
 # GPT-6 models whose reasoning.effort omits "none", per their OpenAI model pages: their levels
 # are low, medium (default), high, xhigh and max, so a configured "none" is clamped to "low".
-GPT6_MODELS_WITHOUT_NONE_EFFORT = ('gpt-6-astra', 'gpt-6.1-sol')
+GPT6_MODELS_WITHOUT_NONE_EFFORT = ('gpt-6-astra', 'gpt-6.3-astra', 'gpt-6.1-sol')
 GPT6_MAX_INPUT_TOKENS = {
     "gpt-6-sol": 922000,
     "gpt-6-luna": 922000,
     "gpt-6.1-sol": 922000,
     "gpt-6.1-terra": 922000,
+    "gpt-6.3-astra": 922000,
 }
 
 
@@ -292,6 +293,7 @@ MAX_TOKENS = {
     'gpt-5.6-terra': 1050000,  # 1.05M, but may be limited by config.max_model_tokens
     'gpt-5.6-luna': 1050000,  # 1.05M, but may be limited by config.max_model_tokens
     'gpt-6-astra': 1050000,  # 1.05M, but may be limited by config.max_model_tokens
+    'gpt-6.3-astra': 1050000,  # 1.05M, but may be limited by config.max_model_tokens
     'gpt-6-sol': 1050000,  # 1.05M, but may be limited by config.max_model_tokens
     'gpt-6-luna': 1050000,  # 1.05M, but may be limited by config.max_model_tokens
     'gpt-6.1-sol': 1050000,  # 1.05M, but may be limited by config.max_model_tokens
