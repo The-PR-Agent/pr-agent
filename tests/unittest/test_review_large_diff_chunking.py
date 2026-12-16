@@ -1,10 +1,12 @@
-"""The opt-in gate and wiring of the chunked `/review` flow.
+"""The gate and wiring of the chunked `/review` flow.
 
 The merge rules themselves live in tests/unittest/test_review_chunk_merge.py; what is
 covered here is when chunking runs at all, what it does with a chunk that fails, and what
 the published review says about having been assembled from several calls.
 """
 
+import tomllib
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -486,7 +488,9 @@ def chunking_enabled():
 
 
 @pytest.mark.asyncio
-async def test_chunking_is_off_by_default_even_when_the_token_budget_truncated_the_diff():
+@pytest.mark.parametrize("disabled", [False, "false", 0])
+async def test_chunking_can_be_disabled_for_a_truncated_diff(monkeypatch, disabled):
+    monkeypatch.setitem(get_settings().pr_reviewer, "enable_large_pr_chunking", disabled)
     reviewer = _make_reviewer()
     reviewer._get_prediction = AsyncMock(return_value=CHUNK_A)
 
@@ -500,6 +504,21 @@ async def test_chunking_is_off_by_default_even_when_the_token_budget_truncated_t
     assert reviewer.prediction == CHUNK_A
     assert reviewer.prediction_data is None
     assert reviewer.review_chunk_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", ["invalid", 2])
+async def test_invalid_chunking_setting_uses_the_enabled_default(monkeypatch, invalid):
+    monkeypatch.setitem(get_settings().pr_reviewer, "enable_large_pr_chunking", invalid)
+    reviewer = _make_reviewer()
+    reviewer._get_prediction = AsyncMock(return_value=CHUNK_A)
+    with (
+        patch("pr_agent.commands.pr_reviewer.get_pr_diff", return_value=("diff", ["left_out.py"])),
+        patch("pr_agent.commands.pr_reviewer.get_pr_multi_diffs",
+              return_value=PackedPRDiffs(["diff"], ["left_out.py"], [])) as pack,
+    ):
+        await reviewer._prepare_prediction("model")
+    pack.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -518,12 +537,18 @@ async def test_a_diff_that_fits_is_never_chunked(chunking_enabled):
 
 
 @pytest.mark.asyncio
-async def test_a_truncated_diff_is_reviewed_chunk_by_chunk_and_merged(chunking_enabled):
+async def test_a_truncated_diff_is_reviewed_chunk_by_chunk_and_merged_by_default(monkeypatch):
+    # Read the packaged defaults independently of any overrides in shared settings.
+    config = Path(__file__).resolve().parents[2] / "pr_agent/settings/configuration.toml"
+    defaults = tomllib.loads(config.read_text(encoding="utf-8"))["pr_reviewer"]
+    for key in ("enable_large_pr_chunking", "max_number_of_calls"):
+        monkeypatch.setitem(get_settings().pr_reviewer, key, defaults[key])
     reviewer = _make_reviewer()
     reviewer._get_prediction = AsyncMock(side_effect=[CHUNK_A, CHUNK_B])
 
     with (
         patch("pr_agent.commands.pr_reviewer.get_pr_diff", return_value=("diff", ["b.py"])),
+        patch("pr_agent.algo.token_budget.get_max_tokens", return_value=10000),
         patch("pr_agent.commands.pr_reviewer.get_pr_multi_diffs",
               return_value=PackedPRDiffs(["chunk-a", "chunk-b"], ["still_left_out.py"], [])) as get_pr_multi_diffs,
     ):
@@ -590,12 +615,17 @@ async def test_chunked_review_caps_findings_to_the_configured_limit(chunking_ena
 
 
 @pytest.mark.asyncio
-async def test_a_capped_chunked_review_does_not_resolve_earlier_findings(chunking_enabled):
-    """A finding cut by the limit is left out, not absent, so resolution must stay off."""
+@pytest.mark.parametrize("gap", ["capped", "missing", "unreadable"])
+async def test_incomplete_chunked_review_does_not_resolve_earlier_findings(chunking_enabled, gap):
     get_settings().set("pr_reviewer.num_max_findings", 3)
     reviewer = _make_reviewer()
-    reviewer._get_prediction = AsyncMock(
-        side_effect=[_findings_chunk("a", 3), _findings_chunk("b", 3)])
+    predictions = [_findings_chunk("a", 3), _findings_chunk("b", 3)]
+    if gap == "missing":
+        predictions = [CHUNK_B, "review: {security_concerns: No}"]
+    elif gap == "unreadable":
+        predictions = [CHUNK_B, CHUNK_B]
+        reviewer._review_has_unreadable_files = True
+    reviewer._get_prediction = AsyncMock(side_effect=predictions)
 
     with (
         patch("pr_agent.commands.pr_reviewer.get_pr_diff", return_value=("diff", ["b.py"])),
@@ -683,19 +713,24 @@ async def test_chunked_review_reuses_the_prepared_diff_for_the_same_model_attemp
 
 
 @pytest.mark.asyncio
-async def test_max_number_of_calls_bounds_the_number_of_chunks(chunking_enabled):
-    get_settings().set("pr_reviewer.max_number_of_calls", 7)
-    reviewer = _make_reviewer()
-    reviewer._get_prediction = AsyncMock(side_effect=[CHUNK_A, CHUNK_B])
-
-    with (
-        patch("pr_agent.commands.pr_reviewer.get_pr_diff", return_value=("diff", ["b.py"])),
-        patch("pr_agent.commands.pr_reviewer.get_pr_multi_diffs",
-              return_value=PackedPRDiffs(["chunk-a", "chunk-b"], [], [])) as get_pr_multi_diffs,
-    ):
-        await reviewer._prepare_prediction("model")
-
-    assert get_pr_multi_diffs.call_args.kwargs["max_calls"] == 7
+@pytest.mark.parametrize(("limit", "expected"), [(3, 3), ("2", 2), ("invalid", 1), (0, 1), ([], 1), (2.5, 1)])
+async def test_max_number_of_calls_preserves_files_that_fit_before_clipping(chunking_enabled, monkeypatch,
+                                                                          limit, expected):
+    get_settings().set("pr_reviewer.max_number_of_calls", limit)
+    monkeypatch.setitem(get_settings().config, "large_patch_policy", "clip")
+    monkeypatch.setitem(get_settings().pr_review_prompt, "system", "Review.")
+    monkeypatch.setitem(get_settings().pr_review_prompt, "user", "{{ diff }}")
+    reviewer = _make_file_notice_reviewer(4, True, include_notices=False)
+    files = reviewer.git_provider.get_diff_files.return_value
+    files.append(FilePatchInfo("x\n", "small_change\n", "@@ -1 +1 @@\n-x\n+small_change\n", "small.py",
+                               edit_type=EDIT_TYPE.MODIFIED))
+    with patch("pr_agent.algo.token_budget.get_max_tokens", return_value=4000):
+        await reviewer._prepare_prediction("gpt-4o")
+    prompts = reviewer.ai_handler.chat_completion.await_args_list
+    assert len(prompts) == reviewer.review_chunk_count == expected
+    assert "small_change" in prompts[0].kwargs["user"]
+    assert "small.py" not in reviewer.remaining_files_list
+    assert "small.py" not in reviewer.partial_files_list
 
 
 @pytest.mark.asyncio
@@ -1042,11 +1077,13 @@ async def test_exhausted_fallbacks_publish_partial_review_only_when_chunks_succe
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("propagate_command_errors", [True, False])
+@pytest.mark.parametrize("check_run", [None, True, False])
 async def test_exhausted_fallbacks_propagate_partial_review_failure_when_configured(
-    chunking_enabled, propagate_command_errors,
+    chunking_enabled, propagate_command_errors, check_run,
 ):
     reviewer = _make_reviewer()
     reviewer.vars = {}
+    reviewer.git_provider._publish_check_run.return_value = check_run
     reviewer.git_provider.should_publish_review_as_thread.return_value = False
     reviewer.git_provider.supports_review_comment_identity.return_value = False
     chunk_c = CHUNK_A.replace("a.py", "c.py").replace("the index is never checked", "the value is never checked")
@@ -1059,7 +1096,8 @@ async def test_exhausted_fallbacks_propagate_partial_review_failure_when_configu
         "config.publish_output": True,
         "config.is_auto_command": False,
         "config.propagate_command_errors": propagate_command_errors,
-        "pr_reviewer.persistent_comment": False,
+        "pr_reviewer.persistent_comment": check_run is not None,
+        "github.publish_as_check_run": check_run is not None,
         "pr_reviewer.publish_error_details": False,
     }
     snapshot = snapshot_settings(settings_values)
@@ -1085,7 +1123,14 @@ async def test_exhausted_fallbacks_propagate_partial_review_failure_when_configu
     finally:
         restore_settings(snapshot)
 
-    published = reviewer.git_provider.publish_comment.call_args.args[0]
+    reviewer.git_provider.publish_persistent_comment.assert_not_called()
+    reviewer.git_provider.publish_persistent_comment_full.assert_not_called()
+    if check_run:
+        published = reviewer.git_provider._publish_check_run.call_args.args[0]
+        assert all(call.kwargs.get("is_temporary") for call in reviewer.git_provider.publish_comment.call_args_list)
+    else:
+        published = reviewer.git_provider.publish_comment.call_args.args[0]
+        assert published.startswith("## Partial PR Review")
     assert "1 chunk(s) failed and are not covered by this review." in published
     assert reviewer.review_failed_chunk_count == 1
     issues = reviewer.prediction_data["review"]["key_issues_to_review"]
@@ -1603,6 +1648,7 @@ async def test_clipped_prompt_keeps_prior_findings_active(chunking_enabled, chun
     assert state["last_run"]["excluded_files"] == ["a.py"]
     with patch.dict(get_settings().pr_reviewer, {"enable_review_coverage_footer": True}):
         rendered = _render_review(reviewer)
+    assert ("<!-- pr-agent-review-state:" in rendered) is (chunk_outcome != "failed")
     assert "had patches clipped before analysis" in rendered
     assert "partially analyzed" not in rendered
     if chunk_outcome == "failed":
@@ -1754,7 +1800,7 @@ async def test_chunked_review_drops_prepared_diff_and_renders_filtered_prompts_l
 
     reviewer._get_prediction = AsyncMock(side_effect=fake_get_prediction)
 
-    async def fake_prepare_diff(*_args, **_kwargs):
+    def fake_prepare_diff(*_args, **_kwargs):
         nonlocal prepared_ref
         prepared = PreparedPRDiff(
             "chunk-a",
@@ -1768,7 +1814,7 @@ async def test_chunked_review_drops_prepared_diff_and_renders_filtered_prompts_l
         return prepared
 
     # Avoid MagicMock here: MagicMock stores call_args, which would keep prepared_diff alive.
-    monkeypatch.setattr("pr_agent.commands.pr_reviewer.run_diff_preparation", fake_prepare_diff)
+    monkeypatch.setattr("pr_agent.commands.pr_reviewer.get_pr_diff", fake_prepare_diff)
     monkeypatch.setattr(
         "pr_agent.commands.pr_reviewer.get_pr_multi_diffs",
         lambda *_args, **_kwargs: PackedPRDiffs(["chunk-a", "chunk-b"], [], []),

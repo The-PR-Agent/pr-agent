@@ -73,7 +73,8 @@ async def test_malformed_primary_review_uses_fallback_model(fallback_models):
 
 
 @pytest.mark.asyncio
-async def test_empty_primary_diff_uses_fallback_model(fallback_models):
+async def test_empty_primary_diff_uses_fallback_model(fallback_models, monkeypatch):
+    monkeypatch.setitem(get_settings().pr_reviewer, "enable_large_pr_chunking", False)
     reviewer = _make_reviewer()
     reviewer._get_prediction = AsyncMock(return_value=_VALID_REVIEW)
 

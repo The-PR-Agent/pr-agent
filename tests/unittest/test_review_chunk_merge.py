@@ -193,6 +193,12 @@ def test_unparsable_effort_falls_back_to_the_first_chunk():
     (["low", "high", "medium"], "high"),
     (["low", "medium"], "medium"),
     (["low", "low"], "low"),
+    (["", "critical"], "critical"),
+    (["", "low"], ""),
+    (["critical", "low"], "critical"),
+    (["low", "critical"], "critical"),
+    (["critical", "high"], "high"),
+    ([None, "low"], "low"),
 ])
 def test_the_riskiest_chunk_sets_the_risk_level(levels, expected):
     merged = merge_review_chunks([_chunk(risk_level=level) for level in levels])
@@ -204,6 +210,10 @@ def test_the_riskiest_chunk_sets_the_risk_level(levels, expected):
     (["no_concerns_found", "changes_required"], "changes_required"),
     (["no_concerns_found", "needs_review"], "needs_review"),
     (["no_concerns_found", "no_concerns_found"], "no_concerns_found"),
+    (["changes-required", "no_concerns_found"], "changes-required"),
+    (["no_concerns_found", "changes-required"], "changes-required"),
+    (["changes required", "changes_required"], "changes_required"),
+    (["changes-required", "needs_review"], "needs_review"),
 ])
 def test_the_most_cautious_chunk_sets_the_merge_recommendation(recommendations, expected):
     merged = merge_review_chunks([_chunk(merge_recommendation=value) for value in recommendations])

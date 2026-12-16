@@ -191,14 +191,21 @@ def _merge_score(values: list[Any]) -> Any:
 
 
 def _worst_of(order: tuple) -> Callable[[list[Any]], Any]:
-    """Pick the value ranked last in `order`; values outside it are ignored."""
+    """Preserve the veto of an unrecognized answer without weakening a stricter valid one."""
     def merge(values: list[Any]) -> Any:
-        ranked = [(order.index(choice), value) for choice, value
-                  in ((_normalize_text(value).replace(" ", "_"), value) for value in values)
-                  if choice in order]
-        if not ranked:
-            return _first_non_empty(values)
-        return max(ranked, key=lambda pair: pair[0])[1]
+        ranked, unexpected = [], []
+        for value in values:
+            choice = value.strip().lower() if isinstance(value, str) else None
+            if choice in order:
+                ranked.append((order.index(choice), value))
+            elif value is not None:
+                unexpected.append(value)
+
+        rank, worst = max(ranked, key=lambda pair: pair[0], default=(0, None))
+        # compute_merge_verdict treats an unexpected answer as needs_review.
+        if rank == 0 and unexpected:
+            return _first_non_empty(unexpected)
+        return worst
     return merge
 
 

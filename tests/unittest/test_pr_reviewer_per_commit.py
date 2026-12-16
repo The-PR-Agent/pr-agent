@@ -9,9 +9,11 @@ from pr_agent.algo.comment_identity import (
     PRCommandNoticeIdentity,
     PRReviewIdentity,
     add_pr_review_identity,
+    comment_matches_any_identity,
     format_failed_commit_marker,
     format_pr_review_header,
     format_reviewed_commit_marker,
+    get_pr_review_comment_identifiers,
     parse_commit_review_records,
 )
 from pr_agent.algo.run_details import command_failed, init_run_details
@@ -611,6 +613,7 @@ FINDING = ("review:\n  key_issues_to_review:\n  - relevant_file: a.py\n    issue
            "    issue_content: Broken\n    start_line: 1\n    end_line: 1\n")
 CLEAN = "review:\n  estimated_effort_to_review_[1-5]: 1\n  security_concerns: No\n  key_issues_to_review: []\n"
 FILTERED = "filtered"
+PARTIAL = "partial"
 A, B, C, D = (PRCommit(letter * 40, f"commit {letter}", parents=("p",)) for letter in "abcd")
 
 
@@ -683,6 +686,11 @@ class _Host:
                 monkeypatch.setattr(pr_reviewer_module, "get_pr_diff", lambda *_, **__: ("", []))
                 await prepare("gpt-4o")
                 return
+            if outcome == PARTIAL:
+                reviewer.review_chunk_count = 2
+                reviewer.review_failed_chunk_count = 1
+                reviewer.prediction = CLEAN
+                return
             reviewer.prediction = outcome
 
         monkeypatch.setattr(pr_reviewer_module, "retry_with_fallback_models", predict)
@@ -748,6 +756,21 @@ async def test_commits_with_only_filtered_files_count_as_reviewed(settings, monk
     assert await host.run(monkeypatch) == []
     [record] = host.records()
     assert set(parse_commit_review_records(record.body)[0]) == {A.sha}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap", [0, 1])
+async def test_a_partial_chunked_review_does_not_mark_commits_as_reviewed(settings, monkeypatch, cap):
+    monkeypatch.setitem(settings.pr_reviewer, "max_commits_per_review", cap)
+    host = _Host([A, B])
+    host.outcomes = {None if cap else A.sha: PARTIAL}
+
+    assert await host.run(monkeypatch) == ([None] if cap else _shas(A, B))
+    [partial] = [comment.body for comment in host.comments if "1 chunk(s) failed" in comment.body]
+    assert not comment_matches_any_identity(partial, get_pr_review_comment_identifiers(full=True, incremental=True))
+    host.outcomes = {}
+    assert await host.run(monkeypatch) == ([None] if cap else _shas(A))
+    assert await host.run(monkeypatch) == []
 
 
 @pytest.mark.asyncio

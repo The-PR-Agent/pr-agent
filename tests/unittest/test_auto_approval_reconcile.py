@@ -69,6 +69,27 @@ def test_non_clean_run_dismisses_an_earlier_approval(approval_on, verdict, model
     reviewer.git_provider.revoke_auto_approval.assert_called_once()
 
 
+@pytest.mark.parametrize("gap", ["merge_recommendation", "risk_level", "key_issues_to_review", "invalid",
+                                 "unreadable", None])
+def test_auto_approval_needs_a_valid_verdict_from_each_chunk(approval_on, gap):
+    reviewer = _reviewer()
+    reviewer.git_provider.auto_approve.return_value = True
+    clean = {"merge_recommendation": "no_concerns_found", "risk_level": "low", "key_issues_to_review": []}
+    second = dict(clean)
+    if gap == "unreadable":
+        reviewer._review_has_unreadable_files = True
+    elif gap == "invalid":
+        second["risk_level"] = "unknown"
+    elif gap:
+        del second[gap]
+    reviewer._chunked_results = {0: ("a", {"review": clean}, "model"), 1: ("b", {"review": second}, "model")}
+
+    reviewer.auto_approve_logic(review_completed=True)
+
+    assert reviewer.git_provider.auto_approve.called is (gap is None)
+    assert reviewer.git_provider.revoke_auto_approval.called is (gap is not None)
+
+
 def test_refused_approval_dismisses(approval_on):
     reviewer = _reviewer()
     reviewer.git_provider.auto_approve.return_value = False
