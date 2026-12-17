@@ -111,7 +111,7 @@ def test_only_an_odd_backslash_run_escapes_the_next_character():
     double, single = "\\\\<img src=x>", "\\<img src=x>"
 
     assert _live(firewall_model_output(double), "<img") == []
-    # Already escaped by the model: left alone, which is also what keeps the pass idempotent.
+    # Already escaped by the model: left alone.
     assert firewall_model_output(single) == single
 
 

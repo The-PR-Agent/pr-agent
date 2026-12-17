@@ -1352,8 +1352,8 @@ class PRReviewer:
         Field-level, before rendering: the bot's own template markup (tables, details
         sections) is never in scope. Each field names the place the template puts it,
         since that decides what a line of it does once rendered. The rules live in
-        pr_agent.algo.publish_firewall; the pass is idempotent, so re-entering this
-        hook cannot double-escape a field.
+        pr_agent.algo.publish_firewall. The hook runs once on the copy a publish is
+        built from; nothing relies on a second pass being a no-op.
         """
         review = data.get("review") if isinstance(data, dict) else None
         if not isinstance(review, dict):
