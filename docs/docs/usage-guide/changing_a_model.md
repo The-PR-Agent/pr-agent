@@ -210,6 +210,30 @@ effective context budget, and latency. Local deployment also requires sufficient
 model size, quantization, and serving configuration can affect the results.
 :::
 
+### Rapid-MLX
+
+On Apple Silicon Macs, you can run models locally with [Rapid-MLX](https://github.com/raullenchai/Rapid-MLX), which serves MLX models through an OpenAI-compatible API.
+Install it with `pip install rapid-mlx` (Python 3.12 or higher), then start the server in its own terminal, since it runs in the foreground:
+
+```bash
+rapid-mlx serve qwen3.5-4b-4bit --port 8000
+```
+
+Then use the `openai/` prefix with the served model and point the OpenAI settings at the local endpoint:
+
+```toml
+[config]
+model = "openai/qwen3.5-4b-4bit"
+fallback_models = []
+custom_model_max_tokens = 32768 # stay within the context the server and your memory allow
+duplicate_prompt_examples = true # helps smaller local models produce structured output
+
+[openai] # in .secrets.toml
+api_base = "http://localhost:8000/v1"
+```
+
+Rapid-MLX does not require an API key, so `key` can stay empty.
+
 ### Hugging Face
 
 To use a model deployed with Hugging Face Inference Endpoints, such as [Gemma 4 12B IT](https://huggingface.co/google/gemma-4-12B-it), set:
