@@ -3264,6 +3264,9 @@ class LiteLLMAIHandler(BaseAiHandler):
         # ValueError config error instead of being wrapped as openai.APIError and retried.
         cache_control_injection_points = self._resolve_cache_control_injection_points()
         bedrock_guardrail_config = self._resolve_bedrock_guardrail_config()
+        seed = self._configured_seed()
+        if temperature > 0 and seed >= 0:
+            raise ValueError(f"Seed ({seed}) is not supported with temperature ({temperature}) > 0")
         custom_llm_provider = self._custom_llm_provider
         user_model = model
         routed_model = self._route_model_for_request(user_model, custom_llm_provider, configured_deployment_id)
@@ -3636,10 +3639,7 @@ class LiteLLMAIHandler(BaseAiHandler):
                 ):
                     kwargs = self.add_litellm_callbacks(kwargs)
 
-                seed = self._configured_seed()
-                if temperature > 0 and seed >= 0:
-                    raise ValueError(f"Seed ({seed}) is not supported with temperature ({temperature}) > 0")
-                elif seed >= 0:
+                if seed >= 0:
                     get_logger().info(f"Using fixed seed of {seed}")
                     kwargs["seed"] = seed
 
