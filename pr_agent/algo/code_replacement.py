@@ -5,6 +5,7 @@ has to be re-indented against the lines it replaces before it is offered as a co
 A Python replacement is also compiled in place, so a suggestion that would break the file is not offered.
 """
 
+import contextlib
 import io
 import tokenize
 
@@ -15,7 +16,7 @@ from pr_agent.log import get_logger
 def _lines_inside_strings(code_snippet: str) -> set[int]:
     flush_left = "".join(line.lstrip() + "\n" for line in split_diff_lines(code_snippet))
     inside, open_rows = set(), []
-    try:
+    with contextlib.suppress(tokenize.TokenError, SyntaxError):
         for token in tokenize.generate_tokens(io.StringIO(flush_left).readline):
             name = tokenize.tok_name[token.type]
             if name in ("FSTRING_START", "TSTRING_START"):
@@ -24,8 +25,6 @@ def _lines_inside_strings(code_snippet: str) -> set[int]:
                 inside.update(range(open_rows.pop(), token.end[0]))
             elif token.type == tokenize.STRING:
                 inside.update(range(token.start[0], token.end[0]))
-    except (tokenize.TokenError, SyntaxError):
-        pass
     return inside
 
 
