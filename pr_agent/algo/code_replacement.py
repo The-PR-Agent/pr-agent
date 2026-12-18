@@ -95,6 +95,12 @@ def align_code_with_tabs(code_snippet: str, anchor_prefix: str) -> str:
         ),
         (0, ""),
     )
+    missing_prefix = anchor_prefix[:len(anchor_prefix) - len(initial_prefix)]
+    if (anchor_prefix == missing_prefix + initial_prefix and not missing_prefix.strip("\t")
+            and not any(prefix.startswith(" ") for prefix in leading_whitespace)):
+        # The snippet kept the file's own tab indentation, so only the stripped leading tabs are missing.
+        # Converting its spaces to tab depths here could move a line to another nesting level.
+        return "\n".join(missing_prefix + line if line.strip(" \t") else "" for line in lines).rstrip("\n")
     initial_spaces = initial_prefix.count(" ")
     initial_tabs = initial_prefix.count("\t")
     continuation_adjustments = _continuation_space_adjustments(
