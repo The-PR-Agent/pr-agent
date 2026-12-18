@@ -42,3 +42,24 @@ def test_already_aligned_replacement_preserves_multiline_string_data():
     exec(aligned, namespace)
     assert namespace["payload"] == "start\n    \nend"
     assert aligned == code
+
+
+@pytest.mark.parametrize("width,unit", [(1, 1), (2, 2), (4, 4), (8, 4)])
+def test_tab_indented_snippet_matches_space_indented_line(width, unit):
+    result = reindent_to_line("\tif x:\n\t\treturn 1", " " * width + "if y:")
+    assert result == " " * width + "if x:\n" + " " * (width + unit) + "return 1"
+
+
+def test_snippet_with_leading_tab_on_later_line_matches_space_indented_line():
+    result = reindent_to_line("if x:\n\treturn 1", "    if y:")
+    assert result == "    if x:\n        return 1"
+
+
+def test_space_indented_snippet_matches_spaces_then_tab_line():
+    result = reindent_to_line("if x:\n    return 1", "    \tif y:")
+    assert result == "        if x:\n            return 1"
+
+
+def test_mixed_indentation_keeps_lines_dedented_below_the_first_line():
+    result = reindent_to_line("\t\treturn 1\n\treturn 2", "        if y:")
+    assert result == "        return 1\n    return 2"
