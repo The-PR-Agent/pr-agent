@@ -5,16 +5,38 @@ has to be re-indented against the lines it replaces before it is offered as a co
 A Python replacement is also compiled in place, so a suggestion that would break the file is not offered.
 """
 
+import io
+import tokenize
 
 from pr_agent.algo.git_patch_processing import split_diff_lines
 from pr_agent.log import get_logger
 
 
-def shift_code_indentation(code_snippet: str, delta_spaces: int) -> str:
+def _lines_inside_strings(code_snippet: str) -> set[int]:
+    flush_left = "".join(line.lstrip() + "\n" for line in split_diff_lines(code_snippet))
+    inside, open_rows = set(), []
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(flush_left).readline):
+            name = tokenize.tok_name[token.type]
+            if name in ("FSTRING_START", "TSTRING_START"):
+                open_rows.append(token.start[0])
+            elif name in ("FSTRING_END", "TSTRING_END"):
+                inside.update(range(open_rows.pop(), token.end[0]))
+            elif token.type == tokenize.STRING:
+                inside.update(range(token.start[0], token.end[0]))
+    except (tokenize.TokenError, SyntaxError):
+        pass
+    return inside
+
+
+def shift_code_indentation(code_snippet: str, delta_spaces: int, string_lines: set[int]) -> str:
     if delta_spaces == 0:
         return code_snippet
     shifted_lines = []
-    for line in split_diff_lines(code_snippet):
+    for index, line in enumerate(split_diff_lines(code_snippet)):
+        if index in string_lines:
+            shifted_lines.append(line)
+            continue
         if not line.strip(" \t"):
             shifted_lines.append("")
             continue
@@ -78,8 +100,9 @@ def _continuation_space_adjustments(
     return adjustments
 
 
-def align_code_with_tabs(code_snippet: str, anchor_prefix: str) -> str:
-    lines = split_diff_lines(code_snippet)
+def align_code_with_tabs(code_snippet: str, anchor_prefix: str, string_lines: set[int]) -> str:
+    source_lines = split_diff_lines(code_snippet)
+    lines = ["" if index in string_lines else line for index, line in enumerate(source_lines)]
     if not lines:
         return code_snippet
     leading_whitespace = [line[:len(line) - len(line.lstrip(" \t"))] for line in lines]
@@ -123,6 +146,9 @@ def align_code_with_tabs(code_snippet: str, anchor_prefix: str) -> str:
     for index, (line, prefix) in enumerate(
         zip(lines, leading_whitespace, strict=True)
     ):
+        if index in string_lines:
+            aligned_lines.append(source_lines[index])
+            continue
         if not line.strip(" \t"):
             aligned_lines.append("")
             continue
@@ -148,14 +174,16 @@ def align_code_with_tabs(code_snippet: str, anchor_prefix: str) -> str:
     return "\n".join(aligned_lines).rstrip("\n")
 
 
-def reindent_to_line(code_snippet: str, original_initial_line: str) -> str:
+def reindent_to_line(code_snippet: str, original_initial_line: str, filename: str = "") -> str:
     """Re-indent a code snippet so its first non-blank line matches the indentation of the line it replaces."""
     suggested_initial_line = next((line for line in split_diff_lines(code_snippet) if line.strip(" \t")), "")
     original_initial_spaces = len(original_initial_line) - len(original_initial_line.lstrip(" \t"))
     suggested_initial_spaces = len(suggested_initial_line) - len(suggested_initial_line.lstrip(" \t"))
+    is_python = (filename or "").lower().endswith((".py", ".pyi", ".pyw"))
+    string_lines = _lines_inside_strings(code_snippet) if is_python else set()
     if original_initial_line.startswith("\t"):
-        return align_code_with_tabs(code_snippet, original_initial_line[:original_initial_spaces])
-    return shift_code_indentation(code_snippet, original_initial_spaces - suggested_initial_spaces)
+        return align_code_with_tabs(code_snippet, original_initial_line[:original_initial_spaces], string_lines)
+    return shift_code_indentation(code_snippet, original_initial_spaces - suggested_initial_spaces, string_lines)
 
 
 def python_replacement_compiles(filename: str, head_file: str, relevant_lines_start: int,

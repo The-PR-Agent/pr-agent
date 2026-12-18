@@ -131,7 +131,7 @@ def dedent_code_for_file(diff_file, relevant_lines_start, new_code_snippet) -> s
             return new_code_snippet
         original_initial_line = patch_lines[0]
     if original_initial_line:
-        new_code_snippet = reindent_to_line(new_code_snippet, original_initial_line)
+        new_code_snippet = reindent_to_line(new_code_snippet, original_initial_line, diff_file.filename)
     return new_code_snippet
 
 
