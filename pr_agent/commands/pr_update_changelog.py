@@ -292,10 +292,11 @@ class PRUpdateChangelog:
         fence_pattern = r"(?m)^[^\S\n]*(?:`{3,}[^`\n]*|~{3,}[^~\n]*)$"
         content = re.sub(fence_pattern, "", response)
         if content.strip():
-            response = strip_wrapping_code_fence(response)
-            content = re.sub(fence_pattern, "", response)
+            content = re.sub(fence_pattern, "", strip_wrapping_code_fence(response))
         if not content.strip():
             raise FallbackEligibleError(f"Empty changelog response from {model}")
+        # Keep the wrapper: the entry is unwrapped once where it is used, and a second pass
+        # would take an entry that is itself a code block for a wrapper and drop its fences.
         return response
 
     def _prepare_changelog_update(self) -> tuple[str, str]:
