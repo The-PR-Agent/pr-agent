@@ -710,7 +710,7 @@ enable_help_text = true
     _HOST_ONLY_KEYS_CONFIG = b"""
 [pr_reviewer]
 num_max_findings = 4
-enable_large_pr_chunking = true
+enable_large_pr_chunking = false
 max_number_of_calls = 9999
 per_commit_review = true
 max_commits_per_review = 2
@@ -795,8 +795,8 @@ skip_comments = true
 
     def test_budget_and_call_count_controls_stay_trusted(self, host_only_keys_applied):
         # Budget/call-count controls stay at the host-trusted values: nested files must
-        # not multiply AI calls on their own.
-        assert get_settings().pr_reviewer.enable_large_pr_chunking is False
+        # not override the chunking policy or multiply AI calls on their own.
+        assert get_settings().pr_reviewer.enable_large_pr_chunking is True
         assert get_settings().pr_reviewer.max_number_of_calls != 9999
         assert get_settings().pr_reviewer.per_commit_review is False
         assert get_settings().pr_reviewer.max_commits_per_review == 0

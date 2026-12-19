@@ -35,7 +35,6 @@ LONG_DESCRIPTION_ALLOWLIST = {
     ("pr_reviewer", "require_merge_recommendation"),
     ("pr_reviewer", "max_previous_findings_chars"),
     ("pr_reviewer", "inline_key_issues"),
-    ("pr_reviewer", "enable_large_pr_chunking"),
     ("github", "agent_login"),
     ("github", "ratelimit_retries"),
     ("github", "polling_repositories"),

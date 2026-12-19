@@ -23,6 +23,7 @@ from pr_agent.algo.inline_comment_dedup import (
     key_issue_location_fingerprint,
     marker_fingerprints,
 )
+from pr_agent.algo.pr_processing import PackedPRDiffs
 from pr_agent.algo.review_json_output import review_json_output_path
 from pr_agent.algo.run_details import command_failed
 from pr_agent.algo.token_budget import FallbackEligibleError
@@ -301,7 +302,9 @@ def test_review_failure_comment_treats_quoted_false_as_disabled():
 
 
 @pytest.mark.asyncio
-async def test_prepare_prediction_requests_remaining_files_and_preserves_tuple_result():
+async def test_prepare_prediction_requests_remaining_files_and_preserves_tuple_result(monkeypatch):
+    # Single-call flow: chunking is on by default and covered elsewhere.
+    monkeypatch.setitem(get_settings().pr_reviewer, "enable_large_pr_chunking", False)
     reviewer = _make_prediction_reviewer()
     reviewer._get_prediction = AsyncMock(return_value=_VALID_PREDICTION)
 
@@ -328,7 +331,8 @@ async def test_prepare_prediction_requests_remaining_files_and_preserves_tuple_r
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("request_scoped", [False, True], ids=["shared-settings", "request-settings"])
-async def test_prepare_prediction_offloads_diff_only_with_request_settings(request_scoped):
+async def test_prepare_prediction_offloads_diff_only_with_request_settings(request_scoped, monkeypatch):
+    monkeypatch.setitem(get_settings().pr_reviewer, "enable_large_pr_chunking", True)
     reviewer = _make_prediction_reviewer()
     reviewer._get_prediction = AsyncMock(return_value=_VALID_PREDICTION)
     settings = copy.deepcopy(get_settings()) if request_scoped else get_settings()
@@ -339,14 +343,23 @@ async def test_prepare_prediction_offloads_diff_only_with_request_settings(reque
         seen.append((threading.get_ident(), get_settings()))
         return "diff", ["src/one.py"]
 
+    def pack_diff(*_args, **_kwargs):
+        seen.append((threading.get_ident(), get_settings()))
+        return PackedPRDiffs(["diff"], ["src/one.py"], [])
+
     scope = request_cycle_context({"settings": settings}) if request_scoped else nullcontext()
-    with scope, patch("pr_agent.commands.pr_reviewer.get_pr_diff", side_effect=get_diff) as get_pr_diff:
+    with (
+        scope,
+        patch("pr_agent.commands.pr_reviewer.get_pr_diff", side_effect=get_diff) as get_pr_diff,
+        patch("pr_agent.commands.pr_reviewer.get_pr_multi_diffs", side_effect=pack_diff) as get_pr_multi_diffs,
+    ):
         await reviewer._prepare_prediction("model")
 
     get_pr_diff.assert_called_once()
-    assert len(seen) == 1
-    assert (seen[0][0] != loop_thread) is request_scoped
-    assert seen[0][1] is settings
+    get_pr_multi_diffs.assert_called_once()
+    for thread, active_settings in seen:
+        assert (thread != loop_thread) is request_scoped
+        assert active_settings is settings
     assert reviewer.patches_diff == "diff"
     assert reviewer.remaining_files_list == ["src/one.py"]
     assert reviewer.prediction == _VALID_PREDICTION
@@ -931,7 +944,9 @@ async def test_prepare_prediction_accepts_full_diff_string_when_token_budget_is_
 
 
 @pytest.mark.asyncio
-async def test_prepare_prediction_keeps_incremental_review_compatible_with_tuple_result():
+async def test_prepare_prediction_keeps_incremental_review_compatible_with_tuple_result(monkeypatch):
+    # Single-call flow: chunking is on by default and covered elsewhere.
+    monkeypatch.setitem(get_settings().pr_reviewer, "enable_large_pr_chunking", False)
     reviewer = _make_prediction_reviewer()
     reviewer.incremental = SimpleNamespace(is_incremental=True)
     reviewer._get_prediction = AsyncMock(return_value=_VALID_PREDICTION)
@@ -958,7 +973,9 @@ async def test_prepare_prediction_skips_when_all_changed_files_are_filtered():
 
 
 @pytest.mark.asyncio
-async def test_prepare_prediction_keeps_fallback_when_filtered_files_remain():
+async def test_prepare_prediction_keeps_fallback_when_filtered_files_remain(monkeypatch):
+    # Single-call flow: chunking is on by default and covered elsewhere.
+    monkeypatch.setitem(get_settings().pr_reviewer, "enable_large_pr_chunking", False)
     reviewer = _make_prediction_reviewer()
     reviewer._get_prediction = AsyncMock(return_value=_VALID_PREDICTION)
 
@@ -2801,6 +2818,19 @@ def test_set_review_labels_security_label_matches_the_rendered_review_body(
 
     body = convert_to_markdown_v2(data)
     assert ("<strong>Security concerns</strong>" in body) is expect_label
+
+
+@pytest.mark.parametrize("failed_chunk", [True, False])
+def test_incomplete_review_preserves_previous_review_labels(review_label_settings, failed_chunk):
+    provider = MagicMock()
+    provider.get_pr_labels.return_value = ["Possible security concern", "keep-me"]
+    reviewer = _make_reviewer(provider)
+    reviewer.review_failed_chunk_count = int(failed_chunk)
+    reviewer._review_has_unreadable_files = not failed_chunk
+
+    reviewer.set_review_labels({"review": {"security_concerns": "No", "estimated_effort_to_review_[1-5]": "2"}})
+
+    provider.publish_labels.assert_not_called()
 
 
 @pytest.mark.parametrize("missing_value", [None, ""])

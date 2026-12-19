@@ -69,6 +69,43 @@ def test_non_clean_run_dismisses_an_earlier_approval(approval_on, verdict, model
     reviewer.git_provider.revoke_auto_approval.assert_called_once()
 
 
+@pytest.mark.parametrize(("start", "end", "confidence", "valid"), [
+    (1, 2, 7.5, True), (1, 2, 11, True), (0, 1, 8, False), (2, 1, 8, False),
+    ("1", "2", 8, True), (True, 2, 8, False), (1, 2.0, 8, False),
+])
+def test_chunk_findings_check_line_ranges_but_leave_confidence_to_the_filter(start, end, confidence, valid):
+    reviewer = _reviewer()
+    issue = {"relevant_file": "app.py", "issue_header": "Bug", "issue_content": "Missing check",
+             "start_line": start, "end_line": end, "confidence": confidence}
+    reviewer._chunked_results = {0: ("raw", {"review": {"key_issues_to_review": [issue]}}, "model")}
+
+    assert reviewer._chunks_have_valid_findings() is valid
+    assert issue["confidence"] == confidence
+
+
+@pytest.mark.parametrize("gap", ["merge_recommendation", "risk_level", "key_issues_to_review", "invalid",
+                                 "malformed", "unreadable", None])
+def test_auto_approval_needs_a_valid_verdict_from_each_chunk(approval_on, gap):
+    reviewer = _reviewer()
+    reviewer.git_provider.auto_approve.return_value = True
+    clean = {"merge_recommendation": "no_concerns_found", "risk_level": "low", "key_issues_to_review": []}
+    second = dict(clean)
+    if gap == "unreadable":
+        reviewer._review_has_unreadable_files = True
+    elif gap == "malformed":
+        second["key_issues_to_review"] = ["SQL injection"]
+    elif gap == "invalid":
+        second["risk_level"] = "unknown"
+    elif gap:
+        del second[gap]
+    reviewer._chunked_results = {0: ("a", {"review": clean}, "model"), 1: ("b", {"review": second}, "model")}
+
+    reviewer.auto_approve_logic(review_completed=True)
+
+    assert reviewer.git_provider.auto_approve.called is (gap is None)
+    assert reviewer.git_provider.revoke_auto_approval.called is (gap is not None)
+
+
 def test_refused_approval_dismisses(approval_on):
     reviewer = _reviewer()
     reviewer.git_provider.auto_approve.return_value = False
@@ -98,6 +135,20 @@ def test_provider_error_is_logged_not_raised(approval_on):
     ("overrides", "expected_verdict"),
     [
         pytest.param({}, "no_concerns_found", id="clean"),
+        pytest.param({"chunk": None}, "needs_review", id="failed-chunk"),
+        pytest.param({"chunk": None, "risk": "high"}, "changes_required", id="failed-chunk-with-veto"),
+        pytest.param({"chunk": {"risk_level": None}}, "needs_review", id="missing-chunk-risk"),
+        pytest.param({"chunk": {"merge_recommendation": None}}, "needs_review", id="missing-chunk-verdict"),
+        pytest.param({"chunk": {"key_issues_to_review": ["bug"]}}, "needs_review", id="invalid-chunk-finding"),
+        pytest.param({"chunk": {"risk_level": None}, "require_risk": False, "enable_approval": False},
+                     "no_concerns_found", id="optional-chunk-risk"),
+        pytest.param({"clipped": ["a.py"]}, "needs_review", id="clipped-single-call"),
+        pytest.param({"omitted": ["a.py"]}, "needs_review", id="omitted-single-call"),
+        pytest.param({"unreadable": True}, "needs_review", id="unreadable-single-call"),
+        pytest.param({"chunk": {}, "omitted": ["a.py"]}, "needs_review", id="omitted-file"),
+        pytest.param({"chunk": {}, "clipped": ["a.py"]}, "needs_review", id="clipped-file"),
+        pytest.param({"chunk": {}, "unreadable": True}, "needs_review", id="unreadable-chunk-file"),
+        pytest.param({"chunk": {}}, "no_concerns_found", id="complete-chunks"),
         pytest.param({"ci": "failed"}, "needs_review", id="failed-ci"),
         pytest.param({"ci": None}, "needs_review", id="unknown-ci"),
         pytest.param({"stale": True}, "needs_review", id="stale-head"),
@@ -127,7 +178,7 @@ async def test_run_reconciles_auto_approval_from_computed_verdict(monkeypatch, o
     monkeypatch.setitem(settings.pr_reviewer, "max_changed_lines", 100)
     monkeypatch.setitem(settings.pr_reviewer, "persistent_comment", False)
     monkeypatch.setitem(settings.pr_reviewer, "publish_output_no_suggestions", True)
-    monkeypatch.setitem(settings.pr_reviewer, "publish_merge_recommendation_status", False)
+    monkeypatch.setitem(settings.pr_reviewer, "publish_merge_recommendation_status", "chunk" in overrides)
     monkeypatch.setitem(settings.pr_reviewer, "require_ticket_analysis_review", False)
 
     file = FilePatchInfo(
@@ -136,6 +187,7 @@ async def test_run_reconciles_auto_approval_from_computed_verdict(monkeypatch, o
         patch=overrides.get("patch", "@@ -0,0 +1 @@\n+value = 1"),
         filename=overrides.get("filename", "app.py"),
         edit_type=overrides.get("edit_type", EDIT_TYPE.MODIFIED),
+        content_fetch_failed=overrides.get("unreadable", False),
         num_plus_lines=overrides.get("added", 1),
         num_minus_lines=0,
     )
@@ -155,6 +207,22 @@ async def test_run_reconciles_auto_approval_from_computed_verdict(monkeypatch, o
     reviewer.remaining_files_list = []
 
     async def reply(*args, **kwargs):
+        if "chunk" in overrides:
+            reviewer.vars["require_risk_assessment"] = overrides.get("require_risk", True)
+            first = {"merge_recommendation": "no_concerns_found", "risk_level": overrides.get("risk", "low"),
+                     "key_issues_to_review": []}
+            reviewer._chunked_results = {0: ("a", {"review": first}, "model")}
+            reviewer._chunked_patches_diff_list = ["a", "b"]
+            reviewer._chunked_primary_model = "model"
+            reviewer._chunked_remaining_files_list = overrides.get("omitted", [])
+            reviewer._chunked_partial_files_list = overrides.get("clipped", [])
+            if overrides["chunk"] is None:
+                raise RuntimeError("second chunk failed")
+            reviewer._chunked_results[1] = ("b", {"review": {**first, **overrides["chunk"]}}, "model")
+            assert reviewer._merge_cached_review_chunks()
+            return
+        reviewer.remaining_files_list = overrides.get("omitted", [])
+        reviewer.partial_files_list = overrides.get("clipped", [])
         reviewer.prediction = (
             "review:\n"
             f"  merge_recommendation: {overrides.get('recommendation', 'no_concerns_found')}\n"
@@ -168,7 +236,11 @@ async def test_run_reconciles_auto_approval_from_computed_verdict(monkeypatch, o
 
     assert reviewer._review_done
     assert reviewer._merge_recommendation_status == expected_verdict
-    assert reviewer._review_published is publish
+    if "chunk" in overrides:
+        provider.publish_merge_recommendation_status.assert_called_once_with(expected_verdict)
+        assert reviewer.prediction_data["review"]["merge_recommendation"] == expected_verdict
+    else:
+        assert reviewer._review_published is publish
     writes = [
         name for name, *_ in provider.mock_calls
         if name in {"publish_comment", "auto_approve", "revoke_auto_approval"}

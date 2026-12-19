@@ -233,7 +233,7 @@ it cannot verify the status-changing actor or historical defaults. Dismissed fin
 | `enable_intro_text` | true |  |
 | `enable_help_text` | false | Determines whether to include help text in the PR review. |
 | `enable_review_coverage_footer` | true | Publish warnings about skipped or clipped files even when publish_output_no_suggestions=false. |
-| `enable_large_pr_chunking` | false | large-diff chunking (opt-in). When the token budget leaves files out of the review, split the diff into chunks, review each chunk, and merge the per-chunk results into one review. |
+| `enable_large_pr_chunking` | true | Review omitted files in additional chunks when the diff exceeds the token budget. Set false to disable. See docs/docs/commands/review.md |
 | `max_number_of_calls` | 3 | maximum number of chunk review calls, used only when enable_large_pr_chunking is true |
 
 

@@ -48,7 +48,8 @@ pr-agent --pr_url https://github.com/org/repo/pull/123 --json-output review.json
 The JSON file is written after the review completes. Place `--json-output` before `review` or `review_pr`.
 Its `coverage` object lists files omitted by the token budget or chunk-call limit, as well as
 deletions represented only by filename notices (`files_not_reviewed`), and those whose patches
-were clipped to fit the token budget (`files_partially_reviewed`).
+were clipped to fit the token budget (`files_partially_reviewed`). The latter records input
+clipping even if the chunk subsequently failed, so check `failed_chunks` as well.
 Files excluded by file-type filtering are not included in these coverage lists.
 Filename notices are optional context, not reviewed source; filtered-file notices take priority
 when both kinds compete for the remaining request budget.
@@ -168,7 +169,7 @@ for the authoritative default values.
   </tr>
   <tr>
     <td><b>enable_large_pr_chunking</b></td>
-    <td>If set to true, and the token budget leaves files out of the review, the diff is split into chunks, each chunk is reviewed separately, and the per-chunk results are merged into one review. See <a href="#reviewing-a-pr-that-does-not-fit-in-one-call">Reviewing a PR that does not fit in one call</a>. Default is false.</td>
+    <td>If set to true, and the token budget leaves files out of the review, the diff is split into chunks, each chunk is reviewed separately, and the per-chunk results are merged into one review. See <a href="#reviewing-a-pr-that-does-not-fit-in-one-call">Reviewing a PR that does not fit in one call</a>. Default is true.</td>
   </tr>
   <tr>
     <td><b>max_number_of_calls</b></td>
@@ -470,11 +471,13 @@ A finding that cannot be anchored there, for example because its line is outside
 rejects it, stays in that commit's review comment instead of being moved to a nearby line.
 
 Merge commits, empty commits and the root commit of a history have no diff of their own and are skipped. A commit that
-fails to review is reported like a failed review and does not stop the remaining commits. Every reviewed commit is a
-separate model call, so the first review of a PR with many commits costs accordingly; later runs review only the new
-commits.
+fails to review is reported like a failed review and does not stop the remaining commits.
+Each commit needs at least one model call when it has reviewable changes.
+A large commit can require several calls under the [chunking policy](#reviewing-a-pr-that-does-not-fit-in-one-call).
+If a chunk fails, the partial review stays visible and the commit remains eligible for retry.
 Hosts that want to bound that cost can set `max_commits_per_review` (default 0, no limit): when more commits than that
-are not reviewed yet, the whole PR is reviewed in one review with a notice, and its commits count as reviewed.
+are not reviewed yet, the whole PR is reviewed in one review with a notice. Its commits count as
+reviewed only if the review succeeds without failed chunks.
 The markers live only in PR-Agent's own comments, so if those comments are removed, the next run reviews every commit
 of the PR again, unless `max_commits_per_review` is set and the PR has more commits than that, in which case the whole
 PR gets one review.
@@ -492,14 +495,18 @@ notice explaining why.
 
 :::tip
 
-When a PR diff is larger than the model's token budget, the `review` command drops whole files
-until the diff fits, and lists the dropped files in the review coverage footer.
+When the token budget leaves files out of a review, `review` splits the diff into up to
+`pr_reviewer.max_number_of_calls` chunks (default 3). Each chunk gets a separate model call,
+and the results are merged into one review. Diffs that fit still take the single-call path.
+The planner prioritizes files that fit the original review before clipping oversized patches.
+The coverage footer lists files that still do not fit after chunking.
 
-Setting `enable_large_pr_chunking = true` changes what happens next: the diff is split into up
-to `max_number_of_calls` chunks, each chunk is reviewed on its own, and the answers are merged
-into a single review that says how many chunks it was built from. Files that do not fit even
-after chunking are still listed in the coverage footer. Every chunk is a separate model call,
-so a chunked review costs roughly `max_number_of_calls` times a normal one.
+Extra calls can increase cost and latency. Retries and fallback models can add calls beyond
+the chunk count. An invalid chunk limit restricts the plan to one chunk. An unrecognized
+value for `enable_large_pr_chunking` falls back to the default (enabled).
+To keep the previous single-call behavior, set
+`pr_reviewer.enable_large_pr_chunking = false`. Files that do not fit are then omitted
+from the model input and listed in the coverage footer.
 
 While the chunks run, the temporary `Preparing review...` comment is rewritten in place with the
 number of chunks already analyzed, for example `Preparing review... analyzed 2 of 3 chunks`, plus
@@ -524,8 +531,16 @@ grouping is restored for the next model. Non-retryable errors stop fallback even
 chunk exceeds the budget; this includes guardrail rejections only when reported as non-retryable.
 
 If every fallback is exhausted, successful chunks are published as a partial review with a
-failed-chunk coverage warning, even when `publish_output_no_suggestions = false`. Incomplete
-reviews cannot resolve absent persistent findings. If no chunk succeeds, the review fails.
+failed-chunk coverage warning, even when `publish_output_no_suggestions = false`. Partial
+comments leave the previous review and its labels in place so `/review -i` can retry the affected commits.
+Unreadable files leave existing labels in place. Incremental and per-commit reviews keep
+these files eligible for retry, even when the commit limit triggers a whole-PR review.
+Unreadable, omitted or clipped files prevent a clean merge recommendation even if the
+review used only one call. In a multi-chunk review, each chunk must also succeed and
+return valid findings and the required verdict fields.
+A stricter `changes_required` recommendation still stands.
+Incomplete reviews cannot resolve absent persistent findings. This also applies when a file
+could not be read or a chunk did not return a list of findings. If no chunk succeeds, the review fails.
 With `config.propagate_command_errors = true`, an exhausted fallback chain still signals failure
 to the caller after publishing the partial review and removing the progress comment.
 Optional run details list all models that contributed to the merged review.
@@ -551,6 +566,8 @@ summaries. Prose without a file location is shown as text without a source link.
 
 The merged verdict is deliberately never less alarming than the worst chunk: a clean chunk
 cannot raise a score, clear a security concern, or soften a risk level set by another chunk.
+An unrecognized risk level or merge recommendation prevents a clean verdict even if another
+chunk reports no concerns.
 :::
 
 ### Structural reach
@@ -778,8 +795,9 @@ When the host sets `config.enable_auto_approval` (for example `CONFIG__ENABLE_AU
 GitHub and GitLab approves the exact commit it reviewed only when all of these hold:
 
 - the computed merge recommendation is `no_concerns_found`;
-- the model returned both a merge recommendation and a risk level, so `require_merge_recommendation` and
+- the model returned a valid merge recommendation and risk level for every chunk, so `require_merge_recommendation` and
   `require_risk_assessment` must be enabled;
+- in a chunked review, every chunk returned a valid list of findings, which may be empty;
 - the review covered the whole pull request: not an incremental review, no file left out by the ignore rules or the
   file-type filter, no file left out or cut short to fit the model's context, and no part of the diff failed;
 - the review completed and its finding state could be updated.
