@@ -500,15 +500,26 @@ def _pack_pr_multi_diffs(file_dict: dict,
             delete_last_line=True,
             num_input_tokens=patch_tokens,
         )
+        clipped_tokens = count_chunk([patch_clipped]) if patch_clipped else token_budget + 1
         if patch_clipped != patch:
             # Ignore diff-like metadata before the source hunks.
             first_hunk = re.search(r"(?m)^@@ ", patch)
+            if first_hunk is not None and clipped_tokens > token_budget:
+                # A dense prefix can exceed the character-based estimate. Keep whole lines
+                # and count the truncation marker in every candidate.
+                lines = patch_clipped.split("\n")
+                marker = lines.pop()
+                length = _find_verified_fitting_prefix_length(
+                    lines, len(lines) - 1, lambda prefix: count_chunk([*prefix, marker]) <= token_budget,
+                )
+                if length:
+                    patch_clipped = "\n".join([*lines[:length], marker])
+                    clipped_tokens = count_chunk([patch_clipped])
             if first_hunk is not None and not re.search(
                 r"(?m)^(?:[+-]|[0-9]+ \+)", patch_clipped[first_hunk.start():],
             ):
                 get_logger().warning(f"Clipped patch has no changed lines, skipping: {filename}")
                 return None
-        clipped_tokens = count_chunk([patch_clipped]) if patch_clipped else token_budget + 1
         if clipped_tokens > token_budget:
             get_logger().warning(f"Patch too large, skipping: {filename}")
             return None
