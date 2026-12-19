@@ -859,6 +859,29 @@ def test_multi_packing_clips_with_exact_single_patch_count(monkeypatch, stored_t
     assert observed_counts == [100]
 
 
+def test_multi_packing_keeps_changed_lines_when_first_clip_exceeds_budget():
+    handler = pr_processing.TokenHandler(model="gpt-4o")
+    # The first hunk of #5118 has a denser prefix than the trailing context.
+    filename = "pr_agent/servers/github_polling.py"
+    patch = (
+        f"\n\n## File: '{filename}'\n\n"
+        "@@ -2,6 +2,8 @@ import asyncio\n"
+        " import copy\n import math\n import multiprocessing\n"
+        "+import re\n+import shlex\n"
+        " import traceback\n from collections import deque\n from contextlib import contextmanager\n"
+    )
+    files = {filename: {"patch": patch, "tokens": handler.count_tokens(patch)}}
+
+    result = pr_processing._pack_pr_multi_diffs(files, handler, 1, False, 50, return_coverage=True)
+
+    assert len(result.chunks) == 1
+    assert "+import re\n" in result.chunks[0]
+    assert result.chunks[0].endswith("\n...(truncated)")
+    assert handler.count_tokens(result.chunks[0]) <= 50
+    assert result.partial_files_list == [filename]
+    assert result.remaining_files_list == []
+
+
 @pytest.mark.parametrize("add_line_numbers", [False, True])
 def test_multi_packing_skips_clipped_context_to_review_later_files(monkeypatch, add_line_numbers):
     handler = pr_processing.TokenHandler(model="gpt-4o")
