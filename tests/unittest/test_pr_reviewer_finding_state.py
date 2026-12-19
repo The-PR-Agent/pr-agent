@@ -789,6 +789,16 @@ def test_chunked_review_that_reaches_the_limit_without_a_cut_resolves_fixed_find
     assert reviewer._review_state_result.state["last_run"]["complete"] is True
 
 
+def test_chunked_review_with_invalid_lines_does_not_resolve(monkeypatch):
+    reviewer = _chunked_reviewer_with_state(monkeypatch, (1, 0))
+    reviewer._chunked_results[0][1]["review"]["key_issues_to_review"][0].update(start_line=0, end_line=1)
+    assert reviewer._merge_cached_review_chunks()
+    reviewer._prepare_review_finding_state(reviewer.prediction_data)
+
+    assert _state_of(reviewer)["previous"] == "ACTIVE"
+    assert reviewer._review_state_result.state["last_run"]["complete"] is False
+
+
 def test_chunked_review_with_a_full_chunk_does_not_resolve(monkeypatch):
     reviewer = _chunked_reviewer_with_state(monkeypatch, (3, 0))
 

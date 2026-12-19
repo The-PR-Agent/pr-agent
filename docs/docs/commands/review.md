@@ -532,7 +532,13 @@ chunk exceeds the budget; this includes guardrail rejections only when reported 
 
 If every fallback is exhausted, successful chunks are published as a partial review with a
 failed-chunk coverage warning, even when `publish_output_no_suggestions = false`. Partial
-comments leave the previous review in place so `/review -i` can retry the affected commits.
+comments leave the previous review and its labels in place so `/review -i` can retry the affected commits.
+Unreadable files leave existing labels in place. Incremental and per-commit reviews keep
+these files eligible for retry, even when the commit limit triggers a whole-PR review.
+Unreadable, omitted or clipped files prevent a clean merge recommendation even if the
+review used only one call. In a multi-chunk review, each chunk must also succeed and
+return valid findings and the required verdict fields.
+A stricter `changes_required` recommendation still stands.
 Incomplete reviews cannot resolve absent persistent findings. This also applies when a file
 could not be read or a chunk did not return a list of findings. If no chunk succeeds, the review fails.
 With `config.propagate_command_errors = true`, an exhausted fallback chain still signals failure
@@ -791,7 +797,7 @@ GitHub and GitLab approves the exact commit it reviewed only when all of these h
 - the computed merge recommendation is `no_concerns_found`;
 - the model returned a valid merge recommendation and risk level for every chunk, so `require_merge_recommendation` and
   `require_risk_assessment` must be enabled;
-- in a chunked review, every chunk returned a list of findings, which may be empty;
+- in a chunked review, every chunk returned a valid list of findings, which may be empty;
 - the review covered the whole pull request: not an incremental review, no file left out by the ignore rules or the
   file-type filter, no file left out or cut short to fit the model's context, and no part of the diff failed;
 - the review completed and its finding state could be updated.

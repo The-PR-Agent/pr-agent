@@ -2820,6 +2820,19 @@ def test_set_review_labels_security_label_matches_the_rendered_review_body(
     assert ("<strong>Security concerns</strong>" in body) is expect_label
 
 
+@pytest.mark.parametrize("failed_chunk", [True, False])
+def test_incomplete_review_preserves_previous_review_labels(review_label_settings, failed_chunk):
+    provider = MagicMock()
+    provider.get_pr_labels.return_value = ["Possible security concern", "keep-me"]
+    reviewer = _make_reviewer(provider)
+    reviewer.review_failed_chunk_count = int(failed_chunk)
+    reviewer._review_has_unreadable_files = not failed_chunk
+
+    reviewer.set_review_labels({"review": {"security_concerns": "No", "estimated_effort_to_review_[1-5]": "2"}})
+
+    provider.publish_labels.assert_not_called()
+
+
 @pytest.mark.parametrize("missing_value", [None, ""])
 def test_set_review_labels_keeps_existing_security_label_when_verdict_is_missing(
     review_label_settings, missing_value

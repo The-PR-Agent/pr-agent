@@ -614,6 +614,7 @@ FINDING = ("review:\n  key_issues_to_review:\n  - relevant_file: a.py\n    issue
 CLEAN = "review:\n  estimated_effort_to_review_[1-5]: 1\n  security_concerns: No\n  key_issues_to_review: []\n"
 FILTERED = "filtered"
 PARTIAL = "partial"
+UNREADABLE = "unreadable"
 A, B, C, D = (PRCommit(letter * 40, f"commit {letter}", parents=("p",)) for letter in "abcd")
 
 
@@ -666,6 +667,12 @@ class _Host:
             patch = self.patches.get(commit.sha, commit.sha)
             return None if patch is None else _fingerprint(patch)
 
+        def diff_files():
+            sha = reviewer._review_commit.sha if reviewer._review_commit else None
+            return [FilePatchInfo(base_file="", head_file="x", patch="", filename="a.py",
+                                  content_fetch_failed=self.outcomes.get(sha) == UNREADABLE)]
+
+        provider.get_diff_files.side_effect = diff_files
         provider.set_commit_review_scope.side_effect = scope
         provider.get_issue_comments.side_effect = lambda: list(self.comments)
         provider.get_issue_comments_newest_first.side_effect = lambda: self.comments[::-1]
@@ -691,7 +698,7 @@ class _Host:
                 reviewer.review_failed_chunk_count = 1
                 reviewer.prediction = CLEAN
                 return
-            reviewer.prediction = outcome
+            reviewer.prediction = FINDING if outcome == UNREADABLE else outcome
 
         monkeypatch.setattr(pr_reviewer_module, "retry_with_fallback_models", predict)
         init_run_details()
@@ -760,17 +767,39 @@ async def test_commits_with_only_filtered_files_count_as_reviewed(settings, monk
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cap", [0, 1])
-async def test_a_partial_chunked_review_does_not_mark_commits_as_reviewed(settings, monkeypatch, cap):
+@pytest.mark.parametrize("outcome", [PARTIAL, UNREADABLE])
+async def test_incomplete_review_does_not_mark_commits_as_reviewed(settings, monkeypatch, cap, outcome):
     monkeypatch.setitem(settings.pr_reviewer, "max_commits_per_review", cap)
     host = _Host([A, B])
-    host.outcomes = {None if cap else A.sha: PARTIAL}
+    host.outcomes = {None if cap else A.sha: outcome}
 
     assert await host.run(monkeypatch) == ([None] if cap else _shas(A, B))
-    [partial] = [comment.body for comment in host.comments if "1 chunk(s) failed" in comment.body]
+    [partial] = [comment.body for comment in host.comments if comment.body.startswith("## Partial PR Review")]
     assert not comment_matches_any_identity(partial, get_pr_review_comment_identifiers(full=True, incremental=True))
     host.outcomes = {}
     assert await host.run(monkeypatch) == ([None] if cap else _shas(A))
     assert await host.run(monkeypatch) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("incremental", [True, False])
+async def test_unreadable_files_preserve_incremental_anchor(settings, monkeypatch, incremental):
+    monkeypatch.setitem(settings.pr_reviewer, "per_commit_review", not incremental)
+    monkeypatch.setitem(settings.pr_reviewer, "persistent_comment", False)
+    monkeypatch.setitem(settings.config, "is_auto_command", True)
+    reviewer = _commit_reviewer(monkeypatch, FINDING)
+    reviewer.incremental.is_incremental = incremental
+    reviewer._can_run_incremental_review = lambda: True
+    provider = reviewer.git_provider
+    provider.get_pr_commits.return_value = None
+    provider.get_diff_files.return_value[0].content_fetch_failed = True
+
+    await reviewer.run()
+
+    [body] = [call.args[0] for call in provider.publish_comment.call_args_list]
+    assert body.startswith("## Partial PR Review") is incremental
+    assert (PRReviewIdentity.REGULAR.value in body) is not incremental
+    assert PRReviewIdentity.INCREMENTAL.value not in body
 
 
 @pytest.mark.asyncio
