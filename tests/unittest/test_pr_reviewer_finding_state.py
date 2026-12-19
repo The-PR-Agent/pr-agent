@@ -1785,6 +1785,7 @@ async def test_incremental_fallback_to_full_review_loads_previous_findings(monke
 
 @pytest.mark.asyncio
 async def test_previous_findings_are_dropped_when_they_do_not_fit_the_model(monkeypatch):
+    monkeypatch.setitem(get_settings().pr_reviewer, "enable_large_pr_chunking", False)
     reviewer = _reviewer_for_run(MagicMock())
     reviewer._raw_prompt_vars = {"previous_findings": "[stored findings]", "related_tickets": []}
     fitted_findings = []

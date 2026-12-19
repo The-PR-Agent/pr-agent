@@ -301,7 +301,9 @@ def test_review_failure_comment_treats_quoted_false_as_disabled():
 
 
 @pytest.mark.asyncio
-async def test_prepare_prediction_requests_remaining_files_and_preserves_tuple_result():
+async def test_prepare_prediction_requests_remaining_files_and_preserves_tuple_result(monkeypatch):
+    # Single-call flow: chunking is on by default and covered elsewhere.
+    monkeypatch.setitem(get_settings().pr_reviewer, "enable_large_pr_chunking", False)
     reviewer = _make_prediction_reviewer()
     reviewer._get_prediction = AsyncMock(return_value=_VALID_PREDICTION)
 
@@ -328,7 +330,8 @@ async def test_prepare_prediction_requests_remaining_files_and_preserves_tuple_r
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("request_scoped", [False, True], ids=["shared-settings", "request-settings"])
-async def test_prepare_prediction_offloads_diff_only_with_request_settings(request_scoped):
+async def test_prepare_prediction_offloads_diff_only_with_request_settings(request_scoped, monkeypatch):
+    monkeypatch.setitem(get_settings().pr_reviewer, "enable_large_pr_chunking", False)
     reviewer = _make_prediction_reviewer()
     reviewer._get_prediction = AsyncMock(return_value=_VALID_PREDICTION)
     settings = copy.deepcopy(get_settings()) if request_scoped else get_settings()
@@ -931,7 +934,9 @@ async def test_prepare_prediction_accepts_full_diff_string_when_token_budget_is_
 
 
 @pytest.mark.asyncio
-async def test_prepare_prediction_keeps_incremental_review_compatible_with_tuple_result():
+async def test_prepare_prediction_keeps_incremental_review_compatible_with_tuple_result(monkeypatch):
+    # Single-call flow: chunking is on by default and covered elsewhere.
+    monkeypatch.setitem(get_settings().pr_reviewer, "enable_large_pr_chunking", False)
     reviewer = _make_prediction_reviewer()
     reviewer.incremental = SimpleNamespace(is_incremental=True)
     reviewer._get_prediction = AsyncMock(return_value=_VALID_PREDICTION)
@@ -958,7 +963,9 @@ async def test_prepare_prediction_skips_when_all_changed_files_are_filtered():
 
 
 @pytest.mark.asyncio
-async def test_prepare_prediction_keeps_fallback_when_filtered_files_remain():
+async def test_prepare_prediction_keeps_fallback_when_filtered_files_remain(monkeypatch):
+    # Single-call flow: chunking is on by default and covered elsewhere.
+    monkeypatch.setitem(get_settings().pr_reviewer, "enable_large_pr_chunking", False)
     reviewer = _make_prediction_reviewer()
     reviewer._get_prediction = AsyncMock(return_value=_VALID_PREDICTION)
 

@@ -1,10 +1,12 @@
-"""The opt-in gate and wiring of the chunked `/review` flow.
+"""The gate and wiring of the chunked `/review` flow.
 
 The merge rules themselves live in tests/unittest/test_review_chunk_merge.py; what is
 covered here is when chunking runs at all, what it does with a chunk that fails, and what
 the published review says about having been assembled from several calls.
 """
 
+import tomllib
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -486,7 +488,9 @@ def chunking_enabled():
 
 
 @pytest.mark.asyncio
-async def test_chunking_is_off_by_default_even_when_the_token_budget_truncated_the_diff():
+@pytest.mark.parametrize("disabled", [False, "false", 0, "invalid"])
+async def test_chunking_can_be_disabled_for_a_truncated_diff(monkeypatch, disabled):
+    monkeypatch.setitem(get_settings().pr_reviewer, "enable_large_pr_chunking", disabled)
     reviewer = _make_reviewer()
     reviewer._get_prediction = AsyncMock(return_value=CHUNK_A)
 
@@ -518,12 +522,18 @@ async def test_a_diff_that_fits_is_never_chunked(chunking_enabled):
 
 
 @pytest.mark.asyncio
-async def test_a_truncated_diff_is_reviewed_chunk_by_chunk_and_merged(chunking_enabled):
+async def test_a_truncated_diff_is_reviewed_chunk_by_chunk_and_merged_by_default(monkeypatch):
+    # Read the packaged defaults independently of any overrides in shared settings.
+    config = Path(__file__).resolve().parents[2] / "pr_agent/settings/configuration.toml"
+    defaults = tomllib.loads(config.read_text(encoding="utf-8"))["pr_reviewer"]
+    for key in ("enable_large_pr_chunking", "max_number_of_calls"):
+        monkeypatch.setitem(get_settings().pr_reviewer, key, defaults[key])
     reviewer = _make_reviewer()
     reviewer._get_prediction = AsyncMock(side_effect=[CHUNK_A, CHUNK_B])
 
     with (
         patch("pr_agent.commands.pr_reviewer.get_pr_diff", return_value=("diff", ["b.py"])),
+        patch("pr_agent.algo.token_budget.get_max_tokens", return_value=10000),
         patch("pr_agent.commands.pr_reviewer.get_pr_multi_diffs",
               return_value=PackedPRDiffs(["chunk-a", "chunk-b"], ["still_left_out.py"], [])) as get_pr_multi_diffs,
     ):
@@ -683,19 +693,16 @@ async def test_chunked_review_reuses_the_prepared_diff_for_the_same_model_attemp
 
 
 @pytest.mark.asyncio
-async def test_max_number_of_calls_bounds_the_number_of_chunks(chunking_enabled):
-    get_settings().set("pr_reviewer.max_number_of_calls", 7)
-    reviewer = _make_reviewer()
-    reviewer._get_prediction = AsyncMock(side_effect=[CHUNK_A, CHUNK_B])
-
-    with (
-        patch("pr_agent.commands.pr_reviewer.get_pr_diff", return_value=("diff", ["b.py"])),
-        patch("pr_agent.commands.pr_reviewer.get_pr_multi_diffs",
-              return_value=PackedPRDiffs(["chunk-a", "chunk-b"], [], [])) as get_pr_multi_diffs,
-    ):
-        await reviewer._prepare_prediction("model")
-
-    assert get_pr_multi_diffs.call_args.kwargs["max_calls"] == 7
+@pytest.mark.parametrize(("limit", "expected"), [(3, 3), ("2", 2), ("invalid", 1), (0, 1), ([], 1), (2.5, 1)])
+async def test_max_number_of_calls_bounds_the_number_of_chunks(chunking_enabled, monkeypatch, limit, expected):
+    get_settings().set("pr_reviewer.max_number_of_calls", limit)
+    monkeypatch.setitem(get_settings().config, "large_patch_policy", "clip")
+    monkeypatch.setitem(get_settings().pr_review_prompt, "system", "Review.")
+    monkeypatch.setitem(get_settings().pr_review_prompt, "user", "{{ diff }}")
+    reviewer = _make_file_notice_reviewer(4, True, include_notices=False)
+    with patch("pr_agent.algo.token_budget.get_max_tokens", return_value=4000):
+        await reviewer._prepare_prediction("gpt-4o")
+    assert reviewer.ai_handler.chat_completion.await_count == reviewer.review_chunk_count == expected
 
 
 @pytest.mark.asyncio
