@@ -63,3 +63,12 @@ def test_space_indented_snippet_matches_spaces_then_tab_line():
 def test_mixed_indentation_keeps_lines_dedented_below_the_first_line():
     result = reindent_to_line("\t\treturn 1\n\treturn 2", "        if y:")
     assert result == "        return 1\n    return 2"
+
+
+def test_aligned_replacement_preserves_tab_inside_multiline_string():
+    code = 'payload = """start\n\tdata\nend"""\n'
+    assert reindent_to_line(code, "previous = 1") == code
+
+
+def test_empty_replacement_with_spaces_then_tab_target():
+    assert reindent_to_line("", "    \tif y:") == ""

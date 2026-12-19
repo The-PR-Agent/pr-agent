@@ -156,6 +156,10 @@ def reindent_to_line(code_snippet: str, original_initial_line: str) -> str:
     if original_initial_line.startswith("\t"):
         return align_code_with_tabs(code_snippet, original_initial_line[:original_initial_spaces])
     lines = split_diff_lines(code_snippet)
+    if suggested_initial_line[:suggested_initial_spaces] == original_initial_line[:original_initial_spaces]:
+        # Already aligned: leave the snippet untouched, as a zero shift does, so tabs that are
+        # string contents rather than indentation are not rewritten.
+        return code_snippet
     if "\t" in original_initial_line[:original_initial_spaces] or any(
         "\t" in line[: len(line) - len(line.lstrip(" \t"))] for line in lines
     ):
@@ -166,6 +170,8 @@ def reindent_to_line(code_snippet: str, original_initial_line: str) -> str:
 
 
 def _reindent_mixed_tabs_and_spaces(lines: list[str], original_prefix: str) -> str:
+    if not lines:
+        return ""
     prefixes = [line[: len(line) - len(line.lstrip(" \t"))] for line in lines]
     initial_index = next((i for i, line in enumerate(lines) if line.strip(" \t")), 0)
 
@@ -179,8 +185,8 @@ def _reindent_mixed_tabs_and_spaces(lines: list[str], original_prefix: str) -> s
     space_prefixes = [p for p in prefixes if p and "\t" not in p]
     if original_prefix and "\t" not in original_prefix:
         space_prefixes.append(original_prefix)
-    steps = [len(p) for p in space_prefixes]
-    steps += [abs(len(a) - len(b)) for a in space_prefixes for b in space_prefixes]
+    widths = sorted({len(p) for p in space_prefixes})
+    steps = widths + [b - a for a, b in zip(widths, widths[1:], strict=False)]
     unit = min((s for s in steps if s > 0), default=4)
     if unit > 4 and unit % 4 == 0:
         # A wider space indentation (8, 12, ...) is a multiple of levels, not the level itself.
