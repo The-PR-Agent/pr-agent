@@ -197,6 +197,81 @@ class TestExtendPatch:
         assert extended.splitlines()[1].startswith("@@ -6,6 +6,6 @@")
         assert extended.splitlines()[2:7] == [*(f" line{i}" for i in range(6, 11))]
 
+    @pytest.mark.parametrize("with_new_file", [True, False])
+    def test_section_header_removed_when_fixed_fallback_includes_definition(self, monkeypatch, with_new_file):
+        settings = get_settings(use_context=False)
+        monkeypatch.setitem(settings.config, "allow_dynamic_context", True)
+        monkeypatch.setitem(settings.config, "max_extra_lines_before_dynamic_context", 2)
+        original = (
+            "def foo():\n"
+            "    a = 1\n"
+            "    b = 2\n"
+            "    c = 3\n"
+            "    d = 4\n"
+            "    e = 5\n"
+            "    return a + b + c + d + e"
+        )
+        new = original.replace("d + e", "d - e")
+        patch = (
+            "@@ -4,4 +4,4 @@ def foo():\n"
+            "     c = 3\n"
+            "     d = 4\n"
+            "     e = 5\n"
+            "-    return a + b + c + d + e\n"
+            "+    return a + b + c + d - e"
+        )
+
+        extended = extend_patch(original, patch, patch_extra_lines_before=5, patch_extra_lines_after=1,
+                                new_file_str=new if with_new_file else "")
+
+        assert extended == (
+            "\n@@ -1,7 +1,7 @@ \n"
+            " def foo():\n"
+            "     a = 1\n"
+            "     b = 2\n"
+            "     c = 3\n"
+            "     d = 4\n"
+            "     e = 5\n"
+            "-    return a + b + c + d + e\n"
+            "+    return a + b + c + d - e"
+        )
+
+    def test_section_header_kept_when_fixed_fallback_excludes_definition(self, monkeypatch):
+        settings = get_settings(use_context=False)
+        monkeypatch.setitem(settings.config, "allow_dynamic_context", True)
+        monkeypatch.setitem(settings.config, "max_extra_lines_before_dynamic_context", 2)
+        original = (
+            "def foo():\n"
+            "    a = 1\n"
+            "    b = 2\n"
+            "    c = 3\n"
+            "    d = 4\n"
+            "    e = 5\n"
+            "    return a + b + c + d + e"
+        )
+        new = original.replace("d + e", "d - e")
+        patch = (
+            "@@ -4,4 +4,4 @@ def foo():\n"
+            "     c = 3\n"
+            "     d = 4\n"
+            "     e = 5\n"
+            "-    return a + b + c + d + e\n"
+            "+    return a + b + c + d - e"
+        )
+
+        extended = extend_patch(original, patch, patch_extra_lines_before=1, patch_extra_lines_after=1,
+                                new_file_str=new)
+
+        assert extended == (
+            "\n@@ -3,5 +3,5 @@ def foo():\n"
+            "     b = 2\n"
+            "     c = 3\n"
+            "     d = 4\n"
+            "     e = 5\n"
+            "-    return a + b + c + d + e\n"
+            "+    return a + b + c + d - e"
+        )
+
     def test_dynamic_context_resets_for_headerless_second_hunk(self, monkeypatch):
         settings = get_settings(use_context=False)
         monkeypatch.setitem(settings.config, "allow_dynamic_context", True)

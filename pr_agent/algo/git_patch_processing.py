@@ -254,7 +254,7 @@ def process_patch_lines(patch_str, original_file_str, patch_extra_lines_before, 
                                     #                              "delta_lines_new": delta_lines_new})
 
                         # Remove section header if present in extra delta lines (also done for dynamic context)
-                        if section_header and not allow_dynamic_context:
+                        if section_header:
                             for line in delta_lines_original:
                                 if section_header in line:
                                     section_header = ''  # remove section header if it is in the extra delta lines
