@@ -30,6 +30,38 @@ index 1111111..2222222 100644
 """
 
 
+NO_PREFIX_TWO_FILE_DIFF = (
+    'diff --git "a_\\350\\256\\242\\345\\215\\225.py" "a_\\350\\256\\242\\345\\215\\225.py"\n'
+    "index c0047a8..9c7164b 100644\n"
+    '--- "a_\\350\\256\\242\\345\\215\\225.py"\n'
+    '+++ "a_\\350\\256\\242\\345\\215\\225.py"\n'
+    "@@ -18,7 +18,7 @@ item_17 = 17\n"
+    " item_18 = 18\n"
+    " item_19 = 19\n"
+    " item_20 = 20\n"
+    "-limit = 30\n"
+    "+limit = 50\n"
+    " item_1 = 1\n"
+    " item_2 = 2\n"
+    " item_3 = 3\n"
+    "@@ -39,7 +39,6 @@ item_17 = 17\n"
+    " item_18 = 18\n"
+    " item_19 = 19\n"
+    " item_20 = 20\n"
+    "-legacy_fee = 12\n"
+    " item_1 = 1\n"
+    " item_2 = 2\n"
+    " item_3 = 3\n"
+    "diff --git billing.py billing.py\n"
+    "index 1f3be5c..1ae1351 100644\n"
+    "--- billing.py\n"
+    "+++ billing.py\n"
+    "@@ -1 +1 @@\n"
+    "-tax_rate = 0.06\n"
+    "+tax_rate = 0.07\n"
+)
+
+
 class TestParseUnifiedDiff:
     def test_two_file_blob(self):
         files = parse_unified_diff(TWO_FILE_DIFF)
@@ -218,6 +250,80 @@ class TestParseUnifiedDiff:
         assert files[0].old_filename is None
         assert "-old" in files[0].patch
         assert "+new" in files[0].patch
+
+    def test_nonstandard_prefixes_keep_file_boundaries(self):
+        files = parse_unified_diff(NO_PREFIX_TWO_FILE_DIFF)
+
+        assert [f.filename for f in files] == ["a_订单.py", "billing.py"]
+        assert "+++ billing.py" not in files[0].patch
+        assert "+tax_rate = 0.07" not in files[0].patch
+        assert "+tax_rate = 0.07" in files[1].patch
+        assert files[1].base_file == "tax_rate = 0.06\n"
+        assert files[1].head_file == "tax_rate = 0.07\n"
+        assert (files[0].num_plus_lines, files[0].num_minus_lines) == (1, 2)
+        assert (files[1].num_plus_lines, files[1].num_minus_lines) == (1, 1)
+
+    @pytest.mark.parametrize(
+        ("header", "minus", "plus"),
+        [
+            ("diff --git i/billing.py w/billing.py", "--- i/billing.py", "+++ w/billing.py"),
+            ("diff --git b/billing.py a/billing.py", "--- b/billing.py", "+++ a/billing.py"),
+            ("diff --git old/billing.py new/billing.py", "--- old/billing.py", "+++ new/billing.py"),
+            ("diff --git billing.py billing.py", "--- billing.py", "+++ billing.py"),
+        ],
+    )
+    def test_mnemonic_reversed_and_custom_prefixes(self, header, minus, plus):
+        diff = "\n".join([
+            "diff --git a/first.py b/first.py",
+            "--- a/first.py",
+            "+++ b/first.py",
+            "@@ -1 +1 @@",
+            "-old = 1",
+            "+old = 2",
+            header,
+            minus,
+            plus,
+            "@@ -1 +1 @@",
+            "-tax_rate = 0.06",
+            "+tax_rate = 0.07",
+        ]) + "\n"
+
+        files = parse_unified_diff(diff)
+
+        assert [f.filename for f in files] == ["first.py", "billing.py"]
+        assert "billing.py" not in files[0].patch
+        assert "+tax_rate = 0.07" in files[1].patch
+
+    def test_unprefixed_paths_with_spaces_keep_file_boundaries(self):
+        diff = (
+            "diff --git a/first.py b/first.py\n"
+            "--- a/first.py\n"
+            "+++ b/first.py\n"
+            "@@ -1 +1 @@\n"
+            "-old = 1\n"
+            "+old = 2\n"
+            "diff --git foo bar.txt foo bar.txt\n"
+            "--- foo bar.txt\n"
+            "+++ foo bar.txt\n"
+            "@@ -1 +1 @@\n"
+            "-old = 1\n"
+            "+old = 2\n"
+        )
+
+        files = parse_unified_diff(diff)
+
+        assert [f.filename for f in files] == ["first.py", "foo bar.txt"]
+        assert "foo bar.txt" not in files[0].patch
+
+    def test_nonstandard_prefixes_do_not_keep_deletion_only_hunks(self):
+        from pr_agent.algo.git_patch_processing import omit_deletion_hunks, split_diff_lines
+
+        files = parse_unified_diff(NO_PREFIX_TWO_FILE_DIFF)
+
+        filtered = omit_deletion_hunks(split_diff_lines(files[0].patch))
+
+        assert "legacy_fee" not in filtered
+        assert "+limit = 50" in filtered
 
 
 class TestProviderRegistration:
