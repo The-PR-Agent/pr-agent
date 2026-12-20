@@ -990,6 +990,124 @@ def test_github_marker_literals_in_suggestion_code_are_preserved():
     assert "clean = True" in published[1]["body"]
 
 
+def _literal_marker_suggestions():
+    path = "tests/test_markers.py"
+    body_a = (
+        "**Suggestion:** Use a valid body marker fixture.\n"
+        "```suggestion\n"
+        '    marker = "<!-- pr-agent-dedup: deadbeef1234 -->"\n'
+        "```"
+    )
+    body_b = (
+        "**Suggestion:** Exercise the code marker parser.\n"
+        "```suggestion\n"
+        '    marker = "<!-- pr-agent-dedup-code: 0123456789ab -->"\n'
+        "```"
+    )
+    return path, body_a, body_b
+
+
+def test_literal_dedup_markers_in_suggestion_code_stay_distinct():
+    path, body_a, body_b = _literal_marker_suggestions()
+
+    assert d.extract_suggestion_code(body_a) == '    marker = "<!-- pr-agent-dedup: deadbeef1234 -->"'
+    assert d.extract_suggestion_code(body_b) == '    marker = "<!-- pr-agent-dedup-code: 0123456789ab -->"'
+    assert d.code_fingerprint(path, None, body_a) != d.code_fingerprint(path, None, body_b)
+
+
+def test_github_distinct_suggestions_with_literal_dedup_markers_both_publish():
+    path, body_a, body_b = _literal_marker_suggestions()
+
+    for rows in [[(2, body_a), (4, body_b)], [(4, body_b), (2, body_a)]]:
+        p = _gh_provider([])
+        p.validate_comments_inside_hunks = MagicMock(side_effect=lambda suggestions: suggestions)
+        gs = _patch_flag(True)
+        try:
+            assert p.publish_code_suggestions([
+                {
+                    "body": body,
+                    "relevant_file": path,
+                    "relevant_lines_start": line,
+                    "relevant_lines_end": line,
+                }
+                for line, body in rows
+            ]) is True
+        finally:
+            gs.stop()
+
+        published = p.pr.create_review.call_args.kwargs["comments"]
+        assert [comment["line"] for comment in published] == [line for line, _ in rows]
+
+
+def test_github_literal_marker_suggestion_is_not_suppressed_across_runs():
+    path, body_a, body_b = _literal_marker_suggestions()
+    suggestion_a = {
+        "body": body_a,
+        "relevant_file": path,
+        "relevant_lines_start": 2,
+        "relevant_lines_end": 2,
+    }
+    first = _gh_provider([])
+    first.validate_comments_inside_hunks = MagicMock(side_effect=lambda suggestions: suggestions)
+    gs = _patch_flag(True)
+    try:
+        assert first.publish_code_suggestions([suggestion_a]) is True
+        posted_a = first.pr.create_review.call_args.kwargs["comments"][0]["body"]
+
+        for line in (4, 2):
+            second = _gh_provider([posted_a])
+            second.validate_comments_inside_hunks = MagicMock(side_effect=lambda suggestions: suggestions)
+            assert second.publish_code_suggestions([{
+                "body": body_b,
+                "relevant_file": path,
+                "relevant_lines_start": line,
+                "relevant_lines_end": line,
+            }]) is True
+            assert len(second.pr.create_review.call_args.kwargs["comments"]) == 1
+
+        duplicate = _gh_provider([posted_a])
+        duplicate.validate_comments_inside_hunks = MagicMock(side_effect=lambda suggestions: suggestions)
+        assert duplicate.publish_code_suggestions([suggestion_a]) is True
+        duplicate.pr.create_review.assert_not_called()
+    finally:
+        gs.stop()
+
+
+def test_strip_markers_preserves_literal_markers_inside_fenced_blocks():
+    literal = "<!-- pr-agent-dedup: 123456789abc -->"
+    code_literal = "<!-- pr-agent-dedup-code: 0123456789ab -->"
+    body = (
+        "**Suggestion:** keep marker fixtures\n"
+        "```suggestion\n"
+        f'    marker = "{literal}"\n'
+        "```\n"
+        "```text\n"
+        f"{code_literal}\n"
+        "```"
+    )
+    marked = d.body_with_markers(body, "aaaaaaaaaaaa", "bbbbbbbbbbbb")
+
+    stripped = d.strip_markers(marked)
+
+    assert literal in stripped
+    assert code_literal in stripped
+    assert "<!-- pr-agent-dedup: aaaaaaaaaaaa -->" not in stripped
+    assert "<!-- pr-agent-dedup-code: bbbbbbbbbbbb -->" not in stripped
+
+
+@pytest.mark.parametrize("size", [65000, 65001])
+def test_github_oversized_inline_body_preserves_literal_markers_in_code(size):
+    path, body_a, _ = _literal_marker_suggestions()
+    p = _gh_provider([])
+    p.publish_inline_comments([
+        {"path": path, "line": 2, "body": (body_a + "\n").ljust(size, "x")},
+    ])
+
+    published = p.pr.create_review.call_args.kwargs["comments"][0]["body"]
+    assert '    marker = "<!-- pr-agent-dedup: deadbeef1234 -->"' in published.splitlines()[2]
+    assert not published.endswith("<!-- pr-agent-dedup: deadbeef1234 -->")
+
+
 def test_github_trailing_marker_literals_in_prose_and_indented_code_get_marked():
     seen_fp = "deadbeef1234"
     quoted_marker_body = (
