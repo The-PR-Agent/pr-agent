@@ -301,12 +301,13 @@ def check_if_hunk_lines_matches_to_file(i, original_lines, patch_lines, start1):
     is_valid_hunk = True
     try:
         if i + 1 < len(patch_lines) and patch_lines[i + 1][0] == ' ': # an existing line in the file
-            if patch_lines[i + 1].strip() != original_lines[start1 - 1].strip():
+            patch_context_line = patch_lines[i + 1][1:].rstrip("\r\n")
+            original_line = original_lines[start1 - 1].rstrip("\r\n")
+            if patch_context_line != original_line:
                 # check if different encoding is needed
-                original_line = original_lines[start1 - 1].strip()
                 for encoding in ['iso-8859-1', 'latin-1', 'ascii', 'utf-16']:
                     try:
-                        if original_line.encode(encoding).decode().strip() == patch_lines[i + 1].strip():
+                        if original_line.encode(encoding).decode().rstrip("\r\n") == patch_context_line:
                             get_logger().info(
                             f"Detected different encoding in hunk header line {start1}, needed encoding: {encoding}"
                         )
