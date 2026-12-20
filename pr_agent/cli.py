@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import copy
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -169,8 +170,54 @@ def _encode_plain_diff_context_args(args):
     return encoded
 
 
+_SETTING_OVERRIDE_DOTTED_RE = re.compile(r"^[A-Za-z0-9_]+(?:(?:\.[A-Za-z0-9_]+)|(?:__[A-Za-z0-9_]+))+$")
+_SETTING_OVERRIDE_SECTION_RE = re.compile(r"^[A-Za-z0-9_]+$")
+
+
+def _looks_like_setting_override(token: str) -> bool:
+    """Return whether a misplaced --section.key=value option is a config override."""
+    if not isinstance(token, str):
+        return False
+    token = token.strip()
+    if not token.startswith("--") or "=" not in token:
+        return False
+    flag, value = token[2:].split("=", 1)
+    flag = "".join(flag.split())
+    if not flag:
+        return False
+    if _SETTING_OVERRIDE_DOTTED_RE.fullmatch(flag):
+        return True
+    return bool(_SETTING_OVERRIDE_SECTION_RE.fullmatch(flag)) and value.lstrip().startswith("{")
+
+
+class _ConfigOverrideParser(argparse.ArgumentParser):
+    """Accept --section.key=value before the command as well as after it.
+
+    argparse assigns unknown options before the command to the error path, while
+    command settings are normally passed after the command. Move setting-shaped
+    overrides into the command arguments so both positions behave identically.
+    """
+
+    def parse_args(self, args=None, namespace=None):
+        parsed, extras = self.parse_known_args(args, namespace)
+        overrides = []
+        unknown = []
+        for token in extras:
+            if _looks_like_setting_override(token):
+                overrides.append(token)
+            else:
+                unknown.append(token)
+        if unknown:
+            self.error(f"unrecognized arguments: {' '.join(unknown)}")
+        if overrides:
+            if str(getattr(parsed, "command", "")).lower() in DOCTOR_COMMANDS:
+                self.error(f"unrecognized arguments: {' '.join(overrides)}")
+            parsed.rest = [*overrides, *(getattr(parsed, "rest", None) or [])]
+        return parsed
+
+
 def set_parser():
-    parser = argparse.ArgumentParser(description='AI based pull request analyzer', usage=
+    parser = _ConfigOverrideParser(description='AI based pull request analyzer', usage=
     f"""\
     Usage: cli.py --pr_url=<URL on supported git hosting service> <command> [<args>].
     For example:
@@ -198,7 +245,7 @@ def set_parser():
     - generate_labels
 
     Configuration:
-    To edit a configuration parameter from 'configuration.toml', just add --<section>.<key>=<value>.
+    To edit a configuration parameter, add --<section>.<key>=<value> before or after the command.
     Host-only settings (provider credentials and other deployment-critical keys) are rejected; set them
     in a host configuration file or through environment variables.
     Some settings are rejected as command arguments but accepted in repository configuration; set those

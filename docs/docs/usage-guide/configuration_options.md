@@ -3,14 +3,17 @@ title: "Configuration File"
 sidebar_position: 3
 ---
 
-The different commands and sub-commands used by PR-Agent are adjustable via a Git configuration file.
-There are three main ways to set persistent configurations:
+The different commands and sub-commands used by PR-Agent are adjustable via Git configuration files and environment variables.
+The built-in defaults live in `pr_agent/settings/configuration.toml` inside the PR-Agent checkout or installed package, and secrets are read from the gitignored `pr_agent/settings/.secrets.toml` (or `pr_agent/settings_prod/.secrets.toml`) there. Do not copy the entire defaults file into a repository.
 
-1. [Local](./configuration_options.md#local-configuration-file) configuration file
+Persistent configurations can be layered in these ways:
+
+1. [Local](./configuration_options.md#local-configuration-file) repository configuration: `.pr_agent.toml` on the Git provider
 2. [Global](./configuration_options.md#global-configuration-file) configuration file
-3. [External configuration URL](./configuration_options.md#external-configuration-url) (CLI flag)
+3. [External configuration URL](./configuration_options.md#external-configuration-url) (CLI flag or `PR_AGENT_EXTRA_CONFIG_URL`)
+4. Host overrides: the package `pr_agent/settings/configuration.toml` / `.secrets.toml`, `--<section>.<key>=<value>` CLI options, or `<SECTION>__<KEY>` environment variables
 
-In terms of precedence, local configurations will override global configurations, and global configurations will override an external configuration URL.
+In terms of precedence, repository-local configurations override global configurations, which override an external configuration URL; environment variables and CLI command arguments are applied after these files. For shell compatibility, environment variable names use a double underscore between section and key, for example `OPENAI__KEY`, `GOOGLE_AI_STUDIO__GEMINI_API_KEY`, or `CONFIG__GIT_PROVIDER=gitea`. A single `.` separator is only usable in environments that allow periods in variable names.
 
 
 For a list of all possible configurations, see the [configuration options](https://github.com/the-pr-agent/pr-agent/blob/main/pr_agent/settings/configuration.toml) page, or the rendered [Configuration Reference](./configuration_reference.md) which lists every option grouped by section.
@@ -30,7 +33,7 @@ If you set `config.output_relevant_configurations` to True, each command will al
 
 `Platforms supported: GitHub, GitLab, Bitbucket Cloud, Bitbucket Server, Azure DevOps, Gitea, Gerrit, CodeCommit`
 
-By placing a local `.pr_agent.toml` file at the repository root on the ref read by your Git provider (usually the default branch; see the provider branch behavior below), you can customize parameters that support repository-level overrides. Note that you need to upload or update `.pr_agent.toml` before using the PR Agent commands (either at PR creation or via manual trigger) for the configuration to take effect.
+By placing a local `.pr_agent.toml` file at the repository root on the ref read by your Git provider (usually the default branch; see the provider branch behavior below), you can customize parameters that support repository-level overrides. This is the file the documentation means by "repository configuration"; it is not `pr_agent/settings/configuration.toml`, which holds PR-Agent's built-in defaults. Note that you need to upload or update `.pr_agent.toml` before using the PR Agent commands (either at PR creation or via manual trigger) for the configuration to take effect. When running from the CLI, a file outside the repository can be layered with [`--extra_config_url`](#external-configuration-url).
 
 Provider endpoint settings are host-controlled: `openai.api_base`, `openai.api_type`, `openai.api_version`, `azure_ad.api_base`, `databricks.api_base`, `huggingface.api_base`, `moonshot.api_base`, `ollama.api_base`, and `openrouter.api_base` are ignored when set in repository-local `.pr_agent.toml` and must be configured on the host. The same restriction applies to provider authentication and TLS settings: `github.deployment_type`, `bitbucket.auth_type`, `gitlab.auth_type`, `gitlab.ssl_verify`, `gitea.skip_ssl_verification`, and `gitea.ssl_ca_cert`. Jira ticket lookups run with the host's Atlassian credentials, so `jira.cloud_id`, `jira.jira_site`, `jira.jira_api_email`, and `jira.project_keys` are host-controlled as well. These settings are also rejected in command arguments.
 

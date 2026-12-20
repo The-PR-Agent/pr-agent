@@ -55,9 +55,9 @@ You can use our pre-built GitHub Action Docker image to run PR-Agent as a GitHub
    ```yaml
          env:
            # ... previous environment values
-           OPENAI.ORG: "<Your organization name under your OpenAI account>"
-           PR_REVIEWER.REQUIRE_TESTS_REVIEW: "false" # Disable tests review
-           PR_REVIEWER.NUM_MAX_FINDINGS: 5 # Increase number of review findings
+           OPENAI__ORG: "<Your organization name under your OpenAI account>"
+           PR_REVIEWER__REQUIRE_TESTS_REVIEW: "false" # Disable tests review
+           PR_REVIEWER__NUM_MAX_FINDINGS: 5 # Increase number of review findings
    ```
 
 See detailed usage instructions in the [USAGE GUIDE](../usage-guide/automations_and_usage.md#github-action)
@@ -96,7 +96,7 @@ jobs:
         env:
           OPENAI_KEY: ${{ secrets.OPENAI_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          github_action_config.pr_actions: '["opened", "reopened", "synchronize", "ready_for_review", "review_requested"]'
+          github_action_config__pr_actions: '["opened", "reopened", "synchronize", "ready_for_review", "review_requested"]'
 ```
 
 :::tip[No local checkout needed]
@@ -166,12 +166,12 @@ jobs:
         uses: the-pr-agent/pr-agent@main
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          config.model: "gemini/gemini-3.8-flash"
-          config.fallback_models: '[]'
-          GOOGLE_AI_STUDIO.GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          github_action_config.auto_review: "true"
-          github_action_config.auto_describe: "true"
-          github_action_config.auto_improve: "true"
+          config__model: "gemini/gemini-3.8-flash"
+          config__fallback_models: '[]'
+          GOOGLE_AI_STUDIO__GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          github_action_config__auto_review: "true"
+          github_action_config__auto_describe: "true"
+          github_action_config__auto_improve: "true"
 ```
 
 ##### Claude Setup
@@ -197,12 +197,12 @@ jobs:
         uses: the-pr-agent/pr-agent@main
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          config.model: "anthropic/claude-opus-5"
-          config.fallback_models: '["anthropic/claude-haiku-4-5-20251001"]'
-          ANTHROPIC.KEY: ${{ secrets.ANTHROPIC_KEY }}
-          github_action_config.auto_review: "true"
-          github_action_config.auto_describe: "true"
-          github_action_config.auto_improve: "true"
+          config__model: "anthropic/claude-opus-5"
+          config__fallback_models: '["anthropic/claude-haiku-4-5-20251001"]'
+          ANTHROPIC__KEY: ${{ secrets.ANTHROPIC_KEY }}
+          github_action_config__auto_review: "true"
+          github_action_config__auto_describe: "true"
+          github_action_config__auto_improve: "true"
 ```
 
 #### Basic Configuration with Command Controls
@@ -231,11 +231,11 @@ jobs:
           OPENAI_KEY: ${{ secrets.OPENAI_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Enable/disable automatic commands
-          github_action_config.auto_review: "true"
-          github_action_config.auto_describe: "true"
-          github_action_config.auto_improve: "true"
+          github_action_config__auto_review: "true"
+          github_action_config__auto_describe: "true"
+          github_action_config__auto_improve: "true"
           # Configure which PR events trigger the action
-          github_action_config.pr_actions: '["opened", "reopened", "ready_for_review", "review_requested"]'
+          github_action_config__pr_actions: '["opened", "reopened", "ready_for_review", "review_requested"]'
 ```
 
 #### Switching Models
@@ -248,14 +248,14 @@ To use Gemini models instead of the default OpenAI models:
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         # Set the model to Gemini
-        config.model: "gemini/gemini-3.8-flash"
-        config.fallback_models: '[]'
+        config__model: "gemini/gemini-3.8-flash"
+        config__fallback_models: '[]'
         # Add your Gemini API key
-        GOOGLE_AI_STUDIO.GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        GOOGLE_AI_STUDIO__GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         # Command configuration
-        github_action_config.auto_review: "true"
-        github_action_config.auto_describe: "true"
-        github_action_config.auto_improve: "true"
+        github_action_config__auto_review: "true"
+        github_action_config__auto_describe: "true"
+        github_action_config__auto_improve: "true"
 ```
 
 **Required Secrets:**
@@ -272,14 +272,14 @@ To use Claude models:
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         # Set the model to Claude
-        config.model: "anthropic/claude-opus-5"
-        config.fallback_models: '["anthropic/claude-haiku-4-5-20251001"]'
+        config__model: "anthropic/claude-opus-5"
+        config__fallback_models: '["anthropic/claude-haiku-4-5-20251001"]'
         # Add your Anthropic API key
-        ANTHROPIC.KEY: ${{ secrets.ANTHROPIC_KEY }}
+        ANTHROPIC__KEY: ${{ secrets.ANTHROPIC_KEY }}
         # Command configuration
-        github_action_config.auto_review: "true"
-        github_action_config.auto_describe: "true"
-        github_action_config.auto_improve: "true"
+        github_action_config__auto_review: "true"
+        github_action_config__auto_describe: "true"
+        github_action_config__auto_improve: "true"
 ```
 
 **Required Secrets:**
@@ -297,17 +297,17 @@ To use Azure OpenAI services:
         OPENAI_KEY: ${{ secrets.AZURE_OPENAI_KEY }}
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         # Azure OpenAI configuration
-        OPENAI.API_TYPE: "azure"
-        OPENAI.API_VERSION: "2023-05-15"
-        OPENAI.API_BASE: ${{ secrets.AZURE_OPENAI_ENDPOINT }}
-        OPENAI.DEPLOYMENT_ID: ${{ secrets.AZURE_OPENAI_DEPLOYMENT }}
+        OPENAI__API_TYPE: "azure"
+        OPENAI__API_VERSION: "2023-05-15"
+        OPENAI__API_BASE: ${{ secrets.AZURE_OPENAI_ENDPOINT }}
+        OPENAI__DEPLOYMENT_ID: ${{ secrets.AZURE_OPENAI_DEPLOYMENT }}
         # Set the model to match your Azure deployment
-        config.model: "gpt-4o"
-        config.fallback_models: '[]'
+        config__model: "gpt-4o"
+        config__fallback_models: '[]'
         # Command configuration
-        github_action_config.auto_review: "true"
-        github_action_config.auto_describe: "true"
-        github_action_config.auto_improve: "true"
+        github_action_config__auto_review: "true"
+        github_action_config__auto_describe: "true"
+        github_action_config__auto_improve: "true"
 ```
 
 **Required Secrets:**
@@ -324,17 +324,17 @@ To use local models via Ollama:
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         # Set the model to a local Ollama model
-        config.model: "ollama/qwen3.8:27b"
-        config.fallback_models: '[]'
-        config.reasoning_effort: "none"
-        config.additional_reasoning_effort_models: '["ollama/qwen3.8:27b"]'
-        config.custom_model_max_tokens: "32768" # match the Ollama server context for this example
+        config__model: "ollama/qwen3.8:27b"
+        config__fallback_models: '[]'
+        config__reasoning_effort: "none"
+        config__additional_reasoning_effort_models: '["ollama/qwen3.8:27b"]'
+        config__custom_model_max_tokens: "32768" # match the Ollama server context for this example
         # Ollama configuration
-        OLLAMA.API_BASE: "http://<ollama-host-reachable-from-container>:11434"
+        OLLAMA__API_BASE: "http://<ollama-host-reachable-from-container>:11434"
         # Command configuration
-        github_action_config.auto_review: "true"
-        github_action_config.auto_describe: "true"
-        github_action_config.auto_improve: "true"
+        github_action_config__auto_review: "true"
+        github_action_config__auto_describe: "true"
+        github_action_config__auto_improve: "true"
 ```
 
 **Note:** Ollama must be reachable from the action's Docker container. `localhost` inside that container refers to the container itself, not the runner host. If Ollama runs on a self-hosted runner, configure a host address and Ollama network binding that the action container can reach.
@@ -348,8 +348,8 @@ To use Amazon Bedrock models with static IAM credentials:
 ```yaml
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        config.model: "bedrock/us.anthropic.claude-sonnet-4-6"
-        config.fallback_models: '[]'
+        config__model: "bedrock/us.anthropic.claude-sonnet-4-6"
+        config__fallback_models: '[]'
         aws.AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
         aws.AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
         aws.AWS_REGION_NAME: "us-east-1"
@@ -362,8 +362,8 @@ When the GitHub Actions runner is on AWS infrastructure (EC2, ECS, EKS), use the
 ```yaml
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        config.model: "bedrock/us.anthropic.claude-sonnet-4-6"
-        config.fallback_models: '[]'
+        config__model: "bedrock/us.anthropic.claude-sonnet-4-6"
+        config__fallback_models: '[]'
         AWS_USE_IMDS: "true"
         AWS_REGION_NAME: us-east-1  # source region for the US inference profile
 ```
@@ -390,9 +390,9 @@ Add specific instructions for the review process:
         # Custom review instructions
         pr_reviewer.extra_instructions: "Focus on security vulnerabilities and performance issues. Check for proper error handling."
         # Command configuration
-        github_action_config.auto_review: "true"
-        github_action_config.auto_describe: "true"
-        github_action_config.auto_improve: "true"
+        github_action_config__auto_review: "true"
+        github_action_config__auto_describe: "true"
+        github_action_config__auto_improve: "true"
 ```
 
 ##### Language-Specific Configuration
@@ -407,9 +407,9 @@ Configure for specific programming languages:
         pr_reviewer.extra_instructions: "Focus on Python best practices, type hints, and docstrings."
         pr_reviewer.num_max_findings: "5"
         # Command configuration
-        github_action_config.auto_review: "true"
-        github_action_config.auto_describe: "true"
-        github_action_config.auto_improve: "true"
+        github_action_config__auto_review: "true"
+        github_action_config__auto_describe: "true"
+        github_action_config__auto_improve: "true"
 ```
 
 ##### Selective Command Execution
@@ -421,11 +421,11 @@ Run only specific commands automatically:
         OPENAI_KEY: ${{ secrets.OPENAI_KEY }}
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         # Only run review and describe; the review also runs when auto_improve is enabled
-        github_action_config.auto_review: "true"
-        github_action_config.auto_describe: "true"
-        github_action_config.auto_improve: "false"
+        github_action_config__auto_review: "true"
+        github_action_config__auto_describe: "true"
+        github_action_config__auto_improve: "false"
         # Only trigger on PR open and reopen
-        github_action_config.pr_actions: '["opened", "reopened"]'
+        github_action_config__pr_actions: '["opened", "reopened"]'
 ```
 
 ##### CI artifact context
@@ -526,11 +526,11 @@ Instead of setting all options via environment variables, you can use a `.pr_age
            uses: the-pr-agent/pr-agent@main
            env:
              GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-             GOOGLE_AI_STUDIO.GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-             ANTHROPIC.KEY: ${{ secrets.ANTHROPIC_KEY }}
-             github_action_config.auto_review: "true"
-             github_action_config.auto_describe: "true"
-             github_action_config.auto_improve: "true"
+             GOOGLE_AI_STUDIO__GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+             ANTHROPIC__KEY: ${{ secrets.ANTHROPIC_KEY }}
+             github_action_config__auto_review: "true"
+             github_action_config__auto_describe: "true"
+             github_action_config__auto_improve: "true"
    ```
 
 #### Troubleshooting Common Issues
@@ -563,15 +563,15 @@ If you encounter rate limiting (HTTP 429 responses):
         OPENAI_KEY: ${{ secrets.OPENAI_KEY }}
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         # Add a fallback model for better reliability
-        config.fallback_models: '["your-fallback-model"]'
+        config__fallback_models: '["your-fallback-model"]'
         # Same-model retries of a 429, 5xx or connection error before fallback_models (default 4, max 10),
         # each waiting for the provider's Retry-After or backing off. A quota error is retried but never recovers.
-        config.num_retries: "6"
+        config__num_retries: "6"
         # Increase timeout for slower models (does not help pure 429 rate-limit responses)
-        config.ai_timeout: "300"
-        github_action_config.auto_review: "true"
-        github_action_config.auto_describe: "true"
-        github_action_config.auto_improve: "true"
+        config__ai_timeout: "300"
+        github_action_config__auto_review: "true"
+        github_action_config__auto_describe: "true"
+        github_action_config__auto_improve: "true"
 ```
 
 A 429 is returned immediately; raising `config.ai_timeout` only bounds the duration of each individual request and does not change rate-limit behavior. Use `config.num_retries` (see `pr_agent/settings/configuration.toml`) for transient provider errors. Each model listed in `config.fallback_models` receives its own independent retry budget.
@@ -646,12 +646,12 @@ For better performance with large repositories:
         OPENAI_KEY: ${{ secrets.OPENAI_KEY }}
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         # Optimize for large PRs
-        config.large_patch_policy: "clip"
-        config.patch_extra_lines_before: "3"
-        config.patch_extra_lines_after: "1"
-        github_action_config.auto_review: "true"
-        github_action_config.auto_describe: "true"
-        github_action_config.auto_improve: "true"
+        config__large_patch_policy: "clip"
+        config__patch_extra_lines_before: "3"
+        config__patch_extra_lines_after: "1"
+        github_action_config__auto_review: "true"
+        github_action_config__auto_describe: "true"
+        github_action_config__auto_improve: "true"
 ```
 
 #### Reference
