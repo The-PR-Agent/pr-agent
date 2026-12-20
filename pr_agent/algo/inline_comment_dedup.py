@@ -61,6 +61,8 @@ _LEAD_RE = re.compile(r"^\*\*Suggestion:\*\*\s*", re.IGNORECASE)
 _TAG_RE = re.compile(r"\[[^\]]+?,\s*importance:\s*\d+\]", re.IGNORECASE)
 _WS_RE = re.compile(r"\s+")
 _DIFF_OPEN_RE = re.compile(r"^ {0,3}(`{3,})diff[^\n]*\n", re.MULTILINE)
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
 
 
 def has_marker(body: str) -> bool:
@@ -74,26 +76,80 @@ def is_agent_inline_comment(body: str) -> bool:
     return has_marker(body) or bool(_LEAD_RE.match(body))
 
 
+def _fenced_ranges(body: str) -> list[tuple[int, int]]:
+    """Character ranges of closed or unclosed fenced code blocks in *body*."""
+    ranges = []
+    fence_char = ""
+    fence_len = 0
+    start = 0
+    position = 0
+    for line in body.splitlines(keepends=True):
+        content = line.rstrip("\r\n")
+        if not fence_char:
+            opener = _FENCE_OPEN_RE.match(content)
+            if opener and not (opener.group(1)[0] == "`" and "`" in opener.group(2)):
+                fence_char = opener.group(1)[0]
+                fence_len = len(opener.group(1))
+                start = position
+        else:
+            closer = _FENCE_CLOSE_RE.match(content)
+            if closer and closer.group(1)[0] == fence_char and len(closer.group(1)) >= fence_len:
+                ranges.append((start, position + len(line)))
+                fence_char = ""
+        position += len(line)
+    if fence_char:
+        ranges.append((start, len(body)))
+    return ranges
+
+
+def _map_outside_fenced(body: str, transform) -> str:
+    ranges = _fenced_ranges(body)
+    if not ranges:
+        return transform(body)
+    parts = []
+    position = 0
+    for start, end in ranges:
+        parts.append(transform(body[position:start]))
+        parts.append(body[start:end])
+        position = end
+    parts.append(transform(body[position:]))
+    return "".join(parts)
+
+
+def _iter_marker_matches(body: str):
+    segments = []
+    position = 0
+    for start, end in _fenced_ranges(body):
+        segments.append(body[position:start])
+        position = end
+    segments.append(body[position:])
+    for marker_re in _MARKER_RES:
+        for segment in segments:
+            yield from marker_re.finditer(segment)
+
+
 def marker_fingerprints(body: str) -> set:
     """All dedup-marker fingerprints embedded in one comment body."""
     found = set()
-    for marker_re in _MARKER_RES:
-        for match in marker_re.finditer(body or ""):
-            found.update(group for group in match.groups() if group)
+    for match in _iter_marker_matches(body or ""):
+        found.update(group for group in match.groups() if group)
     return found
 
 
 def _strip_markers(body: str) -> str:
     """Remove embedded dedup markers so a pre-marked body fingerprints the
     same as its original (markers are appended after marking)."""
-    body = BODY_MARKER_RE.sub("", body or "")
-    body = CODE_MARKER_RE.sub("", body)
-    body = KEY_ISSUE_LOCATION_MARKER_RE.sub("", body)
-    return body
+    def strip_segment(segment: str) -> str:
+        for marker_re in _MARKER_RES:
+            segment = marker_re.sub("", segment)
+        return segment
+
+    return _map_outside_fenced(body or "", strip_segment)
 
 
 def strip_markers(body: str) -> str:
-    """Remove well-formed dedup markers from a comment body, keeping any text that merely quotes them."""
+    """Remove well-formed dedup markers from a comment body outside fenced code blocks,
+    keeping any text that merely quotes them."""
     return _strip_markers(body)
 
 
@@ -139,7 +195,6 @@ def code_fingerprint(relevant_file: str, target_line_no, body: str) -> str | Non
 
 
 def extract_suggestion_code(body: str) -> str | None:
-    body = _strip_markers(body)
     block = next(iter_suggestion_blocks(body), None)
     if block is not None and block[2] is not None:
         return block[2].strip("\n")
@@ -202,10 +257,9 @@ def body_with_markers(body: str, body_fp: str, code_fp: str | None,
 def body_with_carried_markers(body: str, source: str, max_chars: int | None = None) -> str:
     """Append the markers of *source* that *body* lacks, so a rewritten comment stays recognisable."""
     found = []
-    for marker_re in _MARKER_RES:
-        for match in marker_re.finditer(source or ""):
-            if match.group(0) not in body and match.group(0) not in found:
-                found.append(match.group(0))
+    for match in _iter_marker_matches(source or ""):
+        if match.group(0) not in body and match.group(0) not in found:
+            found.append(match.group(0))
     return _append_markers(body, "\n".join(found), max_chars) if found else body
 
 
