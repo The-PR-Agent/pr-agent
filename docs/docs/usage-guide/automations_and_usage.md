@@ -5,7 +5,9 @@ sidebar_position: 5
 
 ## Local repo (CLI)
 
-When running from your locally cloned PR-Agent repo (CLI), your local configuration file will be used.
+When running PR-Agent from source, it loads the built-in defaults from `pr_agent/settings/configuration.toml` and, if present, secrets from `pr_agent/settings/.secrets.toml` (or `pr_agent/settings_prod/.secrets.toml`) inside the PR-Agent checkout or installed package. Repository-level overrides still come from `.pr_agent.toml` on the Git provider (see [Configuration Options](./configuration_options.md#local-configuration-file)); the local `git` provider does not load `.pr_agent.toml` automatically.
+
+To keep your CLI settings outside the PR-Agent package (especially with a `pip` install), pass a TOML file with `--extra_config_url /path/to/pr-agent-local.toml`; that file may contain both configuration and secrets. Environment variables are another option: use `<SECTION>__<KEY>` (for example `OPENAI__KEY`, `GOOGLE_AI_STUDIO__GEMINI_API_KEY`, or `CONFIG__GIT_PROVIDER=local`), which is valid in shells where names containing `.` are not.
 Examples of invoking the different commands via the CLI:
 
 - **Review**:       `python -m pr_agent.cli --pr_url=<pr_url>  review`
@@ -20,15 +22,16 @@ The commands above assume the `pr_agent` package is importable — use the venv 
 
 **Notes:**
 
-1. In addition to editing your local configuration file, you can also change repository-configurable values by adding them to the command line:
+1. In addition to editing your configuration file, you can change repository-configurable values with `--<section>.<key>=<value>` options. These options work before or after the command name:
 
    ```
-   python -m pr_agent.cli --pr_url=<pr_url>  review --pr_reviewer.extra_instructions='"focus on the file: ..."'
+   python -m pr_agent.cli --config.model="gemini/gemini-3.8-flash" --pr_url=<pr_url> review
+   python -m pr_agent.cli --pr_url=<pr_url> review --pr_reviewer.extra_instructions='"focus on the file: ..."'
    ```
 
-   Host-controlled values, including provider authentication, TLS, and endpoint settings, are rejected in command arguments. See [Configuration Options](./configuration_options.md#local-configuration-file) for details.
+   Host-controlled values, including provider authentication, TLS, and endpoint settings, are rejected in command arguments; use a host configuration file or environment variables instead. See [Configuration Options](./configuration_options.md#local-configuration-file) for details.
 
-2. You can print results locally, without publishing them, by setting in `configuration.toml`:
+2. You can print results locally, without publishing them, by setting in your configuration file (for example `pr_agent/settings/configuration.toml` in a source checkout, or a file passed with `--extra_config_url`):
 
    ```
    [config]
@@ -38,7 +41,7 @@ The commands above assume the `pr_agent` package is importable — use the venv 
 
    This is useful for debugging or experimenting with different commands.
 
-3. **git provider**: The [git_provider](https://github.com/the-pr-agent/pr-agent/blob/main/pr_agent/settings/configuration.toml) field in a configuration file determines the GIT provider that will be used by PR-Agent. Currently, the following providers are supported:
+3. **git provider**: The [git_provider](https://github.com/the-pr-agent/pr-agent/blob/main/pr_agent/settings/configuration.toml) field (`config.git_provider` in a configuration file, or `CONFIG__GIT_PROVIDER` in the environment) determines the GIT provider that will be used by PR-Agent. Currently, the following providers are supported:
    `github` **(default)**, `gitlab`, `bitbucket`, `bitbucket_server`, `azure`, `codecommit`, `local`, `gerrit`, `gitea`, and `plain-diff`.
 
 4. A failed request returns a non-zero process status, so scripts and CI jobs can detect it. The installed `pr-agent` command, `python -m pr_agent.cli`, and the customizable pip script exit with status 1 when the request fails or a command records a failure even though it returns successfully (for example, when no model produced a prediction). In the latter case, the CLI logs a warning explaining the non-zero exit.
@@ -246,10 +249,10 @@ Specifically, start by setting the following environment variables:
       env:
         OPENAI_KEY: ${{ secrets.OPENAI_KEY }} # Make sure to add your OpenAI key to your repo secrets
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # Make sure to add your GitHub token to your repo secrets
-        github_action_config.auto_review: "true" # enable\disable auto review
-        github_action_config.auto_describe: "true" # enable\disable auto describe
-        github_action_config.auto_improve: "true" # enable\disable auto improve
-        github_action_config.pr_actions: '["opened", "reopened", "ready_for_review", "review_requested"]'
+        github_action_config__auto_review: "true" # enable\disable auto review
+        github_action_config__auto_describe: "true" # enable\disable auto describe
+        github_action_config__auto_improve: "true" # enable\disable auto improve
+        github_action_config__pr_actions: '["opened", "reopened", "ready_for_review", "review_requested"]'
 ```
 
 `github_action_config.auto_review`, `github_action_config.auto_describe` and `github_action_config.auto_improve` are used to enable/disable automatic commands that run when a new PR is opened.
@@ -292,9 +295,9 @@ on:
     types: [submitted]
 
 env:
-  github_action_config.review_states: '["changes_requested"]'
-  github_action_config.review_author_types: '["User"]'
-  github_action_config.review_commands: '["/review"]'
+  github_action_config__review_states: '["changes_requested"]'
+  github_action_config__review_author_types: '["User"]'
+  github_action_config__review_commands: '["/review"]'
 ```
 
 #### Output and Check Run settings
@@ -337,13 +340,14 @@ For detailed step-by-step examples of configuring different models (Gemini, Clau
 **Common Model Configuration Patterns:**
 
 - **OpenAI**: Set `config.model: "<openai-model>"` and `OPENAI_KEY`
-- **Gemini**: Set `config.model` to a `gemini/` model ID and `GOOGLE_AI_STUDIO.GEMINI_API_KEY` (no `OPENAI_KEY` needed)
-- **Claude**: Set `config.model` to an `anthropic/` model ID and `ANTHROPIC.KEY` (no `OPENAI_KEY` needed)
-- **Azure OpenAI**: Set `OPENAI.API_TYPE: "azure"`, `OPENAI.API_BASE`, and `OPENAI.DEPLOYMENT_ID`
-- **Local Models**: Set `config.model: "ollama/model-name"` and `OLLAMA.API_BASE`
+- **Gemini**: Set `config.model` to a `gemini/` model ID and `GOOGLE_AI_STUDIO__GEMINI_API_KEY` (no `OPENAI_KEY` needed)
+- **Claude**: Set `config.model` to an `anthropic/` model ID and `ANTHROPIC__KEY` (no `OPENAI_KEY` needed)
+- **Azure OpenAI**: Set `OPENAI__API_TYPE: "azure"`, `OPENAI__API_BASE`, and `OPENAI__DEPLOYMENT_ID`
+- **Local Models**: Set `config.model: "ollama/model-name"` and `OLLAMA__API_BASE`
 
 **Environment Variable Format:**
-- Use dots (`.`) to separate sections and keys: `config.model`, `pr_reviewer.extra_instructions`
+- In configuration files and command arguments, use dots (`.`) to separate sections and keys: `config.model`, `pr_reviewer.extra_instructions`
+- In environment variables, use a double underscore (`__`) between the section and key: `CONFIG__MODEL`, `PR_REVIEWER__EXTRA_INSTRUCTIONS`
 - Boolean values as strings: `"true"` or `"false"`
 - Arrays as JSON strings: `'["item1", "item2"]'`
 
