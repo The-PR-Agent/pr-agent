@@ -510,3 +510,23 @@ class TestExtendPatchZeroLengthHunks:
         actual = extend_patch(self.ORIGINAL, '@@ -6,0 +7 @@\n+X', patch_extra_lines_before=0,
                               patch_extra_lines_after=2, filename='f.py', new_file_str=new_file)
         assert actual == '\n@@ -6,0 +7,1 @@ \n+X'
+
+    def test_following_pure_insertion_keeps_trailing_context(self, monkeypatch):
+        monkeypatch.setitem(get_settings(use_context=False).config, "allow_dynamic_context", False)
+        original = 'line1\nline2\nline3\nline4\nline5'
+        patch = ('@@ -2,1 +2,1 @@\n-line2\n+new_line2\n'
+                 '@@ -4,0 +5,1 @@\n+inserted')
+        actual = extend_patch(original, patch, patch_extra_lines_before=0,
+                              patch_extra_lines_after=2, filename='f.py')
+        assert actual == ('\n@@ -2,3 +2,3 @@ \n-line2\n+new_line2\n line3\n line4'
+                          '\n\n@@ -5,1 +5,2 @@ \n+inserted\n line5')
+
+    def test_following_replacement_keeps_trailing_context(self, monkeypatch):
+        monkeypatch.setitem(get_settings(use_context=False).config, "allow_dynamic_context", False)
+        original = 'line1\nline2\nline3\nline4\nline5'
+        patch = ('@@ -2,1 +2,1 @@\n-line2\n+new_line2\n'
+                 '@@ -5,1 +5,1 @@\n-line5\n+new_line5')
+        actual = extend_patch(original, patch, patch_extra_lines_before=0,
+                              patch_extra_lines_after=2, filename='f.py')
+        assert actual == ('\n@@ -2,3 +2,3 @@ \n-line2\n+new_line2\n line3\n line4'
+                          '\n\n@@ -5,1 +5,1 @@ \n-line5\n+new_line5')
