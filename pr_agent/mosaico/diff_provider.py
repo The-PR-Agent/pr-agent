@@ -30,9 +30,13 @@ class _PullRequestMimic:
 
 # git C-quotes a path (core.quotePath) holding '"', '\\', control or non-ASCII bytes.
 _QUOTED_PATH = r'"(?:[^"\\]|\\.)*"'
-_DIFF_GIT_RE = re.compile(rf'^diff --git (?P<a>{_QUOTED_PATH}|a/.+?) (?P<b>{_QUOTED_PATH}|b/.+)$')
+_DIFF_GIT_PREFIX = "diff --git "
+_DIFF_GIT_RE = re.compile(
+    rf'^diff --git (?P<a>{_QUOTED_PATH}|a/.+?|\S+) (?P<b>{_QUOTED_PATH}|b/.+|\S+)$'
+)
 _C_ESCAPE_RE = re.compile(rb'\\([0-7]{3}|.)')
 _C_ESCAPES = {b"a": b"\a", b"b": b"\b", b"t": b"\t", b"n": b"\n", b"v": b"\v", b"f": b"\f", b"r": b"\r"}
+_KNOWN_PREFIXES = ("a/", "b/", "i/", "w/", "c/", "o/")
 
 
 def _unquote_git_path(path: str) -> str:
@@ -46,31 +50,100 @@ def _unquote_git_path(path: str) -> str:
     return _C_ESCAPE_RE.sub(decode, path[1:-1].encode()).decode(errors="replace")
 
 
-def _normalize_file_header_path(path: str) -> str:
+def _clean_file_header_path(raw: str) -> str:
     # git appends a tab to ---/+++ paths that contain a space
-    path = _unquote_git_path(path.rstrip("\t"))
+    return _unquote_git_path(raw.rstrip("\t"))
+
+
+def _strip_known_prefix(path: str) -> str:
+    for prefix in _KNOWN_PREFIXES:
+        if path.startswith(prefix):
+            return path[len(prefix):]
+    return path
+
+
+def _infer_prefixes(a: str, b: str) -> tuple[str, str] | None:
+    """Infer source/destination prefixes when both paths share a path suffix."""
+    i, j = len(a), len(b)
+    while i > 0 and j > 0 and a[i - 1] == b[j - 1]:
+        i -= 1
+        j -= 1
+    if i == len(a):
+        return None
+    while not ((i == 0 or a[i - 1] == "/") and (j == 0 or b[j - 1] == "/")):
+        i += 1
+        j += 1
+        if i >= len(a) or j >= len(b):
+            return None
+    return a[:i], b[:j]
+
+
+def _parse_git_header(header: str) -> tuple[str, str, str | None, str | None] | None:
+    if not header.startswith(_DIFF_GIT_PREFIX):
+        return None
+    m = _DIFF_GIT_RE.match(header)
+    regex_candidate = None
+    if m:
+        raw_a = _unquote_git_path(m.group("a"))
+        raw_b = _unquote_git_path(m.group("b"))
+        inferred = _infer_prefixes(raw_a, raw_b)
+        if inferred is None:
+            regex_candidate = (None, raw_a, raw_b, None, None)
+        else:
+            regex_candidate = (len(inferred[0]) + len(inferred[1]), raw_a, raw_b, inferred[0], inferred[1])
+    splitter_candidate = None
+    if '"' not in header:
+        body = header[len(_DIFF_GIT_PREFIX):]
+        best = None
+        for idx, ch in enumerate(body):
+            if ch != " ":
+                continue
+            left, right = body[:idx], body[idx + 1:]
+            if not left or not right:
+                continue
+            inferred = _infer_prefixes(left, right)
+            if inferred is None:
+                continue
+            score = len(inferred[0]) + len(inferred[1])
+            if best is None or score < best[0]:
+                best = (score, left, right, inferred[0], inferred[1])
+        splitter_candidate = best
+    if regex_candidate is not None and splitter_candidate is not None:
+        if regex_candidate[0] is None or splitter_candidate[0] < regex_candidate[0]:
+            return splitter_candidate[1:]
+        return regex_candidate[1:]
+    if regex_candidate is not None:
+        return regex_candidate[1:]
+    if splitter_candidate is not None:
+        return splitter_candidate[1:]
+    return None
+
+
+def _normalize_path(raw: str, prefix: str | None) -> str:
+    path = _clean_file_header_path(raw)
     if path == "/dev/null":
         return ""
-    if path.startswith(("a/", "b/")):
-        return path[2:]
-    return path
+    if prefix is not None:
+        return path.removeprefix(prefix)
+    return _strip_known_prefix(path)
 
 
 def parse_unified_diff(diff_text: str) -> list[FilePatchInfo]:
     """Parse a supplied unified diff (git format) into a list of FilePatchInfo.
 
-    Splits on ``diff --git a/<f> b/<f>`` headers; per file: filename = the b/ path,
-    patch = that file's hunk body, edit_type inferred from new/deleted/rename file
-    modes, and head/base file content reconstructed best-effort from +/-/context
-    lines. File paths are taken from the ``---``/``+++`` headers when present, since
-    those headers do not ambiguously split paths containing `` b/``. Degrades
-    gracefully: a blob with no ``diff --git`` header yields []."""
+    Splits on ``diff --git`` headers independent of the configured path prefixes;
+    per file: filename = the b/ path, patch = that file's hunk body, edit_type
+    inferred from new/deleted/rename file modes, and head/base file content
+    reconstructed best-effort from +/-/context lines. File paths are taken from
+    the ``---``/``+++`` headers when present, since those headers do not
+    ambiguously split paths containing `` b/``. Degrades gracefully: a blob with
+    no ``diff --git`` header yields []."""
     if not diff_text or not isinstance(diff_text, str):
         return []
 
     lines = list(io.StringIO(diff_text, newline="\n"))
     # Find the start index of each "diff --git" section.
-    starts = [i for i, ln in enumerate(lines) if _DIFF_GIT_RE.match(ln.rstrip("\r\n"))]
+    starts = [i for i, ln in enumerate(lines) if ln.startswith(_DIFF_GIT_PREFIX)]
     if not starts:
         return []
     starts.append(len(lines))
@@ -79,9 +152,17 @@ def parse_unified_diff(diff_text: str) -> list[FilePatchInfo]:
     for idx in range(len(starts) - 1):
         section = lines[starts[idx]:starts[idx + 1]]
         header = section[0].rstrip("\r\n")
-        m = _DIFF_GIT_RE.match(header)
-        a_path = _normalize_file_header_path(m.group("a")) if m else ""
-        b_path = _normalize_file_header_path(m.group("b")) if m else ""
+        parsed_header = _parse_git_header(header)
+        a_path = b_path = ""
+        src_prefix = dst_prefix = None
+        if parsed_header is not None:
+            raw_a, raw_b, src_prefix, dst_prefix = parsed_header
+            if src_prefix is not None:
+                a_path = raw_a.removeprefix(src_prefix)
+                b_path = raw_b.removeprefix(dst_prefix)
+            else:
+                a_path = _strip_known_prefix(raw_a)
+                b_path = _strip_known_prefix(raw_b)
         # Split at the midpoint instead of searching ambiguous " b/" substrings.
         if header.startswith("diff --git a/"):
             rest = header[len("diff --git a/"):]
@@ -93,14 +174,17 @@ def parse_unified_diff(diff_text: str) -> list[FilePatchInfo]:
 
         edit_type = EDIT_TYPE.MODIFIED
         old_filename = None
+        rename_to = None
+        minus_raw = None
+        plus_raw = None
         for ln in section[1:]:
             s = ln.rstrip("\r\n")
             if s.startswith("@@"):
                 break
             if s.startswith("--- "):
-                a_path = _normalize_file_header_path(s[4:])
+                minus_raw = s[4:]
             elif s.startswith("+++ "):
-                b_path = _normalize_file_header_path(s[4:])
+                plus_raw = s[4:]
             if s.startswith("new file mode"):
                 edit_type = EDIT_TYPE.ADDED
             elif s.startswith("deleted file mode"):
@@ -111,7 +195,20 @@ def parse_unified_diff(diff_text: str) -> list[FilePatchInfo]:
             elif s.startswith("rename to "):
                 edit_type = EDIT_TYPE.RENAMED
                 # The diff header is ambiguous when paths contain " b/".
-                b_path = _unquote_git_path(s[len("rename to "):])
+                rename_to = _unquote_git_path(s[len("rename to "):])
+        if src_prefix is None and minus_raw is not None and plus_raw is not None:
+            minus_clean = _clean_file_header_path(minus_raw)
+            plus_clean = _clean_file_header_path(plus_raw)
+            if minus_clean != "/dev/null" and plus_clean != "/dev/null":
+                inferred = _infer_prefixes(minus_clean, plus_clean)
+                if inferred is not None:
+                    src_prefix, dst_prefix = inferred
+        if minus_raw is not None:
+            a_path = _normalize_path(minus_raw, src_prefix)
+        if plus_raw is not None:
+            b_path = _normalize_path(plus_raw, dst_prefix)
+        if rename_to is not None:
+            b_path = rename_to
         if (
             edit_type not in (EDIT_TYPE.ADDED, EDIT_TYPE.DELETED)
             and a_path != b_path
