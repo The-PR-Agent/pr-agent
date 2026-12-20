@@ -6,7 +6,8 @@ from github import GithubException
 from gitlab import GitlabCreateError
 
 from pr_agent.algo import inline_comment_dedup as d
-from pr_agent.algo.types import FilePatchInfo
+from pr_agent.algo.types import EDIT_TYPE, FilePatchInfo
+from pr_agent.commands.pr_add_docs import PRAddDocs
 from pr_agent.commands.pr_reviewer import PRReviewer
 from pr_agent.git_providers.azuredevops_provider import AzureDevopsProvider
 from pr_agent.git_providers.github_provider import GithubProvider
@@ -281,6 +282,90 @@ def test_github_flag_off_publishes_unmarked():
     published = p.pr.create_review.call_args.kwargs["comments"]
     assert len(published) == 1
     assert "pr-agent-dedup" not in published[0]["body"]
+
+
+_ADD_DOCS_SOURCE = """import json
+
+class JsonEncoder:
+    def serialize(self, record: dict[str, str]) -> bytes:
+        return json.dumps(record).encode()
+
+class FormEncoder:
+    def serialize(self, record: dict[str, str]) -> bytes:
+        from urllib.parse import urlencode
+        return urlencode(record).encode()
+"""
+_ADD_DOCS_PATCH = (
+    "@@ -0,0 +1,10 @@\n"
+    + "".join(f"+{line}\n" for line in _ADD_DOCS_SOURCE.splitlines())
+)
+_ADD_DOCS_DOCS = {
+    4: '"""Encode the record as JSON."""',
+    8: '"""Encode the record as form data."""',
+}
+
+
+def _github_add_docs_provider(existing_bodies):
+    p = _gh_provider(list(existing_bodies))
+    p.diff_files = [FilePatchInfo(
+        base_file="",
+        head_file=_ADD_DOCS_SOURCE,
+        patch=_ADD_DOCS_PATCH,
+        filename="encoders.py",
+        edit_type=EDIT_TYPE.ADDED,
+        head_file_is_complete=True,
+    )]
+    p.get_diff_files = MagicMock(return_value=p.diff_files)
+    return p
+
+
+def _run_add_docs(existing_bodies, lines):
+    p = _github_add_docs_provider(existing_bodies)
+    command = PRAddDocs.__new__(PRAddDocs)
+    command.git_provider = p
+    command.diff_files = None
+    gs = _patch_flag(True)
+    try:
+        assert command.push_inline_docs({"Code Documentation": [
+            {
+                "relevant file": "encoders.py",
+                "relevant line": line,
+                "doc placement": "after",
+                "documentation": _ADD_DOCS_DOCS[line],
+            }
+            for line in lines
+        ]}) is True
+    finally:
+        gs.stop()
+    posted = [
+        comment
+        for call in p.pr.create_review.call_args_list
+        for comment in call.kwargs["comments"]
+    ]
+    for comment in posted:
+        assert _ADD_DOCS_DOCS[comment["line"]] in comment["body"]
+    return posted
+
+
+def test_github_add_docs_keeps_distinct_suggestions_with_identical_prefix_and_signatures():
+    posted = _run_add_docs([], [4, 8])
+
+    assert [comment["line"] for comment in posted] == [4, 8]
+
+
+def test_github_add_docs_cross_run_dedup_keeps_unpublished_distinct_suggestion():
+    history = []
+
+    first = _run_add_docs(history, [4])
+    assert [comment["line"] for comment in first] == [4]
+    history.extend(comment["body"] for comment in first)
+
+    second = _run_add_docs(history, [8])
+    assert [comment["line"] for comment in second] == [8]
+    history.extend(comment["body"] for comment in second)
+
+    third = _run_add_docs(history, [4, 8])
+    assert [comment["line"] for comment in third] == []
 
 
 def test_github_comment_reads_include_existing_and_only_successful_new_bodies():
@@ -663,26 +748,18 @@ def test_github_preserves_body_fingerprint_when_hunk_validation_rewrites_body():
         '    """Handle the incoming request."""\n'
         "```"
     )
-    body_fp = d.body_fingerprint("a.py", None, original_body)
-    code_fp = d.code_fingerprint("a.py", None, original_body)
-    p = _gh_provider([f"earlier run\n\n{d.build_markers(body_fp, code_fp)}"])
-    rerun_body = (
-        "**Suggestion:** Proposed documentation\n"
-        "```suggestion\n"
-        "def handle_request(request: Request) -> Response:\n"
-        '    """Process the incoming request."""\n'
-        "```"
-    )
+    body_fp = d.full_body_fingerprint("a.py", None, original_body)
+    p = _gh_provider([f"earlier run\n\n{d.build_markers(body_fp, None)}"])
+    rerun_body = original_body
     rewritten_body = (
         "**Suggestion:** Proposed documentation\n\n"
         "<details><summary>New proposed code:</summary>\n\n"
         "```diff\n"
         " def handle_request(request: Request) -> Response:\n"
-        '+    """Process the incoming request."""\n'
+        '+    """Handle the incoming request."""\n'
         "```\n\n</details>"
     )
-    assert d.body_fingerprint("a.py", None, rewritten_body) != body_fp
-    assert d.code_fingerprint("a.py", None, rerun_body) != code_fp
+    assert d.full_body_fingerprint("a.py", None, rewritten_body) != body_fp
 
     def _replace_with_diff(suggestions):
         transformed = suggestions[0].copy()
@@ -717,7 +794,7 @@ def test_github_preserves_body_fingerprint_when_oversized_suggestion_is_trimmed(
         + ("    assert payload is not None\n" * 5)
         + "```"
     )
-    expected_fp = d.body_fingerprint("a.py", None, oversized_body)
+    expected_fp = d.full_body_fingerprint("a.py", None, oversized_body)
     gs = _patch_flag(True)
     try:
         assert p.publish_code_suggestions([{
@@ -1218,14 +1295,14 @@ def test_github_422_fallback_records_embedded_fingerprints():
         "**Suggestion:** keep valid\n```suggestion\ny = 2\n```\n"
         "<!-- pr-agent-key-issue-location: 0123456789ab -->"
     )
-    verified_body_fp = d.body_fingerprint("a.py", None, verified_orig)
+    verified_body_fp = d.full_body_fingerprint("a.py", None, verified_orig)
     verified_code_fp = d.code_fingerprint("a.py", None, verified_orig)
 
     invalid_orig = (
         "**Suggestion:** use the helper\n```suggestion\nx = 1\n```\n"
         + ("extra context " * 12)
     )
-    invalid_body_fp = d.body_fingerprint("a.py", None, invalid_orig)
+    invalid_body_fp = d.full_body_fingerprint("a.py", None, invalid_orig)
     invalid_code_fp = d.code_fingerprint("a.py", None, invalid_orig)
 
     p = _gh_provider([])
@@ -1253,7 +1330,7 @@ def test_github_422_fallback_records_embedded_fingerprints():
         gs.stop()
 
     fixed_body = p.pr.create_review.call_args_list[2].kwargs["comments"][0]["body"]
-    repaired_body_fp = d.body_fingerprint("a.py", None, fixed_body)
+    repaired_body_fp = d.full_body_fingerprint("a.py", None, fixed_body)
     assert repaired_body_fp != invalid_body_fp
     assert not same_run_store.seen(repaired_body_fp)
 

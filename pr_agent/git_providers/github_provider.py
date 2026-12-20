@@ -38,10 +38,10 @@ from ..algo.git_patch_processing import count_patch_lines, extract_hunk_headers,
 from ..algo.inline_comment_dedup import (
     KEY_ISSUE_LOCATION_MARKER_RE,
     TEXT_FIX_INFO,
-    body_fingerprint,
     body_with_carried_markers,
     body_with_markers,
     code_fingerprint,
+    full_body_fingerprint,
     get_inline_comment_store,
     strip_markers,
 )
@@ -1418,7 +1418,7 @@ class GithubProvider(GitProvider):
                     # GitHub committable comments are anchored by diff position, which
                     # shifts as the PR gains commits; anchor the fingerprint on the file
                     # path and comment content instead so it stays stable across runs.
-                    body_fp = comment.get(dedup_body_fp_key) or body_fingerprint(path, None, body)
+                    body_fp = comment.get(dedup_body_fp_key) or full_body_fingerprint(path, None, body)
                     code_fp = comment.get(dedup_code_fp_key) or code_fingerprint(path, None, body)
                 recorded_fps = [fp for fp in (body_fp, code_fp) if fp]
                 # A fallback re-publish (disable_fallback=True) is for a comment
@@ -1867,7 +1867,7 @@ class GithubProvider(GitProvider):
                 continue
             relevant_file = suggestion.get("relevant_file", "")
             body = suggestion.get("body", "")
-            suggestion["_dedup_body_fp"] = body_fingerprint(relevant_file, None, body)
+            suggestion["_dedup_body_fp"] = full_body_fingerprint(relevant_file, None, body)
             suggestion["_dedup_code_fp"] = code_fingerprint(relevant_file, None, body)
         if getattr(getattr(self, "incremental", None), "head_sha", None):
             return code_suggestions_with_fingerprints
