@@ -60,6 +60,8 @@ REPO_HOST_ONLY_KEYS_BY_SECTION = {
         "agent_login", "deployment_type", "polling_repositories",
         "seconds_between_requests", "seconds_between_writes", "api_retries", "ratelimit_retries",
     }),
+    # Only the workflow operator can opt out of the Action's comment authorization gate.
+    "github_action_config": frozenset({"allow_comment_commands_without_write_access"}),
     # The trusted Host may disable the App-mode override, but repository files
     # must not switch authentication away from the verified installation.
     "github_app": frozenset({"override_deployment_type"}),
