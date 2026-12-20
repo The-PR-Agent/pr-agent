@@ -72,6 +72,7 @@ from pr_agent.algo.prompt_fragments import render_diff_hunk_format
 from pr_agent.algo.repo_context import build_repo_context
 from pr_agent.algo.review_finding_state import (
     append_review_state,
+    normalize_finding,
     normalize_findings,
     parse_review_state,
     reconcile_review_findings,
@@ -2649,8 +2650,12 @@ class PRReviewer:
                 if comment is None:
                     remaining_issues.append(issue)
                     continue
-                fingerprint = key_issue_fingerprint(comment["relevant_file"], finding.rendered_body)
-                if store.seen(fingerprint):
+                # The state normalises the body before fingerprinting it, so the comment marker must
+                # carry that same id. The raw id is still checked to recognise comments posted before
+                # this normalisation existed.
+                fingerprint = normalize_finding(finding)["finding_id"]
+                raw_fingerprint = key_issue_fingerprint(comment["relevant_file"], finding.rendered_body)
+                if store.seen(fingerprint) or store.seen(raw_fingerprint):
                     published += 1
                     continue
                 location_fingerprint = key_issue_location_fingerprint(
