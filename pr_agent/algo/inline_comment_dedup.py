@@ -13,8 +13,8 @@ Two fingerprints are computed per comment and matched with OR semantics:
 
 - Body fingerprint: SHA-256 over (relevant_file, anchor line, normalised
   body). The category/importance tag and the ``**Suggestion:**`` lead are
-  stripped and whitespace is collapsed first. The default compares the first
-  80 characters; providers may compare the complete body.
+  stripped first, then formatting whitespace is collapsed while preserving
+  line structure, indentation, and quoted string contents.
 - Code fingerprint: SHA-256 over (relevant_file, anchor line, normalised
   contents of the first ```suggestion fenced block). Returns None when the
   body has no suggestion block, in which case matching falls back to the
@@ -59,8 +59,132 @@ TEXT_FIX_INFO = "text fix"
 
 _LEAD_RE = re.compile(r"^\*\*Suggestion:\*\*\s*", re.IGNORECASE)
 _TAG_RE = re.compile(r"\[[^\]]+?,\s*importance:\s*\d+\]", re.IGNORECASE)
-_WS_RE = re.compile(r"\s+")
 _DIFF_OPEN_RE = re.compile(r"^ {0,3}(`{3,})diff[^\n]*\n", re.MULTILINE)
+_HORIZONTAL_WS = " \t\f\v"
+
+
+def _is_word_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def _starts_prefixed_string(text: str, index: int) -> bool:
+    end = index
+    while end > 0 and index - end < 2 and text[end - 1].lower() in "rbuf":
+        end -= 1
+    return end < index and (end == 0 or not _is_word_char(text[end - 1]))
+
+
+def _normalise_whitespace(text: str) -> str:
+    """Collapse formatting whitespace without flattening code structure.
+
+    Line boundaries, leading indentation, and whitespace inside quoted string
+    literals are kept because they can change behaviour or literal content.
+    Other horizontal whitespace runs collapse to one space, blank lines are
+    dropped, and line endings are normalised to ``\\n``.
+    """
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    out: list[str] = []
+    indent: list[str] = []
+    line_start = True
+    pending_space = False
+    quote: str | None = None
+    triple = False
+    line_comment = False
+    i = 0
+    n = len(text)
+
+    def emit_char(ch: str) -> None:
+        nonlocal line_start, pending_space
+        if line_start:
+            if indent:
+                out.extend(indent)
+                indent.clear()
+            line_start = False
+        elif pending_space:
+            out.append(" ")
+            pending_space = False
+        out.append(ch)
+
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            if ch == "\\" and i + 1 < n:
+                out.append(ch)
+                out.append(text[i + 1])
+                i += 2
+            elif triple and text.startswith(quote * 3, i):
+                out.append(quote * 3)
+                i += 3
+                quote = None
+                triple = False
+            elif not triple and ch == quote:
+                out.append(ch)
+                i += 1
+                quote = None
+            else:
+                out.append(ch)
+                i += 1
+            continue
+        if line_comment:
+            if ch == "\n":
+                line_comment = False
+                if out and out[-1] != "\n":
+                    out.append("\n")
+                line_start = True
+                pending_space = False
+            elif ch in _HORIZONTAL_WS:
+                pending_space = True
+            else:
+                emit_char(ch)
+            i += 1
+            continue
+        if ch == "\n":
+            indent.clear()
+            pending_space = False
+            if out and out[-1] != "\n":
+                out.append("\n")
+            line_start = True
+            i += 1
+            continue
+        if ch in _HORIZONTAL_WS:
+            if line_start:
+                indent.append(ch)
+            else:
+                pending_space = True
+            i += 1
+            continue
+        if ch == "#":
+            emit_char(ch)
+            line_comment = True
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            if ch == "'" and i > 0 and _is_word_char(text[i - 1]) and not _starts_prefixed_string(text, i):
+                emit_char(ch)
+                i += 1
+                continue
+            if line_start:
+                if indent:
+                    out.extend(indent)
+                    indent.clear()
+                line_start = False
+            elif pending_space:
+                out.append(" ")
+                pending_space = False
+            if ch != "`" and text.startswith(ch * 3, i):
+                out.append(ch * 3)
+                quote = ch
+                triple = True
+                i += 3
+            else:
+                out.append(ch)
+                quote = ch
+                triple = False
+                i += 1
+            continue
+        emit_char(ch)
+        i += 1
+    return "".join(out).strip("\n")
 
 
 def has_marker(body: str) -> bool:
@@ -100,7 +224,7 @@ def strip_markers(body: str) -> str:
 def _body_fingerprint(relevant_file: str, target_line_no, body: str, max_chars: int | None) -> str:
     normalised = _LEAD_RE.sub("", _strip_markers(body))
     normalised = _TAG_RE.sub("", normalised)
-    normalised = _WS_RE.sub(" ", normalised).strip().lower()
+    normalised = _normalise_whitespace(normalised).lower()
     if max_chars is not None:
         normalised = normalised[:max_chars]
     key = f"{relevant_file}|{target_line_no}|{normalised}"
@@ -108,7 +232,7 @@ def _body_fingerprint(relevant_file: str, target_line_no, body: str, max_chars: 
 
 
 def body_fingerprint(relevant_file: str, target_line_no, body: str) -> str:
-    return _body_fingerprint(relevant_file, target_line_no, body, 80)
+    return _body_fingerprint(relevant_file, target_line_no, body, None)
 
 
 def full_body_fingerprint(relevant_file: str, target_line_no, body: str) -> str:
@@ -131,7 +255,7 @@ def code_fingerprint(relevant_file: str, target_line_no, body: str) -> str | Non
         return None
     # Do not lower-case: code is case-sensitive, so case-only differences
     # must produce distinct fingerprints.
-    code = _WS_RE.sub(" ", code).strip()
+    code = _normalise_whitespace(code)
     if not code:
         return None
     key = f"{relevant_file}|{target_line_no}|code|{code}"
