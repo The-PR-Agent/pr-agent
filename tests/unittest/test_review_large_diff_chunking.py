@@ -590,12 +590,16 @@ async def test_chunked_review_caps_findings_to_the_configured_limit(chunking_ena
 
 
 @pytest.mark.asyncio
-async def test_a_capped_chunked_review_does_not_resolve_earlier_findings(chunking_enabled):
-    """A finding cut by the limit is left out, not absent, so resolution must stay off."""
+@pytest.mark.parametrize(("first", "second", "complete"), [
+    pytest.param(_findings_chunk("a", 3), _findings_chunk("b", 3), False, id="capped"),
+    pytest.param(_findings_chunk("a", 1), "review:\n  security_concerns: No", False, id="missing-list"),
+    pytest.param(_findings_chunk("a", 1), "review:\n  key_issues_to_review: null", False, id="null-list"),
+    pytest.param(_findings_chunk("a", 1), "review:\n  key_issues_to_review: []", True, id="empty-list"),
+])
+async def test_only_complete_chunked_reviews_resolve_earlier_findings(chunking_enabled, first, second, complete):
     get_settings().set("pr_reviewer.num_max_findings", 3)
     reviewer = _make_reviewer()
-    reviewer._get_prediction = AsyncMock(
-        side_effect=[_findings_chunk("a", 3), _findings_chunk("b", 3)])
+    reviewer._get_prediction = AsyncMock(side_effect=[first, second])
 
     with (
         patch("pr_agent.commands.pr_reviewer.get_pr_diff", return_value=("diff", ["b.py"])),
@@ -618,8 +622,10 @@ async def test_a_capped_chunked_review_does_not_resolve_earlier_findings(chunkin
     reviewer._prepare_review_finding_state(reviewer.prediction_data)
 
     state = reviewer._review_state_result.state
-    assert state["last_run"]["complete"] is False
-    assert next(f for f in state["findings"] if f["path"] == "fixed.py")["state"] == "ACTIVE"
+    assert state["last_run"]["complete"] is complete
+    states = {finding["path"]: finding["state"] for finding in state["findings"]}
+    assert states["a0.py"] == "ACTIVE"
+    assert states["fixed.py"] == ("RESOLVED" if complete else "ACTIVE")
 
 
 @pytest.mark.asyncio
