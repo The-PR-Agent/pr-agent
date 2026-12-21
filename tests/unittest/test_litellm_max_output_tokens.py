@@ -146,6 +146,44 @@ class TestMaxOutputTokens:
         assert exposed_limit == 16000
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("model", "expected"),
+        [
+            ("sarvam/sarvam-105b", 16384),
+            ("sarvam/sarvam-105b-conversations", 8192),
+            ("sarvam/glm5.3", 32768),
+            ("sarvam/deepseekv4.1-flash-1214", 32768),
+            ("sarvam/qwen38-27b", 32768),
+        ],
+    )
+    async def test_sarvam_default_cap_is_sent(self, monkeypatch, model, expected):
+        kwargs, exposed_limit = await _run(monkeypatch, model, {})
+
+        assert kwargs["max_tokens"] == expected
+        assert exposed_limit == expected
+
+    @pytest.mark.asyncio
+    async def test_sarvam_user_cap_wins(self, monkeypatch):
+        kwargs, exposed_limit = await _run(
+            monkeypatch, "sarvam/glm5.3", {"max_output_tokens": 8000}
+        )
+
+        assert kwargs["max_tokens"] == 8000
+        assert exposed_limit == 8000
+
+    @pytest.mark.asyncio
+    async def test_sarvam_reasoning_effort_is_sent_without_litellm_metadata(self, monkeypatch):
+        kwargs, _ = await _run(monkeypatch, "sarvam/glm5.3", {})
+
+        assert kwargs["reasoning_effort"] == "high"
+
+    @pytest.mark.asyncio
+    async def test_sarvam_conversations_gets_no_reasoning_effort(self, monkeypatch):
+        kwargs, _ = await _run(monkeypatch, "sarvam/sarvam-105b-conversations", {})
+
+        assert "reasoning_effort" not in kwargs
+
+    @pytest.mark.asyncio
     async def test_extended_thinking_limit_stays_authoritative(self, monkeypatch):
         kwargs, exposed_limit = await _run(monkeypatch, "claude-sonnet-4-6", {
             "max_output_tokens": 16000,

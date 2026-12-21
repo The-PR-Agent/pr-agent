@@ -1176,6 +1176,8 @@ class TestGetMaxTokens:
             ("sarvam/gemma4", 262144),
             ("sarvam/deepseekv4.1-flash-1017", 1048576),
             ("sarvam/deepseekv4.1-flash-1017-interactive", 1048576),
+            ("sarvam/deepseekv4.1-flash-1214", 1048576),
+            ("sarvam/qwen38-27b", 262144),
         ],
     )
     def test_sarvam_model_max_tokens(self, monkeypatch, model, expected):

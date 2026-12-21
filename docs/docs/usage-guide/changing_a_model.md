@@ -765,7 +765,7 @@ and fill up your key
 
 ```toml
 [sarvam] # in .secrets.toml
-key = ...
+key = "..."
 ```
 
 (you can obtain a Sarvam API key from [here](https://indus.sarvam.ai/key-management))
@@ -774,9 +774,11 @@ You can also set the `SARVAM_API_KEY` environment variable instead. The configur
 
 PR-Agent sends Sarvam requests to `https://api.sarvam.ai/v2`, which serves every Sarvam chat model. To use a different endpoint, add `api_base` under `[sarvam]` or set `SARVAM_API_BASE`.
 
-Other available models include `sarvam/sarvam-105b-conversations`, `sarvam/glm5.3`, `sarvam/glm5.3-flash`, `sarvam/gemma4`, `sarvam/deepseekv4.1-flash-1017` and `sarvam/deepseekv4.1-flash-1017-interactive`. See the [model list](https://docs.sarvam.ai/api/token-factory/models) for details.
+Other available models include `sarvam/sarvam-105b-conversations`, `sarvam/glm5.3`, `sarvam/glm5.3-flash`, `sarvam/gemma4`, `sarvam/deepseekv4.1-flash-1017`, `sarvam/deepseekv4.1-flash-1017-interactive`, `sarvam/deepseekv4.1-flash-1214` and `sarvam/qwen38-27b`. See the [model list](https://docs.sarvam.ai/api/token-factory/models) for details.
 
-PR-Agent sends `config.reasoning_effort` to Sarvam models. The GLM models accept only `"low"`, `"high"` and `"max"`, so PR-Agent sends the closest of those (the default `"medium"` becomes `"high"`). See [adjusting the thinking level](https://docs.sarvam.ai/api/token-factory/how-to/adjust-the-models-thinking-level).
+PR-Agent sends `config.reasoning_effort` to reasoning-capable Sarvam models and maps a level the model does not accept to the nearest one. GLM 5.3 accepts only `"low"`, `"high"` and `"max"`; Gemma 4 and DeepSeek accept `"none"`, `"low"`, `"high"` and `"max"`; `sarvam-105b` accepts `"none"`, `"low"`, `"medium"` and `"high"`; `qwen38-27b` only changes with `"none"`. `sarvam-105b-conversations` takes no effort. See [reasoning levels](https://docs.sarvam.ai/api/token-factory/models#reasoning).
+
+PR-Agent sends a per-model `max_tokens` cap when `config.max_output_tokens` is unset: 16,384 for `sarvam-105b`, 8,192 for `sarvam-105b-conversations`, and 32,768 for the other models. The `sarvam-105b` cap matches the Pro plan; Starter keys cap at 4,096, so set `config.max_output_tokens` to 4,096 or lower on Starter.
 
 ### DeepInfra
 

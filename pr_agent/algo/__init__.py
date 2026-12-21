@@ -394,6 +394,8 @@ MAX_TOKENS = {
     'sarvam/gemma4': 262144,
     'sarvam/deepseekv4.1-flash-1017': 1048576,
     'sarvam/deepseekv4.1-flash-1017-interactive': 1048576,
+    'sarvam/deepseekv4.1-flash-1214': 1048576,
+    'sarvam/qwen38-27b': 262144,
     # Provider-prefixed Claude model IDs generated from _CLAUDE_MODEL_FAMILIES
     **_claude_tokens,
 }
