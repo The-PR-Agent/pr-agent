@@ -300,17 +300,29 @@ def check_if_hunk_lines_matches_to_file(i, original_lines, patch_lines, start1):
     """
     is_valid_hunk = True
     try:
-        if i + 1 < len(patch_lines) and patch_lines[i + 1][0] == ' ': # an existing line in the file
-            if patch_lines[i + 1].strip() != original_lines[start1 - 1].strip():
+        original_line_index = start1 - 1
+        for patch_line_index in range(i + 1, len(patch_lines)):
+            line = patch_lines[patch_line_index]
+            if line.startswith('@@'):
+                break
+            if not line or line.startswith(('+', '\\')):
+                continue
+            if line[0] not in (' ', '-'):
+                continue
+            if original_line_index < 0 or original_line_index >= len(original_lines):
+                raise IndexError("hunk line is outside the original file")
+            original_line = original_lines[original_line_index]
+            patch_line = line[1:]
+            if patch_line.rstrip('\r\n') != original_line.rstrip('\r\n'):
                 # check if different encoding is needed
-                original_line = original_lines[start1 - 1].strip()
+                original_line_stripped = original_line.strip()
                 for encoding in ['iso-8859-1', 'latin-1', 'ascii', 'utf-16']:
                     try:
-                        if original_line.encode(encoding).decode().strip() == patch_lines[i + 1].strip():
+                        if original_line_stripped.encode(encoding).decode().strip() == patch_line.strip():
                             get_logger().info(
-                            f"Detected different encoding in hunk header line {start1}, needed encoding: {encoding}"
-                        )
-                            return False # we still want to avoid extending the hunk. But we don't want to log an error
+                                f"Detected different encoding in hunk line {original_line_index + 1}, "
+                                f"needed encoding: {encoding}")
+                            return False  # we still want to avoid extending the hunk. But we don't want to log an error
                     except (UnicodeError, LookupError):
                         # this encoding cannot represent the line, so it is not a match.
                         # Fall through and try the next candidate encoding.
@@ -318,7 +330,10 @@ def check_if_hunk_lines_matches_to_file(i, original_lines, patch_lines, start1):
 
                 is_valid_hunk = False
                 get_logger().info(
-                    f"Invalid hunk in PR, line {start1} in hunk header doesn't match the original file content")
+                    f"Invalid hunk in PR, line {original_line_index + 1} in hunk header doesn't match the original "
+                    "file content")
+                break
+            original_line_index += 1
     except Exception as e:
         # the check itself failed (for example a hunk header pointing past the end of the
         # original file), so the hunk cannot be trusted. Report it as invalid rather than
