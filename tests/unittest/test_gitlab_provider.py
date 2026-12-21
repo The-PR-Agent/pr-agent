@@ -225,6 +225,30 @@ def test_neutralize_gitlab_mentions_stops_a_code_span_at_a_block_boundary(text, 
     assert _neutralize_gitlab_mentions(text) == expected
 
 
+@pytest.mark.parametrize("gap", ["", "\n"])
+def test_neutralize_gitlab_mentions_fence_ends_table_before_inline_code(gap):
+    text = (
+        "| a | b |\n"
+        "| --- | --- |\n"
+        "| 1 | 2 |\n"
+        f"{gap}```\n"
+        "code\n"
+        "```\n"
+        "Run `echo @alice | sort` then ask @bob."
+    )
+    expected = (
+        "| a | b |\n"
+        "| --- | --- |\n"
+        "| 1 | 2 |\n"
+        f"{gap}```\n"
+        "code\n"
+        "```\n"
+        "Run `echo @alice | sort` then ask @\u200bbob."
+    )
+
+    assert _neutralize_gitlab_mentions(text) == expected
+
+
 def test_neutralize_gitlab_mentions_keeps_a_code_span_across_a_soft_break():
     text = "Start `multi\nline @literal` then @active"
     expected = "Start `multi\nline @literal` then @\u200bactive"
