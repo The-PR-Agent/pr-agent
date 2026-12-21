@@ -3,7 +3,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from pr_agent.algo.language_handler import filter_bad_extensions, is_valid_file, partition_files_by_language_filter
+from pr_agent.algo.language_handler import (
+    filter_bad_extensions,
+    is_valid_file,
+    partition_files_by_language_filter,
+    sort_files_by_main_languages,
+)
 
 
 class _File:
@@ -67,6 +72,33 @@ def test_partition_preserves_original_generated_filename_and_valid_file_order():
 def test_configured_extension_matches_either_case(filename, configured):
     """A user-supplied bad_extensions entry matches regardless of how it is spelled."""
     assert is_valid_file(filename, bad_extensions=configured) is False
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "app", "db", "bin/app", "scripts/db", "./app",
+        "dir.with.dot/app", "dir.with.dot/db",
+    ],
+)
+def test_extensionless_scripts_are_not_matched_as_bad_extensions(filename):
+    """Only a real extension is compared, not an extensionless basename."""
+    assert is_valid_file(filename) is True
+
+
+def test_filter_bad_extensions_keeps_root_extensionless_scripts():
+    files = [_File("app"), _File("db"), _File("archive.app"), _File("main.py")]
+
+    assert [f.filename for f in filter_bad_extensions(files)] == ["app", "db", "main.py"]
+
+
+def test_sort_files_by_main_languages_keeps_root_extensionless_scripts():
+    files = [_File("app"), _File("db"), _File("main.py")]
+
+    assert sort_files_by_main_languages({"Python": 100}, files) == [
+        {"language": "Python", "files": [files[2]]},
+        {"language": "Other", "files": [files[0], files[1]]},
+    ]
 
 
 def test_filter_bad_extensions_drops_uppercase_assets():
