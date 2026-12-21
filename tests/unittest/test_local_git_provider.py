@@ -227,6 +227,49 @@ def test_local_diff_applies_ignore_rules_to_files_and_patches(tmp_path):
         restore_settings(snapshot)
 
 
+def test_local_review_keeps_added_content_when_symlink_becomes_regular_file(tmp_path, monkeypatch):
+    # Replacing a symlink with a regular file produces two diff records with the same
+    # filename: a deletion and an addition. The review prompt must include both so the
+    # new file content is not silently dropped during language sorting.
+    from pr_agent.config_loader import safe_request_cycle_context
+
+    repo = git.Repo.init(tmp_path)
+    (tmp_path / "helper.py").write_text("x = 111\n")
+    (tmp_path / "defaults.local").write_text("option = 'OLD'\n")
+    (tmp_path / "config.local").symlink_to("defaults.local")
+    repo.index.add(["helper.py", "defaults.local", "config.local"])
+    repo.index.commit("init")
+    repo.create_head("base")
+
+    (tmp_path / "config.local").unlink()
+    (tmp_path / "config.local").write_text("option = 'CHECK_NEW_VALUE'\n")
+    (tmp_path / "helper.py").write_text("x = 22222\n")
+    repo.index.add(["config.local", "helper.py"])
+    repo.index.commit("Replace symlink with independent config")
+    monkeypatch.chdir(tmp_path)
+
+    response = "review:\n  key_issues_to_review: []\n  security_concerns: 'No'\n"
+    chat = AsyncMock(return_value=(response, "stop"))
+    monkeypatch.setattr("pr_agent.algo.ai_handlers.litellm_ai_handler.LiteLLMAIHandler.chat_completion", chat)
+    monkeypatch.delenv("PR_AGENT_EXTRA_CONFIG_URL", raising=False)
+    with safe_request_cycle_context({"settings": deepcopy(get_settings())}):
+        settings = get_settings()
+        settings.set("config.git_provider", "local")
+        settings.set("config.extra_config_url", "")
+        settings.set("config.model", "gpt-4o-mini")
+        settings.set("config.fallback_models", [])
+        settings.set("config.max_model_tokens", 64_000)
+        settings.set("config.publish_output", True)
+        settings.set("push_outputs.enable", False)
+        settings.set("pr_reviewer.enable_large_pr_chunking", False)
+        settings.set("pr_reviewer.enable_review_coverage_footer", True)
+        settings.set("pr_reviewer.publish_output_no_suggestions", False)
+        assert cli.run(["--pr_url", "base", "--json-output", "review.json", "review"]) is None
+
+    prompts = "\n".join(call.kwargs["user"] for call in chat.await_args_list)
+    assert "+option = 'CHECK_NEW_VALUE'" in prompts
+
+
 def test_get_diff_files_deleted_file_falls_back_to_old_path(tmp_path):
     # A plain deletion has no "new side": GitPython sets diff_item.b_path to None.
     # The filename must fall back to a_path (the old path) instead of None, or
