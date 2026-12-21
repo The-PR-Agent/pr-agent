@@ -60,7 +60,7 @@ TEXT_FIX_INFO = "text fix"
 _LEAD_RE = re.compile(r"^\*\*Suggestion:\*\*\s*", re.IGNORECASE)
 _TAG_RE = re.compile(r"\[[^\]]+?,\s*importance:\s*\d+\]", re.IGNORECASE)
 _WS_RE = re.compile(r"\s+")
-_DIFF_OPEN_RE = re.compile(r"^ {0,3}(`{3,})diff[^\n]*\n", re.MULTILINE)
+_FENCE_OPEN_RE = re.compile(r" {0,3}(`{3,}|~{3,})([^\r\n]*)")
 
 
 def has_marker(body: str) -> bool:
@@ -143,13 +143,47 @@ def extract_suggestion_code(body: str) -> str | None:
     block = next(iter_suggestion_blocks(body), None)
     if block is not None and block[2] is not None:
         return block[2].strip("\n")
-    opener = _DIFF_OPEN_RE.search(body)
-    if opener:
-        closer = re.compile(
-            rf"^ {{0,3}}{opener.group(1)}`*[ \t]*\r?$", re.MULTILINE
-        ).search(body, opener.end())
-        if closer:
-            return _reconstruct_improved_code(body[opener.end():closer.start()])
+    return _extract_diff_code(body)
+
+
+def _fence_opener(line: str) -> tuple[str, str] | None:
+    match = _FENCE_OPEN_RE.match(line)
+    if match is None:
+        return None
+    fence, info = match.group(1), match.group(2)
+    if fence[0] == "`" and "`" in info:
+        return None
+    return fence, info
+
+
+def _closes_fence(line: str, char: str, length: int) -> bool:
+    stripped = line.rstrip("\r\n")
+    indent = len(stripped) - len(stripped.lstrip(" "))
+    if indent > 3:
+        return False
+    content = stripped[indent:]
+    run = len(content) - len(content.lstrip(char))
+    return run >= length and not content[run:].strip(" \t")
+
+
+def _extract_diff_code(body: str) -> str | None:
+    lines = body.splitlines(keepends=True)
+    index = 0
+    while index < len(lines):
+        opener = _fence_opener(lines[index])
+        if opener is None:
+            index += 1
+            continue
+        fence, info = opener
+        char, length = fence[0], len(fence)
+        closing = index + 1
+        while closing < len(lines) and not _closes_fence(lines[closing], char, length):
+            closing += 1
+        if closing >= len(lines):
+            return None
+        if char == "`" and info.startswith("diff"):
+            return _reconstruct_improved_code("".join(lines[index + 1:closing]))
+        index = closing + 1
     return None
 
 
