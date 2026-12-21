@@ -61,6 +61,7 @@ _LEAD_RE = re.compile(r"^\*\*Suggestion:\*\*\s*", re.IGNORECASE)
 _TAG_RE = re.compile(r"\[[^\]]+?,\s*importance:\s*\d+\]", re.IGNORECASE)
 _WS_RE = re.compile(r"\s+")
 _DIFF_OPEN_RE = re.compile(r"^ {0,3}(`{3,})diff[^\n]*\n", re.MULTILINE)
+_DIFF_DEST_HEADER_RE = re.compile(r'^\+\+\+ (?:"?[ab]/|/dev/null(?:\s|$))')
 
 
 def has_marker(body: str) -> bool:
@@ -160,11 +161,33 @@ def _reconstruct_improved_code(diff_text: str) -> str | None:
     lines are dropped, mirroring how Azure DevOps renders a suggestion as a diff
     block."""
     lines = []
+    in_hunk = False
+    in_file_header = False
     for line in diff_text.splitlines():
+        if line.startswith(("diff --git ", "diff --cc ")):
+            in_hunk = False
+            in_file_header = True
+            continue
+        if not in_hunk and line.startswith("--- "):
+            in_file_header = True
+            continue
+        if (
+            not in_hunk
+            and line.startswith("+++ ")
+            and (in_file_header or _DIFF_DEST_HEADER_RE.match(line))
+        ):
+            continue
+        if line.startswith("@@"):
+            in_hunk = True
+            in_file_header = False
+            continue
         if line.startswith((" ", "+")):
+            in_hunk = True
+            in_file_header = False
             lines.append(line[1:])
         elif line.startswith("-"):
-            continue
+            in_hunk = True
+            in_file_header = False
     if not lines:
         return None
     return "\n".join(lines).strip("\n")
