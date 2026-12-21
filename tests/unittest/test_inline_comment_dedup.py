@@ -72,8 +72,42 @@ def test_code_fingerprint_none_without_block():
 
 def test_code_fingerprint_whitespace_insensitive():
     fp1 = d.code_fingerprint("f.py", 1, "prose\n```suggestion\nfoo = 1\n```\n")
-    fp2 = d.code_fingerprint("f.py", 1, "different prose\n```suggestion\n  foo   = 1  \n```")
+    fp2 = d.code_fingerprint("f.py", 1, "different prose\n```suggestion\nfoo   = 1  \r\n```")
     assert fp1 == fp2 and len(fp1) == 12
+
+
+def test_code_fingerprint_distinguishes_python_indentation():
+    prefix = (
+        "def process(items):\n"
+        "    out = []\n"
+        "    for item in items:\n"
+        "        out.append(item)\n"
+    )
+    suggestion_a = f"p\n```suggestion\n{prefix}        return out\n```"
+    suggestion_b = f"p\n```suggestion\n{prefix}    return out\n```"
+
+    assert d.code_fingerprint("app.py", 2, suggestion_a) != d.code_fingerprint("app.py", 2, suggestion_b)
+
+
+def test_code_fingerprint_preserves_whitespace_inside_string_literals():
+    single_space = 'p\n```suggestion\n    return " ".join(items)\n```'
+    double_space = 'p\n```suggestion\n    return "  ".join(items)\n```'
+
+    assert d.code_fingerprint("app.py", 2, single_space) != d.code_fingerprint("app.py", 2, double_space)
+
+
+def test_body_fingerprint_preserves_docstring_whitespace():
+    compact = (
+        "**Suggestion:** Proposed documentation\n"
+        "```suggestion\n"
+        "def example(self):\n"
+        '    """Return the sample: A B."""\n'
+        "```"
+    )
+    padded = compact.replace("A B.", "A  B.")
+
+    assert d.body_fingerprint("app.py", None, compact) != d.body_fingerprint("app.py", None, padded)
+    assert d.full_body_fingerprint("app.py", None, compact) != d.full_body_fingerprint("app.py", None, padded)
 
 
 def test_extract_suggestion_code_reads_rendered_diff_blocks():
@@ -381,6 +415,34 @@ def test_gitlab_posts_new_with_marker_and_skips_duplicate():
         gs.stop()
 
 
+def test_gitlab_publishes_cross_run_suggestions_differing_in_indentation():
+    prefix = (
+        "def process(items):\n"
+        "    out = []\n"
+        "    for item in items:\n"
+        "        out.append(item)\n"
+    )
+    body_a = f"**Suggestion:** Collect first item\n```suggestion\n{prefix}        return out\n```"
+    body_b = f"**Suggestion:** Process every item\n```suggestion\n{prefix}    return out\n```"
+
+    first = _gl_provider([])
+    gs = _flag_on_gitlab()
+    try:
+        _send(first, body_a)
+    finally:
+        gs.stop()
+    posted = first.mr.discussions.create.call_args.args[0]["body"]
+
+    second = _gl_provider([posted])
+    gs = _flag_on_gitlab()
+    try:
+        _send(second, body_b)
+    finally:
+        gs.stop()
+
+    assert second.mr.discussions.create.call_count == 1
+
+
 def test_gitlab_flag_off_posts_unmarked():
     p = _gl_provider([])
     gs = patch("pr_agent.git_providers.gitlab_provider.get_settings")
@@ -629,6 +691,31 @@ def test_github_code_fingerprint_or_match_across_runs():
     p.pr.create_review.assert_not_called()
 
 
+def test_github_publishes_doc_suggestions_that_differ_only_in_docstring_whitespace():
+    compact = (
+        "**Suggestion:** Proposed documentation\n"
+        "```suggestion\n"
+        "def example(self):\n"
+        '    """Return the sample: A B."""\n'
+        "```"
+    )
+    padded = compact.replace("A B.", "A  B.")
+    p = _gh_provider([])
+    p.validate_comments_inside_hunks = MagicMock(side_effect=lambda suggestions: suggestions)
+    gs = _patch_flag(True)
+    try:
+        assert p.publish_code_suggestions([
+            {"body": compact, "relevant_file": "app.py", "relevant_lines_start": 2, "relevant_lines_end": 2},
+            {"body": padded, "relevant_file": "app.py", "relevant_lines_start": 6, "relevant_lines_end": 6},
+        ]) is True
+    finally:
+        gs.stop()
+
+    published = p.pr.create_review.call_args.kwargs["comments"]
+    assert len(published) == 2
+    assert {comment["line"] for comment in published} == {2, 6}
+
+
 def test_github_preserves_code_fingerprint_when_hunk_validation_replaces_suggestion_block():
     original_body = "**Suggestion:** fix it\n```suggestion\nx = 1\n```"
     code_fp = d.code_fingerprint("a.py", None, original_body)
@@ -663,9 +750,6 @@ def test_github_preserves_body_fingerprint_when_hunk_validation_rewrites_body():
         '    """Handle the incoming request."""\n'
         "```"
     )
-    body_fp = d.body_fingerprint("a.py", None, original_body)
-    code_fp = d.code_fingerprint("a.py", None, original_body)
-    p = _gh_provider([f"earlier run\n\n{d.build_markers(body_fp, code_fp)}"])
     rerun_body = (
         "**Suggestion:** Proposed documentation\n"
         "```suggestion\n"
@@ -681,6 +765,9 @@ def test_github_preserves_body_fingerprint_when_hunk_validation_rewrites_body():
         '+    """Process the incoming request."""\n'
         "```\n\n</details>"
     )
+    body_fp = d.body_fingerprint("a.py", None, rerun_body)
+    code_fp = d.code_fingerprint("a.py", None, original_body)
+    p = _gh_provider([f"earlier run\n\n{d.build_markers(body_fp, code_fp)}"])
     assert d.body_fingerprint("a.py", None, rewritten_body) != body_fp
     assert d.code_fingerprint("a.py", None, rerun_body) != code_fp
 
@@ -893,10 +980,11 @@ def test_github_pre_marked_key_issues_sharing_opening_do_not_collide():
 
     published = p.pr.create_review.call_args.kwargs["comments"]
     assert len(published) == 2
-    assert d.body_fingerprint("api.py", None, published[0]["body"]) == d.body_fingerprint(
-        "api.py", None, published[1]["body"]
-    )
-    assert not same_run_store.seen(d.body_fingerprint("api.py", None, published[0]["body"]))
+    first_fp = d.body_fingerprint("api.py", None, published[0]["body"])
+    second_fp = d.body_fingerprint("api.py", None, published[1]["body"])
+    assert first_fp != second_fp
+    assert not same_run_store.seen(first_fp)
+    assert not same_run_store.seen(second_fp)
     assert "<details><summary>New proposed code:</summary>" in published[1]["body"]
     assert published[0]["body"].count("pr-agent-dedup:") == 1
     assert published[1]["body"].count("pr-agent-dedup:") == 1
