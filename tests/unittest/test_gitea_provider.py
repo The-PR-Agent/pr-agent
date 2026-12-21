@@ -1251,6 +1251,37 @@ class TestGiteaProviderPRCommits:
             propagate_errors=True,
         )
 
+    def test_loading_commits_keeps_known_head_when_history_moved_after_force_push(self):
+        provider = self._provider(
+            [
+                {"sha": "head-b", "html_url": "url/head-b", "commit": {"message": "new history"}},
+                {"sha": "older-b", "html_url": "url/older-b", "commit": {"message": "older history"}},
+            ],
+            head_sha="head-a",
+        )
+        provider.repo_api.get_file_content.return_value = "content"
+        provider.pr_commits = None
+        provider.enabled_pr = True
+        settings = MagicMock()
+        settings.get.return_value = None
+
+        with patch("pr_agent.git_providers.gitea_provider.get_settings", return_value=settings):
+            messages = provider.get_commit_messages()
+
+        assert provider.get_pr_head_sha() == "head-a"
+        assert provider.get_latest_commit_url() == ""
+        assert messages == ""
+        provider._get_file_content_from_latest_commit("main.py")
+        provider.repo_api.get_file_content.assert_called_once_with(
+            owner="owner",
+            repo="repo",
+            commit_sha="head-a",
+            filepath="main.py",
+            propagate_errors=True,
+        )
+        assert provider.publish_inline_comments([{"path": "main.py", "body": "x"}]) is True
+        assert provider.repo_api.create_inline_comment.call_args.kwargs["commit_id"] == "head-a"
+
 
 class TestGiteaProviderAddFileDiff:
     """Tests for GiteaProvider.__add_file_diff diff parsing.
