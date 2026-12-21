@@ -728,7 +728,15 @@ class GiteaProvider(GitProvider):
             return ""
 
         try:
-            commit_messages = [commit.message for commit in reversed(self.pr_commits) if commit.message]
+            commits = self.pr_commits
+            # A push can append commits between opening the PR and the first lazy lookup.
+            # Bound the prompt at the reviewed head without changing the cached history.
+            if self.sha and commits[-1].sha != self.sha:
+                for index, commit in enumerate(commits):
+                    if commit.sha == self.sha:
+                        commits = commits[:index + 1]
+                        break
+            commit_messages = [commit.message for commit in reversed(commits) if commit.message]
 
             if not commit_messages:
                 self.logger.error("No commit messages found")
