@@ -956,7 +956,7 @@ async def test_exhausted_fallbacks_publish_partial_review_only_when_chunks_succe
         "config.output_run_details": primary_is_single,
         "config.is_auto_command": False,
         "config.propagate_command_errors": False,
-        "pr_reviewer.persistent_comment": False,
+        "pr_reviewer.persistent_comment": primary_is_single,
         "pr_reviewer.publish_error_details": False,
     }
     snapshot = snapshot_settings(settings_values)
@@ -1023,6 +1023,9 @@ async def test_exhausted_fallbacks_publish_partial_review_only_when_chunks_succe
         "files_partially_reviewed": [],
     }
     if not hosted_export:
+        reviewer.git_provider.publish_persistent_comment.assert_not_called()
+        reviewer.git_provider.publish_persistent_comment_full.assert_not_called()
+        assert published.startswith("## Partial PR Review")
         assert "1 chunk(s) failed and are not covered by this review." in published
     issues = reviewer.prediction_data["review"]["key_issues_to_review"]
     assert [issue["relevant_file"].strip() for issue in issues] == ["a.py", "c.py"]
@@ -1041,12 +1044,14 @@ async def test_exhausted_fallbacks_publish_partial_review_only_when_chunks_succe
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("as_check", [True, False])
 @pytest.mark.parametrize("propagate_command_errors", [True, False])
 async def test_exhausted_fallbacks_propagate_partial_review_failure_when_configured(
-    chunking_enabled, propagate_command_errors,
+    chunking_enabled, propagate_command_errors, as_check,
 ):
     reviewer = _make_reviewer()
     reviewer.vars = {}
+    reviewer.git_provider._publish_check_run.return_value = True
     reviewer.git_provider.should_publish_review_as_thread.return_value = False
     reviewer.git_provider.supports_review_comment_identity.return_value = False
     chunk_c = CHUNK_A.replace("a.py", "c.py").replace("the index is never checked", "the value is never checked")
@@ -1059,7 +1064,8 @@ async def test_exhausted_fallbacks_propagate_partial_review_failure_when_configu
         "config.publish_output": True,
         "config.is_auto_command": False,
         "config.propagate_command_errors": propagate_command_errors,
-        "pr_reviewer.persistent_comment": False,
+        "pr_reviewer.persistent_comment": True,
+        "github.publish_as_check_run": as_check,
         "pr_reviewer.publish_error_details": False,
     }
     snapshot = snapshot_settings(settings_values)
@@ -1085,7 +1091,13 @@ async def test_exhausted_fallbacks_propagate_partial_review_failure_when_configu
     finally:
         restore_settings(snapshot)
 
-    published = reviewer.git_provider.publish_comment.call_args.args[0]
+    if as_check:
+        comments = reviewer.git_provider.publish_comment.call_args_list
+        assert all(call.kwargs.get("is_temporary") for call in comments)
+        published, name = reviewer.git_provider._publish_check_run.call_args.args
+        assert name == "review"
+    else:
+        published = reviewer.git_provider.publish_comment.call_args.args[0]
     assert "1 chunk(s) failed and are not covered by this review." in published
     assert reviewer.review_failed_chunk_count == 1
     issues = reviewer.prediction_data["review"]["key_issues_to_review"]
