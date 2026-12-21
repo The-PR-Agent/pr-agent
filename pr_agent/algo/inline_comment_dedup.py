@@ -61,7 +61,6 @@ _LEAD_RE = re.compile(r"^\*\*Suggestion:\*\*\s*", re.IGNORECASE)
 _TAG_RE = re.compile(r"\[[^\]]+?,\s*importance:\s*\d+\]", re.IGNORECASE)
 _WS_RE = re.compile(r"\s+")
 _DIFF_OPEN_RE = re.compile(r"^ {0,3}(`{3,})diff[^\n]*\n", re.MULTILINE)
-_DIFF_DEST_HEADER_RE = re.compile(r'^\+\+\+ (?:"?[ab]/|/dev/null(?:\s|$))')
 
 
 def has_marker(body: str) -> bool:
@@ -163,19 +162,21 @@ def _reconstruct_improved_code(diff_text: str) -> str | None:
     lines = []
     in_hunk = False
     in_file_header = False
-    for line in diff_text.splitlines():
+    diff_lines = diff_text.splitlines()
+    for i, line in enumerate(diff_lines):
         if line.startswith(("diff --git ", "diff --cc ")):
             in_hunk = False
             in_file_header = True
             continue
-        if not in_hunk and line.startswith("--- "):
+        # Without a Git preamble, a header pair must be followed by a hunk.
+        if not in_hunk and line.startswith("--- ") and (
+            in_file_header
+            or (i + 2 < len(diff_lines) and diff_lines[i + 1].startswith("+++ ") and diff_lines[i + 2].startswith("@@"))
+        ):
             in_file_header = True
             continue
-        if (
-            not in_hunk
-            and line.startswith("+++ ")
-            and (in_file_header or _DIFF_DEST_HEADER_RE.match(line))
-        ):
+        if not in_hunk and in_file_header and line.startswith("+++ "):
+            in_file_header = False
             continue
         if line.startswith("@@"):
             in_hunk = True

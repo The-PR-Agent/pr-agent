@@ -131,6 +131,15 @@ def test_extract_suggestion_code_keeps_added_line_starting_with_pluses_in_hunk()
     assert d.extract_suggestion_code(body) == "hello\n++ b/not-a-file-header"
 
 
+@pytest.mark.parametrize("removed", ["", "--- b/old_scale;\n"])
+def test_extract_suggestion_code_keeps_header_like_addition_in_hunkless_diff(removed):
+    body = f"```diff\n{removed}+++ b/scale;\n```"
+    native = "```suggestion\n++ b/scale;\n```"
+
+    assert d.extract_suggestion_code(body) == "++ b/scale;"
+    assert d.code_fingerprint("scale.cpp", 1, body) == d.code_fingerprint("scale.cpp", 1, native)
+
+
 def test_extract_suggestion_code_reads_four_backtick_diff_with_inner_fence():
     body = "````diff\n+```js\n+const x = 1\n+```\n````"
     assert d.extract_suggestion_code(body) == "```js\nconst x = 1\n```"
