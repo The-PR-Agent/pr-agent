@@ -56,14 +56,17 @@ def is_valid_file(filename: str, bad_extensions=None) -> bool:
 def _is_valid_file(filename: str, excluded_extensions: set[str]) -> bool:
     if not filename:
         return False
+    name = filename.replace('\\', '/').rsplit('/', 1)[-1]
     auto_generated_suffixes = ('.min.js', '.min.css', '.js.map', '.ts.map', '.css.map')
-    if filename.replace('\\', '/').split('/')[-1] in AUTO_GENERATED_FILES_EXACT:
+    if name in AUTO_GENERATED_FILES_EXACT:
         return False
-    if filename.lower().endswith(auto_generated_suffixes):
+    if name.lower().endswith(auto_generated_suffixes):
         return False
+    if '.' not in name:
+        return True
 
     # Compare case-insensitively: excluded_extensions already contains lowercase extensions.
-    return filename.split('.')[-1].lower() not in excluded_extensions
+    return name.rsplit('.', 1)[-1].lower() not in excluded_extensions
 
 
 def build_language_file_matcher(language_extension_map: dict) -> Callable[[str], str | None]:
