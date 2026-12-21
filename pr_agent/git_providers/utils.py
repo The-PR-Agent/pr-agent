@@ -978,7 +978,10 @@ def handle_configurations_errors(config_errors, git_provider):
                             f"{fence}toml\n{configuration_file_content}\n{fence}\n\n</details>"
                         )
                     else:
-                        body += f"\n\n**Configuration content:**\n\n{fence}toml\n{configuration_file_content}\n{fence}\n\n"
+                        body += (
+                            "\n\n**Configuration content:**\n\n"
+                            f"{fence}toml\n{configuration_file_content}\n{fence}\n\n"
+                        )
 
                 # Build a minimal log body that excludes raw configuration content
                 log_body = f"{header}\n\n**Error message:**\n`{err_message}`"
