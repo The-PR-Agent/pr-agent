@@ -418,6 +418,30 @@ def test_code_spans_pair_up_like_github(text, expected):
     assert neutralize_github_mentions(text) == expected
 
 
+@pytest.mark.parametrize("gap", ["", "\n"])
+def test_neutralize_github_mentions_fence_ends_table_before_inline_code(gap):
+    text = (
+        "| a | b |\n"
+        "| --- | --- |\n"
+        "| 1 | 2 |\n"
+        f"{gap}```\n"
+        "code\n"
+        "```\n"
+        "Run `echo @alice | sort` then ask @bob."
+    )
+    expected = (
+        "| a | b |\n"
+        "| --- | --- |\n"
+        "| 1 | 2 |\n"
+        f"{gap}```\n"
+        "code\n"
+        "```\n"
+        f"Run `echo @alice | sort` then ask @{ZWSP}bob."
+    )
+
+    assert neutralize_github_mentions(text) == expected
+
+
 @pytest.mark.parametrize("prefix", [
     "<div>\n" + "https://x.com/@a " * 20000,
     "<div>\n<a" + ' ="' * 50000,
