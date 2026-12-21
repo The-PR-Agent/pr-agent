@@ -8,6 +8,7 @@ from azure.devops.exceptions import AzureDevOpsServiceError
 from pr_agent.algo.comment_identity import PRCodeSuggestionsIdentity
 from pr_agent.algo.inline_comment_dedup import code_fingerprint
 from pr_agent.algo.types import EDIT_TYPE, FilePatchInfo
+from pr_agent.commands.pr_add_docs import PRAddDocs
 from pr_agent.config_loader import get_settings
 from pr_agent.git_providers.azuredevops_provider import (
     AzureDevopsProvider,
@@ -1339,6 +1340,47 @@ class TestAzureDevopsProviderSuggestionAnchoring:
                 "relevant_lines_start": 1,
                 "relevant_lines_end": 1,
             }])
+
+        assert result is True
+        provider.azure_devops_client.create_thread.assert_not_called()
+
+    def test_persistent_inline_comments_skip_existing_full_git_diff_suggestion(self):
+        provider = _provider_with_diff("/src/app.py")
+        existing = SimpleNamespace(
+            thread_context=SimpleNamespace(
+                file_path="/src/app.py",
+                right_file_start=SimpleNamespace(line=10),
+                right_file_end=SimpleNamespace(line=10),
+            ),
+            comments=[SimpleNamespace(content=(
+                "**Suggestion:** Proposed documentation\n"
+                "```diff\n"
+                "diff --git a/src/app.py b/src/app.py\n"
+                "index 1111111..2222222 100644\n"
+                "--- a/src/app.py\n"
+                "+++ b/src/app.py\n"
+                "@@ -10,1 +10,2 @@\n"
+                "-line 10\n"
+                "+line 10\n"
+                "+/** Return x squared. */\n"
+                "```"
+            ))],
+        )
+        provider.azure_devops_client.get_threads.return_value = [existing]
+        command = PRAddDocs.__new__(PRAddDocs)
+        command.git_provider = provider
+
+        with patch("pr_agent.git_providers.azuredevops_provider.get_settings") as settings:
+            settings.return_value.get.side_effect = lambda key, default=None: (
+                True if key == "config.persistent_inline_comments" else default
+            )
+            settings.return_value.azure_devops.get.return_value = "active"
+            result = command.push_inline_docs({"Code Documentation": [{
+                "relevant file": "/src/app.py",
+                "relevant line": 10,
+                "doc placement": "after",
+                "documentation": "/** Return x squared. */",
+            }]})
 
         assert result is True
         provider.azure_devops_client.create_thread.assert_not_called()

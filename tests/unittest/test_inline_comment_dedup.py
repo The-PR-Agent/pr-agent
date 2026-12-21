@@ -91,6 +91,55 @@ def test_extract_suggestion_code_diff_keeps_context_and_drops_removed_lines():
     assert d.extract_suggestion_code(body) == "def shared(x):\ndef shared(x, y):"
 
 
+def test_extract_suggestion_code_ignores_full_git_diff_file_header():
+    body = ("**Suggestion:** Proposed documentation\n"
+            "```diff\n"
+            "diff --git a/square.js b/square.js\n"
+            "index 1111111..2222222 100644\n"
+            "--- a/square.js\n"
+            "+++ b/square.js\n"
+            "@@ -1,3 +1,4 @@\n"
+            " export function square(x) {\n"
+            "+  /** Return x squared. */\n"
+            "   return x * x;\n"
+            " }\n"
+            "```")
+    expected = (
+        "export function square(x) {\n"
+        "  /** Return x squared. */\n"
+        "  return x * x;\n"
+        "}"
+    )
+    assert d.extract_suggestion_code(body) == expected
+    native = (
+        "**Suggestion:** Proposed documentation\n"
+        "```suggestion\n"
+        f"{expected}\n"
+        "```"
+    )
+    assert d.code_fingerprint("square.js", "1-3", body) == d.code_fingerprint("square.js", "1-3", native)
+
+
+def test_extract_suggestion_code_keeps_added_line_starting_with_pluses_in_hunk():
+    body = ("```diff\n"
+            "--- a/notes.txt\n"
+            "+++ b/notes.txt\n"
+            "@@ -1 +1,2 @@\n"
+            "+hello\n"
+            "+++ b/not-a-file-header\n"
+            "```")
+    assert d.extract_suggestion_code(body) == "hello\n++ b/not-a-file-header"
+
+
+@pytest.mark.parametrize("removed", ["", "--- b/old_scale;\n"])
+def test_extract_suggestion_code_keeps_header_like_addition_in_hunkless_diff(removed):
+    body = f"```diff\n{removed}+++ b/scale;\n```"
+    native = "```suggestion\n++ b/scale;\n```"
+
+    assert d.extract_suggestion_code(body) == "++ b/scale;"
+    assert d.code_fingerprint("scale.cpp", 1, body) == d.code_fingerprint("scale.cpp", 1, native)
+
+
 def test_extract_suggestion_code_reads_four_backtick_diff_with_inner_fence():
     body = "````diff\n+```js\n+const x = 1\n+```\n````"
     assert d.extract_suggestion_code(body) == "```js\nconst x = 1\n```"

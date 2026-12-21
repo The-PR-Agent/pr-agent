@@ -160,11 +160,35 @@ def _reconstruct_improved_code(diff_text: str) -> str | None:
     lines are dropped, mirroring how Azure DevOps renders a suggestion as a diff
     block."""
     lines = []
-    for line in diff_text.splitlines():
+    in_hunk = False
+    in_file_header = False
+    diff_lines = diff_text.splitlines()
+    for i, line in enumerate(diff_lines):
+        if line.startswith(("diff --git ", "diff --cc ")):
+            in_hunk = False
+            in_file_header = True
+            continue
+        # Without a Git preamble, a header pair must be followed by a hunk.
+        if not in_hunk and line.startswith("--- ") and (
+            in_file_header
+            or (i + 2 < len(diff_lines) and diff_lines[i + 1].startswith("+++ ") and diff_lines[i + 2].startswith("@@"))
+        ):
+            in_file_header = True
+            continue
+        if not in_hunk and in_file_header and line.startswith("+++ "):
+            in_file_header = False
+            continue
+        if line.startswith("@@"):
+            in_hunk = True
+            in_file_header = False
+            continue
         if line.startswith((" ", "+")):
+            in_hunk = True
+            in_file_header = False
             lines.append(line[1:])
         elif line.startswith("-"):
-            continue
+            in_hunk = True
+            in_file_header = False
     if not lines:
         return None
     return "\n".join(lines).strip("\n")
