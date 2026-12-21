@@ -837,56 +837,49 @@ class CodeCommitProvider(GitProvider):
         """
         lines = body.splitlines(keepends=True)
         result = []
-        in_fence = False
-        fence_char = ""
-        fence_len = 0
-        current_chunk = []
+        text = ""
+        position = 0
 
-        for line in lines:
+        for opener, closer in CodeCommitProvider._find_fenced_code_blocks(lines):
+            text += "".join(lines[position:opener])
+            result.append(re.sub(r"(?<!\n)\n(?!\n)", "\n\n", text))
+            block = "".join(lines[opener:closer + 1])
+            code = block.rstrip("\r\n") if closer < len(lines) else block
+            result.append(code)
+            text = block[len(code):]
+            position = closer + 1
+
+        text += "".join(lines[position:])
+        result.append(re.sub(r"(?<!\n)\n(?!\n)", "\n\n", text))
+        return "".join(result)
+
+    @staticmethod
+    def _find_fenced_code_blocks(lines: list[str]) -> list[tuple[int, int]]:
+        blocks = []
+        fence = ""
+        opener = 0
+        for index, line in enumerate(lines):
             stripped = line.lstrip(" \t")
-            if not in_fence:
-                m = re.match(r"^(`{3,}|~{3,})", stripped)
-                if m and (len(line) - len(stripped)) <= 3:
-                    if current_chunk:
-                        text = "".join(current_chunk)
-                        result.append(re.sub(r"(?<!\n)\n(?!\n)", "\n\n", text))
-                        current_chunk = []
-                    in_fence = True
-                    fence_char = m.group(1)[0]
-                    fence_len = len(m.group(1))
-                    current_chunk.append(line)
-                else:
-                    current_chunk.append(line)
+            if len(line) - len(stripped) > 3:
+                continue
+            if not fence:
+                m = re.match(r"^(`{3,}(?=[^`]*$)|~{3,})", stripped)
+                if m:
+                    fence = m.group(1)
+                    opener = index
             else:
                 m = re.match(r"^(`{3,}|~{3,})[ \t]*\r?\n?$", stripped)
-                if m and (len(line) - len(stripped)) <= 3:
-                    close_char = m.group(1)[0]
-                    close_len = len(m.group(1))
-                    if close_char == fence_char and close_len >= fence_len:
-                        fence_token = line.rstrip("\r\n")
-                        trailing_nl = line[len(fence_token):]
-                        current_chunk.append(fence_token)
-                        result.append("".join(current_chunk))
-                        current_chunk = [trailing_nl] if trailing_nl else []
-                        in_fence = False
-                        fence_char = ""
-                        fence_len = 0
-                        continue
-                current_chunk.append(line)
-
-        if current_chunk:
-            text = "".join(current_chunk)
-            if in_fence:
-                result.append(text)
-            else:
-                result.append(re.sub(r"(?<!\n)\n(?!\n)", "\n\n", text))
-
-        return "".join(result)
+                if m and m.group(1).startswith(fence):
+                    blocks.append((opener, index))
+                    fence = ""
+        if fence:
+            blocks.append((opener, len(lines)))
+        return blocks
 
     @staticmethod
     def _remove_markdown_html(comment: str) -> str:
         """
-        Remove the HTML tags from a PR comment.
+        Remove the HTML tags from a PR comment outside fenced code blocks.
 
         CodeCommit Markdown does not seem to render as well as GitHub Markdown,
         so we remove the HTML tags from the PR comment to make it more readable in CodeCommit.
@@ -897,11 +890,17 @@ class CodeCommitProvider(GitProvider):
         Returns:
         - str: the PR comment with the HTML tags removed
         """
-        comment = comment.replace("<details>", "")
-        comment = comment.replace("</details>", "")
-        comment = comment.replace("<summary>", "")
-        comment = comment.replace("</summary>", "")
-        return comment
+        lines = comment.splitlines(keepends=True)
+        cleaned = [
+            line.replace("<details>", "")
+            .replace("</details>", "")
+            .replace("<summary>", "")
+            .replace("</summary>", "")
+            for line in lines
+        ]
+        for opener, closer in CodeCommitProvider._find_fenced_code_blocks(cleaned):
+            cleaned[opener + 1:closer] = lines[opener + 1:closer]
+        return "".join(cleaned)
 
     @staticmethod
     def _get_edit_type(codecommit_change_type: str):
