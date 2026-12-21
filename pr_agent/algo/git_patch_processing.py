@@ -301,7 +301,8 @@ def check_if_hunk_lines_matches_to_file(i, original_lines, patch_lines, start1):
     is_valid_hunk = True
     try:
         original_line_index = start1 - 1
-        for line in patch_lines[i + 1:]:
+        for patch_line_index in range(i + 1, len(patch_lines)):
+            line = patch_lines[patch_line_index]
             if line.startswith('@@'):
                 break
             if not line or line.startswith(('+', '\\')):

@@ -1,3 +1,4 @@
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
@@ -6,7 +7,7 @@ from requests.exceptions import Timeout
 from pr_agent.algo.git_patch_processing import check_if_hunk_lines_matches_to_file, extend_patch
 from pr_agent.commands import pr_reviewer as pr_reviewer_module
 from pr_agent.commands.pr_reviewer import PRReviewer
-from pr_agent.config_loader import get_settings
+from pr_agent.config_loader import get_settings, safe_request_cycle_context
 from pr_agent.git_providers.github_provider import GithubProvider
 
 SETTINGS_PATCH = (
@@ -176,23 +177,25 @@ def _review_prompt(monkeypatch, patch, base_file, head_file, *, timeout):
     monkeypatch.setattr(pr_reviewer_module, "get_git_provider_with_context", lambda url: provider)
     monkeypatch.setattr(pr_reviewer_module, "build_repo_context", lambda provider: "")
 
-    settings = get_settings(use_context=False)
-    monkeypatch.setitem(settings.config, "git_provider", "local")
-    monkeypatch.setitem(settings.config, "publish_output", False)
-    monkeypatch.setitem(settings.config, "model", "gpt-4o")
-    monkeypatch.setitem(settings.config, "allow_dynamic_context", True)
-    monkeypatch.setitem(settings.config, "patch_extra_lines_before", 5)
-    monkeypatch.setitem(settings.config, "patch_extra_lines_after", 1)
+    # PRReviewer mutates nested settings during initialization; keep those changes off global settings.
+    with safe_request_cycle_context({"settings": deepcopy(get_settings(use_context=False))}):
+        settings = get_settings()
+        settings.set("config.git_provider", "local")
+        settings.set("config.publish_output", False)
+        settings.set("config.model", "gpt-4o")
+        settings.set("config.allow_dynamic_context", True)
+        settings.set("config.patch_extra_lines_before", 5)
+        settings.set("config.patch_extra_lines_after", 1)
 
-    reviewer = PRReviewer(
-        "https://github.com/example/sample/pull/1",
-        args=[],
-        ai_handler=CaptureAI,
-    )
-    with pytest.raises(_PromptCaptured):
-        import asyncio
+        reviewer = PRReviewer(
+            "https://github.com/example/sample/pull/1",
+            args=[],
+            ai_handler=CaptureAI,
+        )
+        with pytest.raises(_PromptCaptured):
+            import asyncio
 
-        asyncio.run(reviewer._prepare_prediction("gpt-4o"))
+            asyncio.run(reviewer._prepare_prediction("gpt-4o"))
 
     assert len(captured) == 1
     return captured[0]
