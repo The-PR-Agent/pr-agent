@@ -139,7 +139,7 @@ def sort_files_by_main_languages(languages: dict, files: list):
     # sort files by their language, put the files that are in the main language first
     # and the rest files after, map languages_sorted to their respective files
     files_sorted = []
-    rest_files = {}
+    rest_files = []
 
     # if no languages detected, put all files in the "Other" category
     if not languages:
@@ -153,10 +153,10 @@ def sort_files_by_main_languages(languages: dict, files: list):
         if selected_language:
             files_by_language[selected_language].append(file)
         else:
-            rest_files.setdefault(file.filename, file)
+            rest_files.append(file)
 
     for language in languages_sorted_list:
         if files_by_language[language]:
             files_sorted.append({"language": language, "files": files_by_language[language]})
-    files_sorted.append({"language": "Other", "files": list(rest_files.values())})
+    files_sorted.append({"language": "Other", "files": list(rest_files)})
     return files_sorted
