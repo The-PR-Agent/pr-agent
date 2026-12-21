@@ -46,8 +46,9 @@ from pr_agent.algo.inline_comment_dedup import (
 )
 from pr_agent.algo.language_handler import filter_bad_extensions
 from pr_agent.algo.markdown_span import _markdown_code_span
-from pr_agent.algo.merge_verdict import compute_merge_verdict
+from pr_agent.algo.merge_verdict import _model_recommendation, _model_risk, compute_merge_verdict
 from pr_agent.algo.output_models import (
+    KeyIssuesComponentLink,
     PRReview,
     finding_confidence,
     parse_artifact_findings,
@@ -852,6 +853,7 @@ class PRReviewer:
         self._chunk_progress = None
         self._structured_review_data = None
         self._merge_recommendation_status = None
+        self._incomplete_chunk_verdict = False
         self._approval_model_fields = (None, None)
         self._approval_unread_file_count = 0
         self._review_done = self._review_degraded = self._review_labels_degraded = (
@@ -956,6 +958,7 @@ class PRReviewer:
                 or state_changed
                 or state_blocked
                 or self.review_failed_chunk_count > 0
+                or self._incomplete_chunk_verdict
                 or (
                     get_settings().pr_reviewer.enable_review_coverage_footer
                     and bool(self.remaining_files_list or self.partial_files_list)
@@ -1696,7 +1699,7 @@ class PRReviewer:
             original_plan = self._resize_pending_review_chunks(model)
             patches_diff_list = self._chunked_patches_diff_list
         if patches_diff_list is not None and self._chunked_remaining_files_list:
-            self._include_newly_reviewable_files(model)
+            self._include_newly_reviewable_files(model, prepared_diff)
         if patches_diff_list is None:
             multi_diff_kwargs = {
                 "max_calls": get_settings().pr_reviewer.get("max_number_of_calls", 3),
@@ -1889,7 +1892,7 @@ class PRReviewer:
         self._chunked_results = retained
         return original_plan
 
-    def _include_newly_reviewable_files(self, model: str) -> None:
+    def _include_newly_reviewable_files(self, model: str, prepared_diff: PreparedPRDiff | None = None) -> None:
         """Add newly fitting files to pending work without resending successful chunks."""
         chunks = self._chunked_patches_diff_list
         results = getattr(self, "_chunked_results", {})
@@ -1919,6 +1922,11 @@ class PRReviewer:
                     pending.append(len(chunks))
                     chunks.append(section)
                     included.add(filename)
+        if prepared_diff is not None and prepared_diff.file_dict:
+            self._chunked_partial_files_list.extend(
+                name for name, data in prepared_diff.file_dict.items()
+                if name in included and data.get("omitted_deletions")
+            )
         self._chunked_remaining_files_list = [name for name in remaining if name not in included]
 
     def _review_attempt_budget(self, model: str) -> AttemptTokenBudget:
@@ -1928,6 +1936,34 @@ class PRReviewer:
             self.token_handler,
             output_token_reserve=getattr(self.ai_handler, "get_output_token_reserve", None),
         )
+
+    def _chunks_complete_for_verdict(self, diff_files) -> bool:
+        if self.review_chunk_count <= 1:
+            return True
+        if (self.review_failed_chunk_count or self.remaining_files_list or self.partial_files_list
+                or any(getattr(file, "content_fetch_failed", False) for file in (diff_files or ()))):
+            return False
+        # The merged answer can borrow a missing field from another chunk.
+        # Dry runs must compute the same verdict even though they cannot publish an approval.
+        require_risk = _as_bool_setting(self.vars.get("require_risk_assessment", False)) or _as_bool_setting(
+            get_settings().config.get("enable_auto_approval", False), setting_name="config.enable_auto_approval"
+        )
+        for _, data, _ in self._chunked_results.values():
+            review = data["review"]
+            issues = review.get("key_issues_to_review")
+            risk = review.get("risk_level")
+            if (_model_recommendation(review.get("merge_recommendation")) is None
+                    or not isinstance(issues, list)
+                    or ((require_risk or risk is not None) and _model_risk(risk) is None)):
+                return False
+            try:
+                for issue in issues:
+                    KeyIssuesComponentLink.model_validate(issue)
+                    if self._review_finding_from_issue(issue) is None:
+                        return False
+            except ValidationError:
+                return False
+        return True
 
     def _merge_cached_review_chunks(self) -> bool:
         """Merge successful chunks in order, retaining incomplete coverage after exhausted retries."""
@@ -2207,12 +2243,14 @@ class PRReviewer:
             if self._prepare_cancelled():
                 _write_action_output()
                 return ""
+            self._incomplete_chunk_verdict = not self._chunks_complete_for_verdict(diff_files)
             verdict = compute_merge_verdict(
                 self.git_provider,
                 verdict_diff_files,
                 model_recommendation=data["review"].get("merge_recommendation"),
                 model_risk_level=data["review"].get("risk_level"),
                 risk_checks=risk_checks,
+                chunks_complete=not self._incomplete_chunk_verdict,
             )
             self._merge_recommendation_status = verdict["recommendation"]
             data["review"] = _with_merge_verdict(data["review"], verdict)
@@ -2316,7 +2354,7 @@ class PRReviewer:
             for files, explanation in (
                 (self.remaining_files_list, "had no source changes analyzed in this review"),
                 (self.partial_files_list,
-                 "had patches clipped before analysis to fit the token budget (partial input coverage)"),
+                 "had patches clipped before analysis (partial input coverage)"),
             ):
                 if not files:
                     continue

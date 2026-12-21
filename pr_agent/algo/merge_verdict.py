@@ -159,7 +159,8 @@ def compute_merge_verdict(git_provider: Any,
                           model_recommendation: Any = None,
                           model_risk_level: Any = None,
                           risk_checks: Any = _UNSET,
-                          max_changed_lines: int | None = None) -> dict:
+                          max_changed_lines: int | None = None,
+                          *, chunks_complete: bool = True) -> dict:
     """Return the deterministic recommendation plus the checks that decided it.
 
     `risk_checks` lets the caller reuse the row already built for the review, so the diff
@@ -172,6 +173,8 @@ def compute_merge_verdict(git_provider: Any,
         _risk_check(diff_files, risk_checks),
         _changed_lines_check(diff_files, max_changed_lines),
     ]
+    if not chunks_complete:
+        checks.append(_check("Complete chunked review", False, "incomplete coverage or missing chunk verdicts"))
     failures = [check["name"] for check in checks if not check["passed"]]
     base_rank = 0 if not failures else _RECOMMENDATION_RANK["needs_review"]
 

@@ -988,10 +988,14 @@ def test_multi_packing_does_not_classify_unchanged_clip_as_partial(monkeypatch, 
     assert result.partial_files_list == []
 
 
-@pytest.mark.parametrize("clip_patch", [False, True])
-def test_fresh_and_prepared_multi_diffs_fit_the_same_rendered_boundary(monkeypatch, clip_patch):
+@pytest.mark.parametrize(("clip_patch", "omit_deletion"), [(False, False), (True, False), (False, True)])
+def test_fresh_and_prepared_multi_diffs_fit_the_same_rendered_boundary(monkeypatch, clip_patch, omit_deletion):
     handler = CharacterTokenHandler(prompt_tokens=11)
     files = _rendered_budget_files()
+    fresh_files = _rendered_budget_files()
+    if omit_deletion:
+        files[0].patch += "@@ -10 +9,0 @@\n-removed_line\n"
+        fresh_files[0].patch = files[0].patch
     patches, _, _ = pr_processing.pr_generate_extended_diff([{"files": files}], handler, True)
     reserve = 5_000
     input_budget = handler.count_tokens(patches[0] if clip_patch else "\n".join(patches[:2])) - 1
@@ -1016,14 +1020,15 @@ def test_fresh_and_prepared_multi_diffs_fit_the_same_rendered_boundary(monkeypat
         output_token_reserve=lambda model, default: reserve,
     )
     fresh_chunks = pr_processing.get_pr_multi_diffs(
-        FakeProvider(_rendered_budget_files()), handler, "model", return_coverage=True,
+        FakeProvider(fresh_files), handler, "model", return_coverage=True,
         output_token_reserve=lambda model, default: reserve,
     )
 
     assert prepared_chunks == fresh_chunks
     chunks = prepared_chunks.chunks
     assert prepared_chunks.remaining_files_list == []
-    assert prepared_chunks.partial_files_list == (list(prepared.file_dict) if clip_patch else [])
+    expected_partial = [files[0].filename] if omit_deletion else []
+    assert prepared_chunks.partial_files_list == (list(prepared.file_dict) if clip_patch else expected_partial)
     if clip_patch:
         assert len(chunks) == len(files)
     else:
