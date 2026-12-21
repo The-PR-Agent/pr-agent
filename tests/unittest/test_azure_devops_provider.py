@@ -1369,6 +1369,54 @@ class TestAzureDevopsProviderSuggestionAnchoring:
         assert result is True
         provider.azure_devops_client.create_thread.assert_not_called()
 
+    def test_persistent_inline_comments_ignore_nested_diff_example_in_human_thread(self):
+        provider = _provider_with_diff("/math_utils.py")
+        suggestion_body = (
+            "**Suggestion:** Proposed documentation\n"
+            "```suggestion\n"
+            "def square(x):\n"
+            '    """Return x squared."""\n'
+            "    return x * x\n"
+            "```"
+        )
+        literal_example = (
+            "Here is the diff format I use:\n\n"
+            "````markdown\n"
+            "```diff\n"
+            "-def square(x):\n"
+            "-    return x\n"
+            "+def square(x):\n"
+            '+    """Return x squared."""\n'
+            "+    return x * x\n"
+            "```\n"
+            "````"
+        )
+        existing = SimpleNamespace(
+            thread_context=SimpleNamespace(
+                file_path="/math_utils.py",
+                right_file_start=SimpleNamespace(line=2),
+                right_file_end=SimpleNamespace(line=2),
+            ),
+            status="active",
+            comments=[SimpleNamespace(content=literal_example)],
+        )
+        provider.azure_devops_client.get_threads.return_value = [existing]
+
+        with patch("pr_agent.git_providers.azuredevops_provider.get_settings") as settings:
+            settings.return_value.get.side_effect = lambda key, default=None: (
+                True if key == "config.persistent_inline_comments" else default
+            )
+            settings.return_value.azure_devops.get.return_value = "active"
+            result = provider.publish_code_suggestions([{
+                "body": suggestion_body,
+                "relevant_file": "/math_utils.py",
+                "relevant_lines_start": 2,
+                "relevant_lines_end": 2,
+            }])
+
+        assert result is True
+        provider.azure_devops_client.create_thread.assert_called_once()
+
     def test_persistent_inline_comments_mark_new_suggestion_and_deduplicate_batch(self):
         provider = _provider_with_diff("/src/app.py")
         body = "**Suggestion:** use the value\n```suggestion\nvalue = 1\n```"

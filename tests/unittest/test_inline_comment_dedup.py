@@ -113,6 +113,50 @@ def test_extract_suggestion_code_returns_none_for_empty_diff_block():
     assert d.extract_suggestion_code("prose\n```diff\n```") is None
 
 
+def test_extract_suggestion_code_ignores_diff_example_nested_in_longer_fence():
+    body = (
+        "Here is the diff format I use:\n\n"
+        "````markdown\n"
+        "```diff\n"
+        "-values = []\n"
+        "+values = set()\n"
+        "```\n"
+        "````"
+    )
+    assert d.extract_suggestion_code(body) is None
+
+
+def test_extract_suggestion_code_skips_nested_diff_example_before_top_level_diff():
+    body = (
+        "````markdown\n"
+        "```diff\n"
+        "-old = 0\n"
+        "+example = 0\n"
+        "```\n"
+        "````\n\n"
+        "**Suggestion:** render the diff\n\n"
+        "```diff\n"
+        "-old = 1\n"
+        "+new = 1\n"
+        "```"
+    )
+    assert d.extract_suggestion_code(body) == "new = 1"
+
+
+def test_code_fingerprint_uses_top_level_diff_instead_of_shared_nested_example():
+    example = (
+        "````markdown\n"
+        "```diff\n"
+        "-old = 0\n"
+        "+example = 0\n"
+        "```\n"
+        "````"
+    )
+    first = d.code_fingerprint("f.py", 1, f"{example}\n\n```diff\n-a = 1\n+a = 2\n```")
+    second = d.code_fingerprint("f.py", 1, f"{example}\n\n```diff\n-b = 1\n+b = 2\n```")
+    assert first != second
+
+
 def test_build_markers():
     assert d.build_markers("aaaaaaaaaaaa", None) == "<!-- pr-agent-dedup: aaaaaaaaaaaa -->"
     out = d.build_markers("aaaaaaaaaaaa", "bbbbbbbbbbbb")
