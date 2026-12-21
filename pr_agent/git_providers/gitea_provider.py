@@ -320,15 +320,27 @@ class GiteaProvider(GitProvider):
         self.pr_commits = [
             _GiteaCommitAdapter(commit) for commit in reversed(raw_commits) if isinstance(commit, dict)
         ]
+        head_commit = next(
+            (commit for commit in self.pr_commits if commit.sha and commit.sha == self.sha),
+            None,
+        )
+        reported_shas = {commit.sha for commit in self.pr_commits if commit.sha}
+        if self.sha and reported_shas and head_commit is None:
+            # The commits endpoint moved past the head this provider was opened on, so the
+            # returned history belongs to another revision. Keep the known head and discard it.
+            self.logger.error(f"PR commits do not contain the PR head {self.sha}")
+            self.pr_commits = []
         if not self.pr_commits:
             self.logger.error("Failed to get PR commits")
         # Fall back to a commit wrapping the PR head SHA (rather than None) so callers that
         # dereference last_commit/last_commit_id (e.g. publish_inline_comments, the description
         # header) always have a valid .sha, even when the commits endpoint returns nothing.
-        self.last_commit = next(
-            (commit for commit in self.pr_commits if commit.sha and commit.sha == self.sha),
-            self.pr_commits[-1] if self.pr_commits else _GiteaCommitAdapter({"sha": self.sha})
-        )
+        if head_commit is not None:
+            self.last_commit = head_commit
+        elif self.pr_commits and (not self.sha or not reported_shas):
+            self.last_commit = self.pr_commits[-1]
+        else:
+            self.last_commit = _GiteaCommitAdapter({"sha": self.sha})
         self.last_commit_id = self.last_commit
 
     def __add_file_content(self, file_path: str) -> bool:
