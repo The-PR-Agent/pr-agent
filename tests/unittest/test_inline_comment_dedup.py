@@ -7,6 +7,7 @@ from gitlab import GitlabCreateError
 
 from pr_agent.algo import inline_comment_dedup as d
 from pr_agent.algo.types import FilePatchInfo
+from pr_agent.commands.pr_add_docs import PRAddDocs
 from pr_agent.commands.pr_reviewer import PRReviewer
 from pr_agent.git_providers.azuredevops_provider import AzureDevopsProvider
 from pr_agent.git_providers.github_provider import GithubProvider
@@ -732,6 +733,40 @@ def test_github_preserves_body_fingerprint_when_oversized_suggestion_is_trimmed(
     p.pr.create_review.assert_called_once()
     posted_body = p.pr.create_review.call_args.kwargs["comments"][0]["body"]
     assert f"<!-- pr-agent-dedup: {expected_fp} -->" in posted_body
+
+
+def test_github_add_docs_distinguishes_identical_method_signatures_across_classes():
+    signature = "    def serialize(self, record: dict[str, str]) -> bytes:"
+    head = f"class Json:\n{signature}\n        pass\nclass Form:\n{signature}\n        pass\n"
+    file = FilePatchInfo(base_file="", head_file=head, filename="encoders.py",
+                         patch="@@ -0,0 +1,6 @@\n" + "".join(f"+{line}\n" for line in head.splitlines()))
+    docs = [
+        {"relevant file": file.filename, "relevant line": 2, "doc placement": "after",
+         "documentation": '"""Encode as JSON."""'},
+        {"relevant file": file.filename, "relevant line": 5, "doc placement": "after",
+         "documentation": '"""Encode as form data."""'},
+    ]
+
+    def publish(existing, suggestions):
+        provider = _gh_provider(existing)
+        provider.diff_files = [file]
+        provider.get_diff_files = MagicMock(return_value=provider.diff_files)
+        command = PRAddDocs.__new__(PRAddDocs)
+        command.git_provider = provider
+        with patch("pr_agent.git_providers.github_provider.get_settings") as settings:
+            settings.return_value.get.side_effect = _flag_side_effect()
+            assert command.push_inline_docs({"Code Documentation": suggestions}) is True
+        return provider.pr.create_review
+
+    comments = publish([], docs).call_args.kwargs["comments"]
+    assert [comment["line"] for comment in comments] == [2, 5]
+    assert "Encode as form data" in comments[1]["body"]
+    existing = [comment["body"] for comment in comments]
+    publish(existing, docs).assert_not_called()
+    reworded = {**docs[0], "documentation": '"""Serialize as JSON."""'}
+    publish(existing, [reworded]).assert_not_called()
+    remaining = publish(existing[:1], docs).call_args.kwargs["comments"]
+    assert [comment["line"] for comment in remaining] == [5]
 
 
 def test_github_relocated_short_prose_suggestions_in_same_file_do_not_collide():
