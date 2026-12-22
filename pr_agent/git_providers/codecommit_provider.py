@@ -840,7 +840,7 @@ class CodeCommitProvider(GitProvider):
         text = ""
         position = 0
 
-        for opener, closer in CodeCommitProvider._find_fenced_code_blocks(lines):
+        for opener, closer in CodeCommitProvider._find_fenced_code_blocks(lines, lines):
             text += "".join(lines[position:opener])
             result.append(re.sub(r"(?<!\n)\n(?!\n)", "\n\n", text))
             block = "".join(lines[opener:closer + 1])
@@ -854,7 +854,7 @@ class CodeCommitProvider(GitProvider):
         return "".join(result)
 
     @staticmethod
-    def _find_fenced_code_blocks(lines: list[str]) -> list[tuple[int, int]]:
+    def _find_fenced_code_blocks(lines: list[str], originals: list[str]) -> list[tuple[int, int]]:
         blocks = []
         fence = ""
         opener = 0
@@ -869,7 +869,7 @@ class CodeCommitProvider(GitProvider):
                     opener = index
             else:
                 m = re.match(r"^(`{3,}|~{3,})[ \t]*\r?\n?$", stripped)
-                if m and m.group(1).startswith(fence):
+                if m and m.group(1).startswith(fence) and originals[index].lstrip(" \t").startswith(m.group(1)):
                     blocks.append((opener, index))
                     fence = ""
         if fence:
@@ -898,7 +898,7 @@ class CodeCommitProvider(GitProvider):
             .replace("</summary>", "")
             for line in lines
         ]
-        for opener, closer in CodeCommitProvider._find_fenced_code_blocks(cleaned):
+        for opener, closer in CodeCommitProvider._find_fenced_code_blocks(cleaned, lines):
             cleaned[opener + 1:closer] = lines[opener + 1:closer]
         return "".join(cleaned)
 

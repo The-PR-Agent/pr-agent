@@ -1635,6 +1635,21 @@ class TestCodeCommitProvider:
                 id="fences-sharing-a-line-with-tags",
             ),
             pytest.param(
+                "```html\n<summary>```</summary>\n<details>\n```\n</details>",
+                "```html\n<summary>```</summary>\n<details>\n```\n",
+                id="tags-around-backticks-in-code",
+            ),
+            pytest.param(
+                "~~~html\n</details>~~~\n<details>\n~~~\n</details>",
+                "~~~html\n</details>~~~\n<details>\n~~~\n",
+                id="tag-before-tildes-in-code",
+            ),
+            pytest.param(
+                "```html\n```<summary>```\n``<details>``\n<details>\n```\n</details>",
+                "```html\n```<summary>```\n``<details>``\n<details>\n```\n",
+                id="tag-between-backticks-in-code",
+            ),
+            pytest.param(
                 "```\r\n<summary>\r\n```\r\n</details>\r\n",
                 "```\r\n<summary>\r\n```\r\n\r\n",
                 id="crlf",
