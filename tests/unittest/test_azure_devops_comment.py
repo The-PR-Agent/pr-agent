@@ -54,6 +54,70 @@ class TestAzureDevopsProviderPublishComment(unittest.TestCase):
                 args, kwargs = MockThread.call_args
                 assert kwargs.get("status") == "active"
 
+    @staticmethod
+    def _provider_with_statuses(mock_get_settings, statuses):
+        mock_settings = MagicMock()
+        mock_settings.azure_devops.get.side_effect = lambda key, default=None: statuses.get(key, default)
+        mock_settings.config.publish_output_progress = True
+        mock_get_settings.return_value = mock_settings
+        provider = AzureDevopsProvider()
+        provider.workspace_slug = "ws"
+        provider.repo_slug = "repo"
+        provider.pr_num = 1
+        return provider
+
+    @patch("pr_agent.git_providers.azuredevops_provider.get_settings")
+    def test_general_comment_status_applies_to_pr_level_comments_only(self, mock_get_settings):
+        statuses = {"default_comment_status": "active", "general_comment_status": "closed"}
+        with patch.object(AzureDevopsProvider, "_get_azure_devops_client", return_value=(MagicMock(), MagicMock())):
+            provider = self._provider_with_statuses(mock_get_settings, statuses)
+            with patch("pr_agent.git_providers.azuredevops_provider.CommentThread") as MockThread:
+                provider.publish_comment("review summary")
+                assert MockThread.call_args.kwargs.get("status") == "closed"
+
+                provider.publish_comment("finding", thread_context={"filePath": "/src/a.py"})
+                assert MockThread.call_args.kwargs.get("status") == "active"
+
+    @patch("pr_agent.git_providers.azuredevops_provider.get_settings")
+    def test_empty_general_comment_status_uses_default(self, mock_get_settings):
+        statuses = {"default_comment_status": "active", "general_comment_status": ""}
+        with patch.object(AzureDevopsProvider, "_get_azure_devops_client", return_value=(MagicMock(), MagicMock())):
+            provider = self._provider_with_statuses(mock_get_settings, statuses)
+            with patch("pr_agent.git_providers.azuredevops_provider.CommentThread") as MockThread:
+                provider.publish_comment("review summary")
+                assert MockThread.call_args.kwargs.get("status") == "active"
+
+    @patch("pr_agent.git_providers.azuredevops_provider.get_settings")
+    def test_unanchored_finding_keeps_default_comment_status(self, mock_get_settings):
+        statuses = {"default_comment_status": "active", "general_comment_status": "closed"}
+        with patch.object(AzureDevopsProvider, "_get_azure_devops_client", return_value=(MagicMock(), MagicMock())):
+            provider = self._provider_with_statuses(mock_get_settings, statuses)
+            with patch("pr_agent.git_providers.azuredevops_provider.CommentThread") as MockThread:
+                assert provider.publish_inline_comments([{"body": "finding", "relevant_file": "missing.py"}])
+                assert MockThread.call_args.kwargs.get("thread_context") is None
+                assert MockThread.call_args.kwargs.get("status") == "active"
+
+    @patch("pr_agent.git_providers.azuredevops_provider.get_settings")
+    def test_fallback_code_suggestions_keep_default_comment_status(self, mock_get_settings):
+        statuses = {"default_comment_status": "active", "general_comment_status": "closed"}
+        suggestions = [({"body": "suggestion", "relevant_file": "missing.py"}, "file not in diff")]
+        with patch.object(AzureDevopsProvider, "_get_azure_devops_client", return_value=(MagicMock(), MagicMock())):
+            provider = self._provider_with_statuses(mock_get_settings, statuses)
+            with (
+                patch.object(provider, "_render_suggestion_as_diff", return_value="suggestion"),
+                patch.object(provider, "_fallback_suggestion_section", return_value="section"),
+                patch("pr_agent.git_providers.azuredevops_provider.CommentThread") as MockThread,
+            ):
+                assert provider._publish_fallback_suggestions(suggestions)
+                assert MockThread.call_args.kwargs.get("status") == "active"
+
+                # The combined comment fails, so each suggestion is posted on its own.
+                MockThread.reset_mock()
+                response = MagicMock()
+                provider.azure_devops_client.create_thread.side_effect = [RuntimeError("too long"), response]
+                assert provider._publish_fallback_suggestions(suggestions)
+                assert [call.kwargs.get("status") for call in MockThread.call_args_list] == ["active", "active"]
+
     def test_default_comment_status_from_config_file(self):
         # Import get_settings directly to read from configuration.toml
         status = get_settings().azure_devops.default_comment_status

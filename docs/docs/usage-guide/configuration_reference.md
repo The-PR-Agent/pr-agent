@@ -672,6 +672,7 @@ See [Azure DevOps](../usage-guide/automations_and_usage.md#azure-devops-provider
 | Key | Default | Description |
 | --- | --- | --- |
 | `default_comment_status` | "closed" |  |
+| `general_comment_status` | "" | Thread status for PR-level comments that are not findings (review summary, notices); empty uses default_comment_status |
 
 
 ## `[azure_devops_server]` {#azure_devops_server}

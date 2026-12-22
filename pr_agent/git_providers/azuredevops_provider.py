@@ -349,18 +349,21 @@ class AzureDevopsProvider(GitProvider):
             format_pr_code_suggestions_header(),
             PRCodeSuggestionsIdentity.UNANCHORED.value,
         )
+        # Unanchored suggestions are still findings: keep the default status.
+        status = get_settings().azure_devops.get("default_comment_status", "closed")
         try:
             self.publish_comment(
                 f"{header}\n\n" + "\n\n---\n\n".join(
                     section for _, section in prepared
-                )
+                ),
+                status=status,
             )
         except Exception as e:
             get_logger().exception(f"Azure failed to publish code suggestion fallback, error: {e}")
             published = []
             for suggestion, section in prepared:
                 try:
-                    self.publish_comment(f"{header}\n\n{section}")
+                    self.publish_comment(f"{header}\n\n{section}", status=status)
                 except Exception as fallback_error:
                     get_logger().exception(
                         f"Azure failed to publish code suggestion fallback, error: {fallback_error}")
@@ -1243,13 +1246,23 @@ class AzureDevopsProvider(GitProvider):
             get_logger().exception(f"Failed to get diff files, error: {e}")
             raise
 
-    def publish_comment(self, pr_comment: str, is_temporary: bool = False, thread_context=None) -> Comment:
+    @staticmethod
+    def _comment_thread_status(thread_context=None) -> str:
+        """Status for a new thread: PR-level comments may use their own status, anchored ones use the default."""
+        default_status = get_settings().azure_devops.get("default_comment_status", "closed")
+        if thread_context is not None:
+            return default_status
+        return get_settings().azure_devops.get("general_comment_status", "") or default_status
+
+    def publish_comment(self, pr_comment: str, is_temporary: bool = False, thread_context=None,
+                        status: str | None = None) -> Comment:
         if is_temporary and not get_settings().config.publish_output_progress:
             get_logger().debug(f"Skipping publish_comment for temporary comment: {pr_comment}")
             return None
         comment = Comment(content=pr_comment)
 
-        status = get_settings().azure_devops.get("default_comment_status", "closed")
+        if status is None:
+            status = self._comment_thread_status(thread_context)
         thread = CommentThread(comments=[comment], thread_context=thread_context, status=status)
         thread_response = self.azure_devops_client.create_thread(
             comment_thread=thread,
@@ -1449,7 +1462,10 @@ class AzureDevopsProvider(GitProvider):
                                              f"publishing the comment as a PR-level comment")
                         body = (f"`{relevant_file}` - could not be anchored to a file in the PR diff\n\n"
                                 f"{comment_body}")
-                    self.publish_comment(body, thread_context=thread_context)
+                    # A finding that could not be anchored stays a finding: keep the default status
+                    # instead of the one for general PR-level comments.
+                    finding_status = get_settings().azure_devops.get("default_comment_status", "closed")
+                    self.publish_comment(body, thread_context=thread_context, status=finding_status)
                     if get_verbosity_level() >= 2:
                         get_logger().info(
                             f"Published code suggestion on {self.pr_num} at {relevant_file}"
