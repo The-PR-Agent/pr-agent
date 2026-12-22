@@ -102,7 +102,6 @@ def open_bracket_spans(
             html_end = _raw_html_end(text, pos, end, last)
             lax = bool(html_end) and _spills(text, pos, html_end, end, last)
             if html_end and not lax:
-                depth += text.count("[", pos, html_end)
                 step = html_end
         elif char == "[":
             depth += 1
@@ -111,7 +110,6 @@ def open_bracket_spans(
             tail_end = _link_tail_end(text, step, end) if text.startswith("(", step, end) else None
             lax = bool(tail_end) and _spills(text, step, tail_end, end, last)
             if tail_end and not lax:
-                depth += text.count("[", step, tail_end)
                 step = tail_end
         elif not depth and pos in urls:
             step = min(urls[pos], end)
