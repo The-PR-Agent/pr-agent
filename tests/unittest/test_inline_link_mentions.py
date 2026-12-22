@@ -26,6 +26,15 @@ def test_relative_destination_is_not_a_mention(neutralize, destination):
 
 
 @pytest.mark.parametrize("neutralize", [neutralize_github_mentions, neutralize_gitlab_mentions])
-@pytest.mark.parametrize("prefix", ["[docs](./@user", r"\[docs](./@user)", "](./@user)", "[docs](./@user not a title)"])
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "[docs](./@user",
+        r"\[docs](./@user)",
+        "](./@user)",
+        "[docs](./@user not a title)",
+        "[outer [inner](url)](./@user)",
+    ],
+)
 def test_link_like_prose_still_neutralizes_mentions(neutralize, prefix):
     assert neutralize(prefix) == prefix.replace("@user", f"@{ZWSP}user")
