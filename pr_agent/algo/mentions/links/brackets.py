@@ -67,6 +67,13 @@ def _raw_html_end(text: str, pos: int, end: int, last: dict[str, int]) -> int | 
 
 
 def _spills(text: str, start: int, stop: int, end: int, last: dict[str, int]) -> bool:
+    # A single inline HTML tag (including its quoted attribute values) is one
+    # atomic construct: backticks or "<" characters that appear inside its
+    # attribute values are not separate markdown constructs and cannot spill
+    # past the tag.
+    tag = _INLINE_TAG_RE.match(text, start, end)
+    if tag is not None and tag.end() == stop:
+        return False
     if text.find("`", start, stop) != -1 and last["`"] >= stop:
         return True
     pos = text.find("<", start + 1, stop)
