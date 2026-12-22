@@ -12,6 +12,7 @@ from pr_agent.algo.language_handler import (
     partition_files_by_language_filter,
     sort_files_by_main_languages,
 )
+from pr_agent.algo.types import EDIT_TYPE
 
 """
 Code Analysis
@@ -41,7 +42,7 @@ Outputs:
 Additional aspects:
 - The function uses a language_extension_map dictionary to map the languages to their respective extensions
 - The function uses the filter_bad_extensions function to filter out files with bad extensions
-- The function uses a rest_files dictionary to store the files that do not belong to any of the main extensions
+- The function uses a rest_files list to store the files that do not belong to any of the main extensions
 """
 
 
@@ -138,6 +139,16 @@ class TestSortFilesByMainLanguages:
             {"language": "reStructuredText", "files": [file]},
             {"language": "Other", "files": []},
         ]
+
+    # A symlink replaced by a regular file is reported as a deletion and an addition of the same path
+    @pytest.mark.parametrize("languages", [{}, {"Python": 10}])
+    def test_records_sharing_an_unmatched_filename_are_all_kept(self, languages):
+        files = [
+            SimpleNamespace(filename="config.local", edit_type=EDIT_TYPE.DELETED),
+            SimpleNamespace(filename="config.local", edit_type=EDIT_TYPE.ADDED),
+        ]
+
+        assert sort_files_by_main_languages(languages, files) == [{"language": "Other", "files": files}]
 
     # Tests the behavior of the function when all files have bad extensions and only one new valid file is added.
     def test_edge_case_files_with_bad_extensions_only(self):
