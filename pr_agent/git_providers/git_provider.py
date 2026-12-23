@@ -109,6 +109,10 @@ class CodeSuggestionThread:
                 if isinstance(message, str) and message.strip()]
 
 
+class InvalidProviderTargetError(ValueError):
+    """A target validation error with a diagnostic free of raw input and credentials."""
+
+
 class IncompleteProviderPullRequestFilesError(RuntimeError):
     """Provider-neutral base for incomplete-file failures with public notices."""
 
