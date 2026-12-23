@@ -144,16 +144,21 @@ Two names are intentionally different, so don't "fix" the mismatch:
 
 ## Verify
 
+`smoke_test.sh` reads its LLM settings from `.env` in the script directory by default. Set
+`ENV_FILE` to use a different file. To start from the template, copy `pr-agent.env.example` to that
+path, then uncomment `API_BASE`, `API_KEY`, and `MODEL_NAME` and fill in their values. The script
+runs the full round-trip test only when all three settings have non-empty values in that file.
+
 ```bash
 ./smoke_test.sh
 ```
 
-Two outcomes:
-- **`SMOKE PASSED`** — no LLM creds available; the script pulled the pinned image, booted it,
-  and validated the agent card only.
-- **`FULL ROUND-TRIP PASSED`** — LLM creds were present (via a `.env` file beside the script,
-  copied from `pr-agent.env.example`); the script additionally exercised `GET /health` and an A2A
-  `SendMessage` review over an inline diff.
+Both modes pull the image (pinned by default), start the container, and validate the A2A
+agent card.
+
+- **`SMOKE PASSED`** — the settings file was missing or incomplete. The test ended after validating the card.
+- **`FULL ROUND-TRIP PASSED`** — `GET /health` returned HTTP 200. The script also submitted an inline
+  diff via A2A `SendMessage` and confirmed that the review task completed with non-empty review text in its artifact.
 
 ## Troubleshooting
 
