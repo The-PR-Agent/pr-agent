@@ -60,3 +60,11 @@ ai_calls = "Lượt gọi AI"
 estimated_cost = "Chi phí API ước tính"
 cost_unavailable = "không có (không tính được chi phí cho bất kỳ lượt gọi nào)"
 cost_partial = "một phần: đã tính chi phí cho {priced} trong tổng số {calls} lượt gọi thành công"
+
+[description_text]
+diagram_walkthrough = "Giải thích sơ đồ"
+files_heading = "tệp:"
+help_heading = "Bạn cần trợ giúp?"
+help_command = "Nhập {command} trong luồng bình luận để đặt câu hỏi về cách dùng {bot}."
+documentation = "tài liệu"
+help_docs = "Xem {documentation} để biết thêm thông tin."

@@ -60,3 +60,11 @@ ai_calls = "AI कॉल"
 estimated_cost = "अनुमानित API लागत"
 cost_unavailable = "उपलब्ध नहीं (किसी भी कॉल की लागत की गणना नहीं हो सकी)"
 cost_partial = "आंशिक: लागत गणना वाली सफल कॉल की संख्या: {priced}; कुल सफल कॉल की संख्या: {calls}"
+
+[description_text]
+diagram_walkthrough = "आरेख की व्याख्या"
+files_heading = "फ़ाइलें:"
+help_heading = "मदद चाहिए?"
+help_command = "टिप्पणी थ्रेड में {command} लिखकर {bot} के उपयोग के बारे में सवाल पूछें।"
+documentation = "दस्तावेज़"
+help_docs = "अधिक जानकारी के लिए {documentation} देखें।"

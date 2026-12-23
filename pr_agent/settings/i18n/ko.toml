@@ -60,3 +60,11 @@ ai_calls = "AI 호출 횟수"
 estimated_cost = "예상 API 비용"
 cost_unavailable = "확인 불가(비용을 계산할 수 있는 호출이 없음)"
 cost_partial = "일부만 계산: 성공한 호출 {calls}회 중 {priced}회의 비용 계산됨"
+
+[description_text]
+diagram_walkthrough = "다이어그램 설명"
+files_heading = "파일:"
+help_heading = "도움이 필요하신가요?"
+help_command = "댓글 스레드에 {command}를 입력해 {bot} 사용 방법을 질문하세요."
+documentation = "문서"
+help_docs = "자세한 내용은 {documentation}를 확인하세요."
