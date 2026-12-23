@@ -1867,7 +1867,11 @@ class GithubProvider(GitProvider):
                 continue
             relevant_file = suggestion.get("relevant_file", "")
             body = suggestion.get("body", "")
-            suggestion["_dedup_body_fp"] = body_fingerprint(relevant_file, None, body)
+            # /add_docs can share the entire body prefix across methods with the same signature.
+            # Anchor it before hunk relocation, but keep matching identical code across line shifts.
+            original = suggestion.get("original_suggestion") or {}
+            anchor = suggestion.get("relevant_lines_start") if original.get("label") == "documentation" else None
+            suggestion["_dedup_body_fp"] = body_fingerprint(relevant_file, anchor, body)
             suggestion["_dedup_code_fp"] = code_fingerprint(relevant_file, None, body)
         if getattr(getattr(self, "incremental", None), "head_sha", None):
             return code_suggestions_with_fingerprints
