@@ -1537,7 +1537,12 @@ class PRReviewer:
         wanted = {finding["finding_id"] for finding in normalize_findings(published)}
         wanted.update(finding["finding_id"] for finding in (previous_state or {}).get("findings", []))
         findings = [finding for finding in normalize_findings(all_findings) if finding["finding_id"] in wanted]
-        return findings, len(all_findings) < len(self.review_all_issues)
+        # The merge treats a missing list like an empty one. Only an explicit list can confirm absence.
+        missing_issue_list = any(
+            not isinstance(chunk["review"].get("key_issues_to_review"), list)
+            for _, chunk, _ in self._chunked_results.values()
+        )
+        return findings, missing_issue_list or len(all_findings) < len(self.review_all_issues)
 
     def _should_publish_review_no_suggestions(self, pr_review: str) -> bool:
         if get_settings().pr_reviewer.get('publish_output_no_suggestions', True):
