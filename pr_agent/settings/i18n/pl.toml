@@ -40,6 +40,11 @@ high = "Wysoki"
 medium = "Średni"
 low = "Niski"
 
+[chunk_progress]
+analyzed = "przeanalizowane fragmenty: {completed} z {total}"
+with_one_failure = "{progress}, fragmenty z błędami analizy: {failed}"
+with_failures = "{progress}, fragmenty z błędami analizy: {failed}"
+
 [run_details]
 title = "Szczegóły uruchomienia agenta"
 model = "Model"

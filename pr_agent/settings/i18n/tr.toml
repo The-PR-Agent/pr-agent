@@ -40,6 +40,11 @@ high = "Yüksek"
 medium = "Orta"
 low = "Düşük"
 
+[chunk_progress]
+analyzed = "{completed}/{total} parça incelendi"
+with_one_failure = "{progress}, {failed} parça incelenemedi"
+with_failures = "{progress}, {failed} parça incelenemedi"
+
 [run_details]
 title = "Ajan çalıştırma ayrıntıları"
 model = "Model"
