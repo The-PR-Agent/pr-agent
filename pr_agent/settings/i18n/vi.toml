@@ -23,6 +23,14 @@ lifecycle_reappeared = "- ↩️ Xuất hiện trở lại sau khi đã được
 lifecycle_still_open = "- ⏳ Vẫn chưa được giải quyết: {count}"
 lifecycle_new = "- ✚ Mới được phát hiện trong lần chạy này: {count}"
 
+[describe]
+progress = "Đang chuẩn bị mô tả PR..."
+finished = "Quá trình tạo mô tả PR đã kết thúc."
+update_failed = "Không thể cập nhật mô tả PR"
+description_link = "Mô tả PR"
+updated = "Đã cập nhật {link} đến commit mới nhất {commit}"
+updated_until_commit = "Đã cập nhật mô tả đến commit {commit}"
+
 [improve]
 alias_notice = "/improve đã được hợp nhất vào /review và sẽ bị xóa trong phiên bản tiếp theo."
 merge_notice = "/improve sẽ được hợp nhất vào /review trong bản phát hành tiếp theo."

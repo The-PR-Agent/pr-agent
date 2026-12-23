@@ -23,6 +23,14 @@ lifecycle_reappeared = "- ↩️ Återkomna efter en tidigare rättning: {count}
 lifecycle_still_open = "- ⏳ Fortfarande öppna: {count}"
 lifecycle_new = "- ✚ Nya fynd i denna körning: {count}"
 
+[describe]
+progress = "Förbereder beskrivningen av pull requesten..."
+finished = "Genereringen av pull request-beskrivningen är avslutad."
+update_failed = "Det gick inte att uppdatera beskrivningen av pull requesten"
+description_link = "Beskrivning av pull request"
+updated = "{link} uppdaterad till och med den senaste committen {commit}"
+updated_until_commit = "Beskrivningen uppdaterad till och med commit {commit}"
+
 [improve]
 alias_notice = "/improve har slagits ihop med /review och tas bort i nästa version."
 merge_notice = "/improve slås ihop med /review i nästa version."

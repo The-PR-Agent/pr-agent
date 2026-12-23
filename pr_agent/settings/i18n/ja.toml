@@ -23,6 +23,14 @@ lifecycle_reappeared = "- ↩️ 以前の修正後に再発：{count} 件（{it
 lifecycle_still_open = "- ⏳ 引き続き未解決：{count} 件"
 lifecycle_new = "- ✚ 今回新たに検出：{count} 件"
 
+[describe]
+progress = "PR の説明を準備しています..."
+finished = "PR の説明を生成する処理が終了しました。"
+update_failed = "PR の説明を更新できませんでした"
+description_link = "PR の説明"
+updated = "{link} を最新のコミット {commit} に合わせて更新しました"
+updated_until_commit = "説明をコミット {commit} まで更新しました"
+
 [improve]
 alias_notice = "/improve は /review に統合され、次のバージョンで削除されます。"
 merge_notice = "/improve は次のリリースで /review に統合されます。"

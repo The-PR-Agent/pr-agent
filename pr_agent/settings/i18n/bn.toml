@@ -23,6 +23,14 @@ lifecycle_reappeared = "- ↩️ আগের সমাধানের পর �
 lifecycle_still_open = "- ⏳ এখনও অমীমাংসিত বিষয়ের সংখ্যা: {count}"
 lifecycle_new = "- ✚ এইবার নতুন পাওয়া বিষয়ের সংখ্যা: {count}"
 
+[describe]
+progress = "পুল রিকোয়েস্টের বিবরণ প্রস্তুত করা হচ্ছে..."
+finished = "পুল রিকোয়েস্টের বিবরণ তৈরির প্রক্রিয়া শেষ হয়েছে।"
+update_failed = "পুল রিকোয়েস্টের বিবরণ হালনাগাদ করা যায়নি"
+description_link = "পুল রিকোয়েস্টের বিবরণ"
+updated = "{link} সর্বশেষ commit {commit} পর্যন্ত হালনাগাদ হয়েছে"
+updated_until_commit = "বিবরণ commit {commit} পর্যন্ত হালনাগাদ হয়েছে"
+
 [improve]
 alias_notice = "/improve এখন /review-এ একীভূত হয়েছে এবং পরবর্তী সংস্করণে সরিয়ে ফেলা হবে।"
 merge_notice = "পরবর্তী সংস্করণে /improve-কে /review-এর সঙ্গে একীভূত করা হবে।"

@@ -23,6 +23,14 @@ lifecycle_reappeared = "- ↩️ Повторно появилось после 
 lifecycle_still_open = "- ⏳ Количество оставшихся открытых замечаний: {count}"
 lifecycle_new = "- ✚ Количество новых замечаний в этом запуске: {count}"
 
+[describe]
+progress = "Подготовка описания пул-реквеста..."
+finished = "Создание описания пул-реквеста завершено."
+update_failed = "Не удалось обновить описание пул-реквеста"
+description_link = "Описание пул-реквеста"
+updated = "{link} обновлено до последнего коммита {commit}"
+updated_until_commit = "Описание обновлено до коммита {commit}"
+
 [improve]
 alias_notice = "/improve объединён с /review и будет удалён в следующей версии."
 merge_notice = "В следующем выпуске /improve будет объединён с /review."
