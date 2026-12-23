@@ -1,5 +1,11 @@
 # Fixed text of PR-Agent comments, in Finnish. Keys mirror en.toml; a missing key falls back to English.
 
+[description_coverage]
+heading = "Kuvauksen kattavuus:"
+summary = "Epäonnistuneet tai puutteelliset tiedostokuvausten osat: {failed}/{total}. Joistakin muuttuneista tiedostoista ei ole yksityiskohtaisia yhteenvetoja."
+possibly_uncovered_files = "Epäonnistuneiden tai puutteellisten osien tiedostot saattavat puuttua kuvauksesta:"
+more_files = "... ja {count} lisää"
+
 [review]
 intro = "Tässä on keskeisiä havaintoja katselmoinnin tueksi:"
 estimated_effort = "Arvioitu katselmointiin tarvittava työ"

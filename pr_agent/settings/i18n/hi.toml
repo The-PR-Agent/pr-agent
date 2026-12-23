@@ -1,5 +1,11 @@
 # Fixed text of PR-Agent comments, in Hindi. Keys mirror en.toml.
 
+[description_coverage]
+heading = "विवरण का कवरेज:"
+summary = "फ़ाइल विवरण के असफल या अधूरे खंड: {failed}/{total}। कुछ बदली गई फ़ाइलों के विस्तृत सारांश उपलब्ध नहीं हैं।"
+possibly_uncovered_files = "असफल या अधूरे खंडों की ये फ़ाइलें शायद शामिल न हों:"
+more_files = "... और {count} अन्य"
+
 [review]
 intro = "समीक्षा में मदद के लिए कुछ महत्वपूर्ण टिप्पणियाँ:"
 estimated_effort = "समीक्षा के लिए अनुमानित प्रयास"

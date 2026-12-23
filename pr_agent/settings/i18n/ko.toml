@@ -1,5 +1,11 @@
 # Fixed text of PR-Agent comments, in Korean. Keys mirror en.toml.
 
+[description_coverage]
+heading = "설명 범위:"
+summary = "실패했거나 불완전한 파일 설명 청크: {failed}/{total}. 일부 변경된 파일의 상세 요약을 제공할 수 없습니다."
+possibly_uncovered_files = "실패했거나 불완전한 청크의 다음 파일은 설명에 포함되지 않았을 수 있습니다:"
+more_files = "... 외 {count}개 파일"
+
 [review]
 intro = "리뷰에 참고할 주요 사항입니다:"
 estimated_effort = "예상 리뷰 작업량"

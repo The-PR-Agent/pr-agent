@@ -1,5 +1,11 @@
 # Fixed text of PR-Agent comments, in Arabic. Keys mirror en.toml.
 
+[description_coverage]
+heading = "تغطية الوصف:"
+summary = "عدد الأجزاء التي أخفق إعداد أوصافها أو لم تكتمل: {failed} من أصل {total}. لا تتوفر ملخصات مفصّلة لبعض الملفات المعدّلة."
+possibly_uncovered_files = "قد لا تشمل التغطية ملفات الأجزاء غير الناجحة أو غير المكتملة:"
+more_files = "... وملفات أخرى (العدد: {count})"
+
 [review]
 intro = "فيما يلي بعض الملاحظات المهمة للمساعدة في المراجعة:"
 estimated_effort = "الجهد المقدر للمراجعة"

@@ -1,5 +1,11 @@
 # Fixed text of PR-Agent comments, in Indonesian. Keys mirror en.toml.
 
+[description_coverage]
+heading = "Cakupan deskripsi:"
+summary = "Bagian deskripsi berkas yang gagal atau tidak lengkap: {failed} dari {total}. Ringkasan terperinci tidak tersedia untuk beberapa berkas yang berubah."
+possibly_uncovered_files = "Berkas dari bagian yang gagal atau tidak lengkap mungkin tidak tercakup:"
+more_files = "... dan {count} lainnya"
+
 [review]
 intro = "Berikut beberapa pengamatan penting untuk membantu proses peninjauan:"
 estimated_effort = "Perkiraan upaya peninjauan"

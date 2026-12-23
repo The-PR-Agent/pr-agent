@@ -1,5 +1,11 @@
 # Fixed text of PR-Agent comments, in Dutch. Keys mirror en.toml; a missing key falls back to English.
 
+[description_coverage]
+heading = "Dekking van de beschrijving:"
+summary = "Mislukte of onvolledige delen van de bestandsbeschrijving: {failed} van {total}. Voor sommige gewijzigde bestanden zijn geen gedetailleerde samenvattingen beschikbaar."
+possibly_uncovered_files = "Bestanden uit mislukte of onvolledige delen worden mogelijk niet beschreven:"
+more_files = "... en nog {count}"
+
 [review]
 intro = "Hier zijn enkele belangrijke bevindingen om de review te ondersteunen:"
 estimated_effort = "Geschatte inspanning voor de review"

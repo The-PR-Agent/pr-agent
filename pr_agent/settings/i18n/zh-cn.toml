@@ -1,5 +1,11 @@
 # Fixed text of PR-Agent comments, in Simplified Chinese. Keys mirror en.toml.
 
+[description_coverage]
+heading = "描述覆盖范围："
+summary = "{failed} 个文件描述分块处理失败或内容不完整（共 {total} 个），部分已更改的文件缺少详细摘要。"
+possibly_uncovered_files = "处理失败或不完整的分块可能未覆盖以下文件："
+more_files = "……另有 {count} 个文件"
+
 [review]
 intro = "以下要点可帮助进行代码审查："
 estimated_effort = "预计审查工作量"
