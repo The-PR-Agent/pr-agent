@@ -525,7 +525,9 @@ chunk exceeds the budget; this includes guardrail rejections only when reported 
 
 If every fallback is exhausted, successful chunks are published as a partial review with a
 failed-chunk coverage warning, even when `publish_output_no_suggestions = false`. Incomplete
-reviews cannot resolve absent persistent findings. If no chunk succeeds, the review fails.
+reviews cannot resolve absent persistent findings. A review with a failed chunk is published
+separately so it cannot advance the `/review -i` baseline or mark that commit reviewed.
+If no chunk succeeds, the review fails.
 With `config.propagate_command_errors = true`, an exhausted fallback chain still signals failure
 to the caller after publishing the partial review and removing the progress comment.
 Optional run details list all models that contributed to the merged review.
