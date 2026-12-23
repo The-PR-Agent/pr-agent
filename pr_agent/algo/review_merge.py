@@ -193,9 +193,9 @@ def _merge_score(values: list[Any]) -> Any:
 def _worst_of(order: tuple) -> Callable[[list[Any]], Any]:
     """Pick the value ranked last in `order`; values outside it are ignored."""
     def merge(values: list[Any]) -> Any:
-        ranked = [(order.index(choice), value) for choice, value
-                  in ((_normalize_text(value).replace(" ", "_"), value) for value in values)
-                  if choice in order]
+        # Match verdict parsing so a malformed spelling cannot displace a valid veto.
+        ranked = [(order.index(value.strip().lower()), value) for value in values
+                  if isinstance(value, str) and value.strip().lower() in order]
         if not ranked:
             return _first_non_empty(values)
         return max(ranked, key=lambda pair: pair[0])[1]

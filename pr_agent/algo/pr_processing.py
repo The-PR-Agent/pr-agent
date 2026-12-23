@@ -16,6 +16,7 @@ from pr_agent.algo.git_patch_processing import (
     extend_patch,
     handle_patch_deletions,
     quote_diff_filename,
+    to_hunk_only_patch,
 )
 from pr_agent.algo.language_handler import (
     AUTO_GENERATED_FILES_EXACT,
@@ -468,6 +469,11 @@ def get_pr_diff_multiple_patchs(git_provider: GitProvider, token_handler: TokenH
     )
 
 
+def _omitted_deletions(original: str, compressed: str) -> bool:
+    """Ignore file headers when checking whether compression discarded deletion-only hunks."""
+    return original != compressed and to_hunk_only_patch(original).count("\n-") > compressed.count("\n-")
+
+
 def _pack_pr_multi_diffs(file_dict: dict,
                          token_handler: TokenHandler,
                          max_calls: int,
@@ -607,8 +613,8 @@ def _pack_pr_multi_diffs(file_dict: dict,
     ]
     if return_coverage:
         partial_files_list = [
-            filename for filename in file_dict
-            if filename in clipped_files and filename in files_in_patches
+            filename for filename, data in file_dict.items()
+            if filename in files_in_patches and (filename in clipped_files or data.get("omitted_deletions"))
         ]
         return PackedPRDiffs(final_diff_list, remaining_files_list, partial_files_list)
     return final_diff_list, remaining_files_list
@@ -833,6 +839,7 @@ def pr_generate_compressed_diff(top_langs: list, token_handler: TokenHandler,
                 deleted_files_list.append(file.filename)
             continue
 
+        omitted_deletions = _omitted_deletions(file.patch, patch)
         if convert_hunks_to_line_numbers:
             patch = decouple_and_convert_to_hunks_with_lines_numbers(patch, file)
 
@@ -842,6 +849,8 @@ def pr_generate_compressed_diff(top_langs: list, token_handler: TokenHandler,
 
         new_patch_tokens = token_handler.count_tokens(patch)
         file_dict[file.filename] = {'patch': patch, 'tokens': new_patch_tokens, 'edit_type': file.edit_type}
+        if omitted_deletions:
+            file_dict[file.filename]["omitted_deletions"] = True
 
     # Keep rendered-patch counts request-scoped while reusing them across packing rounds.
     rendered_patch_token_cache = {}
@@ -1205,6 +1214,7 @@ def get_pr_multi_diffs(git_provider: GitProvider,
         if patch is None:
             continue
 
+        omitted_deletions = _omitted_deletions(file.patch, patch)
         # Add line numbers and metadata to the patch
         if add_line_numbers:
             patch = decouple_and_convert_to_hunks_with_lines_numbers(patch, file)
@@ -1220,6 +1230,8 @@ def get_pr_multi_diffs(git_provider: GitProvider,
             'tokens': new_patch_tokens,
             'edit_type': file.edit_type,
         }
+        if omitted_deletions:
+            file_dict[file.filename]["omitted_deletions"] = True
 
     return include_filtered_files(_pack_pr_multi_diffs(
         file_dict,
