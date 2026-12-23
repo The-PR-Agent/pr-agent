@@ -298,6 +298,16 @@ def check_if_hunk_lines_matches_to_file(i, original_lines, patch_lines, start1):
     line doesn't match the original file content, and then extending the hunk with extra lines
     before the hunk header can cause the hunk to be invalid.
     """
+    if i + 1 < len(patch_lines) and patch_lines[i + 1].startswith(('+', '-')):
+        # Additions consume no old lines. A deletion or the next context
+        # line still has to match before we can borrow surrounding lines.
+        i += 1
+        while i < len(patch_lines) and patch_lines[i].startswith('+'):
+            i += 1
+        if i < len(patch_lines) and patch_lines[i].startswith(('-', ' ')):
+            return 1 <= start1 <= len(original_lines) and patch_lines[i][1:] == original_lines[start1 - 1]
+        return True
+
     is_valid_hunk = True
     try:
         if i + 1 < len(patch_lines) and patch_lines[i + 1][0] == ' ': # an existing line in the file
