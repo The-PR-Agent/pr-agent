@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from giteapy.rest import ApiException
 from jinja2 import Environment
 
 from pr_agent.algo.comment_identity import (
@@ -1450,8 +1451,8 @@ def _patch_run_dependencies(monkeypatch, reviewer):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "provider_class",
-    [GiteaProvider, BitbucketProvider],
-    ids=["gitea", "bitbucket"],
+    [BitbucketProvider],
+    ids=["bitbucket"],
 )
 async def test_review_without_lifecycle_capability_uses_ordinary_persistent_review(
     monkeypatch, provider_class
@@ -1482,6 +1483,160 @@ async def test_review_without_lifecycle_capability_uses_ordinary_persistent_revi
         assert "<!-- pr-agent-review-state:" not in review_body
         assert "require_agent_authorship" not in call.kwargs
         assert "fallback_on_error" not in call.kwargs
+
+
+@pytest.mark.asyncio
+async def test_unverifiable_identity_keeps_ordinary_persistent_review_when_provider_does_not_fail_closed(
+    monkeypatch,
+):
+    # Gitea needs the optional read:user scope to learn its own identity. Without it, an existing review is updated
+    # the way it was before the provider gained finding state, and the fallback is logged.
+    settings = _settings(monkeypatch)
+    monkeypatch.setitem(settings.config, "is_auto_command", True)
+    previous_body = add_pr_review_identity("previous review", PRReviewIdentity.REGULAR.value)
+    previous = SimpleNamespace(body=previous_body, user=SimpleNamespace(login="agent"))
+    provider = _ReviewRunProvider(comments=[previous], supports_state=False)
+    provider.review_finding_state_fails_closed = lambda: False
+    logger = MagicMock()
+    monkeypatch.setattr("pr_agent.commands.pr_reviewer.get_logger", lambda: logger)
+    reviewer = _reviewer_for_run(provider)
+    _patch_run_dependencies(monkeypatch, reviewer)
+
+    await reviewer.run()
+
+    assert len(provider.persistent_calls) == 1
+    review_body, kwargs = provider.persistent_calls[0]
+    assert "require_agent_authorship" not in kwargs
+    assert "<!-- pr-agent-review-state:" not in review_body
+    assert len(provider.edited) == 1 and provider.edited[0][0] is previous
+    assert not any(
+        body.startswith("## Standalone PR Review\n") for body, _is_temporary, _kwargs in provider.published
+    )
+    assert any(
+        "publishing the ordinary persistent review instead" in str(call.args[0])
+        for call in logger.warning.call_args_list
+    )
+
+
+@pytest.mark.parametrize(
+    ("identity", "in_play", "enabled"),
+    [
+        ({"id": 7, "login": "pr-agent"}, True, True),
+        # A token without read:user keeps the ordinary persistent review, as before Gitea had finding state.
+        (ApiException(status=403, reason="Forbidden"), False, False),
+        # A transient failure must not rewrite the review without its state marker, so it fails closed.
+        (ApiException(status=500, reason="Internal Server Error"), True, False),
+    ],
+    ids=["identity", "missing-read-user-scope", "server-error"],
+)
+def test_gitea_finding_state_gate_follows_the_identity_lookup(monkeypatch, identity, in_play, enabled):
+    _settings(monkeypatch)
+    provider = GiteaProvider.__new__(GiteaProvider)
+    provider.logger = MagicMock()
+    provider.repo_api = MagicMock()
+    if isinstance(identity, Exception):
+        provider.repo_api.get_authenticated_user.side_effect = identity
+    else:
+        provider.repo_api.get_authenticated_user.return_value = identity
+    reviewer = _reviewer_for_run(provider)
+
+    assert reviewer._review_finding_state_in_play() is in_play
+    assert reviewer._review_finding_state_enabled() is enabled
+    assert reviewer._review_comment_authorship_available() is enabled
+    provider.repo_api.get_authenticated_user.assert_called_once()
+
+
+class _GiteaIdentityRunProvider(_ReviewRunProvider):
+    """The review-run fake with Gitea's own identity handling, fed by a mocked GET /user."""
+
+    supports_review_finding_state = GiteaProvider.supports_review_finding_state
+    review_finding_state_fails_closed = GiteaProvider.review_finding_state_fails_closed
+    _get_own_user_id = GiteaProvider._get_own_user_id
+    is_comment_authored_by_pr_agent = GiteaProvider.is_comment_authored_by_pr_agent
+
+    def __init__(self, identity, comments):
+        super().__init__(comments=comments)
+        self.logger = MagicMock()
+        self.repo_api = MagicMock()
+        if isinstance(identity, Exception):
+            self.repo_api.get_authenticated_user.side_effect = identity
+        else:
+            self.repo_api.get_authenticated_user.return_value = identity
+
+
+def _gitea_review_with_state():
+    state = reconcile_review_findings(
+        None, [{"path": "app.py", "body": "The lock is never released.", "line_start": 2, "line_end": 2}],
+        allow_resolution=False, head_sha="head-1").state
+    body = add_pr_review_identity(
+        f"{PRReviewHeader.REGULAR.value} 🔍\n\nold review\n\n{serialize_review_state(state)}",
+        PRReviewIdentity.REGULAR.value,
+    )
+    return SimpleNamespace(body=body, user=SimpleNamespace(id=7, login="pr-agent"))
+
+
+def _non_temporary(provider):
+    return [body for body, is_temporary, _kwargs in provider.published if not is_temporary]
+
+
+@pytest.mark.asyncio
+async def test_gitea_review_run_with_its_identity_updates_its_own_review_with_state(monkeypatch):
+    _settings(monkeypatch)
+    previous = _gitea_review_with_state()
+    provider = _GiteaIdentityRunProvider({"id": 7, "login": "pr-agent"}, [previous])
+    provider.publish_persistent_comment_full = MagicMock(wraps=provider.publish_persistent_comment_full)
+    reviewer = _reviewer_for_run(provider)
+    reviewer._review_state_result = SimpleNamespace(changed=True)
+    _patch_run_dependencies(monkeypatch, reviewer)
+
+    await reviewer.run()
+
+    kwargs = provider.publish_persistent_comment_full.call_args.kwargs
+    provider.publish_persistent_comment_full.assert_called_once()
+    assert kwargs["require_agent_authorship"] is True
+    assert kwargs["fallback_on_error"] is False
+    assert [comment for comment, _body in provider.edited] == [previous]
+    assert not any(body.startswith("## Standalone PR Review\n") for body in _non_temporary(provider))
+
+
+@pytest.mark.asyncio
+async def test_gitea_review_run_without_read_user_updates_the_review_as_before(monkeypatch):
+    settings = _settings(monkeypatch)
+    monkeypatch.setitem(settings.config, "is_auto_command", True)
+    previous = _gitea_review_with_state()
+    provider = _GiteaIdentityRunProvider(ApiException(status=403, reason="Forbidden"), [previous])
+    reviewer_logger = MagicMock()
+    monkeypatch.setattr("pr_agent.commands.pr_reviewer.get_logger", lambda: reviewer_logger)
+    reviewer = _reviewer_for_run(provider)
+    _patch_run_dependencies(monkeypatch, reviewer)
+
+    await reviewer.run()
+
+    [(_body, kwargs)] = provider.persistent_calls
+    assert "require_agent_authorship" not in kwargs
+    assert [comment for comment, _body in provider.edited] == [previous]
+    assert not any(body.startswith("## Standalone PR Review\n") for body in _non_temporary(provider))
+    assert any("lacks the read:user scope" in str(call.args[0]) for call in provider.logger.warning.call_args_list)
+    assert any("publishing the ordinary persistent review instead" in str(call.args[0])
+               for call in reviewer_logger.warning.call_args_list)
+
+
+@pytest.mark.asyncio
+async def test_gitea_review_run_with_a_failing_identity_lookup_keeps_the_stored_state(monkeypatch):
+    settings = _settings(monkeypatch)
+    monkeypatch.setitem(settings.config, "is_auto_command", True)
+    previous = _gitea_review_with_state()
+    previous_body = previous.body
+    provider = _GiteaIdentityRunProvider(ApiException(status=500, reason="Internal Server Error"), [previous])
+    reviewer = _reviewer_for_run(provider)
+    _patch_run_dependencies(monkeypatch, reviewer)
+
+    await reviewer.run()
+
+    assert previous.body == previous_body
+    assert provider.edited == []
+    [standalone] = _non_temporary(provider)
+    assert standalone.startswith("## Standalone PR Review\n")
 
 
 @pytest.mark.asyncio

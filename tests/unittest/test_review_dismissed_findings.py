@@ -22,6 +22,7 @@ from pr_agent.algo.types import FilePatchInfo
 from pr_agent.commands.pr_reviewer import PRReviewer
 from pr_agent.config_loader import get_settings
 from pr_agent.git_providers.bitbucket_provider import BitbucketProvider
+from pr_agent.git_providers.gitea_provider import GiteaProvider
 from pr_agent.git_providers.gitlab_provider import GitLabProvider
 
 _BOT_USER_ID = 7
@@ -52,6 +53,27 @@ def _gitlab_provider(discussions, own_user_id=_BOT_USER_ID):
     provider.id_mr = 1
     provider.mr = MagicMock()
     provider.mr.discussions.list.return_value = discussions
+    return provider
+
+
+def _gitea_comment(comment_id, review_id=1, user_id=_BOT_USER_ID, body=None, resolver_id=None, position=2):
+    return {"id": comment_id, "pull_request_review_id": review_id, "path": "app.py", "position": position,
+            "original_position": 0, "user": {"id": user_id, "login": f"user{user_id}", "full_name": ""},
+            "resolver": {"id": resolver_id, "login": f"user{resolver_id}"} if resolver_id is not None else None,
+            "body": key_issue_body_with_markers(_KEY_ISSUE_BODY, "aabbccddeeff", "112233445566")
+            if body is None else body}
+
+
+def _gitea_provider(review_comments, own_user_id=_BOT_USER_ID):
+    provider = GiteaProvider.__new__(GiteaProvider)
+    provider._own_user_id = own_user_id
+    provider.enabled_pr = True
+    provider.owner = "owner"
+    provider.repo = "repo"
+    provider.pr_number = 1
+    provider.logger = MagicMock()
+    provider.repo_api = MagicMock()
+    provider.repo_api.list_pull_review_comments.return_value = review_comments
     return provider
 
 
@@ -88,6 +110,38 @@ def test_gitlab_ignores_bot_resolved_open_unverifiable_and_suggestion_threads():
     assert _reviewer(_gitlab_provider([bot, still_open, suggestion]))._load_dismissed_key_issues() == []
     human = _discussion([_key_issue_note(resolved_by=99)], "human")
     assert _reviewer(_gitlab_provider([human], own_user_id=None))._load_dismissed_key_issues() == []
+
+
+def test_gitea_key_issue_resolved_by_a_human_is_dismissed_with_the_last_reply():
+    comments = [
+        _gitea_comment(11, resolver_id=99),
+        _gitea_comment(12, user_id=99, body="First thought."),
+        _gitea_comment(13, user_id=99, body="By design: the caller releases it."),
+        _gitea_comment(14, user_id=99, body="   "),
+    ]
+
+    assert _reviewer(_gitea_provider(comments))._load_dismissed_key_issues() == [
+        Finding(
+            path="app.py",
+            body=_KEY_ISSUE_BODY,
+            line_start=2,
+            line_end=2,
+            reply="By design: the caller releases it.",
+        ),
+    ]
+
+
+def test_gitea_ignores_bot_resolved_open_unverifiable_and_suggestion_threads():
+    comments = [
+        _gitea_comment(11, review_id=1, resolver_id=_BOT_USER_ID),
+        _gitea_comment(21, review_id=2),
+        _gitea_comment(31, review_id=3, resolver_id=99, body=_SUGGESTION_BODY),
+        _gitea_comment(41, review_id=4, user_id=99, resolver_id=99),
+    ]
+
+    assert _reviewer(_gitea_provider(comments))._load_dismissed_key_issues() == []
+    human = [_gitea_comment(11, resolver_id=99)]
+    assert _reviewer(_gitea_provider(human, own_user_id=None))._load_dismissed_key_issues() == []
 
 
 def test_provider_without_thread_support_and_failing_provider_add_nothing():
@@ -175,6 +229,29 @@ def test_previous_findings_context_feeds_human_resolved_gitlab_threads(monkeypat
     provider = _gitlab_provider([_discussion([_key_issue_note(resolved_by=99)], "human")])
     provider.get_issue_comments_newest_first = lambda: [SimpleNamespace(body=body, author={"id": _BOT_USER_ID})]
     provider.is_supported = lambda capability: capability == "get_issue_comments"
+    reviewer = _reviewer(provider)
+    reviewer.incremental = SimpleNamespace(is_incremental=False)
+    reviewer._review_state_block_reason = None
+
+    context = json.loads(reviewer._load_previous_findings_context())
+
+    assert [entry["state"] for entry in context] == ["dismissed"]
+    assert normalize_finding(reviewer._load_dismissed_key_issues()[0])["finding_id"] == \
+        state["findings"][0]["finding_id"]
+
+
+def test_previous_findings_context_feeds_human_resolved_gitea_threads(monkeypatch):
+    settings = get_settings()
+    monkeypatch.setitem(settings.config, "publish_output", True)
+    monkeypatch.setitem(settings.pr_reviewer, "persistent_comment", True)
+    monkeypatch.setitem(settings.pr_reviewer, "persistent_finding_state", True)
+    state = reconcile_review_findings(
+        None, [{"path": "app.py", "body": _KEY_ISSUE_BODY, "line_start": 2, "line_end": 2}],
+        allow_resolution=False, head_sha="head-1").state
+    body = f"{PRReviewHeader.REGULAR.value} 🔍\n\nold review\n\n{serialize_review_state(state)}"
+    provider = _gitea_provider([_gitea_comment(11, resolver_id=99)])
+    provider.get_issue_comments_newest_first = lambda: [
+        SimpleNamespace(body=body, user=SimpleNamespace(id=_BOT_USER_ID, login="pr-agent"))]
     reviewer = _reviewer(provider)
     reviewer.incremental = SimpleNamespace(is_incremental=False)
     reviewer._review_state_block_reason = None
