@@ -306,6 +306,29 @@ class TestParseUnifiedDiff:
             ("new name.py", "old name.py", EDIT_TYPE.RENAMED)
         ]
 
+    @pytest.mark.parametrize("old, new", [("c/old.py", "w/new.py"), ("old.py", "new.py")])
+    def test_edited_rename_into_folders_that_look_like_mnemonic_prefixes(self, old, new):
+        # With --no-prefix the c/ and w/ are real folders; with diff.mnemonicPrefix they are
+        # prefixes. The header and ---/+++ lines read the same; only the rename lines differ.
+        diff = (
+            "diff --git c/old.py w/new.py\n"
+            "similarity index 80%\n"
+            f"rename from {old}\n"
+            f"rename to {new}\n"
+            "index 1111111..2222222 100644\n"
+            "--- c/old.py\n"
+            "+++ w/new.py\n"
+            "@@ -1,2 +1,2 @@\n"
+            " keep = 1\n"
+            "-rate = 1\n"
+            "+rate = 2\n"
+        )
+
+        files = parse_unified_diff(diff)
+
+        assert [(f.filename, f.old_filename, f.edit_type) for f in files] == [(new, old, EDIT_TYPE.RENAMED)]
+        assert files[0].patch.splitlines()[-1] == "+rate = 2"
+
     def test_deletion_only_hunk_of_a_no_prefix_diff_is_omitted(self):
         from pr_agent.algo.git_patch_processing import omit_deletion_hunks, split_diff_lines
 

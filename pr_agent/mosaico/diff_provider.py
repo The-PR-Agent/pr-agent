@@ -119,6 +119,7 @@ def parse_unified_diff(diff_text: str) -> list[FilePatchInfo]:
 
         edit_type = EDIT_TYPE.MODIFIED
         old_filename = None
+        renamed_to = None
         for ln in section[1:]:
             s = ln.rstrip("\r\n")
             if s.startswith("@@"):
@@ -136,8 +137,12 @@ def parse_unified_diff(diff_text: str) -> list[FilePatchInfo]:
                 old_filename = _unquote_git_path(s[len("rename from "):])
             elif s.startswith("rename to "):
                 edit_type = EDIT_TYPE.RENAMED
-                # The diff header is ambiguous when paths contain " b/".
-                b_path = _unquote_git_path(s[len("rename to "):])
+                renamed_to = _unquote_git_path(s[len("rename to "):])
+        # git writes rename paths without prefixes, so they settle what the diff header and the
+        # ---/+++ lines leave ambiguous: " b/" inside a path, or real c/ and w/ folders in a
+        # --no-prefix diff that look like mnemonic prefixes.
+        if renamed_to is not None:
+            b_path = renamed_to
         if (
             edit_type not in (EDIT_TYPE.ADDED, EDIT_TYPE.DELETED)
             and a_path != b_path
