@@ -30,6 +30,22 @@ def test_decode_latin1_without_bom():
 
 
 class TestExtendPatch:
+    @pytest.mark.parametrize(
+        ("patch", "original"),
+        [
+            ("@@ -1,2 +1 @@\n-# old\n host", "host\ntimeout\nbackoff"),
+            ("@@ -1 +1,2 @@\n+# new\n def f():", "def f(x):\n    return x"),
+        ],
+    )
+    def test_change_first_mismatched_old_side_does_not_supply_context(self, patch, original):
+        extended = extend_patch(original, patch, 1, 1)
+        assert extended.splitlines()[2:] == patch.splitlines()[1:]
+
+    def test_leading_addition_keeps_matching_indented_context(self):
+        patch = "@@ -2 +2,2 @@\n+    init()\n     load()"
+        extended = extend_patch("def f():\n    load()\n    publish()", patch, 1, 1)
+        assert extended.splitlines()[2:] == [" def f():", "+    init()", "     load()", "     publish()"]
+
     # Tests that the function works correctly with valid input
     def test_happy_path(self):
         original_file_str = 'line1\nline2\nline3\nline4\nline5'
