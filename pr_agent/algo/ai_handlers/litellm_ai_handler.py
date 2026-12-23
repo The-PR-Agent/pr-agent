@@ -185,6 +185,48 @@ _IMAGE_NOT_ALIVE_MESSAGE = (
     "(see [instructions](https://docs.pr-agent.ai/commands/ask/#ask-on-images))."
 )
 OPENAI_DEFAULT_API_BASE = "https://api.openai.com/v1"
+# LiteLLM 1.110's JSON-defined Sarvam provider defaults to the v1 base URL, which
+# serves only the retired sarvam-m. Every current Sarvam chat model is served on /v2.
+SARVAM_DEFAULT_API_BASE = "https://api.sarvam.ai/v2"
+# Sarvam's GLM models accept only "low", "high" and "max"; its other models accept every level.
+SARVAM_GLM_REASONING_EFFORT_MAP = {"none": "low", "minimal": "low", "medium": "high", "xhigh": "max"}
+# Accepted reasoning ladders for the Sarvam models with a finite set. The handler maps
+# a level outside the set to the nearest accepted one. qwen38-27b is absent because it
+# accepts every level and only `none` changes the request.
+SARVAM_REASONING_EFFORT_LEVELS = {
+    "sarvam/sarvam-105b": ("none", "low", "medium", "high"),
+    "sarvam/glm5.3": ("low", "high", "max"),
+    "sarvam/glm5.3-flash": ("low", "high", "max"),
+    "sarvam/gemma4": ("none", "low", "high", "max"),
+    "sarvam/deepseekv4.1-flash-1017": ("none", "low", "high", "max"),
+    "sarvam/deepseekv4.1-flash-1017-interactive": ("none", "low", "high", "max"),
+    "sarvam/deepseekv4.1-flash-1214": ("none", "low", "high", "max"),
+}
+# Sarvam models that take reasoning_effort. LiteLLM's bundled cost map only knows
+# sarvam-m, so the generic metadata probe misses these and the GLM mapping never runs.
+SARVAM_REASONING_MODELS = frozenset({
+    "sarvam/sarvam-105b",
+    "sarvam/glm5.3",
+    "sarvam/glm5.3-flash",
+    "sarvam/gemma4",
+    "sarvam/deepseekv4.1-flash-1017",
+    "sarvam/deepseekv4.1-flash-1017-interactive",
+    "sarvam/deepseekv4.1-flash-1214",
+    "sarvam/qwen38-27b",
+})
+# Sarvam's API defaults to 2048 output tokens when a request omits max_tokens, and
+# reasoning counts toward it. Keep each cap well below the context window.
+SARVAM_DEFAULT_MAX_TOKENS = {
+    "sarvam/sarvam-105b": 16_384,
+    "sarvam/sarvam-105b-conversations": 8_192,
+    "sarvam/glm5.3": 32_768,
+    "sarvam/glm5.3-flash": 32_768,
+    "sarvam/gemma4": 32_768,
+    "sarvam/deepseekv4.1-flash-1017": 32_768,
+    "sarvam/deepseekv4.1-flash-1017-interactive": 32_768,
+    "sarvam/deepseekv4.1-flash-1214": 32_768,
+    "sarvam/qwen38-27b": 32_768,
+}
 
 # Token-count allowances used when estimating the cached prompt prefix for the
 # cache_control_injection_points pre-call warning. Mirrors pr_help_message.py.
@@ -220,6 +262,7 @@ PROVIDER_SETTING_PATHS = {
     "openrouter": {"api_key": "OPENROUTER.KEY", "api_base": "OPENROUTER.API_BASE"},
     "replicate": {"api_key": "REPLICATE.KEY"},
     "sambanova": {"api_key": "SAMBANOVA.KEY"},
+    "sarvam": {"api_key": "SARVAM.KEY", "api_base": "SARVAM.API_BASE"},
     "text-completion-codestral": {"api_key": "CODESTRAL.KEY"},
     "xai": {"api_key": "XAI.KEY"},
     "xiaomi_mimo": {"api_key": "XIAOMI_MIMO.KEY"},
@@ -1703,6 +1746,12 @@ class LiteLLMAIHandler(BaseAiHandler):
             or _has_live_provider_api_key_environment("openrouter")
         ):
             params["api_base"] = "https://openrouter.ai/api/v1"
+        if provider == "sarvam" and "api_base" not in params and (
+            params.get("api_key")
+            or provider_environment_api_keys.get("sarvam")
+            or _has_live_provider_api_key_environment("sarvam")
+        ):
+            params["api_base"] = SARVAM_DEFAULT_API_BASE
         volcengine_responses = provider == "volcengine" and _uses_openai_responses_transport(
             transport_model or model, transport_provider,
         )
@@ -2329,6 +2378,33 @@ class LiteLLMAIHandler(BaseAiHandler):
         return "low"
 
     @staticmethod
+    def _sarvam_supports_reasoning(model: str) -> bool:
+        """Sarvam models whose reasoning_effort the handler may send.
+
+        LiteLLM's bundled cost map only knows ``sarvam/sarvam-m``, so the generic
+        metadata probe misses every current Sarvam model. This registry keeps the
+        GLM clamp and the effort field working on Docker, Lambda and CI, where the
+        bundled map is pinned.
+        """
+        return model in SARVAM_REASONING_MODELS
+
+    @staticmethod
+    def _clamp_sarvam_reasoning_effort(model: str, reasoning_effort: str) -> str:
+        """Map a configured reasoning effort to the closest level the model accepts."""
+        if model.startswith("sarvam/glm"):
+            return SARVAM_GLM_REASONING_EFFORT_MAP.get(reasoning_effort, reasoning_effort)
+        levels = SARVAM_REASONING_EFFORT_LEVELS.get(model)
+        if levels is None or reasoning_effort in levels:
+            return reasoning_effort
+        if reasoning_effort == "minimal":
+            return "low"
+        if reasoning_effort == "medium":
+            return "high"
+        if reasoning_effort in ("xhigh", "max"):
+            return "max" if "max" in levels else "high"
+        return reasoning_effort
+
+    @staticmethod
     def _validate_reasoning_effort(configured_effort) -> str:
         """Normalize a configured reasoning effort, falling back to MEDIUM for an unknown level."""
         try:
@@ -2348,6 +2424,7 @@ class LiteLLMAIHandler(BaseAiHandler):
         reasoning_effort = self._validate_reasoning_effort(configured_effort)
         clamped_effort = self._clamp_grok_reasoning_effort(model, reasoning_effort)
         clamped_effort = self._clamp_gemini_reasoning_effort(model, clamped_effort)
+        clamped_effort = self._clamp_sarvam_reasoning_effort(model, clamped_effort)
         if clamped_effort != reasoning_effort:
             get_logger().info(
                 f"Model {model} does not support reasoning_effort='{reasoning_effort}'; "
@@ -2553,6 +2630,9 @@ class LiteLLMAIHandler(BaseAiHandler):
             _, output_tokens = self._get_claude_extended_thinking_limits()
         else:
             output_tokens = self._configured_max_output_tokens()
+
+        if output_tokens == 0:
+            output_tokens = SARVAM_DEFAULT_MAX_TOKENS.get(model, 0)
 
         if openrouter_model:
             openrouter_output_tokens = self._coerce_token_value(self._openrouter_controls.get("max_tokens", 0))
@@ -3547,6 +3627,7 @@ class LiteLLMAIHandler(BaseAiHandler):
                     and (
                         (
                             self._litellm_supports_reasoning(reasoning_model)
+                            or self._sarvam_supports_reasoning(reasoning_model)
                             or (
                                 bool(openrouter_model)
                                 and self._openrouter_gemini_supports_reasoning(reasoning_model)
