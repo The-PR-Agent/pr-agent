@@ -16,6 +16,7 @@ from starlette_context import context
 
 from pr_agent.algo.review_json_output import hosted_markdown_config_error, hosted_markdown_export
 from pr_agent.algo.setting_utils import _as_bool_setting
+from pr_agent.algo.utils import get_suggestion_fence
 from pr_agent.config_loader import DEFAULT_BOT_DISPLAY_NAME, get_bot_display_name, get_settings
 from pr_agent.config_security import (
     PER_DIRECTORY_HOST_ONLY_KEYS_BY_SECTION,
@@ -970,13 +971,17 @@ def handle_configurations_errors(config_errors, git_provider):
                         settings_content.decode("utf-8", errors="replace")
                         if isinstance(settings_content, bytes) else settings_content
                     )
+                    fence = get_suggestion_fence(configuration_file_content)
                     if git_provider.is_supported("gfm_markdown"):
                         body += (
                             "\n\n<details><summary>Configuration content:</summary>\n\n"
-                            f"```toml\n{configuration_file_content}\n```\n\n</details>"
+                            f"{fence}toml\n{configuration_file_content}\n{fence}\n\n</details>"
                         )
                     else:
-                        body += f"\n\n**Configuration content:**\n\n```toml\n{configuration_file_content}\n```\n\n"
+                        body += (
+                            "\n\n**Configuration content:**\n\n"
+                            f"{fence}toml\n{configuration_file_content}\n{fence}\n\n"
+                        )
 
                 # Build a minimal log body that excludes raw configuration content
                 log_body = f"{header}\n\n**Error message:**\n`{err_message}`"

@@ -362,6 +362,25 @@ def test_handle_configurations_errors_uses_plain_comment_without_markdown_suppor
     assert "<details>" not in provider.comments[0]
 
 
+@pytest.mark.parametrize("provider_cls", [FakePlainProvider, FakeMarkdownCommentProvider])
+@pytest.mark.parametrize("fence, outer_fence", [("```", "````"), ("````", "`````")])
+def test_handle_configurations_errors_keeps_fenced_settings_inside_the_toml_block(provider_cls, fence, outer_fence):
+    provider = provider_cls()
+    content = (
+        f'[pr_reviewer]\nextra_instructions = """Prefer this style:\n{fence}python\nx = 1\n{fence}\nThanks"""\n'
+        "num_max_findings ="
+    )
+
+    handle_configurations_errors([{
+        "settings": content.encode(),
+        "error": "Invalid value",
+        "category": "local",
+    }], provider)
+
+    assert len(provider.comments) == 1
+    assert f"\n\n{outer_fence}toml\n{content}\n{outer_fence}\n\n" in provider.comments[0]
+
+
 def test_handle_configurations_errors_returns_without_errors():
     provider = FakePlainProvider()
 
