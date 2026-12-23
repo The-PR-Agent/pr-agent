@@ -113,6 +113,55 @@ def test_extract_suggestion_code_returns_none_for_empty_diff_block():
     assert d.extract_suggestion_code("prose\n```diff\n```") is None
 
 
+_BODY_MARKER_LITERAL = "<!-- pr-agent-dedup: deadbeef1234 -->"
+_CODE_MARKER_LITERAL = "<!-- pr-agent-dedup-code: 0123456789ab -->"
+
+
+def _marker_fixture_suggestion(literal, prose="Use a valid marker fixture", fence="```", info="suggestion"):
+    sign = "+" if info == "diff" else ""
+    return f"**Suggestion:** {prose}\n{fence}{info}\n{sign}marker = \"{literal}\"\n{fence}"
+
+
+@pytest.mark.parametrize("fence, info", [("```", "suggestion"), ("````", "suggestion"), ("```", "diff")])
+def test_marker_literals_in_suggested_code_are_part_of_the_code(fence, info):
+    first = _marker_fixture_suggestion(_BODY_MARKER_LITERAL, fence=fence, info=info)
+    second = _marker_fixture_suggestion(_CODE_MARKER_LITERAL, fence=fence, info=info)
+
+    assert d.extract_suggestion_code(first) == f'marker = "{_BODY_MARKER_LITERAL}"'
+    assert d.code_fingerprint("a.py", 1, first) != d.code_fingerprint("a.py", 1, second)
+    assert d.full_body_fingerprint("a.py", 1, first) != d.full_body_fingerprint("a.py", 1, second)
+
+
+def test_appended_markers_do_not_change_the_fingerprints_of_code_with_marker_literals():
+    body = _marker_fixture_suggestion(_BODY_MARKER_LITERAL)
+    body_fp = d.full_body_fingerprint("a.py", 1, body)
+    code_fp = d.code_fingerprint("a.py", 1, body)
+    marked = d.body_with_markers(body, body_fp, code_fp)
+
+    assert d.strip_markers(marked).rstrip() == body
+    assert d.full_body_fingerprint("a.py", 1, marked) == body_fp
+    assert d.code_fingerprint("a.py", 1, marked) == code_fp
+
+
+def test_strip_markers_removes_a_marker_that_follows_an_unclosed_fence():
+    clipped = "**Suggestion:** fix\n```suggestion\nx = 1"
+
+    assert d.strip_markers(f"{clipped}\n\n{_BODY_MARKER_LITERAL}") == f"{clipped}\n\n"
+
+
+def test_strip_markers_handles_repeated_unclosed_fences():
+    body = "```diff\n" * 8000
+
+    assert d.strip_markers(f"{body}{_BODY_MARKER_LITERAL}") == body
+
+
+def test_carried_markers_leave_out_marker_literals_in_code():
+    marker = "<!-- pr-agent-dedup: aaaaaaaaaaaa -->"
+    source = f"{_marker_fixture_suggestion(_BODY_MARKER_LITERAL)}\n\n{marker}"
+
+    assert d.body_with_carried_markers("clipped", source) == f"clipped\n\n{marker}"
+
+
 def test_build_markers():
     assert d.build_markers("aaaaaaaaaaaa", None) == "<!-- pr-agent-dedup: aaaaaaaaaaaa -->"
     out = d.build_markers("aaaaaaaaaaaa", "bbbbbbbbbbbb")
@@ -732,6 +781,58 @@ def test_github_preserves_body_fingerprint_when_oversized_suggestion_is_trimmed(
     p.pr.create_review.assert_called_once()
     posted_body = p.pr.create_review.call_args.kwargs["comments"][0]["body"]
     assert f"<!-- pr-agent-dedup: {expected_fp} -->" in posted_body
+
+
+def _publish_marker_fixtures(provider, *suggestions):
+    provider.validate_comments_inside_hunks = MagicMock(side_effect=lambda items: items)
+    gs = _patch_flag(True)
+    try:
+        assert provider.publish_code_suggestions([{
+            "body": body,
+            "relevant_file": "a.py",
+            "relevant_lines_start": line,
+            "relevant_lines_end": line,
+        } for line, body in suggestions]) is True
+    finally:
+        gs.stop()
+    return [
+        comment for call in provider.pr.create_review.call_args_list for comment in call.kwargs["comments"]
+    ]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_github_publishes_suggestions_that_differ_only_in_marker_literals(reverse):
+    suggestions = [
+        (2, _marker_fixture_suggestion(_BODY_MARKER_LITERAL, "Use a valid body marker fixture")),
+        (4, _marker_fixture_suggestion(_CODE_MARKER_LITERAL, "Exercise the code marker parser")),
+    ]
+    if reverse:
+        suggestions.reverse()
+
+    published = _publish_marker_fixtures(_gh_provider([]), *suggestions)
+
+    assert [comment["line"] for comment in published] == [line for line, _ in suggestions]
+
+
+def test_github_later_run_drops_only_the_repeated_marker_fixture():
+    first = _marker_fixture_suggestion(_BODY_MARKER_LITERAL, "Use a valid body marker fixture")
+    second = _marker_fixture_suggestion(_CODE_MARKER_LITERAL, "Exercise the code marker parser")
+    posted = _publish_marker_fixtures(_gh_provider([]), (2, first))[0]["body"]
+
+    assert _publish_marker_fixtures(_gh_provider([posted]), (2, first)) == []
+    assert len(_publish_marker_fixtures(_gh_provider([posted]), (2, second))) == 1
+
+
+def test_github_oversized_comment_keeps_marker_literals_in_retained_code():
+    body = f"{_marker_fixture_suggestion(_BODY_MARKER_LITERAL)}\n".ljust(400, "x")
+    provider = _gh_provider([])
+    provider.max_comment_chars = 300
+
+    published = provider._publishable_inline_body(body)
+
+    assert len(published) <= 300
+    assert f'marker = "{_BODY_MARKER_LITERAL}"' in published
+    assert published.count(_BODY_MARKER_LITERAL) == 1
 
 
 def test_github_relocated_short_prose_suggestions_in_same_file_do_not_collide():
