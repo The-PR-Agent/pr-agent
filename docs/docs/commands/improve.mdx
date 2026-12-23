@@ -12,3 +12,30 @@ Runs /review, whose findings can carry committable code fixes.
 A command list that names both runs a single review. Findings that carry a fix are described in
 [Fixes and committable suggestions](./review.md#fixes-and-committable-suggestions).
 :::
+
+## Migrating large pull request reviews from 0.50
+
+In 0.50, `/improve` used chunked diff processing, including when invoked as `/improve --extended`.
+In 0.51, `/review` does not chunk large diffs by default. To retain chunked processing, replace the
+old command with `/review`, enable `pr_reviewer.enable_large_pr_chunking`, and move the old
+`pr_code_suggestions.max_number_of_calls` value to `pr_reviewer.max_number_of_calls`.
+If you previously ran both commands, choose a single chunk limit for the combined review rather than
+adding their old limits together.
+
+For example, if the previous configuration allowed eight suggestion chunks:
+
+```toml
+[pr_reviewer]
+enable_large_pr_chunking = true
+max_number_of_calls = 8
+```
+
+The old `pr_code_suggestions.num_code_suggestions_per_chunk` setting has no direct equivalent in 0.51.
+It controlled the number of suggestions requested from each chunk, whereas `pr_reviewer.num_max_findings`
+(default 6) caps the combined review after merging the chunks and also controls the number requested
+from each chunk. Increasing the chunk-call limit alone does not increase the number of findings that
+can be published. For large PRs, consider adjusting `num_max_findings` as well, balancing the number of
+reported findings against response length and review cost.
+
+See [reviewing a PR that does not fit in one call](./review.md#reviewing-a-pr-that-does-not-fit-in-one-call)
+for the current chunking and coverage behavior.
