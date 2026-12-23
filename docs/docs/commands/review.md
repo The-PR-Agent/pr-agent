@@ -168,11 +168,11 @@ for the authoritative default values.
   </tr>
   <tr>
     <td><b>enable_large_pr_chunking</b></td>
-    <td>If set to true, and the token budget leaves files out of the review, the diff is split into chunks, each chunk is reviewed separately, and the per-chunk results are merged into one review. See <a href="#reviewing-a-pr-that-does-not-fit-in-one-call">Reviewing a PR that does not fit in one call</a>. Default is false.</td>
+    <td>Split the diff into chunks when the token budget would leave files out of the review. See <a href="#reviewing-a-pr-that-does-not-fit-in-one-call">Reviewing a PR that does not fit in one call</a>. Default is true.</td>
   </tr>
   <tr>
     <td><b>max_number_of_calls</b></td>
-    <td>Maximum number of chunk review calls, used only when <code>enable_large_pr_chunking</code> is true. Default is 3.</td>
+    <td>Maximum number of chunks per review plan, used only when <code>enable_large_pr_chunking</code> is true. Default is 3.</td>
   </tr>
   <tr>
     <td><b>num_max_findings</b></td>
@@ -470,11 +470,12 @@ A finding that cannot be anchored there, for example because its line is outside
 rejects it, stays in that commit's review comment instead of being moved to a nearby line.
 
 Merge commits, empty commits and the root commit of a history have no diff of their own and are skipped. A commit that
-fails to review is reported like a failed review and does not stop the remaining commits. Every reviewed commit is a
-separate model call, so the first review of a PR with many commits costs accordingly; later runs review only the new
-commits.
-Hosts that want to bound that cost can set `max_commits_per_review` (default 0, no limit): when more commits than that
-are not reviewed yet, the whole PR is reviewed in one review with a notice, and its commits count as reviewed.
+fails to review is reported like a failed review and does not stop the remaining commits.
+Each commit is reviewed separately. Large commits can require several model calls under the
+[chunking policy](#reviewing-a-pr-that-does-not-fit-in-one-call). Later runs review only the new commits.
+To limit how many commits are reviewed separately, set `max_commits_per_review` (default 0, no limit).
+If the pending count exceeds this limit, PR-Agent reviews the whole PR once, posts a notice and counts its commits
+as reviewed.
 The markers live only in PR-Agent's own comments, so if those comments are removed, the next run reviews every commit
 of the PR again, unless `max_commits_per_review` is set and the PR has more commits than that, in which case the whole
 PR gets one review.
@@ -492,14 +493,14 @@ notice explaining why.
 
 :::tip
 
-When a PR diff is larger than the model's token budget, the `review` command drops whole files
-until the diff fits, and lists the dropped files in the review coverage footer.
+When the token budget would leave files out, `/review` splits the diff into up to
+`pr_reviewer.max_number_of_calls` chunks (default 3) and merges the results into one review.
+The limit accepts positive integers, including quoted numbers. Invalid limits restrict the plan to one chunk.
+Diffs that fit still use a single call. The coverage footer lists files that still do not fit.
 
-Setting `enable_large_pr_chunking = true` changes what happens next: the diff is split into up
-to `max_number_of_calls` chunks, each chunk is reviewed on its own, and the answers are merged
-into a single review that says how many chunks it was built from. Files that do not fit even
-after chunking are still listed in the coverage footer. Every chunk is a separate model call,
-so a chunked review costs roughly `max_number_of_calls` times a normal one.
+Each chunk needs a separate model call, which can increase cost and latency. Retries and
+fallback models can add calls beyond the chunk count. Set `pr_reviewer.enable_large_pr_chunking = false`
+to keep the single-call plan and omit files that do not fit. An unrecognized value also disables chunking.
 
 While the chunks run, the temporary `Preparing review...` comment is rewritten in place with the
 number of chunks already analyzed, for example `Preparing review... analyzed 2 of 3 chunks`, plus
