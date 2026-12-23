@@ -57,13 +57,15 @@ def _is_valid_file(filename: str, excluded_extensions: set[str]) -> bool:
     if not filename:
         return False
     auto_generated_suffixes = ('.min.js', '.min.css', '.js.map', '.ts.map', '.css.map')
-    if filename.replace('\\', '/').split('/')[-1] in AUTO_GENERATED_FILES_EXACT:
+    basename = filename.replace('\\', '/').split('/')[-1]
+    if basename in AUTO_GENERATED_FILES_EXACT:
         return False
     if filename.lower().endswith(auto_generated_suffixes):
         return False
 
     # Compare case-insensitively: excluded_extensions already contains lowercase extensions.
-    return filename.split('.')[-1].lower() not in excluded_extensions
+    # A name with no dot has no extension, so a file called "bin" or "app" is not a binary by name.
+    return '.' not in basename or basename.split('.')[-1].lower() not in excluded_extensions
 
 
 def build_language_file_matcher(language_extension_map: dict) -> Callable[[str], str | None]:
