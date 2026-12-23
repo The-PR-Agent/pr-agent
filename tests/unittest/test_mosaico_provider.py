@@ -219,6 +219,125 @@ class TestParseUnifiedDiff:
         assert "-old" in files[0].patch
         assert "+new" in files[0].patch
 
+    @staticmethod
+    def _orders_and_billing_diff(old: str = "", new: str = "") -> str:
+        """A two-file diff whose paths carry the given prefixes; git quotes only the non-ASCII name."""
+        orders = "a_\\350\\256\\242\\345\\215\\225.py"
+        return (
+            f'diff --git "{old}{orders}" "{new}{orders}"\n'
+            "index c0047a8..9c7164b 100644\n"
+            f'--- "{old}{orders}"\n'
+            f'+++ "{new}{orders}"\n'
+            "@@ -18,3 +18,3 @@ item_17 = 17\n"
+            " item_18 = 18\n"
+            "-limit = 30\n"
+            "+limit = 50\n"
+            " item_1 = 1\n"
+            "@@ -39,3 +39,2 @@ item_17 = 17\n"
+            " item_18 = 18\n"
+            "-legacy_fee = 12\n"
+            " item_1 = 1\n"
+            f"diff --git {old}billing.py {new}billing.py\n"
+            "index 1f3be5c..1ae1351 100644\n"
+            f"--- {old}billing.py\n"
+            f"+++ {new}billing.py\n"
+            "@@ -1 +1 @@\n"
+            "-tax_rate = 0.06\n"
+            "+tax_rate = 0.07\n"
+        )
+
+    def _assert_orders_and_billing_are_separate(self, files):
+        assert [f.filename for f in files] == ["a_订单.py", "billing.py"]
+        orders, billing = files
+        assert "billing.py" not in orders.patch
+        assert "tax_rate" not in orders.patch
+        assert "tax_rate" not in orders.head_file
+        assert billing.patch == "@@ -1 +1 @@\n-tax_rate = 0.06\n+tax_rate = 0.07\n"
+        assert billing.head_file == "tax_rate = 0.07\n"
+        assert billing.base_file == "tax_rate = 0.06\n"
+
+    @pytest.mark.parametrize(
+        "old, new", [("", ""), ("a/", "b/"), ("i/", "w/"), ("c/", "w/"), ("c/", "i/"), ("b/", "a/")]
+    )
+    def test_files_stay_separate_whatever_the_path_prefixes(self, old, new):
+        files = parse_unified_diff(self._orders_and_billing_diff(old, new))
+
+        self._assert_orders_and_billing_are_separate(files)
+
+    def test_no_prefix_paths_keep_an_a_folder_and_spaces(self):
+        diff = (
+            "diff --git a/config.py a/config.py\n"
+            "--- a/config.py\n"
+            "+++ a/config.py\n"
+            "@@ -1 +1 @@\n"
+            "-debug = True\n"
+            "+debug = False\n"
+            "diff --git docs/a b/guide.md docs/a b/guide.md\n"
+            "--- docs/a b/guide.md\t\n"
+            "+++ docs/a b/guide.md\t\n"
+            "@@ -1 +1 @@\n"
+            "-old\n"
+            "+new\n"
+            "diff --git release notes.md release notes.md\n"
+            "--- release notes.md\t\n"
+            "+++ release notes.md\t\n"
+            "@@ -1 +1 @@\n"
+            "-v1\n"
+            "+v2\n"
+        )
+
+        files = parse_unified_diff(diff)
+
+        assert [f.filename for f in files] == ["a/config.py", "docs/a b/guide.md", "release notes.md"]
+        assert [f.patch.splitlines()[-1] for f in files] == ["+debug = False", "+new", "+v2"]
+        assert all(f.old_filename is None for f in files)
+
+    def test_no_prefix_rename_is_named_from_rename_lines(self):
+        diff = (
+            "diff --git old name.py new name.py\n"
+            "similarity index 100%\n"
+            "rename from old name.py\n"
+            "rename to new name.py\n"
+        )
+
+        files = parse_unified_diff(diff)
+
+        assert [(f.filename, f.old_filename, f.edit_type) for f in files] == [
+            ("new name.py", "old name.py", EDIT_TYPE.RENAMED)
+        ]
+
+    @pytest.mark.parametrize("old, new", [("c/old.py", "w/new.py"), ("old.py", "new.py")])
+    def test_edited_rename_into_folders_that_look_like_mnemonic_prefixes(self, old, new):
+        # With --no-prefix the c/ and w/ are real folders; with diff.mnemonicPrefix they are
+        # prefixes. The header and ---/+++ lines read the same; only the rename lines differ.
+        diff = (
+            "diff --git c/old.py w/new.py\n"
+            "similarity index 80%\n"
+            f"rename from {old}\n"
+            f"rename to {new}\n"
+            "index 1111111..2222222 100644\n"
+            "--- c/old.py\n"
+            "+++ w/new.py\n"
+            "@@ -1,2 +1,2 @@\n"
+            " keep = 1\n"
+            "-rate = 1\n"
+            "+rate = 2\n"
+        )
+
+        files = parse_unified_diff(diff)
+
+        assert [(f.filename, f.old_filename, f.edit_type) for f in files] == [(new, old, EDIT_TYPE.RENAMED)]
+        assert files[0].patch.splitlines()[-1] == "+rate = 2"
+
+    def test_deletion_only_hunk_of_a_no_prefix_diff_is_omitted(self):
+        from pr_agent.algo.git_patch_processing import omit_deletion_hunks, split_diff_lines
+
+        orders = parse_unified_diff(self._orders_and_billing_diff())[0]
+        kept = omit_deletion_hunks(split_diff_lines(orders.patch))
+
+        assert "+limit = 50" in kept
+        assert "legacy_fee" not in kept
+
 
 class TestProviderRegistration:
     def test_registry_has_mosaico_diff_and_originals_intact(self):
