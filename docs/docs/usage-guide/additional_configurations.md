@@ -846,6 +846,15 @@ ignore_language_framework = ['protobuf', ...]
 You can view the list of auto-generated file patterns in [`generated_code_ignore.toml`](https://github.com/the-pr-agent/pr-agent/blob/main/pr_agent/settings/generated_code_ignore.toml).
 Files matching these glob patterns will be automatically excluded from PR Agent analysis.
 
+### Ignoring files that GitLab marks as generated
+
+On GitLab, set `ignore_generated_files = true` under `[config]` to skip files that GitLab reports as generated. A
+repository can mark more files in the `.gitattributes` file on its default branch:
+
+```
+src/test/resources/** gitlab-generated
+```
+
 ## Restricted Mode
 
 When running PR-Agent with limited GitHub/GitLab permissions, set `restricted_mode` to `true` to gracefully skip operations that require elevated access (e.g., pushing changelog changes):

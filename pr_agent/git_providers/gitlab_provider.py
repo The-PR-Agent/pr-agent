@@ -1053,7 +1053,7 @@ class GitLabProvider(GitProvider):
                 return
             self._diff_mr_refs = dict(mr_changes["diff_refs"])
             mr_change_paths = {
-                c.get('new_path')
+                c.get('new_path'): c.get('generated_file')
                 for c in mr_changes.get('changes', [])
                 if c.get('new_path')
             }
@@ -1084,6 +1084,9 @@ class GitLabProvider(GitProvider):
                     f"(likely brought in via a merge from the target branch)"
                 )
                 continue
+            # The compare API always returns null for generated_file, so take it from the MR diffs.
+            if mr_change_paths and mr_change_paths[new_path]:
+                diff = {**diff, 'generated_file': True}
             self.unreviewed_files_map[new_path] = diff
 
     def get_commit_range(self):
@@ -1544,6 +1547,8 @@ class GitLabProvider(GitProvider):
             else None
         )
         diffs = filter_ignored(diffs_original, 'gitlab')
+        if _as_bool_setting(get_settings().get("CONFIG.IGNORE_GENERATED_FILES", False)):
+            diffs = [diff for diff in diffs if diff.get('generated_file') is not True]
         if diffs != diffs_original:
             try:
                 names_original = [diff['new_path'] for diff in diffs_original]
