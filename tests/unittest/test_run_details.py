@@ -1,5 +1,6 @@
 import asyncio
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
@@ -109,37 +110,15 @@ def test_add_token_usage_ignores_none_and_partial_objects():
     assert details.has_token_usage is False
 
 
-def test_add_token_usage_accumulates_cache_tokens_from_dict():
-    init_run_details()
-
-    add_token_usage({
-        "prompt_tokens": 100,
-        "completion_tokens": 10,
-        "cache_read_input_tokens": 40,
-        "cache_creation_input_tokens": 60,
-    })
-
-    details = get_run_details()
-    assert details.cache_read_tokens == 40
-    assert details.cache_creation_tokens == 60
-    assert details.has_cache_usage is True
-
-
-def test_add_token_usage_reads_cache_tokens_from_usage_private_attrs():
-    class _CachedUsage:
-        def __init__(self):
-            self.prompt_tokens = 100
-            self.completion_tokens = 10
-            self.total_tokens = 110
-            self._cache_read_input_tokens = 40
-            self._cache_creation_input_tokens = 60
-
-    init_run_details()
-    add_token_usage(_CachedUsage())
-
-    details = get_run_details()
-    assert details.cache_read_tokens == 40
-    assert details.cache_creation_tokens == 60
+@pytest.mark.parametrize("usage", (
+    {"prompt_tokens": 100, "completion_tokens": 10, "cache_read_input_tokens": 40, "cache_creation_input_tokens": 60},
+    SimpleNamespace(prompt_tokens=100, completion_tokens=10, total_tokens=110,
+                    _cache_read_input_tokens=40, _cache_creation_input_tokens=60),
+))
+def test_add_token_usage_accumulates_explicit_cache_tokens(usage):
+    details = init_run_details()
+    add_token_usage(usage)
+    assert (details.cache_read_tokens, details.cache_creation_tokens) == (40, 60)
     assert details.has_cache_usage is True
 
 

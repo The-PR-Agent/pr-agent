@@ -50,8 +50,7 @@ def _tokenize(request):
             clear=True,
         ),
     ):
-        agent = PRAgent.__new__(PRAgent)
-        agent.ai_handler = None
+        agent = PRAgent(ai_handler=None)
         asyncio.run(agent._run_command(PR_URL, request, None, span))
 
     return captured["args"]
@@ -99,6 +98,5 @@ class TestExistingTokenizationIsUnchanged:
             patch("pr_agent.agent.pr_agent.apply_repo_settings"),
                 pytest.raises(ValueError),
         ):
-            agent = PRAgent.__new__(PRAgent)
-            agent.ai_handler = None
+            agent = PRAgent(ai_handler=None)
             asyncio.run(agent._run_command(PR_URL, '/ask "unfinished', None, span))

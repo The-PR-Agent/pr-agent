@@ -44,6 +44,34 @@ def _limit(rule, key: str) -> int | None:
     return int(value)
 
 
+def configured_model_routing_rules(settings, *, warn: bool = False):
+    """Yield usable rule models, deployments and limits in configured order."""
+    if not settings.get("model_routing.enable", False):
+        return
+    global_deployment_id = settings.get("openai.deployment_id", None)
+    for rule in settings.get("model_routing.rules", None) or []:
+        try:
+            model = rule.get("model")
+            deployment_id = rule.get("deployment_id") or None
+            max_hunks = _limit(rule, "max_hunks")
+            max_files = _limit(rule, "max_files")
+            max_patch_chars = _limit(rule, "max_patch_chars")
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            model = max_hunks = max_files = max_patch_chars = None
+        if not isinstance(model, str) or not model.strip() or all(
+            limit is None for limit in (max_hunks, max_files, max_patch_chars)
+        ):
+            if warn:
+                get_logger().warning(f"Ignoring model routing rule without a model or a limit: {rule}")
+            continue
+        if global_deployment_id and not deployment_id:
+            if warn:
+                get_logger().warning(f"Model routing rule for '{model}' has no deployment_id while "
+                                     f"openai.deployment_id is set, skipping it")
+            continue
+        yield model, deployment_id, max_hunks, max_files, max_patch_chars
+
+
 def route_primary_model(model_type: ModelType, git_provider) -> tuple[str, str | None] | None:
     """Return the (model, deployment_id) a routing rule picks for this pull request.
 
@@ -65,25 +93,10 @@ def route_primary_model(model_type: ModelType, git_provider) -> tuple[str, str |
     num_hunks = None
     num_patch_chars = None
     patch_chars_computed = False
-    global_deployment_id = settings.get("openai.deployment_id", None)
-
-    for rule in rules:
-        try:
-            model = rule.get("model")
-            max_hunks = _limit(rule, "max_hunks")
-            max_files = _limit(rule, "max_files")
-            max_patch_chars = _limit(rule, "max_patch_chars")
-        except (AttributeError, TypeError, ValueError, OverflowError):
-            model = max_hunks = max_files = max_patch_chars = None
-        if not model or (max_hunks is None and max_files is None and max_patch_chars is None):
-            get_logger().warning(f"Ignoring model routing rule without a model or a limit: {rule}")
-            continue
+    for model, deployment_id, max_hunks, max_files, max_patch_chars in configured_model_routing_rules(
+        settings, warn=True,
+    ):
         if max_files is not None and num_files > max_files:
-            continue
-        deployment_id = rule.get("deployment_id") or None
-        if global_deployment_id and not deployment_id:
-            get_logger().warning(f"Model routing rule for '{model}' has no deployment_id while "
-                                 f"openai.deployment_id is set, skipping it")
             continue
         if max_patch_chars is not None:
             if not patch_chars_computed:

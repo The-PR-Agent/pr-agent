@@ -2,13 +2,11 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import litellm
 import pytest
 
 import pr_agent.algo.token_budget as token_budget_module
 import pr_agent.algo.token_handler as token_handler_module
-from pr_agent.algo.ai_handlers.langchain_ai_handler import LangChainOpenAIHandler
-from pr_agent.algo.ai_handlers.openai_ai_handler import OpenAIHandler
+from pr_agent.algo.ai_handlers.agent_ai_handler import AgentAIHandler
 
 
 class FakeTokenHandler:
@@ -26,12 +24,6 @@ def test_unresolved_model_attempt_requires_explicit_input_limit(monkeypatch, cus
     settings = SimpleNamespace(config=SimpleNamespace(custom_model_max_tokens=custom_limit, max_model_tokens=32000))
     monkeypatch.setattr(token_budget_module, "get_settings", lambda: settings)
 
-    def unavailable_metadata(*_args):
-        if custom_limit:
-            pytest.fail("Explicit input limit must bypass metadata lookup")
-        raise ValueError("Model metadata unavailable")
-
-    monkeypatch.setattr(litellm, "get_model_info", unavailable_metadata)
     if not custom_limit:
         with pytest.raises(Exception, match="custom_model_max_tokens"):
             token_budget_module.AttemptTokenBudget.for_attempt("openrouter/unmapped-model", FakeTokenHandler())
@@ -210,7 +202,7 @@ def test_native_gpt6_input_ceiling_is_independent_of_output_reserve(
 ):
     settings = SimpleNamespace(
         config=SimpleNamespace(custom_model_max_tokens=0, max_model_tokens=0),
-        litellm=SimpleNamespace(custom_llm_provider=provider),
+        ai=SimpleNamespace(custom_llm_provider=provider),
     )
     monkeypatch.setattr(token_budget_module, "get_settings", lambda: settings)
     budget = token_budget_module.AttemptTokenBudget.for_attempt(
@@ -230,7 +222,7 @@ def test_native_gpt6_input_ceiling_is_independent_of_output_reserve(
 def test_gpt6_input_ceiling_applies_with_global_cap_bypass(monkeypatch, model):
     settings = SimpleNamespace(
         config=SimpleNamespace(custom_model_max_tokens=0, max_model_tokens=32000),
-        litellm=SimpleNamespace(custom_llm_provider="openai"),
+        ai=SimpleNamespace(custom_llm_provider="openai"),
     )
     monkeypatch.setattr(token_budget_module, "get_settings", lambda: settings)
     budget = token_budget_module.AttemptTokenBudget.for_attempt(
@@ -245,7 +237,7 @@ def test_gpt6_input_ceiling_applies_with_global_cap_bypass(monkeypatch, model):
 def test_custom_gpt6_budget_uses_custom_capacity_without_native_input_ceiling(monkeypatch, provider):
     settings = SimpleNamespace(
         config=SimpleNamespace(custom_model_max_tokens=16000, max_model_tokens=0),
-        litellm=SimpleNamespace(custom_llm_provider=provider),
+        ai=SimpleNamespace(custom_llm_provider=provider),
     )
     monkeypatch.setattr(token_budget_module, "get_settings", lambda: settings)
     budget = token_budget_module.AttemptTokenBudget.for_attempt("gpt-6-sol", FakeTokenHandler())
@@ -257,12 +249,12 @@ def test_custom_gpt6_budget_uses_custom_capacity_without_native_input_ceiling(mo
 def test_input_ceiling_is_frozen_and_rejects_required_prompt_at_boundary(monkeypatch):
     settings = SimpleNamespace(
         config=SimpleNamespace(custom_model_max_tokens=0, max_model_tokens=0),
-        litellm=SimpleNamespace(custom_llm_provider="openai"),
+        ai=SimpleNamespace(custom_llm_provider="openai"),
     )
     monkeypatch.setattr(token_budget_module, "get_settings", lambda: settings)
     handler = FakeTokenHandler(prompt_tokens=922000)
     budget = token_budget_module.AttemptTokenBudget.for_attempt("gpt-6-sol", handler)
-    settings.litellm.custom_llm_provider = "ollama"
+    settings.ai.custom_llm_provider = "ollama"
 
     assert budget.max_input_tokens == 922000
     assert budget.available_tokens(4096) == 0
@@ -275,7 +267,7 @@ def test_input_ceiling_is_frozen_and_rejects_required_prompt_at_boundary(monkeyp
 def test_aiohttp_prefixed_input_budget_honors_actual_route(monkeypatch, model, provider, ceiling):
     settings = SimpleNamespace(
         config=SimpleNamespace(custom_model_max_tokens=1000000, max_model_tokens=0),
-        litellm=SimpleNamespace(custom_llm_provider=provider),
+        ai=SimpleNamespace(custom_llm_provider=provider),
     )
     monkeypatch.setattr(token_budget_module, "get_settings", lambda: settings)
     budget = token_budget_module.AttemptTokenBudget.for_attempt(f"aiohttp_openai/{model}", FakeTokenHandler())
@@ -425,18 +417,16 @@ def test_prepare_request_counts_the_handler_final_message_shape(monkeypatch):
     assert handler.counted == ["system\n\n\nuser"]
 
 
-@pytest.mark.parametrize("handler_class", [OpenAIHandler, LangChainOpenAIHandler])
-def test_prepare_request_counts_text_only_for_handlers_that_ignore_images(
+def test_prepare_request_counts_text_only_when_image_input_is_disabled(
     monkeypatch,
     token_settings,
-    handler_class,
 ):
     handler = FakeTokenHandler()
     budget = token_budget_module.AttemptTokenBudget("attempt-model", handler, handler, 10_000)
     monkeypatch.setattr(token_budget_module, "get_settings", lambda: token_settings)
 
     prepared = budget.prepare_request(
-        handler_class.__new__(handler_class),
+        AgentAIHandler(model="gpt-4o", base_url="https://api.openai.com/v1", api_key="fixture-key", timeout=10),
         "system",
         "user",
         image_path="https://example.test/image.png",

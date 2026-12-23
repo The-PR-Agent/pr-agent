@@ -13,7 +13,7 @@ from starlette.responses import JSONResponse
 from starlette_context import context
 from starlette_context.middleware import RawContextMiddleware
 
-from pr_agent.agent.pr_agent import PRAgent, prepare_command
+from pr_agent.agent.pr_agent import PRAgent, load_default_ai_handler, prepare_command
 from pr_agent.agent.request_policy import RequestOutcome
 from pr_agent.algo.setting_utils import _as_bool_setting, normalize_setting_list
 from pr_agent.config_loader import get_settings, global_settings
@@ -32,6 +32,9 @@ from pr_agent.servers.utils import (
     shared_should_process_pr_logic,
     verify_signature,
 )
+
+# Load the default handler at server startup, including before Gunicorn forks.
+load_default_ai_handler()
 
 setup_logger(fmt=LoggingFormat.JSON, level=get_settings().get("CONFIG.LOG_LEVEL", "INFO"))
 router = APIRouter()

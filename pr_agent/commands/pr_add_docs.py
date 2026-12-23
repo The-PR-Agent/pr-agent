@@ -1,8 +1,7 @@
 import copy
 from functools import partial
 
-from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
-from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
+from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler, resolve_ai_handler_factory
 from pr_agent.algo.git_patch_processing import split_diff_lines
 from pr_agent.algo.pr_processing import (
     OUTPUT_BUFFER_TOKENS_HARD_THRESHOLD,
@@ -25,14 +24,14 @@ from pr_agent.log import get_logger
 
 class PRAddDocs:
     def __init__(self, pr_url: str, cli_mode=False, args: list = None,
-                 ai_handler: partial[BaseAiHandler,] = LiteLLMAIHandler):
+                 ai_handler: partial[BaseAiHandler,] | None = None):
 
         self.git_provider = get_git_provider_for_command(pr_url)
         self.main_language = get_main_pr_language(
             self.git_provider.get_languages(), self.git_provider.get_files()
         )
 
-        self.ai_handler = ai_handler()
+        self.ai_handler = resolve_ai_handler_factory(ai_handler)()
         self.ai_handler.main_pr_language = self.main_language
 
         self.patches_diff = None
