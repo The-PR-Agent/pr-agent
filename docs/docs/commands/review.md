@@ -511,6 +511,9 @@ same chunk count. The comment stays
 temporary and is still removed before the merged review is published. A fallback model restores
 the placeholder before it starts, so the visible count never moves backward.
 
+The planner packs files that fit the single-call review first. This keeps clipped patches
+from using all available calls before those files reach the model.
+
 If a chunk fails or returns malformed output, successful chunks are retained and fallback
 models retry only the pending work. Pending chunks can be split for a smaller model, within
 the call limit; a larger model can also include previously omitted files. Chunks that still
