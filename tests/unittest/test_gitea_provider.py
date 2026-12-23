@@ -2452,6 +2452,19 @@ class TestGiteaCommitMessages:
             owner="owner", repo="repo", pr_number=123
         )
 
+    def test_push_before_first_lookup_excludes_messages_newer_than_reviewed_head(self):
+        provider = TestGiteaProviderPRCommits._provider([
+            {"sha": "later-sha", "commit": {"message": "later push"}},
+            {"sha": "head-sha", "commit": {"message": "reviewed"}},
+            {"sha": "older-sha", "commit": {"message": "earlier"}},
+        ])
+        provider.pr_commits = None
+
+        assert provider.get_commit_messages() == "1. reviewed\n2. earlier"
+        assert provider.get_pr_head_sha() == "head-sha"
+        assert provider.get_commit_messages() == "1. reviewed\n2. earlier"
+        provider.repo_api.get_pr_commits.assert_called_once()
+
     def test_malformed_and_blank_messages_do_not_drop_valid_neighbors(self):
         provider = TestGiteaProviderPRCommits._provider([
             {"commit": {"message": " new\n\nbody "}},
