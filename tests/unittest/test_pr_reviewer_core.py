@@ -2074,13 +2074,15 @@ async def test_run_extracts_tickets_for_provisional_empty_diff(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("propagate_command_errors", [False, True])
+@pytest.mark.parametrize("gitlab_auto_progress", [False, True])
 @pytest.mark.parametrize(
     ("publish_review_failure_comment", "expect_failure_comment"),
     [(None, True), (False, False), ("false", False)],
     ids=["default", "disabled", "quoted-false"],
 )
 async def test_run_removes_its_progress_comment_when_review_generation_fails(
-        monkeypatch, propagate_command_errors, publish_review_failure_comment, expect_failure_comment):
+        monkeypatch, propagate_command_errors, gitlab_auto_progress, publish_review_failure_comment,
+        expect_failure_comment):
     from pr_agent.commands import pr_reviewer as pr_reviewer_module
 
     progress_comment = MagicMock()
@@ -2101,6 +2103,10 @@ async def test_run_removes_its_progress_comment_when_review_generation_fails(
     )
 
     settings = get_settings()
+    if gitlab_auto_progress:
+        monkeypatch.setitem(settings.config, "git_provider", "gitlab")
+        monkeypatch.setitem(settings.config, "publish_output_progress", True)
+        monkeypatch.setitem(settings.config, "publish_auto_command_progress", True)
     original = {
         "publish_output": settings.config.publish_output,
         "is_auto_command": settings.config.get("is_auto_command", False),
@@ -2109,7 +2115,7 @@ async def test_run_removes_its_progress_comment_when_review_generation_fails(
     }
     try:
         settings.config.publish_output = True
-        settings.config.is_auto_command = False
+        settings.config.is_auto_command = gitlab_auto_progress
         settings.config.propagate_command_errors = propagate_command_errors
         if publish_review_failure_comment is not None:
             settings.pr_reviewer.publish_review_failure_comment = publish_review_failure_comment

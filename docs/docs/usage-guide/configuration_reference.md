@@ -41,6 +41,7 @@ See [Configuration options](../usage-guide/configuration_options.md#global-confi
 | `git_provider` | "github" |  |
 | `publish_output` | true |  |
 | `publish_output_progress` | true |  |
+| `publish_auto_command_progress` | false | Show temporary progress notes for automatic GitLab reviews and descriptions. See [GitLab](../installation/gitlab.md#automatic-command-progress). |
 | `verbosity_level` | 0 | 0,1,2 |
 | `use_extra_bad_extensions` | false |  |
 

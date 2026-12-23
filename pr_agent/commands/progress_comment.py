@@ -1,6 +1,35 @@
 import asyncio
 
+from pr_agent.algo.setting_utils import _as_bool_setting
+from pr_agent.config_loader import get_settings
 from pr_agent.log import get_logger
+
+
+def gitlab_auto_progress_enabled() -> bool:
+    """Whether an automatic GitLab command may post a temporary progress note."""
+    settings = get_settings()
+    return (
+        settings.config.get("git_provider") == "gitlab"
+        and _as_bool_setting(settings.config.get("is_auto_command", False))
+        and _as_bool_setting(settings.config.get("publish_output", True), default=True)
+        and _as_bool_setting(settings.config.get("publish_output_progress", True), default=True)
+        and _as_bool_setting(settings.config.get("publish_auto_command_progress", False))
+    )
+
+
+def publish_progress_comment(git_provider, body: str):
+    """Post the manual placeholder or an opted-in automatic GitLab note."""
+    config = get_settings().config
+    if not config.publish_output:
+        return None
+    if not config.get("is_auto_command", False):
+        return git_provider.publish_comment(body, is_temporary=True)
+    if gitlab_auto_progress_enabled():
+        try:
+            return git_provider.publish_comment(body, is_temporary=True)
+        except Exception:
+            get_logger().warning("Failed to publish automatic GitLab progress note")
+    return None
 
 
 def chunk_progress_line(completed: int, total: int, failed: int = 0) -> str:
@@ -43,8 +72,7 @@ class ChunkProgressReporter:
     A chunked run makes several model calls (plus retries) that can take minutes, so the
     published progress is kept current instead of frozen. Two parallel sinks exist: the
     in-place rewrite of a progress comment (when one was published), and the output summary
-    of the provider's in-progress check runs (``update_check_run_progress`` — automatic
-    commands publish no progress comment, so the check run is their only visible channel).
+    of the provider's in-progress check runs (``update_check_run_progress``).
     Reporting is best effort: an edit or update that fails mid-run is logged and dropped so
     the result is unaffected.
 
@@ -75,8 +103,8 @@ class ChunkProgressReporter:
         """Build a reporter, or None when no sink is available.
 
         The comment sink needs a published comment and a provider that can edit and remove
-        comments. When there is no such comment — automatic commands publish none — the
-        provider's check-run progress method serves alone; a run with both gets both.
+        comments. When there is no such comment, the provider's check-run progress method
+        serves alone; a run with both gets both.
         """
         if not base_body or not total:
             return None
