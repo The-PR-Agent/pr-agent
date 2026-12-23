@@ -135,8 +135,9 @@ def line_flags(text: str) -> tuple[dict[int, bool], list[int], set[int]]:
                 is_code = True
             elif stripped and indent >= 4 and not paragraph:
                 indented_code = is_code = boundary = True
+                in_table = False
             elif fence:
-                indented_code = paragraph = False
+                indented_code = paragraph = in_table = False
                 fence_char, fence_size = fence.group(1)[0], len(fence.group(1))
                 is_code = boundary = True
             elif html_block is not None:
