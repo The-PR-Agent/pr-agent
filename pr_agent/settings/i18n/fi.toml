@@ -60,3 +60,8 @@ ai_calls = "Tekoälykutsut"
 estimated_cost = "Arvioitu API-kustannus"
 cost_unavailable = "ei saatavilla (yhdenkään kutsun hintaa ei voitu määrittää)"
 cost_partial = "osittainen: onnistuneita kutsuja, joiden hinta on laskettu: {priced}; onnistuneita kutsuja yhteensä: {calls}"
+
+[description_sections]
+user_description = "Käyttäjän kuvaus"
+type = "Pull requestin tyyppi"
+description = "Kuvaus"

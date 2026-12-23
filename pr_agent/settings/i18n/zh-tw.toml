@@ -60,3 +60,8 @@ ai_calls = "AI 呼叫次數"
 estimated_cost = "預估 API 費用"
 cost_unavailable = "無法取得（無法計算任何呼叫的費用）"
 cost_partial = "部分估算：成功呼叫共 {calls} 次，已計算費用 {priced} 次"
+
+[description_sections]
+user_description = "使用者描述"
+type = "PR 類型"
+description = "描述"

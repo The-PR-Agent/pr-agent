@@ -60,3 +60,8 @@ ai_calls = "AI-hívások"
 estimated_cost = "Becsült API-költség"
 cost_unavailable = "nem érhető el (egyetlen hívás költségét sem lehetett kiszámítani)"
 cost_partial = "részleges: a sikeres hívások közül {priced} hívás költségét számítottuk ki; a sikeres hívások teljes száma: {calls}"
+
+[description_sections]
+user_description = "Felhasználói leírás"
+type = "A pull request típusa"
+description = "Leírás"

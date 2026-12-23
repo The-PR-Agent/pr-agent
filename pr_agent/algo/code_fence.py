@@ -5,11 +5,17 @@ description paths) do not import each other.
 """
 
 import re
+from collections.abc import Iterator
 
 # Fence lines: 3+ backticks, optionally indented. Four-backtick fences are
 # standard Markdown for embedding ``` inside a block.
 _OPEN_FENCE_RE = re.compile(r"^(?P<fence>`{3,}|~{3,})")
 _CLOSING_FENCE_RE = re.compile(r"^(?P<fence>`{3,}|~{3,})$")
+_LIST_FENCE_RE = re.compile(r"^ {0,3}(?:[-+*]|([0-9]{1,9})([.)])) {1,4}(?=`{3,}|~{3,})")
+_LIST_ITEM_RE = re.compile(r"^(?:([-+*])|([0-9]{1,9})([.)]))(?: {1,4}|$)")
+_ATX_HEADING_RE = re.compile(r"^(?:> *)*#{1,6}(?:[ \t]|$)")
+_BLOCK_DIVIDER_RE = re.compile(r"^(?:(?:\* *){3,}|(?:- *){3,}|(?:_ *){3,})$")
+_SETEXT_DIVIDER_RE = re.compile(r"^(?:=+|-+)$")
 
 
 def strip_wrapping_code_fence(text: str) -> str:
@@ -63,24 +69,115 @@ def strip_wrapping_code_fence(text: str) -> str:
     # With an opening fence consumed, the trailing fence closes the wrapper. Without one it
     # closes it only when the body has no unterminated block of the same character; otherwise
     # it closes that inner block and the whole text is kept verbatim.
-    if had_open or not _has_unterminated_fence(body, fence_char):
+    if had_open or not has_unterminated_fence(body, fence_char):
         return body
     return text
 
 
-def _has_unterminated_fence(body: str, fence_char: str) -> bool:
-    """Track open/close state so a shorter fence inside a longer block stays content."""
+def has_unterminated_fence(body: str, fence_char: str | None = None) -> bool:
+    return unterminated_fence_start(body, fence_char) is not None
+
+
+def unterminated_fence_start(body: str, fence_char: str | None = None) -> int | None:
+    opening_offset = None
+    for _, _, fence_start in _iter_fence_states(body, fence_char):
+        opening_offset = fence_start
+    return opening_offset
+
+
+def iter_lines_outside_fences(body: str) -> Iterator[tuple[int, str]]:
+    """Yield line offsets and contents for a single pass over visible Markdown."""
+    for offset, line, opening_offset in _iter_fence_states(body):
+        if opening_offset is None:
+            yield offset, line
+
+
+def _iter_fence_states(body: str, fence_char: str | None = None) -> Iterator[tuple[int, str, int | None]]:
+    """Track the opening offset after each line, including list-contained fences."""
     active = ""
+    list_indent = 0
+    opening_offset = None
+    in_paragraph = False
+    ordered_delimiter = None
+    item_indent = 0
+    in_comment = False
+    comment_item_indent = 0
+    offset = 0
     for line in body.split("\n"):
-        stripped = line.strip()
-        if not active:
-            match = _OPEN_FENCE_RE.match(stripped)
-            if match and match.group("fence")[0] == fence_char:
-                active = match.group("fence")
-            continue
-        match = _CLOSING_FENCE_RE.match(stripped)
-        if match:
-            candidate = match.group("fence")
-            if candidate[0] == active[0] and len(candidate) >= len(active):
+        line_start = offset
+        offset += len(line) + 1
+        opening_list_indent = 0
+        opening_ordered_delimiter = None
+        content = line
+        content_indent = 0
+        if fence_char is None:
+            content = content.expandtabs(4)
+            if list_indent and content[:list_indent] != " " * list_indent and content.strip():
                 active = ""
-    return bool(active)
+                opening_offset = None
+                list_indent = 0
+            content_indent = len(content) - len(content.lstrip(" "))
+            if in_comment:
+                if content_indent >= comment_item_indent or not content.strip():
+                    in_comment = "-->" not in content
+                    continue
+                in_comment = False
+            if not in_paragraph and content_indent < item_indent and content.strip():
+                ordered_delimiter = None
+                item_indent = 0
+            if not active and (list_marker := _LIST_FENCE_RE.match(content)):
+                ordinal = list_marker[1]
+                # A numbered list may interrupt a paragraph only when it starts at 1.
+                if not in_paragraph or ordinal is None or int(ordinal) == 1 or list_marker[2] == ordered_delimiter:
+                    opening_list_indent = list_marker.end()
+                    opening_ordered_delimiter = list_marker[2]
+            content = content[list_indent or opening_list_indent:]
+            stripped = content.lstrip(" ")
+            if len(content) - len(stripped) > 3:
+                yield line_start, line, opening_offset
+                continue
+            stripped = stripped.rstrip(" \t\r")
+            if not active and stripped.startswith("<!--"):
+                in_paragraph = False
+                in_comment = "-->" not in stripped[4:]
+                comment_item_indent = item_indent if content_indent >= item_indent else 0
+                yield line_start, line, opening_offset
+                continue
+        else:
+            stripped = content.strip()
+        previous_paragraph = in_paragraph
+        in_paragraph = False
+        if active:
+            if match := _CLOSING_FENCE_RE.match(stripped):
+                candidate = match.group("fence")
+                if candidate[0] == active[0] and len(candidate) >= len(active):
+                    active = ""
+                    opening_offset = None
+                    list_indent = 0
+        elif match := _OPEN_FENCE_RE.match(stripped):
+            opening = match.group("fence")
+            if (fence_char == opening[0]
+                    or (fence_char is None and (opening[0] != "`" or "`" not in stripped[len(opening):]))):
+                active = opening
+                opening_offset = line_start
+                list_indent = opening_list_indent
+                ordered_delimiter = opening_ordered_delimiter
+                item_indent = opening_list_indent
+        elif fence_char is None:
+            item = _LIST_ITEM_RE.match(stripped)
+            thematic_break = _BLOCK_DIVIDER_RE.fullmatch(stripped)
+            if item and not thematic_break and (not previous_paragraph
+                         or (item[3] is not None and item[3] == ordered_delimiter)
+                         or ((item[1] or int(item[2]) == 1) and stripped[item.end():])):
+                ordered_delimiter = item[3]
+                item_indent = content_indent + item.end()
+                in_paragraph = bool(stripped[item.end():])
+            else:
+                in_paragraph = bool(stripped) and not (
+                    _ATX_HEADING_RE.match(stripped) or thematic_break
+                    or (previous_paragraph and _SETEXT_DIVIDER_RE.fullmatch(stripped))
+                )
+                if stripped and not in_paragraph and content_indent < item_indent:
+                    ordered_delimiter = None
+                    item_indent = 0
+        yield line_start, line, opening_offset

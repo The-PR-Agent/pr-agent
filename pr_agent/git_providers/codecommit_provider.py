@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from urllib.parse import urlparse
 
 from pr_agent.agent.request_policy import policy_metadata, policy_value
+from pr_agent.algo.comment_identity import read_description_author
 from pr_agent.algo.file_filter import filter_ignored
 from pr_agent.algo.git_patch_processing import count_patch_lines
 from pr_agent.algo.language_handler import is_valid_file
@@ -252,9 +253,13 @@ class CodeCommitProvider(GitProvider):
         # UpdatePullRequestTitle similarly rejects a title over 150 characters. The
         # client sends the title first, so an overlong AI title would fail the
         # whole publish, including a body that already fits.
-        pr_body = self.limit_description_characters(
-            CodeCommitProvider._add_additional_newlines(pr_body), MAX_PR_DESCRIPTION_CODECOMMIT_LENGTH
-        )
+        author_section = read_description_author(pr_body)
+        if author_section is not None and author_section.author_start is not None:
+            boundary = author_section.author_start
+            pr_body = self._add_additional_newlines(pr_body[:boundary]) + pr_body[boundary:]
+        else:
+            pr_body = self._add_additional_newlines(pr_body)
+        pr_body = self.limit_description_characters(pr_body, MAX_PR_DESCRIPTION_CODECOMMIT_LENGTH)
         if pr_title is not None:
             pr_title = self.limit_title_characters(pr_title, MAX_PR_TITLE_CODECOMMIT_LENGTH)
         try:

@@ -60,3 +60,8 @@ ai_calls = "AI কল"
 estimated_cost = "আনুমানিক API খরচ"
 cost_unavailable = "পাওয়া যায়নি (কোনো কলের খরচ গণনা করা যায়নি)"
 cost_partial = "আংশিক: খরচ গণনা করা সফল কলের সংখ্যা: {priced}; মোট সফল কলের সংখ্যা: {calls}"
+
+[description_sections]
+user_description = "ব্যবহারকারীর বিবরণ"
+type = "পুল রিকোয়েস্টের ধরন"
+description = "বিবরণ"

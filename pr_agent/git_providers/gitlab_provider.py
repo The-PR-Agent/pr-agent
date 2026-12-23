@@ -1695,12 +1695,13 @@ class GitLabProvider(GitProvider):
                 # title would fail the whole publish, including a body that fits.
                 pr_title = _neutralize_gitlab_mentions(pr_title)
                 pr_title = self.limit_title_characters(pr_title, MAX_PR_TITLE_GITLAB_LENGTH)
-                self.mr.title = pr_title
             # Neutralization can grow the body the same way; cap after that
             # rewrite so an overlong description cannot fail a title update.
             pr_body = self.limit_description_characters(
                 _neutralize_gitlab_mentions(pr_body), MAX_PR_DESCRIPTION_GITLAB_LENGTH
             )
+            if pr_title is not None:
+                self.mr.title = pr_title
             self.mr.description = pr_body
             self.mr.save()
         except (GitlabError, RequestException) as e:

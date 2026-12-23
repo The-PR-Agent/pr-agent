@@ -60,3 +60,8 @@ ai_calls = "קריאות AI"
 estimated_cost = "עלות API משוערת"
 cost_unavailable = "לא זמינה (לא ניתן היה לחשב עלות לאף קריאה)"
 cost_partial = "נתון חלקי: קריאות שהצליחו ועלותן חושבה — {priced}; קריאות שהצליחו בסך הכול — {calls}"
+
+[description_sections]
+user_description = "תיאור המשתמש"
+type = "סוג בקשת המשיכה"
+description = "תיאור"
