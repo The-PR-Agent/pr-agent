@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
+from github.GithubException import GithubException
 from github.Issue import Issue
 
 import pr_agent.commands.pr_similar_issue as psi
@@ -469,11 +470,47 @@ async def test_retry_failure_does_not_publish_partial_first_response(query_comma
 
 
 @pytest.mark.asyncio
-async def test_unresolved_comment_url_prevents_publication(query_command):
+@pytest.mark.parametrize("comment_count", [0, 1])
+async def test_unresolved_comment_url_falls_back_to_issue(query_command, monkeypatch, comment_count):
     state = query_command
-    state.responses = [[("issue_2.comment_9", 0.9)]]
-    with pytest.raises(IndexError):
+    state.responses = [[("issue_2.issue", 0.95), ("issue_3.comment_1", 0.9), ("issue_4.issue", 0.8)]]
+    repo = state.command.git_provider.repo_obj
+    get_issue = repo.get_issue
+    matched_issue = get_issue(3)
+    matched_issue.get_comments = Mock(return_value=[SimpleNamespace(html_url="unused")] * comment_count)
+    monkeypatch.setattr(repo, "get_issue", lambda number: matched_issue if number == 3 else get_issue(number))
+
+    await state.command.run()
+
+    assert _limits(state) == [5]
+    assert state.published == [
+        "### Similar Issues\n___\n\n"
+        "1. **[Issue 2](https://github.com/example/repo/issues/2)** (score=0.95)\n\n"
+        "2. **[Issue 3](https://github.com/example/repo/issues/3)** (score=0.90)\n\n"
+        "3. **[Issue 4](https://github.com/example/repo/issues/4)** (score=0.80)\n\n"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403, 404, 429, 500])
+async def test_result_comment_read_error_prevents_publication(query_command, monkeypatch, status):
+    state = query_command
+    state.responses = [[("issue_2.comment_0", 0.9)]]
+    repo = state.command.git_provider.repo_obj
+    get_issue = repo.get_issue
+    matched_issue = get_issue(2)
+    error = GithubException(status, {"message": "read failed"}, {})
+    def failing_comments():
+        yield from ()
+        raise error
+
+    matched_issue.get_comments = Mock(side_effect=failing_comments)
+    monkeypatch.setattr(repo, "get_issue", lambda number: matched_issue if number == 2 else get_issue(number))
+
+    with pytest.raises(GithubException) as exc:
         await state.command.run()
+
+    assert exc.value is error
     assert state.published == []
 
 
