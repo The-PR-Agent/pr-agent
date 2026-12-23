@@ -60,3 +60,11 @@ ai_calls = "AI 호출 횟수"
 estimated_cost = "예상 API 비용"
 cost_unavailable = "확인 불가(비용을 계산할 수 있는 호출이 없음)"
 cost_partial = "일부만 계산: 성공한 호출 {calls}회 중 {priced}회의 비용 계산됨"
+
+[describe_mr]
+progress = "MR 설명을 준비하는 중..."
+finished = "MR 설명 생성 작업이 종료되었습니다."
+update_failed = "MR 설명을 업데이트하지 못했습니다"
+description_link = "MR 설명"
+updated = "{link} 업데이트 완료: 최신 커밋 {commit}"
+type = "머지 리퀘스트 유형"

@@ -60,3 +60,11 @@ ai_calls = "AI-anrop"
 estimated_cost = "Uppskattad API-kostnad"
 cost_unavailable = "inte tillgänglig (kostnaden kunde inte beräknas för något anrop)"
 cost_partial = "delvis: kostnad beräknad för {priced} av {calls} lyckade anrop"
+
+[describe_mr]
+progress = "Förbereder beskrivningen av merge requesten..."
+finished = "Genereringen av merge request-beskrivningen är avslutad."
+update_failed = "Det gick inte att uppdatera beskrivningen av merge requesten"
+description_link = "Beskrivning av merge request"
+updated = "{link} uppdaterad till och med den senaste committen {commit}"
+type = "Typ av merge request"

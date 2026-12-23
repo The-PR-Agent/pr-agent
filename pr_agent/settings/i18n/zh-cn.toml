@@ -60,3 +60,11 @@ ai_calls = "AI 调用次数"
 estimated_cost = "预计 API 费用"
 cost_unavailable = "不可用（无法计算任何调用的费用）"
 cost_partial = "部分估算：成功调用共 {calls} 次，已计算费用 {priced} 次"
+
+[describe_mr]
+progress = "正在准备 MR 描述..."
+finished = "MR 描述生成流程已结束。"
+update_failed = "无法更新 MR 描述"
+description_link = "MR 描述"
+updated = "{link} 已更新至最新提交 {commit}"
+type = "MR 类型"

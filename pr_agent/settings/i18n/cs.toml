@@ -60,3 +60,11 @@ ai_calls = "Volání AI"
 estimated_cost = "Odhadované náklady API"
 cost_unavailable = "nedostupné (nepodařilo se vypočítat cenu žádného volání)"
 cost_partial = "částečné: počet úspěšných volání s vypočtenou cenou: {priced}; celkový počet úspěšných volání: {calls}"
+
+[describe_mr]
+progress = "Příprava popisu merge requestu..."
+finished = "Vytváření popisu merge requestu skončilo."
+update_failed = "Popis merge requestu se nepodařilo aktualizovat"
+description_link = "Popis merge requestu"
+updated = "{link} byl aktualizován na nejnovější commit {commit}"
+type = "Typ merge requestu"
