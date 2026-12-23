@@ -49,6 +49,10 @@ def _is_non_reference_hash(text, start, end, non_reference_starts):
     """True when a bare `#N` at [start, end) is markup, a colour, or glued to a word, not an issue reference."""
     if start in non_reference_starts:
         return True
+    # GFM decimal character references (e.g. &#8203;) require a trailing semicolon.
+    if (start > 0 and text[start - 1] == "&" and text[end:end + 1] == ";"
+            and text[start + 1:end].isascii()):
+        return True
     # Glued to a word on either side: `issue#12`, `#0a0a0a`. A `owner/repo#N` tail is still a reference.
     if start > 0 and (text[start - 1].isalnum() or text[start - 1] == "_"):
         if not re.search(r"/[A-Za-z0-9._-]+$", text[max(0, start - 200):start]):
