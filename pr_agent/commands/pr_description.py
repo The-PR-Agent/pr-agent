@@ -1726,7 +1726,8 @@ def insert_br_after_x_chars(text: str, x=70, *, entity_aware=False):
         if not is_saved_word:
             current_length += len_word + 1  # Add 1 for the space
 
-        if word == "<li>" or word == "<br>":
+        # A line break is glued to the last word of its line ("now<br>"), so match the suffix too.
+        if word == "<li>" or word.endswith("<br>"):
             current_length = 0
 
         if "<code>" in word:
