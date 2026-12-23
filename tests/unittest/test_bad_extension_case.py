@@ -97,3 +97,15 @@ def test_filter_normalizes_once_without_mutating_configured_extensions(monkeypat
     assert [file.filename for file in filter_bad_extensions(files)] == ["main.py"] * 20
     assert extension.calls == 1
     assert defaults == [extension]
+
+
+@pytest.mark.parametrize("filename", ["app", "db", "log", "csv", "CSV", "bin/app", "scripts/db", "src/a.b/db"])
+def test_extensionless_file_named_like_bad_extension_is_kept(filename):
+    """A basename without a dot has no extension, so it must not match a bad extension."""
+    assert is_valid_file(filename) is True
+    assert [f.filename for f in filter_bad_extensions([_File(filename)])] == [filename]
+
+
+@pytest.mark.parametrize("filename", ["report.csv", "bin/report.csv", "src/a.b/report.csv"])
+def test_real_bad_extension_is_still_dropped_with_directories(filename):
+    assert is_valid_file(filename) is False

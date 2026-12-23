@@ -62,8 +62,12 @@ def _is_valid_file(filename: str, excluded_extensions: set[str]) -> bool:
     if filename.lower().endswith(auto_generated_suffixes):
         return False
 
+    # A basename without a dot has no extension (e.g. a root-level `app` or `db` script).
+    basename = filename.replace('\\', '/').split('/')[-1]
+    if '.' not in basename:
+        return True
     # Compare case-insensitively: excluded_extensions already contains lowercase extensions.
-    return filename.split('.')[-1].lower() not in excluded_extensions
+    return basename.split('.')[-1].lower() not in excluded_extensions
 
 
 def build_language_file_matcher(language_extension_map: dict) -> Callable[[str], str | None]:
