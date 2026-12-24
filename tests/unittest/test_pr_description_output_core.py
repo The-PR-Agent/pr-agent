@@ -777,6 +777,34 @@ class TestProcessPRFilesPrediction:
         assert unquote(urlsplit(html.unescape(rendered_link)).path).endswith(f"/{filename}")
 
     @patch("pr_agent.commands.pr_description.get_settings")
+    def test_file_walkthrough_links_to_gitlab_fork(self, mock_get_settings):
+        mock_get_settings.return_value = _settings(collapsible_file_list=False)
+        provider = GitLabProvider.__new__(GitLabProvider)
+        provider.gl = SimpleNamespace(
+            url="https://gitlab.example",
+            projects=SimpleNamespace(get=MagicMock(return_value=SimpleNamespace(
+                web_url="https://gitlab.example/fork/repo"
+            ))),
+        )
+        provider.id_project = "owner/repo"
+        provider.mr = SimpleNamespace(
+            web_url="https://gitlab.example/owner/repo/-/merge_requests/7",
+            source_branch="feature/test",
+            source_project_id=20,
+            target_project_id=10,
+        )
+        filename = "src/app.py"
+        obj = self._obj(gfm=True, diff_files=[
+            FilePatchInfo("", "", "", filename, num_plus_lines=2, num_minus_lines=1),
+        ])
+        obj.git_provider.get_line_link.side_effect = provider.get_line_link
+
+        body = obj.process_pr_files_prediction("", {"backend": [(filename, "Update", "- Details")]})
+
+        link = html.unescape(re.search(r'href="([^"]+)"', body).group(1))
+        assert link == "https://gitlab.example/fork/repo/-/blob/feature/test/src/app.py?ref_type=heads"
+
+    @patch("pr_agent.commands.pr_description.get_settings")
     def test_normalized_diff_match_uses_real_path_for_gitlab_link(self, mock_get_settings):
         mock_get_settings.return_value = _settings(collapsible_file_list=False)
         provider = GitLabProvider.__new__(GitLabProvider)
