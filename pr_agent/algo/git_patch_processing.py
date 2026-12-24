@@ -127,7 +127,8 @@ def process_patch_lines(patch_str, original_file_str, patch_extra_lines_before, 
             end = next_end + 1
         file_new_lines = split_diff_lines(new_file_str[:end])
     extended_patch_lines = []
-    hunk_starts = [(i, int(match.group(1))) for i, line in enumerate(patch_lines)
+    # Zero-length original hunks point to the line preceding an insertion, so they start one line later.
+    hunk_starts = [(i, int(match.group(1)) + (match.group(2) == "0")) for i, line in enumerate(patch_lines)
                    if (match := RE_HUNK_HEADER.match(line))]
     next_hunk_start = {
         current[0]: following[1] for current, following in zip(hunk_starts, hunk_starts[1:], strict=False)

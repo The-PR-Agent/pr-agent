@@ -510,3 +510,23 @@ class TestExtendPatchZeroLengthHunks:
         actual = extend_patch(self.ORIGINAL, '@@ -6,0 +7 @@\n+X', patch_extra_lines_before=0,
                               patch_extra_lines_after=2, filename='f.py', new_file_str=new_file)
         assert actual == '\n@@ -6,0 +7,1 @@ \n+X'
+
+    def test_after_context_reaches_a_following_pure_insertion(self):
+        # Use the `git diff -U0` output after changing b and inserting X between d and e
+        new_file = 'a\nB\nc\nd\nX\ne\nf\n'
+        actual = extend_patch(self.ORIGINAL, '@@ -2 +2 @@\n-b\n+B\n@@ -4,0 +5 @@\n+X', patch_extra_lines_before=0,
+                              patch_extra_lines_after=2, filename='f.py', new_file_str=new_file)
+        assert actual == '\n@@ -2,3 +2,3 @@ \n-b\n+B\n c\n d\n\n@@ -5,2 +5,3 @@ \n+X\n e\n f'
+
+    def test_context_is_not_repeated_before_a_following_pure_insertion(self):
+        new_file = 'a\nB\nc\nd\nX\ne\nf\n'
+        actual = extend_patch(self.ORIGINAL, '@@ -2 +2 @@\n-b\n+B\n@@ -4,0 +5 @@\n+X', patch_extra_lines_before=2,
+                              patch_extra_lines_after=2, filename='f.py', new_file_str=new_file)
+        assert actual == '\n@@ -1,4 +1,4 @@ \n a\n-b\n+B\n c\n d\n\n@@ -5,2 +5,3 @@ \n+X\n e\n f'
+
+    def test_after_context_reaches_a_pure_insertion_after_a_pure_insertion(self):
+        # Use the `git diff -U0` output after inserting X between b and c, and Y between c and d
+        new_file = 'a\nb\nX\nc\nY\nd\ne\nf\n'
+        actual = extend_patch(self.ORIGINAL, '@@ -2,0 +3 @@\n+X\n@@ -3,0 +5 @@\n+Y', patch_extra_lines_before=0,
+                              patch_extra_lines_after=3, filename='f.py', new_file_str=new_file)
+        assert actual == '\n@@ -3,1 +3,2 @@ \n+X\n c\n\n@@ -4,3 +5,4 @@ \n+Y\n d\n e\n f'
