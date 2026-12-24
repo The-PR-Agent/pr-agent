@@ -76,6 +76,32 @@ def test_code_fingerprint_whitespace_insensitive():
     assert fp1 == fp2 and len(fp1) == 12
 
 
+def _suggestion_fingerprint(code):
+    return d.code_fingerprint("f.py", 1, f"prose\n```suggestion\n{code}\n```\n")
+
+
+def test_code_fingerprint_keeps_relative_indentation():
+    in_loop = "for x in xs:\n    out.append(x)\n    return out"
+    after_loop = "for x in xs:\n    out.append(x)\nreturn out"
+
+    assert _suggestion_fingerprint(in_loop) != _suggestion_fingerprint(after_loop)
+
+
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_code_fingerprint_keeps_whitespace_inside_strings(quote):
+    one_space = f"return {quote} {quote}.join(xs)"
+    two_spaces = f"return {quote}  {quote}.join(xs)"
+
+    assert _suggestion_fingerprint(one_space) != _suggestion_fingerprint(two_spaces)
+
+
+def test_code_fingerprint_ignores_shared_indentation_and_blank_lines():
+    code = "if x:\n    y  =  1\n\n    z = 2"
+    shifted = "    if x:  \n        y = 1\n        z = 2"
+
+    assert _suggestion_fingerprint(code) == _suggestion_fingerprint(shifted)
+
+
 def test_extract_suggestion_code_reads_rendered_diff_blocks():
     body = ("**Suggestion:** use a set [best practice]\n\n\n"
             "```diff\n-values = []\n+values = set()\n```")
