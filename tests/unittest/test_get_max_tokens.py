@@ -788,6 +788,8 @@ class TestGetMaxTokens:
         "vertex_ai/gemini-4-hydrogen",
         "gemini/gemini-4-neon",
         "vertex_ai/gemini-4-neon",
+        "gemini/gemini-helium",
+        "vertex_ai/gemini-helium",
     ])
     def test_gemini_4_x_models_max_tokens(self, monkeypatch, model):
         fake_settings = type("", (), {
@@ -1642,6 +1644,8 @@ class TestNoLiteLLMDuplicates:
         "vertex_ai/gemini-4-hydrogen",
         "gemini/gemini-4-neon",
         "vertex_ai/gemini-4-neon",
+        "gemini/gemini-helium",
+        "vertex_ai/gemini-helium",
         "openrouter/x-ai/grok-4.5",
         "openrouter/x-ai/grok-4.6",
         "openrouter/deepseek/deepseek-chat",
