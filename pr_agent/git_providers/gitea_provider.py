@@ -325,10 +325,19 @@ class GiteaProvider(GitProvider):
         # Fall back to a commit wrapping the PR head SHA (rather than None) so callers that
         # dereference last_commit/last_commit_id (e.g. publish_inline_comments, the description
         # header) always have a valid .sha, even when the commits endpoint returns nothing.
-        self.last_commit = next(
+        matching_commit = next(
             (commit for commit in self.pr_commits if commit.sha and commit.sha == self.sha),
-            self.pr_commits[-1] if self.pr_commits else _GiteaCommitAdapter({"sha": self.sha})
+            None
         )
+        if matching_commit is not None:
+            self.last_commit = matching_commit
+        elif not self.sha and self.pr_commits:
+            # The PR supplied no head SHA, so the newest commit is the best available revision.
+            self.last_commit = self.pr_commits[-1]
+        else:
+            # The PR head is known but absent from the returned history (e.g. after a force push).
+            # Keep the revision this provider was opened at instead of switching to a newer commit.
+            self.last_commit = _GiteaCommitAdapter({"sha": self.sha})
         self.last_commit_id = self.last_commit
 
     def __add_file_content(self, file_path: str) -> bool:
