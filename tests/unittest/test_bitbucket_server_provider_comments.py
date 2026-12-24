@@ -1,12 +1,16 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+from requests.exceptions import HTTPError
+
 from pr_agent.algo.review_finding_state import (
     append_review_state,
     parse_review_state,
     reconcile_review_findings,
     serialize_review_state,
 )
+from pr_agent.config_loader import get_settings
 from pr_agent.git_providers.bitbucket_server_provider import (
     MAX_PR_COMMENT_BITBUCKET_SERVER_LENGTH,
     BitbucketServerProvider,
@@ -76,6 +80,82 @@ def test_publish_inline_comment_caps_a_body_over_the_api_limit():
     assert len(published) == MAX_PR_COMMENT_BITBUCKET_SERVER_LENGTH
     assert published.endswith("...")
     assert published.startswith("C")
+
+
+MULTI_LINE_BODY = "**Finding**\n\n```suggestion\nnew\n```"
+
+
+def _multi_line_comment():
+    return {"body": MULTI_LINE_BODY, "path": "src/app.py", "line": 14, "start_line": 12, "start_side": "RIGHT"}
+
+
+def _http_error(status_code):
+    return HTTPError(f"HTTP {status_code}", response=SimpleNamespace(status_code=status_code))
+
+
+def test_multi_line_comment_spans_its_range_and_keeps_the_suggestion_block():
+    provider = _provider()
+    provider._get_pr_comments_path = MagicMock(return_value="/comments")
+
+    assert provider.publish_inline_comments([_multi_line_comment()]) is True
+
+    payload = provider.bitbucket_client.post.call_args.kwargs["data"]
+    assert payload["text"] == MULTI_LINE_BODY
+    assert payload["anchor"]["line"] == 14
+    assert payload["anchor"]["multilineMarker"] == {"startLine": 12, "startLineType": "ADDED"}
+    assert payload["anchor"]["multilineSpan"] == {"dstSpanStart": 12, "dstSpanEnd": 14}
+
+
+def test_rejected_multi_line_comment_falls_back_to_a_code_block_on_its_first_line():
+    # Versions without multi-line comments reject the marker with HTTP 400 (BSERV-4553).
+    provider = _provider()
+    provider._get_pr_comments_path = MagicMock(return_value="/comments")
+    provider.bitbucket_client.post.side_effect = [_http_error(400), None]
+
+    assert provider.publish_inline_comments([_multi_line_comment()]) is True
+
+    payload = provider.bitbucket_client.post.call_args.kwargs["data"]
+    assert payload["text"] == "**Finding**\n\n```\nnew\n```"
+    assert payload["anchor"]["line"] == 12
+    assert "multilineMarker" not in payload["anchor"]
+
+
+def test_other_errors_on_a_multi_line_comment_are_not_retried():
+    provider = _provider()
+    provider._get_pr_comments_path = MagicMock(return_value="/comments")
+    provider.bitbucket_client.post.side_effect = _http_error(500)
+
+    assert provider.publish_inline_comments([_multi_line_comment()]) is False
+    assert provider.bitbucket_client.post.call_count == 1
+
+
+def test_multi_line_suggestion_payload_keeps_the_suggestion_block():
+    provider = _provider()
+
+    payload = provider._build_code_suggestion_payload({
+        "body": MULTI_LINE_BODY,
+        "relevant_file": "src/app.py",
+        "relevant_lines_start": 12,
+        "relevant_lines_end": 14,
+    })
+
+    assert payload["body"] == MULTI_LINE_BODY
+    assert (payload["start_line"], payload["line"]) == (12, 14)
+
+
+@pytest.mark.parametrize("committable, keeps_suggestion", [(True, True), (False, False)])
+def test_committable_fix_keeps_its_suggestion_block(monkeypatch, committable, keeps_suggestion):
+    monkeypatch.setitem(get_settings().pr_code_suggestions, "committable_code_suggestions", committable)
+    provider = _provider()
+    suggestion = {
+        "body": MULTI_LINE_BODY,
+        "original_suggestion": {"existing_code": "old\n", "improved_code": "new\n"},
+    }
+
+    prepared = provider._prepare_code_suggestion(suggestion)
+
+    assert ("```suggestion" in prepared["body"]) is keeps_suggestion
+    assert ("```diff" in prepared["body"]) is not keeps_suggestion
 
 
 def _provider_from_init():
