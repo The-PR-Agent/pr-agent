@@ -223,8 +223,10 @@ review:
 {%- if require_score %}
   score: 89
 {%- endif %}
+{%- if require_tests %}
   relevant_tests: |
     No
+{%- endif %}
   key_issues_to_review:
     - relevant_file: |
         directory/xxx.py
@@ -242,8 +244,10 @@ review:
       confidence: 8
 {%- endif %}
     - ...
+{%- if require_security_review %}
   security_concerns: |
     No
+{%- endif %}
 {%- if require_todo_scan %}
   todo_sections: |
     No
@@ -434,8 +438,10 @@ review:
 {%- if require_score %}
   score: 89
 {%- endif %}
+{%- if require_tests %}
   relevant_tests: |
     No
+{%- endif %}
   key_issues_to_review:
     - relevant_file: |
         ...
@@ -453,8 +459,10 @@ review:
       confidence: ...
 {%- endif %}
     - ...
+{%- if require_security_review %}
   security_concerns: |
     No
+{%- endif %}
 {%- if require_todo_scan %}
   todo_sections: |
     No
