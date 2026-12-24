@@ -1987,6 +1987,21 @@ class AzureDevopsProvider(GitProvider):
             raise ValueError("Azure linked work item acquisition exceeds the 200-ID request limit")
         return self.get_work_items(ids)
 
+    def _work_item_web_url(self, item) -> str:
+        """
+        Return the web page of a work item, not the REST API resource.
+        """
+        links = getattr(item, "_links", None)
+        html = links.get("html") if isinstance(links, dict) else getattr(links, "html", None)
+        href = html.get("href") if isinstance(html, dict) else getattr(html, "href", None)
+        if isinstance(href, str) and href:
+            return href
+
+        base = self.get_pr_url().split("/_git/", 1)[0].split("?", 1)[0]
+        if base:
+            return f"{base}/_workitems/edit/{item.id}"
+        return getattr(item, "url", "")
+
     def get_work_items(self, work_item_ids: list) -> list:
         """
         Get work items by their IDs.
@@ -1995,6 +2010,7 @@ class AzureDevopsProvider(GitProvider):
             self.azure_devops_board_client.get_work_items(
                 project=self.workspace_slug,
                 ids=work_item_ids,
+                expand="Links",
                 error_policy="Fail",
             )
         )
@@ -2015,7 +2031,7 @@ class AzureDevopsProvider(GitProvider):
             {
                 "id": item.id,
                 "title": item.fields.get("System.Title", ""),
-                "url": item.url,
+                "url": self._work_item_web_url(item),
                 "body": item.fields.get("System.Description", ""),
                 "acceptance_criteria": item.fields.get("Microsoft.VSTS.Common.AcceptanceCriteria", ""),
                 "tags": item.fields.get("System.Tags", "").split("; ") if item.fields.get("System.Tags") else [],
