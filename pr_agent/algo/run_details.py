@@ -106,6 +106,23 @@ def get_run_details() -> RunDetails | None:
     return _run_details.get()
 
 
+# Setting arguments (``--section.key=value``) the current command was invoked with. Kept apart
+# from RunDetails because the agent applies them before the command's run() installs a new
+# collector, and so that a request without arguments clears the previous request's.
+_command_arguments: ContextVar[tuple[str, ...]] = ContextVar("pr_agent_command_arguments", default=())
+
+
+def record_command_arguments(args) -> None:
+    """Remember the setting arguments of the command being served, replacing any earlier ones."""
+    _command_arguments.set(tuple(
+        arg.strip() for arg in args or () if isinstance(arg, str) and arg.strip().startswith("--") and "=" in arg))
+
+
+def get_command_arguments() -> tuple[str, ...]:
+    """Return the setting arguments recorded for the command being served."""
+    return _command_arguments.get()
+
+
 def record_command_failure() -> None:
     """Mark the current run as failed, for a command that is about to swallow its own error."""
     details = get_run_details()
