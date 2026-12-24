@@ -52,6 +52,20 @@ api_base = "https://api.example.com/v1"
 key = "..."
 ```
 
+For local agent daemons that speak OpenAI Chat Completions, point `api_base` at the local endpoint and
+use a placeholder key if the agent does not validate it. AtomCode on `127.0.0.1:8080`, for example:
+
+```toml
+[config]
+model = "openai/smart-speed"
+fallback_models = []
+custom_model_max_tokens = 32000
+
+[openai] # in .secrets.toml
+api_base = "http://127.0.0.1:8080/v1"
+key = "unused"
+```
+
 For Anthropic-compatible endpoints, use the `anthropic/` prefix and the `[anthropic]`
 settings instead:
 
