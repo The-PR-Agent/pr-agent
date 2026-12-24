@@ -1362,3 +1362,52 @@ def test_release_leaves_every_other_thread_suppressive():
         store.release({"a1b2c3d4e5f6"})
         assert not store.seen("a1b2c3d4e5f6")
         assert store.seen("d1b2c3d4e5f6")
+
+
+def _nested_markdown_example():
+    return (
+        "The guide should show this Markdown source:\n"
+        "````markdown\n"
+        "```diff\n"
+        " def square(x):\n"
+        '+    """Return the square of x."""\n'
+        "```\n"
+        "````"
+    )
+
+
+def test_extract_suggestion_code_ignores_diff_fence_inside_longer_backtick_fence():
+    assert d.extract_suggestion_code(_nested_markdown_example()) is None
+
+
+def test_extract_suggestion_code_ignores_diff_fence_inside_tilde_fence():
+    body = "~~~markdown\n```diff\n keep\n+new\n```\n~~~"
+    assert d.extract_suggestion_code(body) is None
+
+
+def test_extract_suggestion_code_uses_real_diff_after_nested_example():
+    body = _nested_markdown_example() + "\n\nActual suggestion:\n```diff\n def square(x):\n+    return x * x\n```"
+    assert d.extract_suggestion_code(body) == "def square(x):\n    return x * x"
+
+
+def test_nested_diff_example_does_not_share_fingerprint_with_native_suggestion():
+    native = (
+        "**Suggestion:** Proposed documentation\n"
+        "```suggestion\n"
+        'def square(x):\n    """Return the square of x."""\n'
+        "```"
+    )
+    assert d.code_fingerprint("math_utils.py", 1, _nested_markdown_example()) is None
+    assert d.code_fingerprint("math_utils.py", 1, native) is not None
+
+
+def test_extract_suggestion_code_ignores_diff_after_unclosed_enclosing_fence():
+    body = "````markdown\nexample\n\n```diff\n keep\n+new\n```"
+    assert d.extract_suggestion_code(body) is None
+
+
+def test_extract_suggestion_code_closing_fence_allows_trailing_whitespace_only():
+    assert d.extract_suggestion_code("```diff\n keep\n+new\n```\t") == "keep\nnew"
+    assert d.extract_suggestion_code("```diff\n keep\n+new\n```   ") == "keep\nnew"
+    # A fence-like line followed by other characters is content, not a closing fence.
+    assert d.extract_suggestion_code("```diff\n keep\n```TA\n+new\n```") == "keep\nnew"

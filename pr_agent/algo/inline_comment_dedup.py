@@ -60,7 +60,8 @@ TEXT_FIX_INFO = "text fix"
 _LEAD_RE = re.compile(r"^\*\*Suggestion:\*\*\s*", re.IGNORECASE)
 _TAG_RE = re.compile(r"\[[^\]]+?,\s*importance:\s*\d+\]", re.IGNORECASE)
 _WS_RE = re.compile(r"\s+")
-_DIFF_OPEN_RE = re.compile(r"^ {0,3}(`{3,})diff[^\n]*\n", re.MULTILINE)
+# Any Markdown fence opener (backticks or tildes), including closing fence lines.
+_FENCE_LINE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})([^\n]*)$", re.MULTILINE)
 
 
 def has_marker(body: str) -> bool:
@@ -143,14 +144,36 @@ def extract_suggestion_code(body: str) -> str | None:
     block = next(iter_suggestion_blocks(body), None)
     if block is not None and block[2] is not None:
         return block[2].strip("\n")
-    opener = _DIFF_OPEN_RE.search(body)
-    if opener:
-        closer = re.compile(
-            rf"^ {{0,3}}{opener.group(1)}`*[ \t]*\r?$", re.MULTILINE
-        ).search(body, opener.end())
-        if closer:
-            return _reconstruct_improved_code(body[opener.end():closer.start()])
-    return None
+    # Walk top-level fences so a ``diff`` opener that is only literal content
+    # inside a longer fence (e.g. a ``markdown`` example fenced with four
+    # backticks) is not mistaken for a real diff block.
+    position = 0
+    while True:
+        fence = _FENCE_LINE_RE.search(body, position)
+        if fence is None:
+            return None
+        marker, info = fence.group(1), fence.group(2)
+        line_end = body.find("\n", fence.end())
+        content_start = len(body) if line_end == -1 else line_end + 1
+        closer = _find_closing_fence(body, content_start, marker)
+        if marker[0] == "`" and info.startswith("diff"):
+            if closer is None:
+                return None
+            return _reconstruct_improved_code(body[content_start : closer[0]])
+        if closer is None:
+            # An unclosed enclosing fence runs to the end of the body, so any
+            # later diff opener is literal content.
+            return None
+        position = closer[1]
+
+
+def _find_closing_fence(body: str, content_start: int, marker: str):
+    """Return ``(start, end)`` of the closing fence line for *marker*, or None."""
+    closer_re = re.compile(rf"^ {{0,3}}{re.escape(marker)}{re.escape(marker[0])}*[ \t]*\r?$", re.MULTILINE)
+    closer = closer_re.search(body, content_start)
+    if closer is None:
+        return None
+    return closer.start(), closer.end()
 
 
 def _reconstruct_improved_code(diff_text: str) -> str | None:
