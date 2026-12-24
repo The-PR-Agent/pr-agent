@@ -155,7 +155,54 @@ def reindent_to_line(code_snippet: str, original_initial_line: str) -> str:
     suggested_initial_spaces = len(suggested_initial_line) - len(suggested_initial_line.lstrip(" \t"))
     if original_initial_line.startswith("\t"):
         return align_code_with_tabs(code_snippet, original_initial_line[:original_initial_spaces])
+    lines = split_diff_lines(code_snippet)
+    if suggested_initial_line[:suggested_initial_spaces] == original_initial_line[:original_initial_spaces]:
+        # Already aligned: leave the snippet untouched, as a zero shift does, so tabs that are
+        # string contents rather than indentation are not rewritten.
+        return code_snippet
+    if "\t" in original_initial_line[:original_initial_spaces] or any(
+        "\t" in line[: len(line) - len(line.lstrip(" \t"))] for line in lines
+    ):
+        # Indentation mixes tabs and spaces: compare indentation levels rather than character
+        # counts, and express the snippet's indentation in spaces.
+        return _reindent_mixed_tabs_and_spaces(lines, original_initial_line[:original_initial_spaces])
     return shift_code_indentation(code_snippet, original_initial_spaces - suggested_initial_spaces)
+
+
+def _reindent_mixed_tabs_and_spaces(lines: list[str], original_prefix: str) -> str:
+    if not lines:
+        return ""
+    prefixes = [line[: len(line) - len(line.lstrip(" \t"))] for line in lines]
+    initial_index = next((i for i, line in enumerate(lines) if line.strip(" \t")), 0)
+
+    def level(prefix: str, unit: int) -> int:
+        # A leading tab is one indentation level; spaces are counted in units.
+        tabs = len(prefix) - len(prefix.lstrip("\t"))
+        return tabs + len(prefix[tabs:].expandtabs()) // unit
+
+    # Infer the space indentation unit from the space-indented side: the smallest space-only
+    # indentation step, or the target line's own indentation. Fall back to 4.
+    space_prefixes = [p for p in prefixes if p and "\t" not in p]
+    if original_prefix and "\t" not in original_prefix:
+        space_prefixes.append(original_prefix)
+    widths = sorted({len(p) for p in space_prefixes})
+    steps = widths + [b - a for a, b in zip(widths, widths[1:], strict=False)]
+    unit = min((s for s in steps if s > 0), default=4)
+    if unit > 4 and unit % 4 == 0:
+        # A wider space indentation (8, 12, ...) is a multiple of levels, not the level itself.
+        unit = 4
+
+    initial_level = level(prefixes[initial_index], unit)
+    target_indent = " " * len(original_prefix.expandtabs())
+    reindented = []
+    for line, prefix in zip(lines, prefixes, strict=True):
+        if not line.strip(" \t"):
+            reindented.append("")
+            continue
+        relative = level(prefix, unit) - initial_level
+        indent = max(0, len(target_indent) + relative * unit)
+        reindented.append(" " * indent + line[len(prefix):])
+    return "\n".join(reindented)
 
 
 def python_replacement_compiles(filename: str, head_file: str, relevant_lines_start: int,
