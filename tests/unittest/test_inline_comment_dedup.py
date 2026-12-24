@@ -1362,3 +1362,37 @@ def test_release_leaves_every_other_thread_suppressive():
         store.release({"a1b2c3d4e5f6"})
         assert not store.seen("a1b2c3d4e5f6")
         assert store.seen("d1b2c3d4e5f6")
+
+
+def _diff_block(*lines):
+    return "Proposed change:\n" + "```diff\n" + "\n".join(lines) + "\n```"
+
+
+def test_extract_suggestion_code_ignores_unified_diff_file_headers():
+    headerless = _diff_block("@@ -1,2 +1,2 @@", " keep", "-old", "+new")
+    with_headers = _diff_block("--- a/app.py", "+++ b/app.py", "@@ -1,2 +1,2 @@", " keep", "-old", "+new")
+    full_git_diff = _diff_block("diff --git a/app.py b/app.py", "index 1234567..89abcde 100644",
+                                "--- a/app.py", "+++ b/app.py", "@@ -1,2 +1,2 @@", " keep", "-old", "+new")
+    assert d.extract_suggestion_code(headerless) == "keep\nnew"
+    assert d.extract_suggestion_code(with_headers) == "keep\nnew"
+    assert d.extract_suggestion_code(full_git_diff) == "keep\nnew"
+
+
+def test_extract_suggestion_code_full_git_diff_matches_native_suggestion_fingerprint():
+    native = "```suggestion\n/** Return the square of x. */\nexport function square(x) { return x * x; }\n```"
+    pasted = _diff_block("diff --git a/square.js b/square.js", "index fb25f86..522c82c 100644",
+                         "--- a/square.js", "+++ b/square.js", "@@ -1 +1,2 @@",
+                         "+/** Return the square of x. */", " export function square(x) { return x * x; }")
+    assert d.code_fingerprint("square.js", 1, pasted) == d.code_fingerprint("square.js", 1, native)
+
+
+def test_extract_suggestion_code_full_git_diff_with_multiple_hunks():
+    body = _diff_block("--- a/app.py", "+++ b/app.py",
+                       "@@ -1,1 +1,1 @@", "-old", "+new",
+                       "@@ -10,1 +10,2 @@", " keep", "+added")
+    assert d.extract_suggestion_code(body) == "new\nkeep\nadded"
+
+
+def test_extract_suggestion_code_keeps_added_lines_starting_with_plus_without_headers():
+    assert d.extract_suggestion_code(_diff_block("@@ -1 +1,2 @@", " keep", "+++i;")) == "keep\n++i;"
+    assert d.extract_suggestion_code(_diff_block(" keep", "+++i;")) == "keep\n++i;"

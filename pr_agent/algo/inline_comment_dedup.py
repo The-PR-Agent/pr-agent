@@ -159,8 +159,21 @@ def _reconstruct_improved_code(diff_text: str) -> str | None:
     Context and added lines drop their leading space or ``+`` prefix and removed
     lines are dropped, mirroring how Azure DevOps renders a suggestion as a diff
     block."""
+    diff_lines = diff_text.splitlines()
+    # A full Git diff carries file headers (``--- a/x`` / ``+++ b/x``) before its
+    # first hunk. They are metadata, not code, but ``+++ b/x`` starts with ``+``
+    # and would otherwise be reconstructed as an added line ``++ b/x``. Only
+    # strip them when a hunk header follows, so headerless snippets keep their
+    # existing behaviour (including added lines that start with ``++``).
+    hunk_start = next((i for i, line in enumerate(diff_lines) if line.startswith("@@")), None)
+    if hunk_start is not None and any(
+        line.startswith(("--- ", "+++ ", "diff --git ")) for line in diff_lines[:hunk_start]
+    ):
+        diff_lines = diff_lines[hunk_start:]
     lines = []
-    for line in diff_text.splitlines():
+    for line in diff_lines:
+        if line.startswith("@@"):
+            continue
         if line.startswith((" ", "+")):
             lines.append(line[1:])
         elif line.startswith("-"):
