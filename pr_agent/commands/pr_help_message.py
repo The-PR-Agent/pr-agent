@@ -563,13 +563,7 @@ class PRHelpMessage:
                     get_logger().info(f"Answer:\n{answer_str}")
             else:
                 supports_gfm_markdown = self.git_provider.is_supported("gfm_markdown")
-                if not supports_gfm_markdown and not self.git_provider.supports_markdown_tables():
-                    notice = "The `Help` command requires gfm markdown, which is not supported by your code platform."
-                    if get_settings().config.publish_output:
-                        self.git_provider.publish_comment(notice)
-                    else:
-                        get_logger().info(notice)
-                    return
+                supports_markdown_tables = self.git_provider.supports_markdown_tables()
 
                 get_logger().info('Getting PR Help Message...')
                 relevant_configs = {'pr_help': dict(get_settings().get("pr_help", {})),
@@ -650,9 +644,17 @@ class PRHelpMessage:
                         "`/ask \"<question content>\"`. See the relevant documentation "
                         "for each command for more details."
                     )
-                elif not supports_gfm_markdown:
+                elif not supports_gfm_markdown and supports_markdown_tables:
                     # only basic commands, in a plain Markdown table (e.g. BBDC)
                     pr_comment = generate_bbdc_table(command_names[:4], descriptions[:4])
+                elif not supports_gfm_markdown:
+                    pr_comment += "\n" + generate_plain_list(command_names, commands, descriptions)
+                    pr_comment += (
+                        "\nNote that each command can be "
+                        "[invoked automatically](https://docs.pr-agent.ai/usage-guide/automations_and_usage/) "
+                        "when a new PR is opened, or called manually by "
+                        "[commenting on a PR](https://docs.pr-agent.ai/usage-guide/automations_and_usage/#online-usage)."
+                    )
                 else:
                     pr_comment += (
                         "<table><tr align='left'><th align='left'>Name</th>"
@@ -673,6 +675,8 @@ class PRHelpMessage:
 
                 if get_settings().config.publish_output:
                     self.git_provider.publish_comment(pr_comment + show_custom_comment_footer())
+                else:
+                    get_logger().info(pr_comment)
         except Exception as e:
             get_logger().exception(f"Error while running PRHelpMessage: {e}")
             record_command_failure()
@@ -699,3 +703,11 @@ def generate_bbdc_table(column_arr_1, column_arr_2):
     # Combine all parts to form the complete table
     markdown_table = header_row + separator_row + data_rows
     return markdown_table
+
+
+def generate_plain_list(command_names, commands, descriptions):
+    lines = [
+        f"- **{name}** ({cmd}): {desc}"
+        for name, cmd, desc in zip(command_names, commands, descriptions, strict=True)
+    ]
+    return "\n".join(lines) + "\n"
