@@ -765,6 +765,33 @@ def test_rejected_position_fallback_keeps_improve_score():
     assert "[possible issue, importance: 9]" in p.mr.notes.create.call_args.args[0]['body']
 
 
+@pytest.mark.parametrize("as_review", [False, True], ids=["live", "draft"])
+def test_review_finding_without_a_fix_outside_diff_stays_in_summary_without_an_error(as_review):
+    # A /review finding with no committable fix reaches the provider as the comment alone. When GitLab
+    # refuses its line, the file-note fallback used to read the code-suggestion fields, raise
+    # KeyError('existing_code') and log "Failed to create comment" with a traceback on every such review.
+    body = ("**Possible Issue** A short outage can now fall between two polls.\n\n"
+            "<!-- pr-agent-key-issue-location: 0123456789ab -->")
+    finding = {'body': body, 'relevant_file': 'a.py', 'relevant_lines_start': 8, 'relevant_lines_end': 8,
+               'fallback_to_pr_comment': False}
+    p = _gl_provider(diff_new_lines={1, 2, 3})
+    p.get_diff_files.return_value = [_LongTargetFile()]
+    gs = _settings(as_review=as_review)
+    try:
+        with patch("pr_agent.git_providers.gitlab_provider.get_logger") as logger:
+            assert p.publish_code_suggestions([finding]) is False
+    finally:
+        gs.stop()
+
+    logger.return_value.exception.assert_not_called()
+    logger.return_value.error.assert_not_called()
+    assert any("keeping it in the summary" in str(c.args[0]) for c in logger.return_value.info.call_args_list)
+    positions = [c.args[0].get('position', {}) for c in p.mr.discussions.create.call_args_list]
+    assert positions and all(pos.get('position_type') == 'text' for pos in positions)
+    assert p.mr.draft_notes.published == []
+    p.mr.notes.create.assert_not_called()
+
+
 def test_bulk_publish_failure_is_caught_and_does_not_propagate():
     p = _gl_provider()
     p.mr.draft_notes.bulk_publish.side_effect = RequestException("network error")
