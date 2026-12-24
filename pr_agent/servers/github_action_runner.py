@@ -2,6 +2,9 @@ import asyncio
 import copy
 import json
 import os
+import urllib.error
+import urllib.parse
+import urllib.request
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -74,6 +77,75 @@ def get_setting_or_env(key: str, default: str | bool | None = None) -> str | boo
     except AttributeError:  # TBD still need to debug why this happens on GitHub Actions
         value = os.getenv(key, None) or os.getenv(key.upper(), None) or os.getenv(key.lower(), None) or default
     return value
+
+
+_WRITE_ACCESS_ROLES = frozenset({"admin", "maintain", "write"})
+
+
+def _commenter_has_write_access(event_payload, github_token) -> bool:
+    """Whether the comment author may run comment commands in this repository.
+
+    Comment commands spend the workflow owner's model key and can rewrite the PR
+    description, so by default only admin/maintain/write collaborators may run
+    them. Owners who want the old behaviour set
+    github_action_config.allow_comment_commands_without_write_access=true in the
+    workflow env. Any failure to verify permission refuses the command.
+    """
+    if is_true(
+        get_setting_or_env(
+            "GITHUB_ACTION_CONFIG.ALLOW_COMMENT_COMMANDS_WITHOUT_WRITE_ACCESS", False
+        ),
+        setting_name="github_action_config.allow_comment_commands_without_write_access",
+    ):
+        return True
+    comment = event_payload.get("comment") or {}
+    login = (comment.get("user") or {}).get("login") or (event_payload.get("sender") or {}).get("login")
+    repository = (event_payload.get("repository") or {}).get("full_name")
+    if not repository:
+        # Replay/synthetic payloads may omit repository; recover owner/repo from
+        # the API url of the issue or pull request the comment belongs to.
+        for url in (
+            (event_payload.get("issue") or {}).get("url"),
+            comment.get("pull_request_url"),
+            (event_payload.get("pull_request") or {}).get("url"),
+        ):
+            if isinstance(url, str) and "/repos/" in url:
+                parts = url.split("/repos/", 1)[1].split("/")
+                if len(parts) >= 2 and parts[0] and parts[1]:
+                    repository = f"{parts[0]}/{parts[1]}"
+                    break
+    if not login or not repository or "/" not in repository or not github_token:
+        get_logger().info("Skipping comment command: cannot verify commenter write access")
+        return False
+    owner, repo = repository.split("/", 1)
+    base_url = (
+        os.environ.get("GITHUB_API_URL")
+        or get_settings().get("GITHUB.BASE_URL", "https://api.github.com")
+        or "https://api.github.com"
+    ).rstrip("/")
+    permission_url = (
+        f"{base_url}/repos/{urllib.parse.quote(owner, safe='')}/{urllib.parse.quote(repo, safe='')}"
+        f"/collaborators/{urllib.parse.quote(str(login), safe='')}/permission"
+    )
+    request = urllib.request.Request(
+        permission_url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {github_token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except Exception:
+        get_logger().info("Skipping comment command: commenter permission check failed")
+        return False
+    role = str(payload.get("role_name") or payload.get("permission") or "").strip().lower()
+    if role not in _WRITE_ACCESS_ROLES:
+        get_logger().info("Skipping comment command: commenter does not have write access")
+        return False
+    return True
 
 
 def get_list_setting_or_env(key, fallback=None):
@@ -342,6 +414,13 @@ async def run_action():
         if pr_url or issue_url:
             raise SystemExit("GITHUB_TOKEN not set; provide it in this workflow's env before running PR-Agent.")
         return
+
+    # Comment commands are opt-in for non-collaborators: verify write access
+    # before loading repository settings or spending the model key. Automatic
+    # pull_request/pull_request_target commands are unaffected.
+    if GITHUB_EVENT_NAME in ("issue_comment", "pull_request_review_comment"):
+        if not _commenter_has_write_access(event_payload, GITHUB_TOKEN):
+            return
 
     if GITHUB_EVENT_NAME in ("pull_request", "pull_request_target"):
         revoke_auto_approval_on_push(event_payload)

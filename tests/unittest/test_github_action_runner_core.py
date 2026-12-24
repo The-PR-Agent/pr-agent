@@ -20,6 +20,8 @@ from pr_agent.git_providers import utils as git_utils
 from pr_agent.git_providers.github_provider import GithubProvider, IncompletePullRequestFilesError
 from pr_agent.servers import github_action_runner
 
+_REAL_COMMENTER_HAS_WRITE_ACCESS = github_action_runner._commenter_has_write_access
+
 
 @pytest.fixture(autouse=True)
 def _provider_key_gate_passes(monkeypatch):
@@ -27,6 +29,7 @@ def _provider_key_gate_passes(monkeypatch):
     Tests of either gate override the corresponding attribute again."""
     monkeypatch.setattr(github_action_runner, "missing_provider_key_env_vars", lambda: None)
     monkeypatch.setattr(github_action_runner, "enforce_request_policy", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(github_action_runner, "_commenter_has_write_access", lambda *_args, **_kwargs: True)
 
 
 def test_is_true_accepts_bool_and_case_insensitive_true_string():
@@ -2513,3 +2516,71 @@ async def test_disable_auto_feedback_still_allows_manual_comment_commands(
     await github_action_runner.run_action()
 
     assert handled == [("https://api.github.com/repos/org/repo/pulls/1", "/review")]
+
+
+def _permission_response(role):
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return json.dumps({"role_name": role}).encode()
+
+    return Response()
+
+
+@pytest.mark.parametrize("role,expected", [
+    ("admin", True), ("maintain", True), ("write", True),
+    ("triage", False), ("read", False), ("none", False),
+])
+def test_commenter_write_access_roles(monkeypatch, role, expected):
+    real = _REAL_COMMENTER_HAS_WRITE_ACCESS
+    monkeypatch.setattr(github_action_runner.urllib.request, "urlopen", lambda *_a, **_k: _permission_response(role))
+    event = {
+        "comment": {"user": {"login": "alice"}},
+        "repository": {"full_name": "org/repo"},
+        "sender": {"login": "alice", "type": "User"},
+    }
+    assert real(event, "token") is expected
+
+
+def test_commenter_write_access_fails_closed(monkeypatch):
+    real = _REAL_COMMENTER_HAS_WRITE_ACCESS
+
+    def boom(*_args, **_kwargs):
+        raise OSError("network down")
+
+    monkeypatch.setattr(github_action_runner.urllib.request, "urlopen", boom)
+    event = {"comment": {"user": {"login": "alice"}}, "repository": {"full_name": "org/repo"}}
+    assert real(event, "token") is False
+    assert real({}, "token") is False
+
+
+def test_commenter_write_access_opt_out(monkeypatch):
+    real = _REAL_COMMENTER_HAS_WRITE_ACCESS
+    monkeypatch.setattr(
+        github_action_runner.urllib.request, "urlopen",
+        lambda *_a, **_k: pytest.fail("opt-out must not call the permission API"),
+    )
+    get_settings().set("GITHUB_ACTION_CONFIG.ALLOW_COMMENT_COMMANDS_WITHOUT_WRITE_ACCESS", True)
+    try:
+        assert real({}, "token") is True
+    finally:
+        get_settings().set("GITHUB_ACTION_CONFIG.ALLOW_COMMENT_COMMANDS_WITHOUT_WRITE_ACCESS", False)
+
+
+@pytest.mark.asyncio
+async def test_issue_comment_without_write_access_is_skipped(monkeypatch, tmp_path, restore_github_settings):
+    handled = []
+    _patch_issue_comment_deps(monkeypatch, handled)
+    monkeypatch.setattr(github_action_runner, "_commenter_has_write_access", lambda *_a, **_k: False)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "issue_comment")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(_write_issue_comment_event(tmp_path, "User")))
+    monkeypatch.setenv("GITHUB_TOKEN", "token")
+
+    await github_action_runner.run_action()
+
+    assert handled == []

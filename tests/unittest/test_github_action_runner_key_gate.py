@@ -15,6 +15,11 @@ from pr_agent.servers import github_action_runner
 from tests.unittest._settings_helpers import restore_settings, snapshot_settings
 
 
+@pytest.fixture(autouse=True)
+def _commenter_has_write_access(monkeypatch):
+    monkeypatch.setattr(github_action_runner, "_commenter_has_write_access", lambda *_a, **_k: True)
+
+
 @pytest.fixture
 def action_env_factory(monkeypatch, tmp_path):
     def _factory(event, event_name):
