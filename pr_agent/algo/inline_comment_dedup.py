@@ -153,6 +153,13 @@ def extract_suggestion_code(body: str) -> str | None:
         if fence is None:
             return None
         marker, info = fence.group(1), fence.group(2)
+        if marker[0] == "`" and "`" in info:
+            # CommonMark forbids backticks in a backtick fence's info string,
+            # so a same-line code span such as three backticks + example + three backticks
+            # is not a fence opener. Skip it instead of treating later blocks as
+            # its content.
+            position = fence.end()
+            continue
         line_end = body.find("\n", fence.end())
         content_start = len(body) if line_end == -1 else line_end + 1
         closer = _find_closing_fence(body, content_start, marker)

@@ -1411,3 +1411,16 @@ def test_extract_suggestion_code_closing_fence_allows_trailing_whitespace_only()
     assert d.extract_suggestion_code("```diff\n keep\n+new\n```   ") == "keep\nnew"
     # A fence-like line followed by other characters is content, not a closing fence.
     assert d.extract_suggestion_code("```diff\n keep\n```TA\n+new\n```") == "keep\nnew"
+
+
+def test_extract_suggestion_code_skips_same_line_inline_code_span():
+    # A backtick fence's info string cannot contain backticks, so this line is an
+    # inline code span and the genuine diff after it must still be extracted.
+    body = "```example```\n\n```diff\n keep\n+new\n```"
+    assert d.extract_suggestion_code(body) == "keep\nnew"
+
+
+def test_extract_suggestion_code_skips_same_line_span_with_diff_info():
+    body = "```diff```\n\n```diff\n keep\n+new\n```"
+    assert d.extract_suggestion_code(body) == "keep\nnew"
+    assert d.extract_suggestion_code("```diff```\n keep\n+new") is None
