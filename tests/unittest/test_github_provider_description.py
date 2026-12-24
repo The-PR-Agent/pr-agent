@@ -28,6 +28,7 @@ class _FakePullRequest:
     """Records edits, and refuses a body or title over the limit as GitHub does."""
 
     def __init__(self):
+        self.title = "Rename the billing modules"
         self.edits = []
 
     def edit(self, **fields):

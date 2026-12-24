@@ -15,6 +15,7 @@ from pr_agent.algo.artifacts import get_artifact_context
 from pr_agent.algo.chunk_runner import run_chunk_batch
 from pr_agent.algo.code_fence import strip_wrapping_code_fence
 from pr_agent.algo.comment_identity import PRDescriptionHeader
+from pr_agent.algo.hidden_content import clean_prompt_text
 from pr_agent.algo.language_handler import filter_bad_extensions
 from pr_agent.algo.markdown_span import _markdown_code_span
 from pr_agent.algo.output_models import PRDescriptionAssembled
@@ -153,16 +154,16 @@ class PRDescription:
             and self.git_provider.is_supported("gfm_markdown")
         )
         self.vars = {
-            "title": self.git_provider.pr.title,
+            "title": clean_prompt_text(self.git_provider.pr.title, "title"),
             "branch": self.git_provider.get_pr_branch(),
-            "description": self.git_provider.get_pr_description(full=False),
+            "description": clean_prompt_text(self.git_provider.get_pr_description(full=False), "description"),
             "language": self.main_pr_language,
             "diff": "",  # empty diff for initial calculation
             "extra_instructions": get_settings().pr_description.extra_instructions,
             "artifact_context": get_artifact_context("pr_description"),
             "skills_context": get_skills_context(),
             "repo_context": build_repo_context(self.git_provider),
-            "commit_messages_str": self.git_provider.get_commit_messages(),
+            "commit_messages_str": clean_prompt_text(self.git_provider.get_commit_messages(), "commit messages"),
             "enable_custom_labels": get_settings().config.enable_custom_labels,
             "custom_labels_class": "",  # will be filled if necessary in 'set_custom_labels' function
             "enable_semantic_files_types": get_settings().pr_description.enable_semantic_files_types,
@@ -180,6 +181,13 @@ class PRDescription:
         self.patches_diff = None
         self.prediction = None
         self.file_label_dict = None
+
+    def _original_title(self):
+        """Return the title as the author wrote it.
+
+        ``self.vars["title"]`` is the prompt copy, with hidden content stripped, so it must not be published.
+        """
+        return self.git_provider.pr.title
 
     @staticmethod
     def _write_json_output(data: dict) -> None:
@@ -1131,10 +1139,10 @@ class PRDescription:
         get_logger().info(f"Using description marker replacements {self.pr_id}")
 
         # Remove the 'PR Title' key from the dictionary
-        ai_title = self.data.pop('title', self.vars["title"])
+        ai_title = self.data.pop('title', self._original_title())
         if (not get_settings().pr_description.generate_ai_title):
             # Assign the original PR title to the 'title' variable
-            title = self.vars["title"]
+            title = self._original_title()
         else:
             # Assign the value of the 'PR Title' key to 'title' variable
             title = ai_title
@@ -1209,10 +1217,10 @@ class PRDescription:
             self.data.pop('description', None)
 
         # Remove the 'PR Title' key from the dictionary
-        ai_title = self.data.pop('title', self.vars["title"])
+        ai_title = self.data.pop('title', self._original_title())
         if not get_settings().pr_description.generate_ai_title:
             # Assign the original PR title to the 'title' variable
-            title = self.vars["title"]
+            title = self._original_title()
         else:
             # Assign the value of the 'PR Title' key to 'title' variable
             title = ai_title
