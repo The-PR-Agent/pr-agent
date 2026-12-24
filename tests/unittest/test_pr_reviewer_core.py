@@ -210,6 +210,112 @@ async def test_pr_review_json_is_written_after_publication(monkeypatch, tmp_path
     provider.publish_comment.assert_any_call("## Review")
 
 
+def _make_moved_head_reviewer(monkeypatch, *, head_current):
+    from pr_agent.commands import pr_reviewer as pr_reviewer_module
+
+    provider = MagicMock()
+    provider.get_files.return_value = ["app.py"]
+    provider.get_diff_files.return_value = []
+    provider.get_pr_head_sha.return_value = "abc123"
+    provider.is_pr_head_current.return_value = head_current
+    provider.should_publish_review_as_thread.return_value = False
+
+    reviewer = _make_reviewer(provider)
+    reviewer.incremental = SimpleNamespace(is_incremental=False)
+    reviewer.vars = {}
+    reviewer.prediction = None
+    reviewer._prepare_pr_review = MagicMock(return_value="## Review")
+
+    async def predict(*args, **kwargs):
+        reviewer.prediction = "review:\n  key_issues_to_review: []\n"
+
+    monkeypatch.setattr(pr_reviewer_module, "extract_and_cache_pr_tickets", AsyncMock())
+    monkeypatch.setattr(pr_reviewer_module, "retry_with_fallback_models", predict)
+    return reviewer, provider
+
+
+@pytest.mark.asyncio
+async def test_review_skipped_when_head_moves_during_model_call(monkeypatch):
+    # Issue #5270: a push during the model call must not publish a summary that
+    # describes a commit which is no longer the head.
+    reviewer, provider = _make_moved_head_reviewer(monkeypatch, head_current=False)
+
+    settings = get_settings()
+    monkeypatch.setitem(settings.config, "publish_output", True)
+    monkeypatch.setitem(settings.config, "is_auto_command", True)
+
+    await reviewer._run_review()
+
+    reviewer._prepare_pr_review.assert_not_called()
+    provider.publish_comment.assert_not_called()
+    provider.publish_persistent_comment.assert_not_called()
+    assert reviewer._review_done is True
+
+
+@pytest.mark.asyncio
+async def test_review_publishes_when_head_is_current(monkeypatch):
+    reviewer, provider = _make_moved_head_reviewer(monkeypatch, head_current=True)
+
+    settings = get_settings()
+    monkeypatch.setitem(settings.config, "publish_output", True)
+    monkeypatch.setitem(settings.config, "is_auto_command", True)
+    monkeypatch.setitem(settings.pr_reviewer, "persistent_comment", False)
+    reviewer._should_publish_review_no_suggestions = lambda _: True
+
+    await reviewer._run_review()
+
+    reviewer._prepare_pr_review.assert_called_once()
+    provider.publish_comment.assert_any_call("## Review")
+
+
+@pytest.mark.asyncio
+async def test_review_publishes_when_head_cannot_be_verified(monkeypatch):
+    # An unverifiable live head keeps the current behaviour instead of dropping
+    # a review on a transient provider error.
+    reviewer, provider = _make_moved_head_reviewer(monkeypatch, head_current=None)
+
+    settings = get_settings()
+    monkeypatch.setitem(settings.config, "publish_output", True)
+    monkeypatch.setitem(settings.config, "is_auto_command", True)
+    monkeypatch.setitem(settings.pr_reviewer, "persistent_comment", False)
+    reviewer._should_publish_review_no_suggestions = lambda _: True
+
+    await reviewer._run_review()
+
+    reviewer._prepare_pr_review.assert_called_once()
+    provider.publish_comment.assert_any_call("## Review")
+
+
+def test_github_is_pr_head_current_detects_moved_head():
+    provider = GithubProvider.__new__(GithubProvider)
+    provider._pr_revision_loaded = ("abc123", "base123")
+    provider._get_pr = lambda: SimpleNamespace(
+        head=SimpleNamespace(sha="def456"), base=SimpleNamespace(sha="base123"))
+
+    assert provider.is_pr_head_current("abc123") is False
+
+
+def test_github_is_pr_head_current_accepts_current_head():
+    provider = GithubProvider.__new__(GithubProvider)
+    provider._pr_revision_loaded = ("abc123", "base123")
+    provider._get_pr = lambda: SimpleNamespace(
+        head=SimpleNamespace(sha="abc123"), base=SimpleNamespace(sha="base123"))
+
+    assert provider.is_pr_head_current("abc123") is True
+
+
+def test_github_is_pr_head_current_returns_none_on_unreadable_pr():
+    provider = GithubProvider.__new__(GithubProvider)
+    provider._pr_revision_loaded = ("abc123", "base123")
+
+    def _raise():
+        raise RuntimeError("API down")
+
+    provider._get_pr = _raise
+
+    assert provider.is_pr_head_current("abc123") is None
+
+
 def test_review_failure_comment_publishes_known_reason_without_raw_error():
     settings = get_settings()
     original = settings.pr_reviewer.get("publish_error_details", False)
