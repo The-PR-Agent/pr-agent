@@ -13,6 +13,8 @@ There are several ways to use PR-Agent:
 - <span class="pra-logo pra-logo--bitbucket" aria-hidden="true"></span> [Bitbucket](./bitbucket.md)
 - <span class="pra-logo pra-logo--azuredevops" aria-hidden="true"></span> [Azure DevOps](./azure.md)
 - <span class="pra-logo pra-logo--gitea" aria-hidden="true"></span> [Gitea](./gitea.md)
+- <span class="pra-logo pra-logo--gerrit" aria-hidden="true"></span> [Gerrit](./gerrit.md)
+- <span class="pra-logo pra-logo--codecommit" aria-hidden="true"></span> [AWS CodeCommit](./codecommit.md)
 
 </div>
 
