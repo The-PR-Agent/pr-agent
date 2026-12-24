@@ -5,7 +5,7 @@ sidebar_position: 5
 
 ## Local repo (CLI)
 
-When running from your locally cloned PR-Agent repo (CLI), your local configuration file will be used.
+When running from the CLI, PR-Agent uses the [host configuration files](#where-the-cli-reads-its-configuration) of the `pr_agent` package you run.
 Examples of invoking the different commands via the CLI:
 
 - **Review**:       `python -m pr_agent.cli --pr_url=<pr_url>  review`
@@ -20,7 +20,7 @@ The commands above assume the `pr_agent` package is importable — use the venv 
 
 **Notes:**
 
-1. In addition to editing your local configuration file, you can also change repository-configurable values by adding them to the command line:
+1. In addition to editing a [host configuration file](#where-the-cli-reads-its-configuration), you can also change repository-configurable values by adding them after the command, as `--<section>.<key>=<value>`:
 
    ```
    python -m pr_agent.cli --pr_url=<pr_url>  review --pr_reviewer.extra_instructions='"focus on the file: ..."'
@@ -28,7 +28,7 @@ The commands above assume the `pr_agent` package is importable — use the venv 
 
    Host-controlled values, including provider authentication, TLS, and endpoint settings, are rejected in command arguments. See [Configuration Options](./configuration_options.md#local-configuration-file) for details.
 
-2. You can print results locally, without publishing them, by setting in `configuration.toml`:
+2. You can print results locally, without publishing them, by setting in a [host configuration file](#where-the-cli-reads-its-configuration):
 
    ```
    [config]
@@ -38,12 +38,31 @@ The commands above assume the `pr_agent` package is importable — use the venv 
 
    This is useful for debugging or experimenting with different commands.
 
-3. **git provider**: The [git_provider](https://github.com/the-pr-agent/pr-agent/blob/main/pr_agent/settings/configuration.toml) field in a configuration file determines the GIT provider that will be used by PR-Agent. Currently, the following providers are supported:
+3. **git provider**: The [git_provider](https://github.com/the-pr-agent/pr-agent/blob/main/pr_agent/settings/configuration.toml) field in a [host configuration file](#where-the-cli-reads-its-configuration), or the `CONFIG__GIT_PROVIDER` environment variable, determines the GIT provider that will be used by PR-Agent. Currently, the following providers are supported:
    `github` **(default)**, `gitlab`, `bitbucket`, `bitbucket_server`, `azure`, `codecommit`, `local`, `gerrit`, `gitea`, and `plain-diff`.
 
 4. A failed request returns a non-zero process status, so scripts and CI jobs can detect it. The installed `pr-agent` command, `python -m pr_agent.cli`, and the customizable pip script exit with status 1 when the request fails or a command records a failure even though it returns successfully (for example, when no model produced a prediction). In the latter case, the CLI logs a warning explaining the non-zero exit.
 
    This does not depend on `config.propagate_command_errors`, which controls whether a command re-raises an internal error instead of swallowing it. A review that was published as a partial result after its fallback chain was exhausted still exits with status 0 unless that setting is enabled (see [`/review`](../commands/review.md)). Argparse parse and usage errors continue to exit with status 2.
+
+### Where the CLI reads its configuration
+
+The CLI reads its host configuration files from inside the `pr_agent` package it runs from. A later file overrides an earlier one:
+
+1. `pr_agent/settings/configuration.toml`: the general settings and their defaults.
+2. `pr_agent/settings/.secrets.toml`: optional, for keys and tokens. Create it from [`.secrets_template.toml`](https://github.com/the-pr-agent/pr-agent/blob/main/pr_agent/settings/.secrets_template.toml) in the same folder.
+3. `pr_agent/settings_prod/.secrets.toml`: optional, same format.
+
+In a source checkout, these paths are relative to the root of the PR-Agent repository. For a pip install, print the location of the `pr_agent` folder with:
+
+```bash
+python -c "import pr_agent; print(pr_agent.__path__[0])"
+```
+
+Files with these names in the directory where you run the command are not picked up, and a repository's `.pr_agent.toml` is read [through the Git provider](./configuration_options.md#local-configuration-file), not from your working directory. Reinstalling the package also replaces an edited `configuration.toml`, so with a pip install prefer one of these:
+
+- [Environment variables](../installation/locally.md#utilizing-environment-variables) such as `CONFIG__GIT_PROVIDER`, which override all the files above.
+- Your own TOML file, passed before the command with [`--extra_config_url=<path>`](./configuration_options.md#external-configuration-url). It can also hold keys and tokens. `pr-agent doctor` does not load it.
 
 ### CLI Health Check
 
