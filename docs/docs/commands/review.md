@@ -728,7 +728,7 @@ The model can only make the verdict more cautious: it can lower a clean verdict,
 **Checks and sources**
 
 - `CI on reviewed head` (deterministic): requires passing CI for the reviewed head. Unavailable CI status fails
-  closed.
+  closed. Left out when `pr_reviewer.enable_ci_check` is false.
 - `Head is current with its base` (deterministic): requires the reviewed head to be current with its base for
   reviewed files. Unavailable staleness status fails closed.
 - `Human authors` (deterministic): requires all authors to be human. Bot/unlinked or unavailable author data fails
@@ -747,6 +747,10 @@ evaluated, the verdict fails closed. The review includes each check and its resu
 
 **Configuration and status publishing**
 
+- `pr_reviewer.enable_ci_check`: host-only, true by default. Set it to false when branch protection or merge rules
+  already require passing CI. PR-Agent then does not read the CI status for the verdict, so a head with failed or
+  pending CI can reach `no_concerns_found`, and with gated auto-approval it can be approved.
+  `Head is current with its base` is a separate check and still uses the CI run time.
 - `pr_reviewer.sensitive_paths`: glob patterns for files treated as sensitive by deterministic risk checks.
   Host-only.
 - `pr_reviewer.max_changed_lines`: host-only changed-line cap for `no_concerns_found`. Counts added and removed
