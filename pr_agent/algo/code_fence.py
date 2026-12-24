@@ -19,9 +19,10 @@ def strip_wrapping_code_fence(text: str) -> str:
     inline code span (`` - Handle `None` in `parse()` ``) loses its closing backtick and the
     corrupted line is committed to CHANGELOG.md.
 
-    The function is idempotent, because the answer is stripped once when the model replies and
-    again before the changelog is built. Whether a trailing fence is a wrapper or the closer of a
-    code block the entry ends with comes down to whether the rest of the text is balanced: a
+    Strip a model answer only once: after the wrapper is gone, an entry that is itself a single
+    code block looks like a wrapper, so a second pass would remove the entry's own fences.
+    Whether a trailing fence is a wrapper or the closer of a code block the entry ends with
+    comes down to whether the rest of the text is balanced: a
     leftover fence either unterminates the block, or leaves a wrapper behind that then swallows
     the rest of CHANGELOG.md when the file is committed.
 
