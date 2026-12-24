@@ -89,6 +89,7 @@ See [Configuration options](../usage-guide/configuration_options.md#global-confi
 | --- | --- | --- |
 | `max_description_tokens` | 500 |  |
 | `max_commits_tokens` | 500 | Token cap on the commit messages sent to the model by /describe, /review, /improve and other commands. 0 means no limit; -1 sends none. |
+| `include_commit_authors` | false | Include GitHub and GitLab commit author and committer names and emails in model input. Boolean; see [docs](configuration_options.md#commit-author-metadata). |
 | `max_model_tokens` | 256000 | Limits the maximum number of tokens that can be used by any model, regardless of the model's default capabilities. |
 | `custom_model_max_tokens` | -1 | Override unknown models or Sol-tier GPT-6 on non-native custom providers. |
 | `max_output_tokens` | 0 | 0 = unset (the provider's own default applies) |

@@ -71,6 +71,26 @@ def format_persistent_update_notice(name: str, comment_url: str, commit: str) ->
     return f"**[Persistent {name}]({comment_url})** updated to latest commit {commit}"
 
 
+def format_commit_entry(
+    message: str,
+    *,
+    include_commit_authors: bool,
+    author: tuple[str | None, str | None] = (None, None),
+    committer: tuple[str | None, str | None] = (None, None),
+) -> str:
+    """Append available Git identities using the caller's opt-in setting."""
+    if not include_commit_authors:
+        return message
+
+    for label, (name, email) in (("author", author), ("committer", committer)):
+        name = " ".join((name or "").splitlines()).strip()
+        email = " ".join((email or "").splitlines()).strip()
+        identity = " ".join(part for part in (name, f"<{email}>" if email else "") if part)
+        if identity:
+            message = f"{message}\n   {label}: {identity}"
+    return message
+
+
 MAX_FILES_ALLOWED_FULL = 50
 
 DISCUSSION_CONTEXT_MAX_REPLIES = 10
