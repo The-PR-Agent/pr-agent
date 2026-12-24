@@ -1338,6 +1338,41 @@ def load_yaml(response_text: str, keys_fix_yaml: list[str] | None = None, first_
     return data
 
 
+_YAML_BLOCK_SCALAR_HEADER_RE = re.compile(r'^(?P<prefix> *(?:- +)*)[^\s:#-][^:]*:[ \t]+[|>][+-]?[ \t\r]*$')
+_YAML_SIBLING_KEY_RE = re.compile(r"""^(?:[A-Za-z_][\w\[\]-]*|"[^"]*"|'[^']*'):(?:\s|$)""")
+
+
+def _indent_same_level_block_scalars(lines: list[str]) -> list[str]:
+    """Indent block-scalar content that a model wrote at the same indent as its key.
+
+    The content runs until a shallower line or a sibling key at the key's indent.
+    """
+    fixed = []
+    key_indent = -1  # indent of the key whose block scalar content is being read
+    shift = False  # that content sits at the key's indent and is moved under it
+    for i, line in enumerate(lines):
+        content = line.lstrip(' ')
+        indent = len(line) - len(content)
+        if key_indent != -1:
+            if not content.strip() or indent > key_indent:
+                fixed.append('  ' + line if shift and content.strip() else line)
+                continue
+            if shift and indent == key_indent and not _YAML_SIBLING_KEY_RE.match(content):
+                fixed.append('  ' + line)
+                continue
+            key_indent = -1
+        fixed.append(line)
+        header = _YAML_BLOCK_SCALAR_HEADER_RE.match(line)
+        if header:
+            key_indent = len(header.group('prefix'))
+            j = i + 1
+            while j < len(lines) and not lines[j].strip():
+                j += 1
+            first = lines[j].lstrip(' ') if j < len(lines) else ''
+            shift = bool(first) and len(lines[j]) - len(first) == key_indent and not _YAML_SIBLING_KEY_RE.match(first)
+    return fixed
+
+
 
 def try_fix_yaml(response_text: str,
                  keys_fix_yaml: list[str] | None = None,
@@ -1579,6 +1614,14 @@ def try_fix_yaml(response_text: str,
     recovered, data = _try_recovery(response_text_copy, 'removing pipe chars')
     if recovered:
         return data
+
+    # 8.5 fallback - indent block scalar content written at the same indent as its key
+    response_text_lines_copy = _indent_same_level_block_scalars(response_text_lines)
+    if response_text_lines_copy != response_text_lines:
+        recovered, data = _try_recovery('\n'.join(response_text_lines_copy),
+                                        'indenting block scalar content under its key')
+        if recovered:
+            return data
 
     # ninth fallback - try to decode the response text with different encodings.
     # GPT-5 can return text that is not utf-8 encoded.
