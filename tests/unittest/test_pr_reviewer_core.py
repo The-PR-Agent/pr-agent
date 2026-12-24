@@ -3353,6 +3353,21 @@ def test_fix_that_changes_indentation_keeps_the_change(committable_on):
     assert "```suggestion\n    b = 2\n```" in comment["body"]
 
 
+@pytest.mark.parametrize("comment_prefix", ["\t", "\t\t", "\t ", "\t    "])
+def test_tab_indented_fix_with_leading_comment_keeps_nesting(committable_on, comment_prefix):
+    existing_code = f"{comment_prefix}# leading note\n\tmarker = 1\nresult = marker"
+    improved_code = existing_code.replace("marker = 1", "marker = 2")
+    head_file = f"marker = 0\nif flag:\n{existing_code}\nchecked = result\n"
+    issue = _key_issue(start_line=3, end_line=5, existing_code=existing_code, improved_code=improved_code)
+    reviewer, data = _reviewer_with_findings(issue, head_file=head_file)
+
+    reviewer._publish_key_issues_as_inline_comments(data)
+
+    comment = _published_comment(reviewer.git_provider)
+    assert f"```suggestion\n{improved_code}\n```" in comment["body"]
+    assert comment["original_suggestion"]["existing_code"] == existing_code
+
+
 def test_fix_that_breaks_python_syntax_is_plain(committable_on):
     head_file = "def f():\n    a = 1\n    return a\n"
     issue = _key_issue(start_line=2, end_line=2, existing_code="a = 1", improved_code="a = (")
