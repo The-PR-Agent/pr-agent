@@ -71,8 +71,15 @@ For other git providers, update `CONFIG__GIT_PROVIDER` accordingly and check the
 ### Utilizing environment variables
 
 It is also possible to provide or override the configuration by setting the corresponding environment variables.
-You can define the corresponding environment variables by following this convention: `<TABLE>__<KEY>=<VALUE>` or `<TABLE>.<KEY>=<VALUE>`.
+You can define the corresponding environment variables by following this convention: `<TABLE>__<KEY>=<VALUE>`, with two underscores.
 The `<TABLE>` refers to a table/section in a configuration file and `<KEY>=<VALUE>` refers to the key/value pair of a setting in the configuration file.
+For example, this sets `gemini_api_key` in the `[google_ai_studio]` section:
+
+```bash
+export GOOGLE_AI_STUDIO__GEMINI_API_KEY="<your key>"
+```
+
+The form `<TABLE>.<KEY>=<VALUE>` is also read, but shells such as bash and zsh reject a dot in an `export` name, so use the two underscores there.
 
 For example, suppose you want to run `pr_agent` that connects to a self-hosted GitLab instance similar to an example above.
 You can define the environment variables in a plain text file named `.env` with the following content:
@@ -114,7 +121,9 @@ pip install "pr-agent[github]"
 Git provider SDKs are optional extras, so install the one for your provider: `github`, `gitlab`, `bitbucket` (Bitbucket Cloud, Bitbucket Server and Jira), `azure`, `codecommit` or `gitea`.
 `google` adds Vertex AI, `mosaico` adds the Mosaico server, and `pr-agent[all]` installs every integration.
 
-Then run the relevant command with the script below.
+The installed `pr-agent` command takes its settings from environment variables or configuration files, see [Where the CLI reads its configuration](../usage-guide/automations_and_usage.md#where-the-cli-reads-its-configuration).
+
+You can also run the relevant command from Python with the script below.
 <br>
 Make sure to fill in the required parameters (`user_token`, `openai_key`, `pr_url`, `command`):
 

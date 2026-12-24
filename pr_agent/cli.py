@@ -20,6 +20,7 @@ from pr_agent.algo.ai_handlers.litellm_helpers import (
     litellm_callbacks_registered,
 )
 from pr_agent.algo.artifacts import inject_artifact_context
+from pr_agent.algo.cli_args import CliArgs
 from pr_agent.algo.review_json_output import (
     hosted_markdown_artifact,
     hosted_markdown_config_error,
@@ -54,6 +55,7 @@ _JSON_LABEL_COMMANDS = frozenset(
 _JSON_ASK_COMMANDS = frozenset(
     name for name, spec in COMMAND_SPECS.items() if spec.json_output == "ask"
 )
+_CLI_COMMANDS = (*commands, *DOCTOR_COMMANDS)
 _OUTPUT_OPTIONS = ("--output", "--json-output")
 # Options that select what to work on, with a correct invocation to show when one follows the command.
 _TARGET_OPTION_EXAMPLES = {
@@ -114,6 +116,71 @@ def _reject_misplaced_target_option(parser, args):
             )
 
 
+def _override_name(arg):
+    name = arg.partition("=")[0].removeprefix("--")
+    parts = name.split(".")
+    if arg.startswith("--") and len(parts) > 1 and all(part.isidentifier() for part in parts):
+        return name
+    return None
+
+
+def _scan_before_command(parser, inargs):
+    overrides = []
+    remaining = iter(inargs)
+    arg = next(remaining, None)
+    while arg is not None:
+        following = next(remaining, None)
+        option = _resolve_option(parser, arg, parser._option_string_actions)
+        name = _override_name(arg)
+        if name:
+            overrides.append(name)
+            takes_next = (
+                "=" not in arg and following is not None
+                and not following.startswith("-") and following not in _CLI_COMMANDS
+            )
+        elif option:
+            takes_next = "=" not in arg and parser._option_string_actions[option].nargs is None
+        elif arg.startswith("-"):
+            takes_next = False
+        else:
+            return overrides, arg
+        arg = next(remaining, None) if takes_next else following
+    return overrides, None
+
+
+def _misplaced_override_error(parser, inargs):
+    names, command = _scan_before_command(parser, inargs)
+    names = list(dict.fromkeys(names))
+    is_doctor = command in DOCTOR_COMMANDS
+    movable = [name for name in names if not is_doctor and CliArgs.validate_user_args([f"--{name}=x"])[0]]
+    host_only = [name for name in names if name not in movable]
+
+    problems = []
+    if movable:
+        problems.append(
+            f"{', '.join(f'--{name}' for name in movable)} must appear after the command "
+            f"(for example: {command if command in _CLI_COMMANDS else 'review'} --{movable[0]}=<value>)"
+        )
+    if host_only:
+        problems.append(
+            f"{', '.join(f'--{name}' for name in host_only)} cannot be set on the command line"
+            f"{' for doctor' if is_doctor else ''}; use a host configuration file or an environment variable "
+            f"(for example: {host_only[0].upper().replace('.', '__')}=<value>)"
+        )
+    return "; ".join(problems)
+
+
+class _CliParser(argparse.ArgumentParser):
+    _inargs = ()
+
+    def parse_known_args(self, args=None, namespace=None):
+        self._inargs = sys.argv[1:] if args is None else list(args)
+        return super().parse_known_args(args, namespace)
+
+    def error(self, message):
+        super().error(_misplaced_override_error(self, self._inargs) or message)
+
+
 def _validate_output_options(parser, args, diff_mode):
     for arg in getattr(args, "rest", []):
         option = _resolve_output_option(parser, arg)
@@ -170,7 +237,7 @@ def _encode_plain_diff_context_args(args):
 
 
 def set_parser():
-    parser = argparse.ArgumentParser(description='AI based pull request analyzer', usage=
+    parser = _CliParser(description='AI based pull request analyzer', usage=
     f"""\
     Usage: cli.py --pr_url=<URL on supported git hosting service> <command> [<args>].
     For example:
@@ -198,7 +265,7 @@ def set_parser():
     - generate_labels
 
     Configuration:
-    To edit a configuration parameter from 'configuration.toml', just add --<section>.<key>=<value>.
+    To edit a configuration parameter from 'configuration.toml', add --<section>.<key>=<value> after the command.
     Host-only settings (provider credentials and other deployment-critical keys) are rejected; set them
     in a host configuration file or through environment variables.
     Some settings are rejected as command arguments but accepted in repository configuration; set those
@@ -234,7 +301,7 @@ def set_parser():
     parser.add_argument("--json-output", dest="json_output", type=str, default=None,
                         help=("Write supported command results and token usage to this JSON file "
                               "(place before the command)"))
-    parser.add_argument('command', type=str, help='The', choices=[*commands, *DOCTOR_COMMANDS], default='review')
+    parser.add_argument('command', type=str, help='The', choices=_CLI_COMMANDS, default='review')
     parser.add_argument('rest', nargs=argparse.REMAINDER, default=[])
     return parser
 
