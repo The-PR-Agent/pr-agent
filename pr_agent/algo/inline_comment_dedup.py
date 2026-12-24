@@ -62,7 +62,13 @@ TEXT_FIX_INFO = "text fix"
 _LEAD_RE = re.compile(r"^\*\*Suggestion:\*\*\s*", re.IGNORECASE)
 _TAG_RE = re.compile(r"\[[^\]]+?,\s*importance:\s*\d+\]", re.IGNORECASE)
 _WS_RE = re.compile(r"\s+")
-_QUOTED_RE = re.compile(r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')""")
+# Every alternative accepts a missing closing quote, so a match never fails and the scan stays linear.
+_QUOTED_RE = re.compile(
+    r'''("""(?:[^\\]|\\.)*?(?:"""|\\?\Z)|'''
+    r"""'''(?:[^\\]|\\.)*?(?:'''|\\?\Z)|"""
+    r'''"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?)''',
+    re.DOTALL,
+)
 _DIFF_OPEN_RE = re.compile(r"^ {0,3}(`{3,})diff[^\n]*\n", re.MULTILINE)
 
 
@@ -141,19 +147,18 @@ def code_fingerprint(relevant_file: str, target_line_no, body: str) -> str | Non
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
 
 
+def _shorten_whitespace(match: re.Match) -> str:
+    """Reduce a run of whitespace to the next line's indentation, or to one space within a line."""
+    _, newline, indent = match[0].rpartition("\n")
+    return newline + indent if newline else " "
+
+
 def _normalise_code(code: str) -> str:
     """Drop shared indentation, blank lines and extra spaces, but keep relative indentation and quoted text."""
-    lines = []
-    for line in textwrap.dedent(code).splitlines():
-        content = line.strip()
-        if not content:
-            continue
-        indent = line[: len(line) - len(line.lstrip())]
-        # split() with one capture group puts the quoted strings at the odd positions.
-        parts = _QUOTED_RE.split(content)
-        parts[::2] = [_WS_RE.sub(" ", part) for part in parts[::2]]
-        lines.append(indent + "".join(parts))
-    return "\n".join(lines)
+    # split() with one capture group puts the quoted strings at the odd positions.
+    parts = _QUOTED_RE.split("\n" + textwrap.dedent(code))
+    parts[::2] = [_WS_RE.sub(_shorten_whitespace, part) for part in parts[::2]]
+    return "".join(parts).strip("\n").rstrip()
 
 
 def extract_suggestion_code(body: str) -> str | None:

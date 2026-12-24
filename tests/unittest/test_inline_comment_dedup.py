@@ -1,3 +1,4 @@
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -93,6 +94,23 @@ def test_code_fingerprint_keeps_whitespace_inside_strings(quote):
     two_spaces = f"return {quote}  {quote}.join(xs)"
 
     assert _suggestion_fingerprint(one_space) != _suggestion_fingerprint(two_spaces)
+
+
+def test_code_fingerprint_keeps_whitespace_inside_multiline_strings():
+    one_blank = 'text = """a\n\nb  c"""'
+
+    assert _suggestion_fingerprint(one_blank) != _suggestion_fingerprint('text = """a\nb  c"""')
+    assert _suggestion_fingerprint(one_blank) != _suggestion_fingerprint('text = """a\n\nb c"""')
+
+
+@pytest.mark.parametrize("piece", ['\\"', "\\'", '"', "'", '"""', " ", "\\"])
+def test_code_fingerprint_is_fast_on_unbalanced_quotes(piece):
+    started = time.perf_counter()
+
+    assert _suggestion_fingerprint("# " + piece * 200_000 + "x")
+
+    # A linear scan takes well under a second. A quadratic one takes minutes.
+    assert time.perf_counter() - started < 10
 
 
 def test_code_fingerprint_ignores_shared_indentation_and_blank_lines():
