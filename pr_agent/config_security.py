@@ -205,6 +205,7 @@ def should_skip_config_key(section: str, key: str, skip_keys=()) -> bool:
 CLI_HOST_ONLY_KEYS_BY_SECTION = {
     "config": frozenset({
         "add_user_to_requests",
+        "apply_ignore_rules_to_manual_commands",
         "branch_issue_regex",
         "ai_timeout",
         "enable_custom_labels",

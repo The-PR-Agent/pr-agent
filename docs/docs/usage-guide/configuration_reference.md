@@ -130,6 +130,7 @@ See [Configuration options](../usage-guide/configuration_options.md#global-confi
 | `ignore_pr_labels` | [] | labels to ignore from PR agent when an PR is created |
 | `include_pr_labels` | [] | PR label allowlist (exact match; empty disables); see [details](additional_configurations.md#processing-only-prs-with-selected-labels) |
 | `ignore_pr_authors` | [] | authors to ignore from PR agent when an PR is created |
+| `apply_ignore_rules_to_manual_commands` | true | false: ignore_*/include_pr_labels filter only automatic runs, not comment commands |
 | `reaction_on_start` | "eyes" | added before the command runs |
 | `reaction_on_success` | "" | replaces the start reaction when the command succeeded (GitHub App, GitLab webhook) |
 | `reaction_on_failure` | "" | replaces the start reaction when the command failed (GitHub App, GitLab webhook) |

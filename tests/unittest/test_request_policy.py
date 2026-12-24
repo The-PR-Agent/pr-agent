@@ -567,3 +567,14 @@ async def test_mosaico_display_title_is_not_pr_policy_title(monkeypatch, source)
     assert result.ok
     assert result.text != "Request ignored by policy."
     command.run.assert_awaited_once()
+
+
+@pytest.mark.parametrize(("apply_to_manual", "auto", "skipped"), [
+    (True, False, True), (False, False, False), (False, True, True), (True, True, True), ("false", False, False),
+])
+def test_ignore_rules_for_manual_commands_can_be_disabled(environment, apply_to_manual, auto, skipped):
+    settings, _ = environment
+    settings.set("config.ignore_pr_source_branches", ["^feature/"])
+    settings.set("config.apply_ignore_rules_to_manual_commands", apply_to_manual)
+    settings.set("config.is_auto_command", auto)
+    assert (enforce_request_policy(URL) is False) is skipped
