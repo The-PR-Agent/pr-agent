@@ -1,5 +1,7 @@
 import copy
 import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -2124,6 +2126,155 @@ class TestGiteaRepoApiPagination:
 
         assert repo_api.get_change_file_pull_request("owner", "repo", 7) == [{"filename": "a.py"}]
         assert self._requested_pages(repo_api) == [1, 2]
+
+    def test_issue_comments_are_collected_across_pages(self):
+        repo_api = self._repo_api([])
+        c1, c2, c3 = (
+            giteapy.Comment(id=1, body="first"),
+            giteapy.Comment(id=2, body="second"),
+            giteapy.Comment(id=3, body="third"),
+        )
+        repo_api.api_client.call_api.side_effect = [
+            ([c1, c2], 200, {}),
+            ([c3], 200, {}),
+            ([], 200, {}),
+        ]
+
+        comments = repo_api.list_all_comments("owner", "repo", 42)
+
+        assert [c.id for c in comments] == [1, 2, 3]
+        assert self._requested_pages(repo_api) == [1, 2, 3]
+        for call in repo_api.api_client.call_api.call_args_list:
+            assert call.kwargs["response_type"] == "list[Comment]"
+            assert call.kwargs["auth_settings"] == ["AuthorizationHeaderToken"]
+
+    def test_issue_comments_stops_at_x_total_count(self):
+        repo_api = self._repo_api([])
+        c1, c2, c3 = (
+            giteapy.Comment(id=1, body="first"),
+            giteapy.Comment(id=2, body="second"),
+            giteapy.Comment(id=3, body="third"),
+        )
+        repo_api.api_client.call_api.side_effect = [
+            ([c1, c2], 200, {"X-Total-Count": "3"}),
+            ([c3], 200, {"X-Total-Count": "3"}),
+        ]
+
+        comments = repo_api.list_all_comments("owner", "repo", 42)
+
+        assert [c.id for c in comments] == [1, 2, 3]
+        assert self._requested_pages(repo_api) == [1, 2]
+
+    def test_issue_comments_failure_mid_way_propagates(self):
+        repo_api = self._repo_api([])
+        repo_api.api_client.call_api.side_effect = [
+            ([giteapy.Comment(id=1, body="first")], 200, {}),
+            ApiException(status=502),
+        ]
+
+        with pytest.raises(ApiException):
+            repo_api.list_all_comments("owner", "repo", 42)
+        assert self._requested_pages(repo_api) == [1, 2]
+
+
+class TestGiteaIssueCommentsPaginationWithRealTransport:
+    @staticmethod
+    def _serve(all_comments, *, max_items=2, fail_page=None, include_total=False):
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                parsed = urlsplit(self.path)
+                query = parse_qs(parsed.query)
+                page = int(query.get("page", ["1"])[0])
+                limit = int(query.get("limit", ["30"])[0])
+                requests.append((parsed.path, page, limit))
+
+                if fail_page is not None and page == fail_page:
+                    self.send_response(502)
+                    self.end_headers()
+                    return
+
+                per_page = min(limit, max_items)
+                start = (page - 1) * per_page
+                chunk = all_comments[start : start + per_page]
+                body = json.dumps(chunk).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                if include_total:
+                    self.send_header("X-Total-Count", str(len(all_comments)))
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, thread, requests
+
+    @staticmethod
+    def _provider(base_url):
+        config = giteapy.Configuration()
+        config.host = f"{base_url}/api/v1"
+        config.api_key["Authorization"] = "token test-token"
+        client = giteapy.ApiClient(config)
+        provider = GiteaProvider.__new__(GiteaProvider)
+        provider.repo_api = RepoApi(client)
+        provider.owner = "owner"
+        provider.repo = "repo"
+        provider.pr_number = 42
+        provider.issue_number = 42
+        provider.enabled_issue = False
+        provider.enabled_pr = True
+        provider.logger = MagicMock()
+        return provider
+
+    @pytest.mark.parametrize("include_total", [False, True])
+    def test_get_issue_comments_collects_all_pages_as_sdk_comments(self, include_total):
+        payload = [
+            {
+                "id": i,
+                "body": f"comment {i}",
+                "created_at": "2026-12-01T00:00:00Z",
+                "user": {"id": 10 + i, "login": f"user{i}"},
+            }
+            for i in range(1, 5)
+        ]
+        server, thread, requests = self._serve(payload, max_items=2, include_total=include_total)
+        try:
+            provider = self._provider(f"http://127.0.0.1:{server.server_port}")
+            comments = provider.get_issue_comments()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+        assert [c.id for c in comments] == [1, 2, 3, 4]
+        assert all(isinstance(c, giteapy.Comment) for c in comments)
+        assert [c.body for c in comments] == ["comment 1", "comment 2", "comment 3", "comment 4"]
+        assert [c.user.login for c in comments] == ["user1", "user2", "user3", "user4"]
+        assert all(c.created_at is not None for c in comments)
+        expected_pages = [1, 2] if include_total else [1, 2, 3]
+        assert [page for _, page, _ in requests] == expected_pages
+        assert all(path == "/api/v1/repos/owner/repo/issues/42/comments" for path, _, _ in requests)
+
+    def test_get_issue_comments_propagates_later_page_failure(self):
+        payload = [{"id": i, "body": f"comment {i}"} for i in range(1, 5)]
+        server, thread, requests = self._serve(payload, max_items=2, fail_page=2)
+        try:
+            provider = self._provider(f"http://127.0.0.1:{server.server_port}")
+            with pytest.raises(ApiException) as exc_info:
+                provider.get_issue_comments()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+        assert exc_info.value.status == 502
+        assert [page for _, page, _ in requests] == [1, 2]
 
 
 class TestGiteaChangedFileInventory:
