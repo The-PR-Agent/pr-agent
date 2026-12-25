@@ -188,6 +188,26 @@ def _removed_lines_from_patch(patch: str) -> set:
     return removed
 
 
+def _add_suggestion_range(body: str, lines_below: int) -> str:
+    """Add GitLab's range to suggestion openers, keeping fence examples inside code literal."""
+    lines = body.split("\n")
+    active_fence = ""
+    for index, line in enumerate(lines):
+        match = re.match(r" {0,3}(`{3,}|~{3,})", line)
+        if not match:
+            continue
+        fence = match.group(1)
+        info = line[match.end():].rstrip(" \t\r")
+        if active_fence:
+            if fence.startswith(active_fence) and not info:
+                active_fence = ""
+        elif fence[0] == "~" or "`" not in info:
+            active_fence = fence
+            if fence[0] == "`" and info == "suggestion":
+                lines[index] = line.replace("suggestion", f"suggestion:-0+{lines_below}", 1)
+    return "\n".join(lines)
+
+
 def _eligible_own_inline_thread(discussion, own_user_id: int):
     """Position dict of a bot-owned, open, resolvable text thread, else None."""
     notes = discussion.attributes.get('notes') or []
@@ -2903,8 +2923,7 @@ class GitLabProvider(GitProvider):
                         f"{relevant_lines_start}-{relevant_lines_end} for '{relevant_file}'"
                     )
                     continue
-                range = relevant_lines_end - relevant_lines_start # no need to add 1
-                body = body.replace('```suggestion', f'```suggestion:-0+{range}')
+                body = _add_suggestion_range(body, relevant_lines_end - relevant_lines_start)
                 lines = split_diff_lines(target_file.head_file) if target_file.head_file else []
                 if target_file.head_file and not 0 < relevant_lines_start <= len(lines):
                     get_logger().warning(
