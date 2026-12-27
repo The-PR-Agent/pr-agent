@@ -9,6 +9,7 @@ from __future__ import annotations
 import html
 import re
 import time
+from collections import Counter
 from collections.abc import Sequence
 from fnmatch import fnmatchcase
 from pathlib import PurePosixPath
@@ -169,6 +170,10 @@ _REMOVED_FUNCTION_PATTERNS: list[tuple[str, str, re.Pattern]] = [
 
 # Removed configuration defaults (on '-' lines in config files)
 _REMOVED_CONFIG_DEFAULT_PATTERN = re.compile(r"^-[A-Za-z0-9_.-]+\s*[:=]\s*\S+")
+# Any config key on a changed line, including indented, quoted (JSON) and YAML list item keys
+_CONFIG_KEY_PATTERN = re.compile(
+    r"""^[-+]\s*(?:-\s+)?(?P<key>[A-Za-z0-9_.-]+|"[^"]+"|'[^']+')\s*[:=]\s*(?P<value>\S?)"""
+)
 
 # Prompt file globs
 _PROMPT_FILE_GLOBS = ("*prompt*.toml", "*prompt*.yaml", "*prompts*/**")
@@ -297,6 +302,20 @@ def compile_custom_shapes(patterns: Sequence[str] | None) -> list[regex.Pattern]
     return compiled
 
 
+def _is_removed_config_default(line: str, added_keys: Counter[str]) -> bool:
+    """Whether a '-' line removes a config default. Uses up the entry in added_keys that sets the key again."""
+    match = _CONFIG_KEY_PATTERN.search(line)
+    if not match:
+        return False
+    set_again = added_keys[match["key"]] > 0
+    if set_again:
+        added_keys[match["key"]] -= 1
+    if _REMOVED_CONFIG_DEFAULT_PATTERN.search(line):
+        return True
+    # Nested and quoted keys: an edited, moved or reindented entry is not a removal.
+    return bool(match["value"]) and not set_again
+
+
 def scan_file_diff(
     file_info: FilePatchInfo,
     custom_patterns: list[regex.Pattern] | None = None,
@@ -341,6 +360,11 @@ def scan_file_diff(
     is_config_file = any(
         filename.endswith(ext) for ext in (".toml", ".yaml", ".yml", ".json", ".ini", ".env")
     )
+    added_keys = Counter(
+        match["key"]
+        for line in split_diff_lines(patch)
+        if is_config_file and line.startswith("+") and (match := _CONFIG_KEY_PATTERN.search(line[:MAX_LINE_CHARS]))
+    )
 
     for raw_line in split_diff_lines(patch):
         if not raw_line or len(raw_line) < 2:
@@ -366,7 +390,7 @@ def scan_file_diff(
                     break
 
             # Check removed config defaults
-            if is_config_file and _REMOVED_CONFIG_DEFAULT_PATTERN.search(line_capped):
+            if is_config_file and _is_removed_config_default(line_capped, added_keys):
                 findings.append({
                     "category": "removed_config_default",
                     "description": "Removed configuration default",

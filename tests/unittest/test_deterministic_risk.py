@@ -265,6 +265,77 @@ def test_scan_file_diff_removed_config_defaults():
     assert any(item["category"] == "removed_config_default" for item in findings)
 
 
+def _removed_config_lines(filename, *diff_lines):
+    patch = "\n".join(["@@ -1,9 +1,9 @@", *diff_lines])
+    findings = dr.scan_file_diff(_file(filename, patch))
+    return [item["line"] for item in findings if item["category"] == "removed_config_default"]
+
+
+@pytest.mark.parametrize(
+    ("filename", "line"),
+    [
+        ("settings.json", '-  "timeout": 30,'),
+        ("settings.json", '-"timeout": 30'),
+        ("settings.json", '-  "max size": 30'),
+        ("config.yaml", "-  timeout: 30"),
+        ("config.yml", "-  'timeout': 30"),
+        ("config.yaml", "-  - timeout: 30"),
+        ("app.toml", "-  timeout = 30"),
+        ("app.ini", "-\ttimeout = 30"),
+    ],
+)
+def test_scan_file_diff_removed_nested_and_quoted_config_defaults(filename, line):
+    assert _removed_config_lines(filename, " context", line, " context") == [line[1:].strip()]
+
+
+@pytest.mark.parametrize(
+    ("filename", "line"),
+    [
+        ("settings.json", "-  }"),
+        ("settings.json", '-  "a list item",'),
+        ("config.yaml", "-  # timeout: 30"),
+        ("config.yaml", "-  - item"),
+        ("config.yaml", "-  parent:"),
+        ("app.toml", "-[section]"),
+        ("app.py", "-  timeout = 30"),
+    ],
+)
+def test_scan_file_diff_ignores_lines_that_set_no_config_value(filename, line):
+    assert _removed_config_lines(filename, " context", line, " context") == []
+
+
+@pytest.mark.parametrize(
+    ("filename", "diff_lines"),
+    [
+        # Adding a key after the last one only gives the old line a comma.
+        ("settings.json", ['-  "a": 1', '+  "a": 1,', '+  "b": 2']),
+        ("settings.json", ['-  "a": 1', '+  "a": 2']),
+        ("config.yaml", ["-  timeout: 30", "+    timeout: 30"]),
+        ("config.yaml", ["+  timeout: 30", "   retries: 3", "-  timeout: 30"]),
+        ("config.yaml", ["-  - name: Checkout", "-    uses: a@v3", "+  - uses: a@v4", "+    name: Checkout"]),
+        ("config.yaml", ["-  tags: [a]", "+  tags:", "+    - a", "+    - b"]),
+        ("app.toml", ["-  timeout = 30", "+  timeout = 60"]),
+    ],
+)
+def test_scan_file_diff_nested_config_key_set_again_is_not_removed(filename, diff_lines):
+    assert _removed_config_lines(filename, *diff_lines) == []
+
+
+@pytest.mark.parametrize(
+    ("filename", "diff_lines", "expected_lines"),
+    [
+        # Each added key accounts for one removed key.
+        ("settings.json", ['-  "a": 1,', '-  "a": 1', '+  "a": 1'], ['"a": 1']),
+        ("config.yaml", ["-timeout: 30", "+timeout: 60", " db:", "-  timeout: 5"], ["timeout: 30", "timeout: 5"]),
+        ("config.yaml", ["-  db:", "-    x: 1", "+  db: off", " z:", "-  db: on"], ["x: 1", "db: on"]),
+        # Top-level keys are reported even when they are set again.
+        ("app.toml", [" [a]", "-timeout = 30", " [b]", "+timeout = 30"], ["timeout = 30"]),
+    ],
+)
+def test_scan_file_diff_removed_config_key_next_to_one_set_again(filename, diff_lines, expected_lines):
+    assert _removed_config_lines(filename, *diff_lines) == expected_lines
+
+
 def test_scan_file_diff_custom_pattern():
     custom = dr.compile_custom_shapes([r"DEPRECATED_FEATURE"])
     patch = "@@ -1 +1 @@\n+use DEPRECATED_FEATURE();"
