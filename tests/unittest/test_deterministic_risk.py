@@ -295,6 +295,8 @@ def test_scan_file_diff_removed_nested_and_quoted_config_defaults(filename, line
         ("settings.json", '-  "a list item",'),
         ("config.yaml", "-  # timeout: 30"),
         ("config.yaml", "-  - item"),
+        ("config.yaml", "-  - https://example.com"),
+        ("config.yaml", "-  - DEBUG = 1"),
         ("config.yaml", "-  parent:"),
         ("app.toml", "-[section]"),
         ("app.py", "-  timeout = 30"),
