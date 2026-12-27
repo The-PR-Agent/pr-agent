@@ -28,7 +28,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from pr_agent.algo.comment_identity import as_review_text
-from pr_agent.algo.output_models import parse_failure_modes
+from pr_agent.algo.output_models import iter_valid_artifact_findings, parse_failure_modes
 from pr_agent.algo.utils import is_value_no
 from pr_agent.log import get_logger
 
@@ -281,10 +281,10 @@ def _todo_identity(todo: Any) -> Hashable:
             _normalize_text(todo.get("content")))
 
 
-def _artifact_finding_identity(finding: Any) -> Hashable:
-    if not isinstance(finding, dict):
-        return _normalize_text(finding)
-    return _normalize_text(finding.get("kind")), _normalize_text(finding.get("evidence"))
+def _merge_artifact_findings(values: list[Any]) -> list:
+    # A malformed entry must not reserve a (kind, evidence) pair before a valid chunk can report it.
+    findings = [list(iter_valid_artifact_findings(value)) for value in values]
+    return _union_of_lists(lambda item: (item["kind"], _normalize_text(item["evidence"])))(findings)
 
 
 def _sub_pr_identity(sub_pr: Any) -> Hashable:
@@ -489,7 +489,7 @@ _MERGE_RULES: dict = {
     "risk_level": _worst_of(RISK_LEVELS),
     "merge_recommendation": _worst_of(MERGE_RECOMMENDATIONS),
     "failure_modes": _merge_failure_modes,
-    "artifact_findings": _union_of_lists(_artifact_finding_identity),
+    "artifact_findings": _merge_artifact_findings,
     "security_concerns": _merge_findings_text,
     "relevant_tests": _merge_relevant_tests,
     "key_issues_to_review": _union_of_lists(_key_issue_identity),
