@@ -266,7 +266,8 @@ def run(inargs=None, args=None):
     if diff_mode:
         if args.diff_file:
             try:
-                with open(args.diff_file, encoding="utf-8") as fh:
+                # Git splits on LF. A CR in a hunk can be part of the change itself.
+                with open(args.diff_file, encoding="utf-8", newline="") as fh:
                     diff_content = fh.read()
             except OSError as e:
                 parser.error(f"Could not read --diff-file '{args.diff_file}': {e}")

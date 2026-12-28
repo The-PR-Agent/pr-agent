@@ -107,7 +107,7 @@ class PlainDiffGitProvider(GitProvider):
                         )
                     elif os.path.isfile(candidate):
                         try:
-                            with open(candidate, encoding="utf-8") as fh:
+                            with open(candidate, encoding="utf-8", newline="") as fh:
                                 head = fh.read()
                         except (OSError, UnicodeDecodeError) as e:
                             get_logger().info(f"Could not read working-tree file {f.filename}: {e}")
@@ -118,7 +118,8 @@ class PlainDiffGitProvider(GitProvider):
                 f.head_file = ""
                 f.base_file = ""
             else:
-                f.head_file = head
+                # Match the reconstructed base's LF endings without splitting on bare CR.
+                f.head_file = head.replace("\r\n", "\n")
                 f.base_file = base
             # Reconstruction needs the full patch (with --- /+++ headers); the
             # rest of the pipeline expects hunk-only patches, so normalize after.
