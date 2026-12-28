@@ -5,6 +5,7 @@ from importlib.resources import files as package_files
 from importlib.resources.abc import Traversable
 from math import ceil, isfinite
 from pathlib import Path, PurePosixPath
+from urllib.parse import quote
 
 from jinja2 import StrictUndefined, select_autoescape
 from jinja2.sandbox import SandboxedEnvironment
@@ -18,7 +19,7 @@ from pr_agent.algo.run_details import init_run_details, record_command_failure
 from pr_agent.algo.run_output import append_run_details, show_custom_comment_footer
 from pr_agent.algo.token_budget import get_max_input_tokens, get_max_tokens, prepare_model_token_limits
 from pr_agent.algo.token_handler import TokenEncoder
-from pr_agent.algo.utils import ModelType, load_yaml
+from pr_agent.algo.utils import ModelType, format_markdown_header, load_yaml
 from pr_agent.command_descriptions import COMMAND_DESCRIPTIONS
 from pr_agent.config_loader import get_bot_display_name, get_settings
 from pr_agent.git_providers import get_git_provider_with_context
@@ -432,31 +433,10 @@ class PRHelpMessage:
         return question_str
 
     def format_markdown_header(self, header: str) -> str:
-        try:
-            # First, strip common characters from both ends
-            cleaned = header.strip('# 💎\n')
-
-            # Define all characters to be removed/replaced in a single pass
-            replacements = {
-                "'": '',
-                "`": '',
-                '(': '',
-                ')': '',
-                ',': '',
-                '.': '',
-                '?': '',
-                '!': '',
-                ' ': '-'
-            }
-
-            # Compile regex pattern for characters to remove
-            pattern = re.compile('|'.join(map(re.escape, replacements.keys())))
-
-            # Perform replacements in a single pass and convert to lowercase
-            return pattern.sub(lambda m: replacements[m.group()], cleaned).lower()
-        except Exception:
-            get_logger().exception("Error while formatting markdown header", artifacts={'header': header})
-            return ""
+        # The docs site uses an explicit "{#id}" suffix as the anchor instead of the heading text.
+        # Such an id may contain spaces, which would end the URL when the comment is rendered.
+        explicit_id = re.search(r"\{#([^{}]+)\}$", header.rstrip())
+        return quote(explicit_id[1]) if explicit_id else format_markdown_header(header)
 
     def format_docs_url(self, file_name: str, header: str) -> str:
         # '.mdx' must be stripped before '.md', or the longer suffix survives and

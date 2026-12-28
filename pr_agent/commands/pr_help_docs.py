@@ -20,7 +20,7 @@ from pr_agent.algo.pr_processing import (
 from pr_agent.algo.run_output import append_run_details
 from pr_agent.algo.token_budget import AttemptTokenBudget, FittedPrompt, clip_tokens
 from pr_agent.algo.token_handler import TokenHandler
-from pr_agent.algo.utils import ModelType, load_yaml
+from pr_agent.algo.utils import ModelType, format_markdown_header, load_yaml
 from pr_agent.config_loader import get_settings
 from pr_agent.git_providers import get_git_provider_with_context
 from pr_agent.log import get_logger
@@ -248,33 +248,6 @@ def format_markdown_q_and_a_response(question_str: str, response_str: str,
         return answer_str
     except Exception:
         get_logger().exception("Unexpected exception thrown. Returning empty result.")
-        return ""
-
-def format_markdown_header(header: str) -> str:
-    try:
-        # First, strip common characters from both ends
-        cleaned = header.strip('# 💎\n')
-
-        # Define all characters to be removed/replaced in a single pass
-        replacements = {
-            "'": '',
-            "`": '',
-            '(': '',
-            ')': '',
-            ',': '',
-            '.': '',
-            '?': '',
-            '!': '',
-            ' ': '-'
-        }
-
-        # Compile regex pattern for characters to remove
-        pattern = re.compile('|'.join(map(re.escape, replacements.keys())))
-
-        # Perform replacements in a single pass and convert to lowercase
-        return pattern.sub(lambda m: replacements[m.group()], cleaned).lower()
-    except Exception:
-        get_logger().exception("Error while formatting markdown header", artifacts={'header': header})
         return ""
 
 
