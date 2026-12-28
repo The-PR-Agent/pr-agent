@@ -40,7 +40,7 @@ from pr_agent.algo.git_patch_processing import (
 )
 from pr_agent.algo.i18n import t
 from pr_agent.algo.language_handler import build_language_file_matcher
-from pr_agent.algo.merge_verdict import render_merge_recommendation_checks
+from pr_agent.algo.merge_verdict import MERGE_RECOMMENDATIONS, RISK_LEVELS, render_merge_recommendation_checks
 from pr_agent.algo.output_models import PRType, SubPR, finding_confidence, parse_failure_modes
 from pr_agent.algo.structural_reach import render_structural_reach
 from pr_agent.algo.types import FilePatchInfo
@@ -356,22 +356,31 @@ def convert_to_markdown_v2(output_data: dict,
             markdown_text += render_merge_recommendation_checks(value, gfm_supported)
         elif 'risk level' in key_nice.lower():
             risk_value = str(value).strip().lower().replace("_", " ")
-            risk_display = risk_value.capitalize() if risk_value else "Unknown"
+            if risk_value in RISK_LEVELS:
+                risk_display = t(f"merge_verdict.risk_{risk_value}")
+            else:
+                risk_display = risk_value.capitalize() if risk_value else t("merge_verdict.unknown")
+            risk_label = t("merge_verdict.risk_level")
             if gfm_supported:
                 markdown_text += "<tr><td>"
-                markdown_text += f"{emoji}&nbsp;<strong>Risk level</strong>: {risk_display}"
+                markdown_text += f"{emoji}&nbsp;<strong>{risk_label}</strong>: {risk_display}"
                 markdown_text += "</td></tr>\n"
             else:
-                markdown_text += f"### {emoji} Risk level: {risk_display}\n\n"
+                markdown_text += f"### {emoji} {risk_label}: {risk_display}\n\n"
         elif 'merge recommendation' in key_nice.lower():
-            recommendation = str(value).strip().replace("_", " ")
-            recommendation_display = recommendation.capitalize() if recommendation else "Unknown"
+            recommendation_token = str(value).strip().lower()
+            if recommendation_token in MERGE_RECOMMENDATIONS:
+                recommendation_display = t(f"merge_verdict.recommendation_{recommendation_token}")
+            else:
+                recommendation = str(value).strip().replace("_", " ")
+                recommendation_display = recommendation.capitalize() if recommendation else t("merge_verdict.unknown")
+            recommendation_label = t("merge_verdict.merge_recommendation")
             if gfm_supported:
                 markdown_text += "<tr><td>"
-                markdown_text += f"{emoji}&nbsp;<strong>Merge recommendation</strong>: {recommendation_display}"
+                markdown_text += f"{emoji}&nbsp;<strong>{recommendation_label}</strong>: {recommendation_display}"
                 markdown_text += "</td></tr>\n"
             else:
-                markdown_text += f"### {emoji} Merge recommendation: {recommendation_display}\n\n"
+                markdown_text += f"### {emoji} {recommendation_label}: {recommendation_display}\n\n"
         elif key.lower() == 'failure_modes':
             modes = parse_failure_modes(value)
             heading = f"{emoji} Failure modes"

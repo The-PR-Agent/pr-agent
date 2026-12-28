@@ -321,3 +321,19 @@ def test_codecommit_persistent_header_is_translated(language):
     body = CodeCommitProvider._persistent_body_for_target(
         f"## Guía\n\n{marker}\n\nbody", True, "review", marker, {"source_commit": "abc123"})
     assert f"{marker}\n\n#### (Revisión actualizada hasta el commit abc123)\n" in body
+
+
+@pytest.mark.parametrize(("locale", "labels", "values"), [
+    ("zh-CN", ("风险等级", "合并建议"), ("高", "需要审查")),
+    ("zh-TW", ("風險等級", "合併建議"), ("高", "需要審查")),
+    ("es-AR", ("Nivel de riesgo", "Recomendación de fusión"), ("Alto", "Requiere revisión")),
+])
+def test_merge_verdict_rows_render_in_the_response_language(language, locale, labels, values):
+    language(locale)
+    output = convert_to_markdown_v2(_review(risk_level="high", merge_recommendation="needs_review"),
+                                    gfm_supported=False)
+    for label, value in zip(labels, values, strict=True):
+        assert label in output
+        assert value in output
+    for english in ("Risk level", "Merge recommendation", "High", "Needs review"):
+        assert english not in output
