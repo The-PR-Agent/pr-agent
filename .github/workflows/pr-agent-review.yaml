@@ -229,7 +229,7 @@ jobs:
 
       - name: Set up review context Python runner
         id: context-uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: '0.13.10'
           enable-cache: false
@@ -344,7 +344,7 @@ jobs:
       - name: Create PR Agent app token
         id: app-token
         if: vars.PR_AGENT_APP_CLIENT_ID != ''
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e  # v3.5.0
         with:
           client-id: ${{ vars.PR_AGENT_APP_CLIENT_ID }}
           private-key: ${{ secrets.PR_AGENT_APP_PRIVATE_KEY }}
