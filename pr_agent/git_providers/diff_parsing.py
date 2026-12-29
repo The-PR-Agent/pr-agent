@@ -2,7 +2,7 @@ import io
 import re
 
 from unidiff import PatchSet
-from unidiff.constants import LINE_TYPE_NO_NEWLINE
+from unidiff.constants import DEV_NULL, LINE_TYPE_NO_NEWLINE
 from unidiff.errors import UnidiffParseError
 
 from pr_agent.algo.git_patch_processing import split_diff_lines
@@ -151,6 +151,11 @@ def reconstruct_base_file_checked(head_file_str: str, patch_str: str) -> str | N
                 base_lines.append(value)
 
     base_lines.extend(head_lines[head_idx:])
+    # A whole-file addition has no base, and a deletion has no head. A matching
+    # hunk can still leave unrelated working-tree lines on the absent side.
+    # Check the headers: a zero-context edit at line one can also start at zero.
+    if (patch_set[0].source_file == DEV_NULL and base_lines) or (patch_set[0].target_file == DEV_NULL and head_lines):
+        return None
     result = "\n".join(base_lines)
     # Preserve a trailing newline only when the base actually has content; an
     # empty base (e.g. reversing an add-file patch) must stay "" so downstream
