@@ -931,6 +931,23 @@ Authentication uses the [GitHub Copilot provider](https://docs.litellm.ai/docs/p
 
 Whether Copilot's terms permit this programmatic use is a question for GitHub rather than a guarantee this project can make, so confirm before relying on the route.
 
+### Inference.net
+
+[Inference.net](https://inference.net/) exposes an OpenAI-compatible API at `https://api.inference.net/v1` with automatic prompt caching and default Zero Data Retention (ZDR) on eligible open-weight models. Configure it with the `openai/` prefix and set `custom_model_max_tokens` to the model's supported input limit:
+
+```toml
+[config]
+model = "openai/moonshotai/kimi-k3.1-pro"
+fallback_models = ["openai/deepseek-v4.1-flash-1017"]
+custom_model_max_tokens = 1040000 # set to the lowest input limit across model and fallback_models
+
+[openai] # in .secrets.toml (or set OPENAI__API_BASE and OPENAI__KEY in the environment)
+api_base = "https://api.inference.net/v1"
+key = "..."
+```
+
+You can obtain an API key from the [Inference.net dashboard](https://inference.net/) and verify current model IDs and context windows in the [live model catalog](https://inference.net/models.json).
+
 ### Custom models
 
 If the relevant model doesn't appear [here](https://github.com/the-pr-agent/pr-agent/blob/main/pr_agent/algo/__init__.py), you can still use it as a custom model:
