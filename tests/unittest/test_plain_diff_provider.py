@@ -147,6 +147,20 @@ def test_crlf_diff_preserves_file_path_and_working_tree_context(cfg, tmp_path, m
     assert provider.get_languages() == {"Python": 100.0}
 
 
+@pytest.mark.parametrize("first_line", ["line\r1", "line1\r"])
+def test_working_tree_preserves_content_cr_before_normalizing_crlf(cfg, tmp_path, monkeypatch, first_line):
+    Repo.init(tmp_path)
+    head = f"{first_line}\r\nline2-changed\r\nline3\r\n"
+    (tmp_path / "foo.py").write_text(head, encoding="utf-8", newline="")
+    monkeypatch.chdir(tmp_path)
+    cfg("plain_diff.content", DIFF.replace(" line1\n", f" {first_line}\r\n"))
+
+    [file] = PlainDiffGitProvider(None).get_diff_files()
+
+    assert file.base_file == f"{first_line}\nline2\nline3\n"
+    assert file.head_file == f"{first_line}\nline2-changed\nline3\n"
+
+
 def test_crlf_diff_with_several_files_keeps_every_path(cfg):
     cfg("plain_diff.content", (DIFF + DIFF.replace("foo.py", "bar.py")).replace("\n", "\r\n"))
     cfg("plain_diff.output_path", None)

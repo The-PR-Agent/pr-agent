@@ -186,6 +186,21 @@ def test_misplaced_output_abbreviation_must_be_unambiguous():
     assert _resolve_output_option(parser, "--output=value") == "--output"
 
 
+@pytest.mark.parametrize("change", ["-line2\r\n+line2\n", "-old\rtext\n+new\rtext\n"])
+def test_diff_file_preserves_carriage_returns_in_hunk(tmp_path, monkeypatch, change):
+    diff_file = tmp_path / "changes.diff"
+    diff_file.write_text(_DIFF.replace("-line2\n+line2-changed\n", change), encoding="utf-8", newline="")
+    patches = []
+
+    async def capture(self):
+        patches.extend(f.patch for f in self.git_provider.get_diff_files())
+
+    monkeypatch.setattr("pr_agent.commands.pr_questions.PRQuestions.run", capture)
+    run(inargs=["--diff-file", str(diff_file), "ask", "Explain."])
+
+    assert patches == [f"@@ -1,3 +1,3 @@\n line1\n{change} line3\n"]
+
+
 def test_missing_diff_file_fails_fast(tmp_path, monkeypatch, capsys):
     """A non-existent --diff-file must exit cleanly via parser.error (SystemExit)
     with a clear message, not crash with an uncaught OSError traceback."""
