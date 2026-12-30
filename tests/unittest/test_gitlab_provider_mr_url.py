@@ -255,3 +255,88 @@ def test_get_canonical_url_parts_rejects_repo_url_without_host():
     assert _provider().get_canonical_url_parts(
         repo_git_url="git@gitlab.example.com:group/docs.git", desired_branch="main"
     ) == ("", "")
+
+
+def test_get_pr_url_returns_empty_when_uninitialized():
+    assert GitLabProvider.__new__(GitLabProvider).get_pr_url() == ""
+
+
+@pytest.mark.parametrize(
+    ("mr_web_url", "pr_url", "expected"),
+    [
+        (
+            "https://gitlab.example.com/group/project/-/merge_requests/30",
+            "https://gitlab.example.com/projects/127014/-/merge_requests/30/commits",
+            "https://gitlab.example.com/group/project/-/merge_requests/30",
+        ),
+        (
+            "https://gitlab.example.com/group/project/-/merge_requests/30/",
+            "https://gitlab.example.com/group/project/-/merge_requests/30/diffs?commit_id=abc#note_7",
+            "https://gitlab.example.com/group/project/-/merge_requests/30",
+        ),
+    ],
+)
+def test_get_pr_url_prefers_mr_web_url(mr_web_url, pr_url, expected):
+    provider = _provider()
+    provider.pr_url = pr_url
+    provider.id_project = "127014"
+    provider.id_mr = 30
+    provider.mr = SimpleNamespace(web_url=mr_web_url, sha="")
+
+    assert provider.get_pr_url() == expected
+    assert provider.get_pr_identity()["url"] == expected
+
+
+def test_get_pr_url_falls_back_to_gl_url_without_mr_attribute():
+    provider = _provider()
+    provider.id_project = "127014"
+    provider.id_mr = 30
+    provider.gl = SimpleNamespace(url="https://gitlab.example.com/")
+
+    assert provider.get_pr_url() == "https://gitlab.example.com/projects/127014/-/merge_requests/30"
+
+
+def test_get_pr_url_leaves_non_numeric_merge_request_path_unchanged():
+    provider = _provider()
+    raw_url = "https://gitlab.example.com/group/project/-/merge_requests/new?foo=1"
+    provider.pr_url = raw_url
+
+    assert provider.get_pr_url() == raw_url
+
+
+def test_get_pr_url_falls_back_to_project_web_url():
+    provider = _provider()
+    provider.id_project = "127014"
+    provider.id_mr = 30
+    provider.gl = SimpleNamespace(url="https://gitlab.example.com")
+    provider.mr = SimpleNamespace(web_url="", sha="")
+
+    assert provider.get_pr_url() == "https://gitlab.example.com/projects/127014/-/merge_requests/30"
+
+
+@pytest.mark.parametrize(
+    ("pr_url", "expected"),
+    [
+        (
+            "https://gitlab.example.com/group/project/-/merge_requests/42/diffs?commit_id=abc#note_7",
+            "https://gitlab.example.com/group/project/-/merge_requests/42",
+        ),
+        (
+            "https://example.com/gitlab/group/project/-/merge_requests/42/diffs?x=1#note_1",
+            "https://example.com/gitlab/group/project/-/merge_requests/42",
+        ),
+        (
+            "https://gitlab.example.com/group/project/merge_requests/42/commits?x=1",
+            "https://gitlab.example.com/group/project/merge_requests/42",
+        ),
+    ],
+)
+def test_get_pr_url_canonicalizes_raw_pr_url(pr_url, expected):
+    provider = _provider()
+    provider.pr_url = pr_url
+    provider.id_project = "group/project"
+    provider.id_mr = 42
+    provider.mr = SimpleNamespace(web_url="", sha="")
+
+    assert provider.get_pr_url() == expected
+    assert provider.get_pr_identity()["url"] == expected

@@ -41,7 +41,10 @@ def test_pr_file_and_comment_links_encode_path_segments_once(base, path, encoded
 
 
 
-@pytest.mark.parametrize("suffix", ["?_a=overview", "?_a=files&path=%2Fa.py", "#discussion", "?_a=overview#x"])
+@pytest.mark.parametrize(
+    "suffix",
+    ["/", "/?_a=overview", "/#discussion", "?_a=overview", "?_a=files&path=%2Fa.py", "#discussion", "?_a=overview#x"],
+)
 def test_pr_links_drop_browser_query_and_fragment(suffix):
     expected = "https://dev.azure.com/org/My%20Proj/_git/repo/pullrequest/42"
     provider = AzureDevopsProvider.__new__(AzureDevopsProvider)
