@@ -213,6 +213,27 @@ class TestExtendPatch:
         hunk_headers = [line for line in extended.splitlines() if line.startswith("@@")]
         assert hunk_headers == ["@@ -1,11 +1,11 @@ ", "@@ -17,6 +17,6 @@ "]
 
+    @pytest.mark.parametrize(("dynamic_limit", "extra_before", "has_new_file", "expected_context"), [
+        pytest.param(10, 5, False, ["@@ -1,6 +1,6 @@ ", " def foo():", "     a = 1", "     b = 2", "     c = 3",
+                                    "     d = 4"], id="new-file-unavailable"),
+        pytest.param(2, 5, True, ["@@ -1,6 +1,6 @@ ", " def foo():", "     a = 1", "     b = 2", "     c = 3",
+                                  "     d = 4"], id="header-beyond-dynamic-limit"),
+        pytest.param(2, 1, True, ["@@ -5,2 +5,2 @@ def foo():", "     d = 4"], id="header-outside-context"),
+    ])
+    def test_fixed_context_fallback_drops_only_repeated_section_header(
+            self, monkeypatch, dynamic_limit, extra_before, has_new_file, expected_context):
+        settings = get_settings(use_context=False)
+        monkeypatch.setitem(settings.config, "allow_dynamic_context", True)
+        monkeypatch.setitem(settings.config, "max_extra_lines_before_dynamic_context", dynamic_limit)
+        original = "def foo():\n    a = 1\n    b = 2\n    c = 3\n    d = 4\n    return a + d"
+        new = original.replace("a + d", "a - d") if has_new_file else ""
+        changes = ["-    return a + d", "+    return a - d"]
+        patch = "\n".join(["@@ -6 +6 @@ def foo():", *changes])
+
+        extended = extend_patch(original, patch, patch_extra_lines_before=extra_before, new_file_str=new)
+
+        assert extended.splitlines()[1:] == [*expected_context, *changes]
+
     def test_mismatched_pre_context_preserves_after_context_size(self):
         original = "\n".join(f"line{i}" for i in range(1, 11))
         new_lines = [f"line{i}" for i in range(1, 11)]
