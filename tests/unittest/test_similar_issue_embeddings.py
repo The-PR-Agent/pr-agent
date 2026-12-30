@@ -116,6 +116,7 @@ def test_a_partial_embedding_failure_zeroes_only_the_failing_item(monkeypatch):
 ])
 @pytest.mark.parametrize("input_count,max_batch_size,error_call,expected_batch_sizes", [
     pytest.param(65, 32, 1, [65], id="bulk"),
+    pytest.param(2049, 32, 1, [32], id="over_input_limit"),
     pytest.param(65, 32, 3, [65, 32, 32], id="batch_after_success"),
     pytest.param(3, 1, 3, [3, 1, 1], id="item_after_success"),
 ])
@@ -123,6 +124,7 @@ def test_authentication_and_permission_errors_abort_embedding_fallback(
     monkeypatch, error_type, status_code, input_count, max_batch_size, error_call, expected_batch_sizes,
 ):
     """Abort every fallback layer, including after earlier items succeeded."""
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.openai.com/v1/")
     response = httpx.Response(
         status_code, request=httpx.Request("POST", "https://api.openai.com/v1/embeddings"),
     )
@@ -167,7 +169,8 @@ def test_the_client_is_reused_across_calls(monkeypatch):
     assert built == ["unit-test-key"]
 
 
-def test_successful_embedding_keeps_a_single_bulk_request(monkeypatch):
+@pytest.mark.parametrize("input_count", [65, 2048])
+def test_successful_embedding_keeps_a_single_bulk_request(monkeypatch, input_count):
     batches = []
 
     def embed(texts):
@@ -175,8 +178,71 @@ def test_successful_embedding_keeps_a_single_bulk_request(monkeypatch):
         return [[int(text)] for text in texts]
 
     monkeypatch.setattr(psi, "_embed", embed)
-    assert psi._embed_with_fallback([str(i) for i in range(65)]) == [[i] for i in range(65)]
-    assert [len(batch) for batch in batches] == [65]
+    assert psi._embed_with_fallback([str(i) for i in range(input_count)]) == [[i] for i in range(input_count)]
+    assert [len(batch) for batch in batches] == [input_count]
+
+
+@pytest.mark.parametrize(("base_url", "expected_batches"), [
+    ("https://api.openai.com/v1/", [32] * 64 + [1]),
+    ("https://embedding.example.com/v1/", [2049]),
+])
+def test_oversized_embedding_input_skips_bulk_only_on_openai(monkeypatch, base_url, expected_batches):
+    monkeypatch.setenv("OPENAI_BASE_URL", base_url)
+    batches = []
+
+    def embed(texts):
+        batches.append(len(texts))
+        return [[int(text)] for text in texts]
+
+    monkeypatch.setattr(psi, "_embed", embed)
+
+    assert psi._embed_with_fallback([str(i) for i in range(2049)]) == [[i] for i in range(2049)]
+    assert batches == expected_batches
+
+
+@pytest.mark.parametrize("partial_success", [False, True])
+def test_oversized_embedding_preserves_fallback_outcomes(monkeypatch, partial_success):
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.openai.com/v1/")
+    monkeypatch.setattr(psi, "EMBEDDING_REQUEST_INPUT_LIMIT", 2)
+    monkeypatch.setattr(psi, "EMBEDDING_BATCH_SIZE", 2)
+    batch_error = RuntimeError("batch rejected")
+    batches = []
+
+    def embed(texts):
+        batches.append(len(texts))
+        if len(texts) > 1:
+            raise batch_error
+        if partial_success and texts == ["1"]:
+            return [[1]]
+        raise RuntimeError("item rejected")
+
+    monkeypatch.setattr(psi, "_embed", embed)
+
+    if partial_success:
+        assert psi._embed_with_fallback(["0", "1", "2"]) == [[0] * 1536, [1], [0] * 1536]
+    else:
+        with pytest.raises(RuntimeError, match="refusing to index all-zero vectors") as exc:
+            psi._embed_with_fallback(["0", "1", "2"])
+        assert exc.value.__cause__ is batch_error
+    assert batches == [2, 1, 1, 1]
+
+
+def test_oversized_embedding_logs_singleton_failure(monkeypatch):
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.openai.com/v1/")
+    monkeypatch.setattr(psi, "EMBEDDING_REQUEST_INPUT_LIMIT", 2)
+    monkeypatch.setattr(psi, "EMBEDDING_BATCH_SIZE", 2)
+    logger = Mock()
+    monkeypatch.setattr(psi, "get_logger", lambda: logger)
+
+    def embed(texts):
+        if texts == ["2"]:
+            raise RuntimeError("item rejected")
+        return [[int(text)] for text in texts]
+
+    monkeypatch.setattr(psi, "_embed", embed)
+
+    assert psi._embed_with_fallback(["0", "1", "2"]) == [[0], [1], [0] * 1536]
+    logger.warning.assert_called_once_with("Failed to embed 1 of 3 inputs; substituted zero vectors")
 
 
 def test_failed_bulk_embedding_retries_in_ordered_batches(monkeypatch):
