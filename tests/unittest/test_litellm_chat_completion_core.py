@@ -336,25 +336,72 @@ async def test_chat_completion_accumulates_usage_into_run_details(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_chat_completion_rejects_seed_for_claude_opus_4_8_default_temperature(monkeypatch):
-    class FakeAPIError(Exception):
-        # same signature as openai.APIError, which the handler constructs with a message
-        def __init__(self, message="", request=None, body=None):
-            super().__init__(message)
-            self.request = request
-            self.body = body
-
-    monkeypatch.setattr(litellm_handler, "get_settings", lambda: FakeSettings(config_values={"seed": 123}))
-    monkeypatch.setattr(litellm_handler.openai, "APIError", FakeAPIError)
+@pytest.mark.parametrize("model", ["gpt-4o", "claude-opus-4-8"])
+@pytest.mark.parametrize("seed", [0, 123, "123"])
+async def test_chat_completion_rejects_seed_with_positive_temperature_once(monkeypatch, model, seed):
+    monkeypatch.setattr(litellm_handler, "get_settings", lambda: FakeSettings(config_values={"seed": seed}))
 
     with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
         handler = litellm_handler.LiteLLMAIHandler()
 
-        with pytest.raises(FakeAPIError) as exc_info:
-            await handler.chat_completion(model="claude-opus-4-8", system="sys", user="usr")
+        with (
+            patch.object(handler, "_configured_seed", wraps=handler._configured_seed) as seed_reads,
+            pytest.raises(ValueError, match=rf"^Seed \({seed}\) is not supported with temperature \(0\.2\) > 0$"),
+        ):
+            await handler.chat_completion(model=model, system="sys", user="usr")
 
-    assert isinstance(exc_info.value.__cause__, ValueError)
-    assert str(exc_info.value.__cause__) == "Seed (123) is not supported with temperature (0.2) > 0"
+    # A local config error: not wrapped as openai.APIError, so the same model is not retried.
+    assert seed_reads.call_count == 1
+    mock_call.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_chat_completion_rejects_seed_with_positive_temperature_before_image_probe(monkeypatch):
+    monkeypatch.setattr(litellm_handler, "get_settings", lambda: FakeSettings(config_values={"seed": 123}))
+    observed = _install_fake_image_probe(monkeypatch, 200)
+
+    with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
+        handler = litellm_handler.LiteLLMAIHandler()
+
+        with pytest.raises(ValueError, match="Seed"):
+            await handler.chat_completion(
+                model="gpt-4o", system="sys", user="usr", img_path="https://example.test/image.png",
+            )
+
+    assert observed == {}
+    mock_call.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_seed_with_positive_temperature_does_not_reach_fallback_models(monkeypatch):
+    from pr_agent.algo.pr_processing import retry_with_fallback_models
+    from pr_agent.config_loader import get_settings
+    from tests.unittest._settings_helpers import restore_settings, snapshot_settings
+
+    monkeypatch.setattr(litellm_handler, "get_settings", lambda: FakeSettings(config_values={"seed": 123}))
+    snapshot = snapshot_settings(
+        ("config.model", "config.fallback_models", "openai.deployment_id", "openai.fallback_deployments")
+    )
+    attempted = []
+    try:
+        get_settings().set("config.model", "gpt-4o")
+        get_settings().set("config.fallback_models", ["gpt-4o-mini"])
+        get_settings().set("openai.deployment_id", None)
+        get_settings().set("openai.fallback_deployments", [])
+
+        with patch("pr_agent.algo.ai_handlers.litellm_ai_handler.acompletion", new_callable=AsyncMock) as mock_call:
+            handler = litellm_handler.LiteLLMAIHandler()
+
+            async def predict(model):
+                attempted.append(model)
+                return await handler.chat_completion(model=model, system="sys", user="usr")
+
+            with pytest.raises(ValueError, match=r"^Seed \(123\) is not supported with temperature \(0\.2\) > 0$"):
+                await retry_with_fallback_models(predict)
+    finally:
+        restore_settings(snapshot)
+
+    assert attempted == ["gpt-4o"]
     mock_call.assert_not_called()
 
 
