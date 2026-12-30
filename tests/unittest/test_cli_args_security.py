@@ -11,6 +11,8 @@ from pr_agent.config_security import (
 )
 
 FORBIDDEN_ARGS = [
+    "--pr_reviewer.enable_ci_check=false",
+    "--PR_REVIEWER__ENABLE_CI_CHECK=false",
     "--linear.api_token=secret",
     "--LINEAR__API_TOKEN=secret",
     '--linear={"api_token": "secret"}',

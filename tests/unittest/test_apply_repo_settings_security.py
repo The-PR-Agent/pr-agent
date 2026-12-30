@@ -357,6 +357,19 @@ def test_repo_settings_cannot_weaken_merge_verdict_risk_limits(monkeypatch, sett
     assert is_repo_host_only_key("pr_reviewer", "sensitive_paths")
 
 
+def test_repo_settings_cannot_disable_the_ci_check(monkeypatch, settings_snapshot):
+    provider = FakeGitProvider(repo_settings_bytes=b"[pr_reviewer]\nenable_ci_check = false\n")
+    _install_provider(monkeypatch, provider)
+    settings = get_settings()
+    settings.set("config.use_repo_settings_file", True)
+    settings.set("pr_reviewer.enable_ci_check", True)
+
+    apply_repo_settings("https://example.com/owner/repo/pull/1")
+
+    assert _section(settings, "pr_reviewer")["enable_ci_check"] is True
+    assert is_repo_host_only_key("pr_reviewer", "enable_ci_check")
+
+
 def test_repo_settings_cannot_configure_extra_risky_shapes(monkeypatch, settings_snapshot):
     provider = FakeGitProvider(repo_settings_bytes=b'[pr_reviewer]\nextra_risky_shapes = ["CUSTOM_RISK"]\n')
     _install_provider(monkeypatch, provider)

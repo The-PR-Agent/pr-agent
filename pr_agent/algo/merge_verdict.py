@@ -4,8 +4,9 @@ The model describes what it found, but a clean recommendation is only trustworth
 facts it cannot see agree: CI on the reviewed head, a head that is current with its base,
 human authors, no sensitive paths or risky shapes, and a bounded diff. A check that cannot
 be evaluated fails, so a provider that does not expose it cannot publish
-`no_concerns_found`. The model's own recommendation and risk level may only veto a clean
-result, never raise a blocked one.
+`no_concerns_found`. The host can leave the CI check out with `pr_reviewer.enable_ci_check`.
+The model's own recommendation and risk level may only veto a clean result, never raise a
+blocked one.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from typing import Any
 
 from pr_agent.algo.deterministic_risk import build_risk_checks
 from pr_agent.algo.git_patch_processing import count_patch_lines, to_hunk_only_patch
+from pr_agent.algo.setting_utils import _as_bool_setting
 from pr_agent.config_loader import get_settings
 
 MERGE_RECOMMENDATIONS = ("no_concerns_found", "needs_review", "changes_required")
@@ -49,6 +51,11 @@ def _ci_check(git_provider: Any) -> dict:
     if status is None:
         return _check("CI on reviewed head", False, "status unavailable")
     return _check("CI on reviewed head", False, str(status))
+
+
+def _ci_check_enabled() -> bool:
+    value = get_settings().pr_reviewer.get("enable_ci_check", True)
+    return _as_bool_setting(value, default=True, setting_name="pr_reviewer.enable_ci_check")
 
 
 def _staleness_check(git_provider: Any) -> dict:
@@ -165,8 +172,8 @@ def compute_merge_verdict(git_provider: Any,
     `risk_checks` lets the caller reuse the row already built for the review, so the diff
     is not scanned twice. Passing `max_changed_lines` overrides the configured cap.
     """
-    checks = [
-        _ci_check(git_provider),
+    checks = [_ci_check(git_provider)] if _ci_check_enabled() else []
+    checks += [
         _staleness_check(git_provider),
         _authors_check(git_provider),
         _risk_check(diff_files, risk_checks),

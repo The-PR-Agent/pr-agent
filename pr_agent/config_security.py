@@ -86,11 +86,11 @@ REPO_HOST_ONLY_KEYS_BY_SECTION = {
     # GITHUB_WORKSPACE nothing bounds the path. extra_risky_shapes contains custom regex patterns
     # compiled and run against diff hunks, so repository settings must not specify untrusted patterns.
     # require_artifact_findings quotes CI output into the public review, so only the host turns it on.
-    # Verdict bounds and sensitive-path patterns must come from host configuration: repo files
+    # Verdict bounds, sensitive-path patterns and enable_ci_check must come from host configuration: repo files
     # must not weaken the checks that gate a no_concerns_found recommendation.
     "pr_reviewer": frozenset({
-        "extra_risky_shapes", "max_changed_lines", "publish_error_details", "require_artifact_findings",
-        "sensitive_paths", "structural_reach_input_file",
+        "enable_ci_check", "extra_risky_shapes", "max_changed_lines", "publish_error_details",
+        "require_artifact_findings", "sensitive_paths", "structural_reach_input_file",
     }),
     # List the sibling repositories whose files and GitHub tickets a consuming repo
     # (or a comment command) may select into model context. A repo's .pr_agent.toml alone must
@@ -230,6 +230,7 @@ CLI_HOST_ONLY_KEYS_BY_SECTION = {
     "pr_questions": frozenset({"resolve_threads", "use_ticket_context"}),
     # A commenter must not choose which host file the structural-reach row reads, or turn on quoting of CI output.
     "pr_reviewer": frozenset({
+        "enable_ci_check",
         "enable_large_pr_chunking",
         "enable_risk_checks",
         "extra_risky_shapes",
@@ -270,7 +271,7 @@ PER_DIRECTORY_HOST_ONLY_KEYS_BY_SECTION = {
         "inline_key_issues", "enable_review_labels_security",
         "enable_review_labels_effort", "require_estimate_effort_to_review",
         "require_security_review", "require_ticket_analysis_review", "max_previous_findings_chars",
-        "max_changed_lines", "sensitive_paths",
+        "max_changed_lines", "sensitive_paths", "enable_ci_check",
     }),
     "pr_description": frozenset({
         "publish_labels", "enable_large_pr_handling", "max_ai_calls", "async_ai_calls",
