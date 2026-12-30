@@ -412,6 +412,8 @@ def test_text_github_does_not_autolink_is_neutralized(text, expected):
     ("https://x.com/a`b and @octocat`", f"https://x.com/a`b and @{ZWSP}octocat`"),
     ("www.x.com/a`b and @octocat`", f"www.x.com/a`b and @{ZWSP}octocat`"),
     ("| a |\n|---|\n| `x \\| @x` |", "| a |\n|---|\n| `x \\| @x` |"),
+    ("| a |\n|---|\n```\nx\n```\n`@x | y` @a", f"| a |\n|---|\n```\nx\n```\n`@x | y` @{ZWSP}a"),
+    ("| a |\n|---|\n    x\n`@x | y` @a", f"| a |\n|---|\n    x\n`@x | y` @{ZWSP}a"),
     ("`https://x.com/a`b` @x `", "`https://x.com/a`b` @x `"),
 ])
 def test_code_spans_pair_up_like_github(text, expected):
