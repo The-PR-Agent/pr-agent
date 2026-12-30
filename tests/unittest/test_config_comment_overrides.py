@@ -28,7 +28,7 @@ COMMENT_OVERRIDABLE_KEYS = {
         "request_timeout",
     }),
     "azure_devops": frozenset({
-        "default_comment_status",
+        "default_comment_status", "general_comment_status",
     }),
     "bitbucket": frozenset({
         "identity_request_timeout",

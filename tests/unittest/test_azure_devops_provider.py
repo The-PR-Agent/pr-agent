@@ -2716,7 +2716,8 @@ class TestAzureDevopsFailuresAreReported:
         assert captured["ok"] is False
         assert "at unknown file" in logs
         assert "file lookup failed" in logs
-        provider.publish_comment.assert_called_once_with("second", thread_context={"filePath": "second.py"})
+        provider.publish_comment.assert_called_once_with(
+            "second", thread_context={"filePath": "second.py"}, status="closed")
 
     def test_publish_failure_prefers_the_path_over_relevant_file(self):
         """path wins on the success path, so it has to win in the handler too.

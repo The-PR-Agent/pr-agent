@@ -486,6 +486,27 @@ org = "https://dev.azure.com/YOUR_ORGANIZATION/"
 # pat = "YOUR_PAT_TOKEN" needed only if using PAT for authentication
 ```
 
+#### Azure DevOps comment status
+
+PR-Agent creates every comment thread with the status set in `default_comment_status` (`closed` by default, so its
+comments do not count against a "comments must be resolved" branch policy). Set it to `active` to make findings block
+the pull request until someone resolves them.
+
+`general_comment_status` sets a separate status for PR-level comments that are not findings, such as the review summary
+and status notices. Leave it empty to use `default_comment_status`. For example, to let only findings block the pull
+request:
+
+```toml
+[azure_devops]
+default_comment_status = "active"
+general_comment_status = "closed"
+```
+
+Findings anchored to a file, and findings that could not be anchored and are posted at PR level, keep
+`default_comment_status`. Findings that are only listed in the review summary, for example with
+`pr_reviewer.inline_key_issues = false`, follow `general_comment_status`. Editing an existing comment does not change
+the status of its thread.
+
 #### Azure DevOps Webhook
 
 To control which commands will run automatically when a new PR is opened, you can set the `pr_commands` parameter in the configuration file, similar to the GitHub App:
