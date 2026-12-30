@@ -681,6 +681,10 @@ See [Azure DevOps Server](../usage-guide/automations_and_usage.md#azure-devops-w
 | Key | Default | Description |
 | --- | --- | --- |
 | `agent_identity` | "" | Host-only GUID, unique name, descriptor, or list; empty resolves review authorship automatically. See installation/azure.md |
+| `handle_push_trigger` | false | run push_commands when a push updates an open PR; needs a "Pull request updated" service hook. See installation/azure.md |
+| `push_trigger_ignore_merge_commits` | true | skip push_commands when the push only merges the target branch into an already reviewed PR |
+| `push_trigger_merge_timeout` | 120 | host-only: seconds to wait for Azure's merge of a push before giving up on its push_commands |
+| `push_commands` | ["/describe", "/review"] |  |
 
 
 ## `[push_outputs]` — push command outputs to external sinks without calling git-provider APIs (disabled by default) {#push_outputs-push command outputs to external sinks without calling git-provider APIs (disabled by default)}

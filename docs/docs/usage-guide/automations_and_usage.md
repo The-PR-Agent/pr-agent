@@ -498,6 +498,30 @@ pr_commands = [
 ]
 ```
 
+To also run commands when new code is pushed to an open PR, turn on `handle_push_trigger` and add a "Pull request
+updated" service hook (see [Azure DevOps Webhook](../installation/azure.md#azure-devops-webhook)).
+`push_commands` lists the commands to run:
+
+```toml
+[azure_devops_server]
+handle_push_trigger = true
+push_commands = [
+    "/describe",
+    "/review",
+]
+```
+
+Azure DevOps sends the same "Pull request updated" event for pushes, status, reviewer and vote changes, and the payload
+does not say which. PR-Agent compares the PR's last two iterations, so only a push that moves the source branch's head
+runs `push_commands`, once per push. A push that only merges the target branch into an already reviewed PR is skipped
+while `push_trigger_ignore_merge_commits` is `true` (default). A PR without a PR-Agent review yet, such as one created
+with conflicts, still runs them: merging the target branch in is how conflicts are usually resolved.
+
+PR-Agent reads the diff from Azure DevOps' merge commit, which Azure computes after the push, so the commands wait for it
+for up to `push_trigger_merge_timeout` seconds (default `120`). If the merge has conflicts, the push is skipped, as a PR
+created with conflicts is; the push that resolves them runs the commands. Turn on `config.skip_unchanged_diff` to keep a
+restarted server from running a push's commands again.
+
 ### Gitea Webhook
 
 After setting up a Gitea webhook, to control which commands will run automatically when a new MR is opened, you can set the `pr_commands` parameter in the configuration file, similar to the GitHub App:
