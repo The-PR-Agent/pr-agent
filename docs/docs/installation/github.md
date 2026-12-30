@@ -47,6 +47,12 @@ You can use our pre-built GitHub Action Docker image to run PR-Agent as a GitHub
    If it is missing or empty, events with a PR or issue target fail with a nonzero exit status and a `GITHUB_TOKEN not set` message.
    Ignored comments and events without a target still skip successfully.
 
+   Comment commands (for example `/review`, `/describe`, and `/ask`) only run for commenters with
+   admin, maintain, or write access to the repository, so accounts without write access cannot spend
+   the workflow owner's model key. Automatic commands on `pull_request` and `pull_request_target`
+   are unaffected. To restore the previous behaviour and allow any commenter, set
+   `github_action_config.allow_comment_commands_without_write_access: "true"` in the workflow `env`.
+
 3. Merge this change to your main branch.
    When you open your next PR, you should see a comment from `github-actions` bot with a review of your PR, and instructions on how to use the rest of the commands.
 

@@ -63,6 +63,9 @@ REPO_HOST_ONLY_KEYS_BY_SECTION = {
     # The trusted Host may disable the App-mode override, but repository files
     # must not switch authentication away from the verified installation.
     "github_app": frozenset({"override_deployment_type"}),
+    # Only the workflow operator may let commenters without write access run
+    # comment commands; a repository settings file must not widen that gate.
+    "github_action_config": frozenset({"allow_comment_commands_without_write_access"}),
     "gitlab": frozenset({"auth_type", "ssl_verify"}),
     "huggingface": frozenset({"api_base"}),
     # Jira lookups use the host's Atlassian credentials, so the reviewed repository must not
@@ -219,7 +222,7 @@ CLI_HOST_ONLY_KEYS_BY_SECTION = {
         "skip_unchanged_diff",
         "system_instructions",
     }),
-    "github_action_config": frozenset({"fail_on_command_errors"}),
+    "github_action_config": frozenset({"allow_comment_commands_without_write_access", "fail_on_command_errors"}),
     "ignore": frozenset({"regex"}),
     "litellm": frozenset({"add_session_id_to_requests", "turn_off_message_logging"}),
     "openrouter": frozenset({"reasoning_effort", "reasoning_max_tokens"}),
