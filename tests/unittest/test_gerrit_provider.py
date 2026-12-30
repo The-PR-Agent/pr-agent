@@ -11,6 +11,7 @@ import urllib3.util
 
 from pr_agent.algo.language_handler import sort_files_by_main_languages
 from pr_agent.algo.types import EDIT_TYPE
+from pr_agent.commands.pr_add_docs import PRAddDocs
 from pr_agent.commands.ticket_pr_compliance_check import add_jira_tickets
 from pr_agent.config_loader import get_settings
 from pr_agent.git_providers import gerrit_provider
@@ -1275,3 +1276,41 @@ def test_publish_code_suggestions_skips_git_metadata(tmp_path, monkeypatch, rele
 
     assert provider.publish_code_suggestions([_suggestion(relevant_file)]) is True
     assert applied == []
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\x85", "\v", "\f", "\x1c", "\r"])
+def test_add_docs_patch_keeps_the_documented_line_whole(tmp_path, monkeypatch, separator):
+    source = f"def f(x='a{separator}b'):\n    return x\n"
+    provider = _provider_for_suggestions(tmp_path)
+    (tmp_path / "app.py").write_bytes(source.encode())
+    provider.repo = git.Repo(tmp_path)
+    provider.repo.index.add(["app.py"])
+    provider.repo.index.commit("add separator")
+    provider.get_diff_files()
+    provider.parsed_url = None
+    provider.refspec = "refs/changes/01/1/1"
+    patches = []
+    monkeypatch.setattr(gerrit_provider, "upload_patch", lambda patch, path: patches.append(patch) or path)
+    monkeypatch.setattr(gerrit_provider, "add_comment", lambda *args, **kwargs: None)
+    command = PRAddDocs.__new__(PRAddDocs)
+    command.git_provider = provider
+
+    assert command.push_inline_docs({"Code Documentation": [{
+        "relevant file": "app.py",
+        "relevant line": 1,
+        "doc placement": "after",
+        "documentation": '"""Return x."""',
+    }]}) is True
+
+    changed = [line for line in patches[0].split("\n") if line.startswith(("+", "-"))]
+    assert changed == ["--- a/app.py", "+++ b/app.py", '+    """Return x."""']
+
+
+@pytest.mark.parametrize("body, expected", [
+    ("", ("", "")),
+    ("title\n```suggestion\na\nb\n```", ("title", "a\nb\n")),
+    ("title\r\n```suggestion\r\na\r\nb\r\n```\r\n", ("title", "a\nb\n")),
+    ("title\n```suggestion\r\na\nb\r\n\n```\n", ("title", "a\nb\n\n")),
+])
+def test_split_suggestion_normalizes_line_endings(body, expected):
+    assert object.__new__(GerritProvider).split_suggestion(body) == expected

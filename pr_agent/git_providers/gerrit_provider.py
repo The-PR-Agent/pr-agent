@@ -18,7 +18,7 @@ from git import Repo
 
 from pr_agent.agent.request_policy import policy_metadata
 from pr_agent.algo.file_filter import filter_ignored, filter_ignored_with_status
-from pr_agent.algo.git_patch_processing import count_patch_lines
+from pr_agent.algo.git_patch_processing import count_patch_lines, split_diff_lines
 from pr_agent.algo.language_handler import partition_files_by_language_filter
 from pr_agent.algo.token_budget import clip_tokens
 from pr_agent.algo.types import EDIT_TYPE, FilePatchInfo
@@ -244,7 +244,7 @@ def adopt_to_gerrit_message(message):
 def add_suggestion(src_filename, context: str, start, end: int):
     # Rewrite the file in place with its own line endings, so the patch built from
     # `git diff` holds only the suggestion: no CRLF-to-LF rewrite and no mode change.
-    with open(src_filename, encoding="utf-8", newline="") as src:
+    with open(src_filename, encoding="utf-8", newline="\n") as src:
         lines = src.readlines()
     # Match the ending of the first replaced line, falling back to the first line.
     anchor = lines[start - 1] if 0 < start <= len(lines) else (lines[0] if lines else "")
@@ -517,7 +517,7 @@ class GerritProvider(GitProvider):
         fence = None
         description = []
         context = []
-        for line in msg.splitlines():
+        for line in split_diff_lines(msg):
             opener = re.match(r'(`{3,})suggestion', line)
             if opener and not fence:
                 fence = opener.group(1)
