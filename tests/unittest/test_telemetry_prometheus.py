@@ -56,6 +56,22 @@ def test_counter_export_renders_prometheus_text():
     assert 'pr_agent_commands_total{pr_agent_command="review",provider_name="github"} 3.0' in body
 
 
+def test_up_down_counter_exports_as_prometheus_gauge():
+    """The in-flight gauge is a non-monotonic Sum; the exporter renders it as a gauge."""
+    provider, reader = _counter_provider()
+    gauge = provider.get_meter("prometheus-test").create_up_down_counter(
+        "pr_agent.commands.in_flight", unit="{command}", description="PR-Agent commands currently in flight"
+    )
+    gauge.add(1, {"pr_agent.command": "review", "vcs.provider.name": "github"})
+    reader.collect()
+
+    body = prometheus_response().body.decode()
+    assert "# TYPE pr_agent_commands_in_flight gauge" in body
+    assert "# HELP pr_agent_commands_in_flight PR-Agent commands currently in flight" in body
+    # Multiprocess gauges carry a pid label; counters do not.
+    assert 'pr_agent_command="review",vcs_provider_name="github"} 1.0' in body
+
+
 def test_counter_repeated_flushes_maintain_value():
     """Verify that repeated metric flushes after a single increment do not accumulate cumulative totals."""
     provider, reader = _counter_provider()

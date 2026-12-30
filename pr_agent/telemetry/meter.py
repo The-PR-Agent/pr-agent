@@ -90,6 +90,15 @@ def get_commands_counter():
 
 
 @functools.lru_cache(maxsize=1)
+def get_commands_in_flight_counter():
+    return get_meter().create_up_down_counter(
+        "pr_agent.commands.in_flight",
+        unit="{command}",
+        description="PR-Agent commands currently in flight",
+    )
+
+
+@functools.lru_cache(maxsize=1)
 def get_tokens_counter():
     return get_meter().create_counter(
         "pr_agent.tokens",
