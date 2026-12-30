@@ -461,6 +461,27 @@ def _file_value(file_entry: Any, *names: str, default: Any = None) -> Any:
     return default
 
 
+def _is_pure_rename(file_entry: Any) -> bool:
+    """Return True for a rename with no content changes, which carries no diff patch.
+
+    GitHub's PR files API omits ``patch`` for files renamed without edits. Such files still
+    take part in path checks, but their missing patch is expected and must not make the
+    deterministic risk checks unavailable.
+    """
+    if _file_value(file_entry, "status") != "renamed":
+        return False
+    additions = _file_value(file_entry, "additions")
+    deletions = _file_value(file_entry, "deletions")
+    return (
+        isinstance(additions, int)
+        and not isinstance(additions, bool)
+        and isinstance(deletions, int)
+        and not isinstance(deletions, bool)
+        and additions == 0
+        and deletions == 0
+    )
+
+
 def build_risk_checks(
     diff_files: list[FilePatchInfo] | None,
     unfiltered_files: Sequence[Any] | None = None,
@@ -521,8 +542,9 @@ def build_risk_checks(
                 if deleted_name and deleted_name not in deleted_files:
                     deleted_files.append(deleted_name)
 
-            # Scan diff patch
-            if _file_value(file, "patch", "diff") is None:
+            # Scan diff patch. A pure rename has no patch to scan, but any other missing
+            # patch keeps the risk checks unavailable (fail closed).
+            if _file_value(file, "patch", "diff") is None and not _is_pure_rename(file):
                 return None
             shapes = scan_file_diff(file, custom_patterns, custom_pattern_seconds)
             risky_shapes.extend(shape for shape in shapes if shape["category"] != "deleted_file")
