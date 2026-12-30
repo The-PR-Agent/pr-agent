@@ -156,6 +156,35 @@ def test_added_file_with_empty_base_keeps_matching_head(cfg, tmp_path, monkeypat
     assert file.base_file == ""
 
 
+@pytest.mark.parametrize(("diff", "local", "change"), [
+    ("--- /dev/null\n+++ b/foo.py\n@@ -0,0 +1 @@\n+hello\n", "hello\nextra\n", "+hello"),
+    ("--- a/foo.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-goodbye\n", "recreated\n", "-goodbye"),
+])
+def test_whole_file_drift_uses_only_the_supplied_patch(cfg, tmp_path, monkeypatch, diff, local, change):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "foo.py").write_text(local, encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    cfg("plain_diff.content", diff)
+
+    file = PlainDiffGitProvider(None).get_diff_files()[0]
+
+    assert file.head_file == ""
+    assert file.base_file == ""
+    assert change in file.patch
+
+
+def test_zero_context_insertion_keeps_the_unmodified_tail(cfg, tmp_path, monkeypatch):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "foo.py").write_text("hello\nexisting\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    cfg("plain_diff.content", "--- a/foo.py\n+++ b/foo.py\n@@ -0,0 +1 @@\n+hello\n")
+
+    file = PlainDiffGitProvider(None).get_diff_files()[0]
+
+    assert file.head_file == "hello\nexisting\n"
+    assert file.base_file == "existing\n"
+
+
 def test_emptied_working_tree_file_reconstructs_the_base(cfg, tmp_path, monkeypatch):
     """An empty working-tree file was read successfully; do not treat it as missing."""
     (tmp_path / ".git").mkdir()
