@@ -2547,6 +2547,36 @@ def test_commenter_write_access_roles(monkeypatch, role, expected):
     assert real(event, "token") is expected
 
 
+@pytest.mark.parametrize("payload,expected", [
+    # Custom role based on write: role_name is the custom name, the
+    # effective level is in permission.
+    ({"role_name": "release-managers", "permission": "write"}, True),
+    ({"role_name": "maintain", "permission": "write"}, True),
+    ({"role_name": "auditors", "permission": "read"}, False),
+    ({"role_name": "triage", "permission": "read"}, False),
+])
+def test_commenter_write_access_custom_roles(monkeypatch, payload, expected):
+    real = _REAL_COMMENTER_HAS_WRITE_ACCESS
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return json.dumps(payload).encode()
+
+    monkeypatch.setattr(github_action_runner.urllib.request, "urlopen", lambda *_a, **_k: Response())
+    event = {
+        "comment": {"user": {"login": "alice"}},
+        "repository": {"full_name": "org/repo"},
+        "sender": {"login": "alice", "type": "User"},
+    }
+    assert real(event, "token") is expected
+
+
 def test_commenter_write_access_fails_closed(monkeypatch):
     real = _REAL_COMMENTER_HAS_WRITE_ACCESS
 
