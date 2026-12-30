@@ -183,7 +183,7 @@ class CodeCommitClient:
             raise ValueError(f"CodeCommit cannot retrieve PR: {pr_number}") from e
 
         if "pullRequest" not in response:
-            raise ValueError("CodeCommit PR number not found: {pr_number}")
+            raise ValueError(f"CodeCommit PR number not found: {pr_number}")
 
         return CodeCommitPullRequestResponse(response.get("pullRequest", {}))
 

@@ -131,6 +131,14 @@ class TestCodeCommitProvider:
         assert content == b"boto3==1.28.25\ndynaconf==3.1.12\nfastapi==0.99.0\nPyGithub==1.59.*\n"
         assert content.decode("utf-8") == "boto3==1.28.25\ndynaconf==3.1.12\nfastapi==0.99.0\nPyGithub==1.59.*\n"
 
+    def test_get_pr_missing_pull_request_includes_number(self):
+        api = CodeCommitClient()
+        api.boto_client = MagicMock()
+        api.boto_client.get_pull_request.return_value = {}
+
+        with pytest.raises(ValueError, match="CodeCommit PR number not found: 321"):
+            api.get_pr("test-repo", 321)
+
     def test_get_pr(self):
         # Create a mock CodeCommitClient instance and codecommit_client member
         api = CodeCommitClient()
