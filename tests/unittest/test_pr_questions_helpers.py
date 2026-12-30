@@ -20,7 +20,7 @@ from pr_agent.algo.comment_identity import format_pr_questions_header
 from pr_agent.algo.pr_processing import FallbackEligibleError, retry_with_fallback_models
 from pr_agent.algo.utils import update_settings_from_args
 from pr_agent.commands.pr_questions import PRQuestions, _sanitize_slash_commands
-from pr_agent.config_loader import get_settings
+from pr_agent.config_loader import get_settings, safe_request_cycle_context
 from pr_agent.git_providers import AzureDevopsProvider
 from pr_agent.git_providers.codecommit_provider import CodeCommitProvider
 from pr_agent.git_providers.gerrit_provider import GerritProvider, adopt_to_gerrit_message
@@ -113,7 +113,10 @@ def raw_question_commands(monkeypatch):
     monkeypatch.setattr("pr_agent.commands.pr_questions.get_main_pr_language", lambda *_args: "Python")
     monkeypatch.setattr(PRQuestions, "run", capture_question)
 
-    with request_cycle_context({"settings": deepcopy(get_settings())}):
+    settings = get_settings()
+    settings.as_dict()
+    with safe_request_cycle_context({"settings": deepcopy(settings)}):
+        get_settings().set("CONFIG.GIT_PROVIDER", "github")
         get_settings().set("CONFIG.RESPONSE_LANGUAGE", "en-us")
         get_settings().set("SKILLS.ENABLED", False)
         yield commands

@@ -254,9 +254,6 @@ GPT6_OPENROUTER_ROUTING_SUFFIXES = (":nitro", ":floor", ":online", ":exacto")
 GPT6_SOL_TIER_MODELS = ('gpt-6-sol', 'gpt-6-luna', 'gpt-6.1-sol')
 # Terra shares provider-bridge routing but not all Sol-tier reasoning rules.
 GPT6_PROVIDER_BRIDGE_MODELS = (*GPT6_SOL_TIER_MODELS, 'gpt-6.1-terra')
-# GPT-6 models missing from LiteLLM's bundled model map. LiteLLM rejects reasoning_effort="xhigh"
-# for an id it does not know, so PR-Agent sends that level through extra_body instead.
-GPT6_XHIGH_EXTRA_BODY_MODELS = (*GPT6_SOL_TIER_MODELS, 'gpt-6.3-astra')
 # GPT-6 models whose reasoning.effort omits "none", per their OpenAI model pages: their levels
 # are low, medium (default), high, xhigh and max, so a configured "none" is clamped to "low".
 GPT6_MODELS_WITHOUT_NONE_EFFORT = ('gpt-6-astra', 'gpt-6.3-astra', 'gpt-6.1-sol')
@@ -394,20 +391,6 @@ MAX_TOKENS = {
     # Provider-prefixed Claude model IDs generated from _CLAUDE_MODEL_FAMILIES
     **_claude_tokens,
 }
-
-
-OPENROUTER_ROUTER_MODEL_ALIASES = {
-    "openrouter/auto": "openrouter/openrouter/auto",
-    "openrouter/free": "openrouter/openrouter/free",
-    "openrouter/fusion": "openrouter/openrouter/fusion",
-    "openrouter/pareto-code": "openrouter/openrouter/pareto-code",
-}
-
-
-def normalize_litellm_model(model: str, custom_llm_provider: str = "") -> str:
-    if custom_llm_provider.strip().lower() not in ("", "openrouter"):
-        return model
-    return OPENROUTER_ROUTER_MODEL_ALIASES.get(model, model)
 
 
 USER_MESSAGE_ONLY_MODELS = [

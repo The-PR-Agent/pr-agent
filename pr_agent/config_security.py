@@ -29,6 +29,8 @@ REPO_OVERRIDABLE_KEYS_BY_HOST_SECTION = {
     "prompt_fragments": frozenset(),
     "bedrock": frozenset(),
     "custom_labels": frozenset(),
+    # Suppress retired host settings in configuration output during the migration.
+    "litellm": frozenset(),
 }
 
 _CONNECTION_KEY_SUFFIXES = ("url", "base_url", "endpoint", "org", "key", "token", "secret")
@@ -73,8 +75,9 @@ REPO_HOST_ONLY_KEYS_BY_SECTION = {
     "linear": frozenset({"team_keys"}),
     # extra_headers is attached to every model request, so on a shared gateway that routes or
     # authenticates by header the reviewed repository must not choose the headers the operator sends.
-    # suppress_debug_info sets a LiteLLM process global, so one repository must not change it for the others.
-    "litellm": frozenset({"extra_headers", "suppress_debug_info"}),
+    # Callbacks, deprecated pricing aliases and debug controls belong to the deployment.
+    "ai": frozenset({"extra_headers", "suppress_debug_info", "success_callback", "failure_callback",
+                     "service_callback", "base_models"}),
     "moonshot": frozenset({"api_base"}),
     "ollama": frozenset({"api_base"}),
     "openai": frozenset({"api_base", "api_type", "api_version"}),
@@ -148,6 +151,7 @@ REPO_HOST_ONLY_KEYS_BY_SECTION = {
         "repo_context_max_sibling_files",
         "repo_context_sibling_namespaces",
         "repo_context_sibling_repos",
+        "max_model_iterations",
         "num_retries",
         "system_instructions",
     }),
@@ -171,7 +175,7 @@ def is_repo_host_only_key(section: str, key: str) -> bool:
     return (
         section not in _REPO_OVERRIDABLE_SUFFIX_SECTIONS
         and key not in _REPO_OVERRIDABLE_SUFFIX_KEYS_BY_SECTION.get(section, frozenset())
-        and key.endswith(_CONNECTION_KEY_SUFFIXES)
+        and (key == "api_base" or key.endswith(_CONNECTION_KEY_SUFFIXES))
     )
 
 
@@ -221,7 +225,7 @@ CLI_HOST_ONLY_KEYS_BY_SECTION = {
     }),
     "github_action_config": frozenset({"fail_on_command_errors"}),
     "ignore": frozenset({"regex"}),
-    "litellm": frozenset({"add_session_id_to_requests", "turn_off_message_logging"}),
+    "ai": frozenset({"add_session_id_to_requests", "turn_off_message_logging"}),
     "openrouter": frozenset({"reasoning_effort", "reasoning_max_tokens"}),
     # Host-only in repository settings too (see REPO_HOST_ONLY_KEYS_BY_SECTION); the CLI sets them directly.
     "plain_diff": frozenset({"content", "json_output_path", "output_path"}),

@@ -13,6 +13,18 @@ def api_version_text(api_version):
     return api_version.isoformat() if isinstance(api_version, date) else api_version
 
 
+def resolve_ai_handler_factory(ai_handler=None):
+    """Return the injected handler factory, else PRAgent's configured default.
+
+    PRAgent is imported lazily because it imports the commands that call this.
+    """
+    if ai_handler is None:
+        from pr_agent.agent.pr_agent import PRAgent
+
+        ai_handler = PRAgent().ai_handler
+    return ai_handler
+
+
 class BaseAiHandler(ABC):
     """
     This class defines the interface for an AI handler to be used by the PR Agents.

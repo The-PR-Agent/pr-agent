@@ -158,7 +158,7 @@ async def test_comment_args_false_strings_read_false_in_stub_command(monkeypatch
         f'--{key.lower().split(".", 1)[0]}.{key.lower().split(".", 1)[1]}="false"' for key in settable
     )
     with request_cycle_context({"settings": _settings()}):
-        assert await agent.PRAgent().handle_request(URL, request) is True
+        assert await agent.PRAgent(ai_handler=SimpleNamespace).handle_request(URL, request) is True
     _assert_no_string_booleans(captured, defaults)
     # Every comment-settable key was passed as "false": the override must have
     # actually taken effect, not just been discarded (a discarded override
@@ -187,12 +187,12 @@ async def test_repo_settings_false_strings_read_false_in_stub_command(monkeypatc
 
     monkeypatch.setattr(agent.PRReviewer, "run", run)
     with request_cycle_context({"settings": _settings()}):
-        assert await agent.PRAgent().handle_request(URL, "/review") is True
+        assert await agent.PRAgent(ai_handler=SimpleNamespace).handle_request(URL, "/review") is True
     _assert_no_string_booleans(captured, defaults)
     # Same guard as the comment-args test: every key in the repo file was
     # "false", so each must read False, not its TOML default — except host-only
     # keys, which apply_repo_settings deliberately ignores (e.g.
-    # GITHUB_APP.OVERRIDE_DEPLOYMENT_TYPE and LITELLM.SUPPRESS_DEBUG_INFO are
+    # GITHUB_APP.OVERRIDE_DEPLOYMENT_TYPE and AI.SUPPRESS_DEBUG_INFO are
     # host concerns; a repo file must not flip them). Those must still read
     # their TOML default, never a string.
     overridable = {

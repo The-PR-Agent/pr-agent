@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,49 @@ STEPS = {step["id"]: step for job in JOBS.values() for step in job["steps"] if "
 BUILD_WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/build-and-test.yaml").read_text())
 HARDENING_JOB = BUILD_WORKFLOW["jobs"]["review-context-hardening"]
 HARDENING_STEPS = {step["id"]: step for step in HARDENING_JOB["steps"] if "id" in step}
+
+
+@pytest.mark.parametrize("section", ["ai", "litellm", None])
+def test_sponsored_review_pairs_telemetry_settings_with_image(tmp_path, section):
+    step = next(
+        step for job in JOBS.values() for step in job["steps"] if step.get("name") == "Run sponsored PR-Agent"
+    )
+    entrypoint = tmp_path / "entrypoint.sh"
+    entrypoint.write_text("#!/bin/sh\nenv\n")
+    entrypoint.chmod(0o755)
+    config = tmp_path / "configuration.toml"
+    if section:
+        config.write_text(f"[{section}]\n")
+    args = shlex.split(step["with"]["args"])
+    args[-1] = args[-1].replace("/app/pr_agent/settings/configuration.toml", shlex.quote(str(config)))
+    args[-1] = args[-1].replace("/entrypoint.sh", shlex.quote(str(entrypoint)))
+    configured = {
+        "AI__SUCCESS_CALLBACK": '["otel"]',
+        "AI__FAILURE_CALLBACK": '["otel"]',
+        "AI__TURN_OFF_MESSAGE_LOGGING": "true",
+        "OTEL__OTLP_ENDPOINT": "https://example.invalid",
+        "OTEL__OTLP_HEADERS": "Authorization=Basic test",
+        "PR_AGENT_EVENT_NAME": "pull_request_target",
+        "PR_AGENT_EVENT_PATH": "/github/workflow/event.json",
+    }
+    assert set(configured) <= step["env"].keys()
+    result = subprocess.run(
+        [step["with"]["entrypoint"], *args], env=configured, capture_output=True, text=True, timeout=10
+    )
+    if section is None:
+        assert result.returncode != 0
+        assert result.stdout == ""
+        return
+
+    result.check_returncode()
+    exported = dict(line.split("=", 1) for line in result.stdout.splitlines())
+    for key in ("SUCCESS_CALLBACK", "FAILURE_CALLBACK", "TURN_OFF_MESSAGE_LOGGING"):
+        assert exported[f"AI__{key}"] == configured[f"AI__{key}"]
+        assert exported.get(f"LITELLM__{key}") == (configured[f"AI__{key}"] if section == "litellm" else None)
+    for key in ("OTLP_ENDPOINT", "OTLP_HEADERS"):
+        assert exported.get(f"OTEL_EXPORTER_{key}") == (configured[f"OTEL__{key}"] if section == "litellm" else None)
+    assert exported["GITHUB_EVENT_NAME"] == configured["PR_AGENT_EVENT_NAME"]
+    assert exported["GITHUB_EVENT_PATH"] == configured["PR_AGENT_EVENT_PATH"]
 
 
 def git(repo, *args):

@@ -1,5 +1,5 @@
 """Maps MOSAICO's env-var contract onto pr-agent's Dynaconf settings and registers
-the Langfuse litellm callback. Every function is a no-op unless the corresponding
+the native Langfuse callback. Every function is a no-op unless the corresponding
 MOSAICO env var is set: importing or calling apply_mosaico_env() with no MOSAICO env
 present changes nothing."""
 import os
@@ -26,8 +26,7 @@ def langfuse_env_present() -> bool:
 
 
 def apply_mosaico_env() -> None:
-    """Idempotent. Call once at MOSAICO-server startup, BEFORE LiteLLMAIHandler() is
-    constructed. Does nothing when MOSAICO env is absent."""
+    """Apply MOSAICO environment settings before opening the app telemetry scope."""
     settings = get_settings()
     api_base = os.getenv(ENV_API_BASE)
     api_key = os.getenv(ENV_API_KEY)
@@ -63,12 +62,12 @@ def apply_mosaico_env() -> None:
 
 
 def _register_langfuse_callback(settings) -> None:
-    for key in ("LITELLM.SUCCESS_CALLBACK", "LITELLM.FAILURE_CALLBACK"):
+    for key in ("AI.SUCCESS_CALLBACK", "AI.FAILURE_CALLBACK"):
         # Drop the legacy 'langfuse' callback (incompatible with langfuse 3.x -> sdk_integration
         # TypeError) and ensure exactly one 'langfuse_otel'.
         current = [c for c in (settings.get(key, []) or []) if c != LEGACY_LANGFUSE_CALLBACK]
         if LANGFUSE_CALLBACK_NAME not in current:
             current.append(LANGFUSE_CALLBACK_NAME)
         settings.set(key, current)
-    settings.set("LITELLM.ENABLE_CALLBACKS", True)
-    get_logger().info("MOSAICO: registered Langfuse litellm callback.")
+    settings.set("AI.ENABLE_CALLBACKS", True)
+    get_logger().info("MOSAICO: selected the Langfuse callback.")

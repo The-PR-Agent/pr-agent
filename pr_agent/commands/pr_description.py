@@ -9,8 +9,7 @@ from graphlib import TopologicalSorter
 import yaml
 from pydantic import ValidationError
 
-from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
-from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
+from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler, resolve_ai_handler_factory
 from pr_agent.algo.artifacts import get_artifact_context
 from pr_agent.algo.chunk_runner import run_chunk_batch
 from pr_agent.algo.code_fence import strip_wrapping_code_fence
@@ -120,7 +119,7 @@ class PRDescription:
     _description_output_touched = False
 
     def __init__(self, pr_url: str, args: list = None,
-                 ai_handler: partial[BaseAiHandler,] = LiteLLMAIHandler):
+                 ai_handler: partial[BaseAiHandler,] | None = None):
         """
         Initialize the PRDescription object with the necessary attributes and objects for generating a PR description
         using an AI model.
@@ -142,7 +141,7 @@ class PRDescription:
             get_settings().pr_description.enable_semantic_files_types = False
 
         # Initialize the AI handler
-        self.ai_handler = ai_handler()
+        self.ai_handler = resolve_ai_handler_factory(ai_handler)()
         self.ai_handler.main_pr_language = self.main_pr_language
 
         # Initialize the variables dictionary

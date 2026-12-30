@@ -8,6 +8,7 @@ ok=False causes complete() instead of failed(), the assertion fails — proving 
 test can detect a Fix C regression."""
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from a2a.types import Message, Part, Role
@@ -17,6 +18,7 @@ import pr_agent.mosaico.executor as executor_mod
 from pr_agent.config_loader import get_settings, global_settings
 from pr_agent.mosaico.dispatch import RouteResult
 from pr_agent.mosaico.executor import PRAgentExecutor
+from pr_agent.mosaico.native import LabelledTaskHandler, NativeRoute
 
 
 def _make_message(text: str) -> Message:
@@ -150,23 +152,26 @@ class TestExecute:
         assert _artifact_text(spy_updater.last) == "ROUTED"
 
     @pytest.mark.asyncio
-    async def test_completes_with_artifact(self, monkeypatch, spy_updater):
-        """ok=True path: result goes into add_artifact (RISK 2), then complete()."""
-        async def fake_route_and_run_result(text):
-            return RouteResult("RENDERED", True)
-
-        monkeypatch.setattr(executor_mod, "route_and_run_result", fake_route_and_run_result)
-
-        eq = _RecordingEventQueue()
-        ctx = _FakeRequestContext("review this", metadata={})
+    @pytest.mark.parametrize("mode", ["shipping", "native", "unlabelled", "labelled"])
+    async def test_completes_with_artifact(self, monkeypatch, spy_updater, mode):
+        """Publish the artifact and select command labels only for the opted-in native handler."""
+        route, span = AsyncMock(return_value=RouteResult("RENDERED", True)), MagicMock(wraps=executor_mod.langfuse_span)
+        monkeypatch.setattr(executor_mod, "route_and_run_result", route)
+        monkeypatch.setattr(executor_mod, "langfuse_span", span)
+        native = None if mode == "shipping" else NativeRoute(lambda tracing: "factory")
+        enabled = mode == "labelled"
+        if mode in ("labelled", "unlabelled"):
+            native._tracing = MagicMock(langfuse=None, with_deferred_labels=MagicMock(return_value=(None, None)))
+            monkeypatch.setattr("pr_agent.mosaico.native.global_settings", {"AI.ENABLE_CALLBACKS": enabled})
         with request_cycle_context({}):
-            await PRAgentExecutor().execute(ctx, eq)
-
+            await PRAgentExecutor(native=native).execute(_FakeRequestContext("review this"), _RecordingEventQueue())
+        handler = route.await_args.kwargs.get("ai_handler")
+        assert route.await_args_list == [call("review this", **({"ai_handler": handler} if native else {}))]
+        assert span.called is (native is None)
+        assert isinstance(handler, LabelledTaskHandler) if enabled else handler == ("factory" if native else None)
         spy = spy_updater.last
-        # The review text must be in the artifact (RISK 2: reference agent reads artifacts).
         assert _artifact_text(spy) == "RENDERED"
-        assert spy.completed is True
-        assert spy.failed_with is None
+        assert (spy.completed, spy.failed_with) == (True, None)
 
     @pytest.mark.asyncio
     async def test_empty_render_artifact_has_placeholder(self, monkeypatch, spy_updater):
@@ -181,23 +186,19 @@ class TestExecute:
         assert _artifact_text(spy) == "(no output produced)"
         assert spy.completed is True
 
-    @pytest.mark.asyncio
-    async def test_route_and_run_raises_marks_failed(self, monkeypatch, spy_updater):
-        async def boom(text):
-            raise RuntimeError("kaboom")
-
-        monkeypatch.setattr(executor_mod, "route_and_run_result", boom)
-
-        eq = _RecordingEventQueue()
+    @pytest.mark.parametrize("mode", ["shipping", "factory-error", "missing-factory"])
+    async def test_task_failure_marks_failed_and_redacts_native_factory_errors(self, monkeypatch, spy_updater, mode):
+        error = RuntimeError("kaboom")
+        factory = MagicMock(side_effect=error if mode == "factory-error" else None, return_value=None)
+        route = AsyncMock(side_effect=error)
+        monkeypatch.setattr(executor_mod, "route_and_run_result", route)
         with request_cycle_context({}):
-            await PRAgentExecutor().execute(_FakeRequestContext("y"), eq)
+            native = None if mode == "shipping" else NativeRoute(factory)
+            await PRAgentExecutor(native=native).execute(_FakeRequestContext("y"), _RecordingEventQueue())
 
         spy = spy_updater.last
-        # Exception path: artifact is added (to init task), then failed().
-        assert spy.artifacts, "artifact must be added even on exception path"
-        assert spy.completed is False
-        assert spy.failed_with is not None
-        assert "kaboom" in spy.failed_with
+        assert spy.completed is False and route.await_count == int(mode == "shipping")
+        assert _artifact_text(spy) == spy.failed_with == ("Error: MOSAICO task failed" if native else "Error: kaboom")
 
     @pytest.mark.asyncio
     async def test_failed_result_marks_failed_not_completed(self, monkeypatch, spy_updater):

@@ -53,10 +53,9 @@ class RunDetails:
     cache_creation_tokens: int = 0
     # Successful LLM invocations, counted even when their token usage is unavailable.
     num_ai_calls: int = 0
-    # Accumulate costs only when cost output is enabled and LiteLLM can synchronously
-    # price a successful response with a positive amount. Use the known-call count to
-    # distinguish priced calls from missing pricing data. Retain per-model totals to
-    # keep fallback and multi-call runs auditable.
+    # Accumulate positive USD amounts for successful calls when cost output is enabled.
+    # Use the known-call count to distinguish priced calls from missing pricing data.
+    # Retain per-model totals to keep fallback and multi-call runs auditable.
     total_cost_usd: Decimal = field(default_factory=lambda: Decimal(0))
     known_cost_call_count: int = 0
     model_costs_usd: dict[str, Decimal] = field(default_factory=dict)
@@ -131,11 +130,14 @@ def record_model_used(model: str, is_fallback: bool) -> None:
         details.fallback_used = True
 
 
+def _response_field(response, name):
+    if isinstance(response, dict):
+        return response.get(name)
+    return getattr(response, name, None)
+
+
 def _read_token_field(usage, name: str) -> int:
-    if isinstance(usage, dict):
-        value = usage.get(name)
-    else:
-        value = getattr(usage, name, None)
+    value = _response_field(usage, name)
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
 
@@ -216,6 +218,26 @@ def _as_decimal_cost(cost_usd) -> Decimal | None:
     if not cost.is_finite() or cost <= 0:
         return None
     return cost
+
+
+def read_positive_response_cost(response, usage) -> Decimal | None:
+    """Read a finalized inline cost, rejecting zero placeholders and invalid values."""
+    candidates = [
+        _response_field(usage, "response_cost"),
+        _response_field(usage, "cost"),
+    ]
+
+    hidden_params = _response_field(response, "_hidden_params")
+    if hasattr(hidden_params, "model_dump"):
+        hidden_params = hidden_params.model_dump()
+    if isinstance(hidden_params, dict):
+        candidates.append(hidden_params.get("response_cost"))
+
+    for candidate in candidates:
+        decimal_cost = _as_decimal_cost(candidate)
+        if decimal_cost is not None:
+            return decimal_cost
+    return None
 
 
 def record_ai_call(usage=None, model: str | None = None, cost_usd=None) -> None:

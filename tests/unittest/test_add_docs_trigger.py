@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 
 from pr_agent.agent.pr_agent import PRAgent
@@ -77,7 +79,7 @@ async def test_add_docs_trigger(monkeypatch, action, draft, state, should_run):
     log_context = {}
 
     # Invoke the PR-open handler
-    agent = PRAgent()
+    agent = PRAgent(ai_handler=SimpleNamespace)
     await handle_new_pr_opened(
         body=body,
         event="pull_request",

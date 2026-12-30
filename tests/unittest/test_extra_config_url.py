@@ -8,7 +8,6 @@ from urllib.error import HTTPError
 import pytest
 from starlette_context import context, request_cycle_context
 
-import pr_agent.algo.ai_handlers.litellm_ai_handler as litellm_handler
 from pr_agent.cli import set_parser
 from pr_agent.config_loader import get_settings, global_settings, safe_request_cycle_context
 from pr_agent.git_providers import utils as git_utils
@@ -17,6 +16,7 @@ from pr_agent.git_providers.utils import (
     _resolve_extra_config_to_file,
     apply_repo_settings,
 )
+from pr_agent.telemetry.message_logging import message_logging_disabled
 
 SAMPLE_TOML = b'[config]\nmodel = "claude-sonnet-4-6"\n'
 
@@ -289,9 +289,11 @@ async def test_webhook_host_loader_does_not_mutate_global_settings_without_reque
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ["github", "gitlab"])
 async def test_invalid_host_url_does_not_skip_approval_revocation(monkeypatch, provider):
-    from pr_agent.servers import github_app, gitlab_webhook
-
     settings = copy.deepcopy(global_settings)
+    # The GitLab server sets its provider at import. Limit that to this request.
+    with safe_request_cycle_context({"settings": settings}):
+        from pr_agent.servers import github_app, gitlab_webhook
+
     settings.set("CONFIG.EXTRA_CONFIG_URL", "https://[invalid")
     revoked = Mock()
     host_loader = Mock(side_effect=ValueError("invalid Host URL"))
@@ -671,7 +673,7 @@ def test_cli_setting_reconciles_between_runs(settings_sandbox, monkeypatch):
             observed_urls.append(get_settings().get("CONFIG.EXTRA_CONFIG_URL"))
             return True
 
-    monkeypatch.setattr(cli_mod, "PRAgent", lambda: _StubAgent())
+    monkeypatch.setattr(cli_mod, "PRAgent", lambda **_kwargs: _StubAgent())
     monkeypatch.delenv("PR_AGENT_EXTRA_CONFIG_URL", raising=False)
 
     outer_url_before = get_settings().get("CONFIG.EXTRA_CONFIG_URL")
@@ -946,25 +948,34 @@ repo_only = "repo-value"
     assert get_settings().get(f"{_TEST_SECTION}.repo_only") == "repo-value"
 
 
-def test_extra_logging_opt_out_survives_repo_override(tmp_path, monkeypatch, settings_sandbox, mock_git_provider):
-    extra_path = _write_toml(tmp_path, "extra.toml", "[litellm]\nturn_off_message_logging = true\n")
-    mock_git_provider["provider"] = _FakeGitProvider(b"[litellm]\nturn_off_message_logging = false\n")
-    monkeypatch.setattr(litellm_handler, "global_settings", {"LITELLM.TURN_OFF_MESSAGE_LOGGING": False})
+@pytest.mark.parametrize("section", ["ai", "litellm"])
+def test_extra_logging_opt_out_survives_repo_override(tmp_path, settings_sandbox, mock_git_provider, section):
+    extra_path = _write_toml(tmp_path, "extra.toml", f"[{section}]\nturn_off_message_logging = true\n")
+    mock_git_provider["provider"] = _FakeGitProvider(b"[ai]\nturn_off_message_logging = false\n")
 
     with safe_request_cycle_context({"settings": copy.deepcopy(get_settings())}):
         get_settings().set("CONFIG.EXTRA_CONFIG_URL", extra_path)
         get_settings().set("CONFIG.USE_REPO_SETTINGS_FILE", True)
         apply_repo_settings("https://example.com/pr/1")
 
-        assert get_settings().get("LITELLM.TURN_OFF_MESSAGE_LOGGING") is False
-        assert litellm_handler._message_logging_disabled(get_settings()) is True
+        assert get_settings().get("AI.TURN_OFF_MESSAGE_LOGGING") is False
+        get_settings().set("LITELLM.TURN_OFF_MESSAGE_LOGGING", False)
+        assert message_logging_disabled(get_settings(), host_settings={"AI.TURN_OFF_MESSAGE_LOGGING": False}) is True
+
+
+@pytest.mark.parametrize("legacy_opt_out", [True, False])
+def test_migrating_callbacks_preserves_the_legacy_host_opt_out(legacy_opt_out):
+    host = {"LITELLM.TURN_OFF_MESSAGE_LOGGING": legacy_opt_out, "AI.SUCCESS_CALLBACK": ["otel"]}
+    request = {"AI.TURN_OFF_MESSAGE_LOGGING": False}
+    assert message_logging_disabled(request, host_settings=host) is legacy_opt_out
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("host_toml", [
-    "[litellm]\nturn_off_message_logging = true\n",
-    '[litellm]\nturn_off_message_logging = "true"\n',
-    "[litellm]\nturn_off_message_logging = false\nTURN_OFF_MESSAGE_LOGGING = true\n",
+    "[ai]\nturn_off_message_logging = true\n",
+    '[ai]\nturn_off_message_logging = "true"\n',
+    "[ai]\nturn_off_message_logging = false\nTURN_OFF_MESSAGE_LOGGING = true\n",
+    "[litellm]\nturn_off_message_logging = true\n[ai]\nturn_off_message_logging = false\n",
 ])
 async def test_frozen_extra_logging_opt_out_survives_repo_override(
     tmp_path, monkeypatch, settings_sandbox, mock_git_provider, host_toml
@@ -972,8 +983,7 @@ async def test_frozen_extra_logging_opt_out_survives_repo_override(
     from pr_agent.servers.utils import load_host_settings_for_webhook
 
     extra_path = _write_toml(tmp_path, "extra.toml", host_toml)
-    mock_git_provider["provider"] = _FakeGitProvider(b"[litellm]\nturn_off_message_logging = false\n")
-    monkeypatch.setattr(litellm_handler, "global_settings", {"LITELLM.TURN_OFF_MESSAGE_LOGGING": False})
+    mock_git_provider["provider"] = _FakeGitProvider(b"[ai]\nturn_off_message_logging = false\n")
 
     with safe_request_cycle_context({"settings": copy.deepcopy(get_settings())}):
         get_settings().set("CONFIG.EXTRA_CONFIG_URL", extra_path)
@@ -981,8 +991,9 @@ async def test_frozen_extra_logging_opt_out_survives_repo_override(
         assert await load_host_settings_for_webhook() is True
         apply_repo_settings("https://example.com/pr/1")
 
-        assert get_settings().get("LITELLM.TURN_OFF_MESSAGE_LOGGING") is False
-        assert litellm_handler._message_logging_disabled(get_settings()) is True
+        assert get_settings().get("AI.TURN_OFF_MESSAGE_LOGGING") is False
+        get_settings().set("LITELLM.TURN_OFF_MESSAGE_LOGGING", False)
+        assert message_logging_disabled(get_settings(), host_settings={"AI.TURN_OFF_MESSAGE_LOGGING": False}) is True
 
 
 @pytest.mark.asyncio
@@ -991,8 +1002,7 @@ async def test_repo_logging_opt_out_is_not_promoted_to_host_policy(
     tmp_path, monkeypatch, settings_sandbox, mock_git_provider, frozen
 ):
     extra_path = _write_toml(tmp_path, "extra.toml", "[config]\nmodel = 'test-model'\n")
-    mock_git_provider["provider"] = _FakeGitProvider(b"[litellm]\nturn_off_message_logging = true\n")
-    monkeypatch.setattr(litellm_handler, "global_settings", {"LITELLM.TURN_OFF_MESSAGE_LOGGING": False})
+    mock_git_provider["provider"] = _FakeGitProvider(b"[ai]\nturn_off_message_logging = true\n")
 
     with safe_request_cycle_context({"settings": copy.deepcopy(get_settings())}):
         get_settings().set("CONFIG.EXTRA_CONFIG_URL", extra_path)
@@ -1004,8 +1014,8 @@ async def test_repo_logging_opt_out_is_not_promoted_to_host_policy(
         apply_repo_settings("https://example.com/pr/1")
         apply_repo_settings("https://example.com/pr/1")
 
-        get_settings().set("LITELLM.TURN_OFF_MESSAGE_LOGGING", False)
-        assert litellm_handler._message_logging_disabled(get_settings()) is False
+        get_settings().set("AI.TURN_OFF_MESSAGE_LOGGING", False)
+        assert message_logging_disabled(get_settings(), host_settings={"AI.TURN_OFF_MESSAGE_LOGGING": False}) is False
 
 
 def test_extra_applied_when_repo_settings_empty(tmp_path, settings_sandbox, mock_git_provider):

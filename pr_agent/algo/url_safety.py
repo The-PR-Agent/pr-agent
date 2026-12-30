@@ -13,9 +13,18 @@ import ipaddress
 import socket
 from urllib.parse import urljoin, urlparse
 
+import aiohttp
 from yarl import URL
 
+from pr_agent.log import get_logger
+
 MAX_SAFE_REDIRECTS = 5
+IMAGE_HEAD_TIMEOUT_SECONDS = 5
+IMAGE_NOT_ALIVE_MESSAGE = (
+    "The image link is not [alive](img_path).\n"
+    "Please repost the original image as a comment, and send the question again with 'quote reply' "
+    "(see [instructions](https://docs.pr-agent.ai/commands/ask/#ask-on-images))."
+)
 # Status codes the callers treat as a redirect; 300/304/305/306 are deliberately excluded
 # because they do not carry a followable Location in the same way.
 REDIRECT_STATUSES = (301, 302, 303, 307, 308)
@@ -114,4 +123,33 @@ async def with_safe_redirects(
                 current = urljoin(current, location)
                 continue
             return await consumer(response, current)
+    return None
+
+
+async def image_url_error(img_path: str) -> str | None:
+    """Return an error message when the image URL is unsafe or unreachable, else None.
+
+    The probe is https-only and follows at most MAX_SAFE_REDIRECTS redirects, validating
+    every hop against the SSRF guard, so a comment cannot aim PR-Agent at an internal
+    address or a long redirect chain.
+    """
+
+    async def _status(response, _url):
+        return response.status
+
+    try:
+        timeout = aiohttp.ClientTimeout(total=IMAGE_HEAD_TIMEOUT_SECONDS)
+        async with (
+            asyncio.timeout(IMAGE_HEAD_TIMEOUT_SECONDS),
+            aiohttp.ClientSession(timeout=timeout, trust_env=True) as session,
+        ):
+            status = await with_safe_redirects(session, img_path, _status, method="HEAD")
+    except Exception as e:
+        get_logger().error(f"Error fetching image: {img_path}", e)
+        return f"Error fetching image: {img_path}"
+    if status is None:
+        get_logger().error(f"Blocked unsafe or over-redirecting image URL: {img_path}")
+        return IMAGE_NOT_ALIVE_MESSAGE
+    if status == 404:
+        return IMAGE_NOT_ALIVE_MESSAGE
     return None

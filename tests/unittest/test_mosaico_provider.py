@@ -3,6 +3,8 @@ end-to-end through DiffInputProvider with a mocked LLM, assert non-empty capture
 artifact, no un-stubbed provider method raises, and the incremental path never fires.
 
 asyncio_mode=auto."""
+from types import SimpleNamespace
+
 import pytest
 
 from pr_agent.algo.types import EDIT_TYPE, FilePatchInfo
@@ -426,7 +428,6 @@ def isolated_settings():
 async def _run_command_via_spy(monkeypatch, isolated_settings, verb, canned_yaml, second_yaml=""):
     """Patch the provider registry to a spy subclass, mock the LLM, run the command with
     publish_output=False, and return (captured_artifact, incremental_accessed_list)."""
-    import pr_agent.algo.ai_handlers.litellm_ai_handler as litellm_mod
     from pr_agent.git_providers import _GIT_PROVIDERS
 
     files = parse_unified_diff(TWO_FILE_DIFF)
@@ -442,16 +443,15 @@ async def _run_command_via_spy(monkeypatch, isolated_settings, verb, canned_yaml
     # which makes the command fall back to its default suggestion score (passes threshold).
     call_count = {"n": 0}
 
-    async def fake_chat_completion(self, model, system, user, temperature=0.2, **kwargs):
+    async def fake_chat_completion(model, system, user, temperature=0.2, **kwargs):
         call_count["n"] += 1
         if call_count["n"] == 1:
             return canned_yaml, "stop"
         return second_yaml, "stop"
 
-    monkeypatch.setattr(litellm_mod.LiteLLMAIHandler, "chat_completion", fake_chat_completion)
-
     from pr_agent.agent.pr_agent import PRAgent
-    ok = await PRAgent().handle_request("mosaico://supplied-diff", ["/" + verb])
+    handler = SimpleNamespace(chat_completion=fake_chat_completion)
+    ok = await PRAgent(ai_handler=lambda: handler).handle_request("mosaico://supplied-diff", ["/" + verb])
 
     artifact = (get_settings().get("data", {}) or {}).get("artifact", "")
     _SpyProvider.incremental_access = None

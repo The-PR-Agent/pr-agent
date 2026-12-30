@@ -93,17 +93,12 @@ def pin_host_settings_source_for_webhook() -> bool:
     return True
 
 
-async def load_host_settings_for_webhook() -> bool:
-    """Apply the trusted external host layer before automatic webhook exclusions."""
-    if context.exists() and context.get("automatic_host_settings_source"):
-        return True
-    if not pin_host_settings_source_for_webhook():
-        return False
-
+async def apply_pinned_host_settings() -> dict | None:
+    """Apply the pinned host layer and cache a failed read to avoid another attempt."""
     from pr_agent.git_providers.utils import apply_host_settings
 
     try:
-        await asyncio.to_thread(apply_host_settings)
+        return await asyncio.to_thread(apply_host_settings)
     except Exception as error:
         # An invalid/unreachable external source must not stop approval revocation.
         # Freeze the failure too, so later repository loads do not hit the same
@@ -112,7 +107,18 @@ async def load_host_settings_for_webhook() -> bool:
             source = context.get("automatic_host_settings_source")
             if source:
                 context.setdefault("extra_config_payloads", {})[source] = None
-        get_logger().warning(f"Unable to preload Host settings for webhook ({type(error).__name__})")
+        get_logger().warning(f"Unable to preload Host settings ({type(error).__name__})")
+        return None
+
+
+async def load_host_settings_for_webhook() -> bool:
+    """Apply the trusted external host layer before automatic webhook exclusions."""
+    if context.exists() and context.get("automatic_host_settings_source"):
+        return True
+    if not pin_host_settings_source_for_webhook():
+        return False
+
+    await apply_pinned_host_settings()
     return True
 
 

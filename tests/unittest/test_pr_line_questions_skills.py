@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 
+import pytest
 from jinja2 import Environment, StrictUndefined
 
 from pr_agent.commands import pr_line_questions
@@ -79,23 +80,12 @@ def test_line_ask_does_not_load_skills_when_disabled(monkeypatch):
     assert calls == []
 
 
-def test_line_ask_prompt_renders_skills_context():
-    variables = {
-        "skills_context": "### Skill: security-review\nRequire an authentication check.",
-        "extra_instructions": "",
-    }
+@pytest.mark.parametrize(("skills", "present"), [
+    ("### Skill: security-review\nRequire an authentication check.", True), ("", False)])
+def test_line_ask_prompt_renders_skills_block_only_when_present(skills, present):
     prompt = Environment(undefined=StrictUndefined, autoescape=True).from_string(
         get_settings().pr_line_questions_prompt.system
-    ).render(variables)
+    ).render({"skills_context": skills, "extra_instructions": ""})
 
-    assert "Organizational standards and skills" in prompt
-    assert "Require an authentication check." in prompt
-
-
-def test_line_ask_prompt_omits_skills_block_when_empty():
-    variables = {"skills_context": "", "extra_instructions": ""}
-    prompt = Environment(undefined=StrictUndefined, autoescape=True).from_string(
-        get_settings().pr_line_questions_prompt.system
-    ).render(variables)
-
-    assert "Organizational standards and skills" not in prompt
+    assert ("Organizational standards and skills" in prompt) is present
+    assert ("Require an authentication check." in prompt) is present

@@ -11,12 +11,7 @@ import aiohttp
 import pytest
 
 from pr_agent.algo import url_safety
-from pr_agent.algo.ai_handlers import litellm_ai_handler
-from pr_agent.algo.ai_handlers.litellm_ai_handler import (
-    _IMAGE_NOT_ALIVE_MESSAGE,
-    LiteLLMAIHandler,
-)
-from pr_agent.algo.url_safety import MAX_SAFE_REDIRECTS, with_safe_redirects
+from pr_agent.algo.url_safety import IMAGE_NOT_ALIVE_MESSAGE, MAX_SAFE_REDIRECTS, with_safe_redirects
 
 
 class _Resp:
@@ -150,7 +145,7 @@ async def test_redirect_cap_is_enforced():
 
 
 # ---------------------------------------------------------------------------
-# LiteLLMAIHandler._image_url_error
+# Shared image URL probe
 # ---------------------------------------------------------------------------
 def _patch_session(monkeypatch, responses):
     session = _Session(responses)
@@ -170,42 +165,21 @@ def _patch_public_dns(monkeypatch):
 async def test_image_probe_rejects_non_https(monkeypatch):
     session = _patch_session(monkeypatch, [])
 
-    error = await LiteLLMAIHandler._image_url_error("http://example.com/a.png")
+    error = await url_safety.image_url_error("http://example.com/a.png")
 
-    assert error == _IMAGE_NOT_ALIVE_MESSAGE
+    assert error == IMAGE_NOT_ALIVE_MESSAGE
     assert session.requested == []
 
 
 @pytest.mark.asyncio
-async def test_image_probe_allows_reachable_https_image(monkeypatch):
-    session = _patch_session(monkeypatch, [_Resp(200)])
-    _patch_public_dns(monkeypatch)
-
-    error = await LiteLLMAIHandler._image_url_error("https://example.com/a.png")
-
-    assert error is None
-    assert str(session.requested[0][1]) == "https://140.82.121.4/a.png"
-    assert session.requested[0][0] == "HEAD"
-    assert session.requested[0][2] is False
-
-
-@pytest.mark.asyncio
-async def test_image_probe_allows_forbidden_head(monkeypatch):
+@pytest.mark.parametrize(("status", "expected"), ((200, None), (403, None), (404, IMAGE_NOT_ALIVE_MESSAGE)))
+async def test_image_probe_head_status(monkeypatch, status, expected):
     # GitHub attachments redirect to S3 URLs signed for GET only, so HEAD answers 403.
-    _patch_session(monkeypatch, [_Resp(403)])
+    session = _patch_session(monkeypatch, [_Resp(status)])
     _patch_public_dns(monkeypatch)
 
-    assert await LiteLLMAIHandler._image_url_error("https://example.com/a.png") is None
-
-
-@pytest.mark.asyncio
-async def test_image_probe_reports_missing_image(monkeypatch):
-    _patch_session(monkeypatch, [_Resp(404)])
-    _patch_public_dns(monkeypatch)
-
-    error = await LiteLLMAIHandler._image_url_error("https://example.com/a.png")
-
-    assert error == _IMAGE_NOT_ALIVE_MESSAGE
+    assert await url_safety.image_url_error("https://example.com/a.png") == expected
+    assert [str(session.requested[0][1]), *session.requested[0][::2]] == ["https://140.82.121.4/a.png", "HEAD", False]
 
 
 @pytest.mark.asyncio
@@ -219,9 +193,9 @@ async def test_image_probe_blocks_redirect_to_internal_host(monkeypatch):
 
     monkeypatch.setattr(url_safety.socket, "getaddrinfo", fake_getaddrinfo)
 
-    error = await LiteLLMAIHandler._image_url_error("https://example.com/a.png")
+    error = await url_safety.image_url_error("https://example.com/a.png")
 
-    assert error == _IMAGE_NOT_ALIVE_MESSAGE
+    assert error == IMAGE_NOT_ALIVE_MESSAGE
     # The unsafe second hop must never be requested.
     assert len(session.requested) == 1
 
@@ -252,12 +226,12 @@ async def test_image_probe_deadline_covers_blocked_dns(monkeypatch):
     session = ObservedSession([_Resp(200)])
     monkeypatch.setattr(aiohttp, "ClientSession", lambda *a, **k: session)
     monkeypatch.setattr(url_safety.socket, "getaddrinfo", blocked_getaddrinfo)
-    monkeypatch.setattr(litellm_ai_handler, "_IMAGE_HEAD_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(url_safety, "IMAGE_HEAD_TIMEOUT_SECONDS", 0.05)
 
     try:
         # The longer watchdog bounds the unpatched baseline without becoming the oracle.
         async with asyncio.timeout(0.5):
-            error = await LiteLLMAIHandler._image_url_error("https://example.com/a.png")
+            error = await url_safety.image_url_error("https://example.com/a.png")
         assert resolver_entered.is_set()
         assert error == "Error fetching image: https://example.com/a.png"
         assert session.exited

@@ -23,7 +23,7 @@ def host_settings(request, tmp_path):
     if request.param == "available":
         source.write_text(
             '[config]\nignore_pr_title = ["^Blocked"]\n'
-            '[litellm]\nturn_off_message_logging = true\n'
+            '[ai]\nturn_off_message_logging = true\n'
         )
     settings = copy.deepcopy(global_settings)
     settings.set("CONFIG.EXTRA_CONFIG_URL", str(source))
@@ -35,20 +35,20 @@ async def test_server_preload_keeps_host_logging_opt_out_before_repo_override(tm
     from pr_agent.git_providers import utils as provider_utils
 
     source = tmp_path / "host.toml"
-    source.write_text('[litellm]\nturn_off_message_logging = true\n')
+    source.write_text('[ai]\nturn_off_message_logging = true\n')
     settings = copy.deepcopy(global_settings)
     settings.set("CONFIG.EXTRA_CONFIG_URL", str(source))
     settings.set("CONFIG.USE_REPO_SETTINGS_FILE", True)
 
     class Provider:
         def get_repo_settings(self):
-            return b'[litellm]\nturn_off_message_logging = false\n'
+            return b'[ai]\nturn_off_message_logging = false\n'
 
     monkeypatch.setattr(provider_utils, "get_git_provider_with_context", lambda _url: Provider())
     with request_cycle_context({"settings": settings}):
         assert await preload_host_settings_for_new_automatic_event() is True
         provider_utils.apply_repo_settings(PR_URL)
-        assert get_settings().get("LITELLM.TURN_OFF_MESSAGE_LOGGING") is False
+        assert get_settings().get("AI.TURN_OFF_MESSAGE_LOGGING") is False
         assert context.get("_pr_agent_host_message_logging_disabled") is True
 
 

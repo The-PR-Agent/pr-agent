@@ -38,22 +38,14 @@ _INDIRECT_DECORATORS = ("property", "setter", "deleter", "validator", "abstractm
 # Definitions with no in-repo reference that are nonetheless live. Each entry
 # documents what calls it.
 _ALLOWLIST = {
-    (
-        "pr_agent/servers/github_lambda_webhook.py",
-        "lambda_handler",
-    ): "AWS Lambda entry point, named in docker/Dockerfile.lambda",
-    (
-        "pr_agent/servers/gitlab_lambda_webhook.py",
-        "lambda_handler",
-    ): "AWS Lambda entry point, named in docker/Dockerfile.lambda",
-    (
-        "pr_agent/algo/ai_handlers/cloud_auth.py",
-        "get_aws_security_credentials",
-    ): "google.auth.aws.AwsSecurityCredentialsSupplier interface method, called by google-auth",
-    (
-        "pr_agent/algo/ai_handlers/cloud_auth.py",
-        "get_aws_region",
-    ): "google.auth.aws.AwsSecurityCredentialsSupplier interface method, called by google-auth",
+    ("pr_agent/servers/github_lambda_webhook.py", "lambda_handler"):
+        "AWS Lambda entry point, named in docker/Dockerfile.lambda",
+    ("pr_agent/servers/gitlab_lambda_webhook.py", "lambda_handler"):
+        "AWS Lambda entry point, named in docker/Dockerfile.lambda",
+    ("pr_agent/algo/ai_handlers/providers/gemini_developer.py", "_generate"): "Required LangChain model hook.",
+    ("pr_agent/algo/ai_handlers/providers/bedrock_converse.py", "_generate"): "Required LangChain model hook.",
+    ("pr_agent/algo/ai_handlers/providers/openai_text_completions.py", "_generate"): "Required LangChain model hook.",
+    ("pr_agent/algo/ai_handlers/providers/ollama_generate.py", "_generate"): "Required LangChain model hook.",
 }
 
 

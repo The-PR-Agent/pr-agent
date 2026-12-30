@@ -19,6 +19,12 @@ from pr_agent.cli import _resolve_output_option, commands, run, set_parser
 from pr_agent.config_loader import get_settings
 from pr_agent.git_providers.local_git_provider import LocalGitProvider
 
+
+@pytest.fixture(autouse=True)
+def _model_credential(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-key")
+
+
 # Keys run() mutates on the process-wide settings singleton, directly or via the
 # diff-mode CLI path. Snapshotted and restored around every test (autouse) so
 # state never leaks, even when run() sets keys the test never touches itself.
@@ -132,7 +138,7 @@ def _fail_if_agent_constructed(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def cfg():
+def cfg(monkeypatch):
     """Restore all diff-mode settings keys after each test, and expose a setter
     so tests mutate settings through the fixture rather than bare set() calls."""
     s = get_settings()
@@ -242,7 +248,7 @@ def test_json_output_accepts_pr_review(command, monkeypatch, tmp_path):
             captured.update(target=target, request=request, path=review_json_output_path.get())
             return True
 
-    monkeypatch.setattr("pr_agent.cli.PRAgent", FakeAgent)
+    monkeypatch.setattr("pr_agent.cli.PRAgent", lambda **_kwargs: FakeAgent())
     output = tmp_path / "review.json"
     run(inargs=["--pr_url", "https://example/pr/1", "--json-output", str(output), command])
 
@@ -262,7 +268,7 @@ def test_json_output_accepts_plain_diff_command_aliases(command, input_mode, mon
             captured.update(target=target, request=request, path=review_json_output_path.get())
             return True
 
-    monkeypatch.setattr("pr_agent.cli.PRAgent", FakeAgent)
+    monkeypatch.setattr("pr_agent.cli.PRAgent", lambda **_kwargs: FakeAgent())
     input_args = _valid_input_args(input_mode, monkeypatch, tmp_path)
     output = tmp_path / "result.json"
 
@@ -293,7 +299,7 @@ def test_ask_json_output_propagates_failed_or_skipped_command(result, monkeypatc
         async def handle_request(self, target, request, notify=None):
             return result
 
-    monkeypatch.setattr("pr_agent.cli.PRAgent", FakeAgent)
+    monkeypatch.setattr("pr_agent.cli.PRAgent", lambda **_kwargs: FakeAgent())
     output = tmp_path / "answer.json"
 
     assert run(inargs=["--pr_url", "https://example/pr/1", "--json-output", str(output), "ask"]) == 1
@@ -434,7 +440,7 @@ def test_hosted_review_failure_preserves_existing_file(
                 record_command_failure()
             return outcome
 
-    monkeypatch.setattr("pr_agent.cli.PRAgent", FakeAgent)
+    monkeypatch.setattr("pr_agent.cli.PRAgent", lambda **_kwargs: FakeAgent())
     output = tmp_path / "review.md"
     output.write_text("previous review", encoding="utf-8")
 
@@ -475,7 +481,7 @@ def test_hosted_review_with_invalid_repo_settings_preserves_output(monkeypatch, 
             hosted_markdown_artifact.set("# Review using fallback settings")
             return True
 
-    monkeypatch.setattr("pr_agent.cli.PRAgent", FakeAgent)
+    monkeypatch.setattr("pr_agent.cli.PRAgent", lambda **_kwargs: FakeAgent())
     output = tmp_path / "review.md"
     output.write_text("# Existing review", encoding="utf-8")
 
@@ -495,7 +501,7 @@ def test_hosted_review_rejects_caller_supplied_artifact(monkeypatch, tmp_path):
             get_settings().data = {"artifact": "# Not a real review"}
             return True
 
-    monkeypatch.setattr("pr_agent.cli.PRAgent", FakeAgent)
+    monkeypatch.setattr("pr_agent.cli.PRAgent", lambda **_kwargs: FakeAgent())
     output = tmp_path / "review.md"
 
     assert run(inargs=[
@@ -512,7 +518,7 @@ def test_hosted_review_preserves_symlink_and_existing_mode(monkeypatch, tmp_path
             hosted_markdown_artifact.set("# New review")
             return True
 
-    monkeypatch.setattr("pr_agent.cli.PRAgent", FakeAgent)
+    monkeypatch.setattr("pr_agent.cli.PRAgent", lambda **_kwargs: FakeAgent())
     target = tmp_path / "review.md"
     target.write_text("# Old review", encoding="utf-8")
     target.chmod(0o640)
@@ -533,7 +539,7 @@ def test_hosted_review_ignores_previous_settings_artifact(monkeypatch, tmp_path,
         async def handle_request(self, target, request, notify=None):
             return True
 
-    monkeypatch.setattr("pr_agent.cli.PRAgent", FakeAgent)
+    monkeypatch.setattr("pr_agent.cli.PRAgent", lambda **_kwargs: FakeAgent())
     output = tmp_path / "review.md"
 
     assert run(inargs=["--pr_url", "https://example.com/pr/1", "--output", str(output), "review"]) == 1
@@ -549,7 +555,7 @@ def test_hosted_review_failed_replace_preserves_existing_output(monkeypatch, tmp
     def fail_replace(src, dst):
         raise OSError("simulated replacement failure")
 
-    monkeypatch.setattr("pr_agent.cli.PRAgent", FakeAgent)
+    monkeypatch.setattr("pr_agent.cli.PRAgent", lambda **_kwargs: FakeAgent())
     output = tmp_path / "review.md"
     output.write_text("# Existing review", encoding="utf-8")
     monkeypatch.setattr("pr_agent.cli.os.replace", fail_replace)
@@ -565,7 +571,7 @@ def test_hosted_review_encoding_failure_preserves_existing_output(monkeypatch, t
             hosted_markdown_artifact.set("# Invalid UTF-8 surrogate: " + chr(0xD800))
             return True
 
-    monkeypatch.setattr("pr_agent.cli.PRAgent", FakeAgent)
+    monkeypatch.setattr("pr_agent.cli.PRAgent", lambda **_kwargs: FakeAgent())
     output = tmp_path / "review.md"
     output.write_text("# Existing review", encoding="utf-8")
 
@@ -581,7 +587,7 @@ def test_hosted_review_policy_skip_leaves_no_markdown(monkeypatch, tmp_path):
         async def handle_request(self, target, request, notify=None):
             return RequestOutcome.SKIPPED
 
-    monkeypatch.setattr("pr_agent.cli.PRAgent", FakeAgent)
+    monkeypatch.setattr("pr_agent.cli.PRAgent", lambda **_kwargs: FakeAgent())
     output = tmp_path / "review.md"
 
     assert run(inargs=["--pr_url", "https://example.com/pr/1", "--output", str(output), "review"]) == 1
@@ -595,7 +601,7 @@ def test_hosted_review_unwritable_output_returns_failure(monkeypatch, tmp_path, 
             hosted_markdown_artifact.set("# Review")
             return True
 
-    monkeypatch.setattr("pr_agent.cli.PRAgent", FakeAgent)
+    monkeypatch.setattr("pr_agent.cli.PRAgent", lambda **_kwargs: FakeAgent())
     output = tmp_path / output_name
 
     args = ["--pr_url", "https://example.com/pr/1", "--output", str(output)]
@@ -629,7 +635,7 @@ def test_hosted_review_preserves_late_json_alias(monkeypatch, tmp_path):
             hosted_markdown_artifact.set("# Review")
             return True
 
-    monkeypatch.setattr("pr_agent.cli.PRAgent", FakeAgent)
+    monkeypatch.setattr("pr_agent.cli.PRAgent", lambda **_kwargs: FakeAgent())
     assert run(inargs=[
         "--pr_url", "https://example.com/pr/1",
         "--output", str(markdown), "--json-output", str(json_path), "review",
@@ -685,7 +691,7 @@ def test_markdown_output_accepts_compatible_plain_diff_commands(
             captured["output_path"] = get_settings().plain_diff.output_path
             return True
 
-    monkeypatch.setattr("pr_agent.cli.PRAgent", FakeAgent)
+    monkeypatch.setattr("pr_agent.cli.PRAgent", lambda **_kwargs: FakeAgent())
     input_args = _valid_input_args(input_mode, monkeypatch, tmp_path)
 
     output = tmp_path / "result.md"
@@ -730,7 +736,7 @@ pr_files:
 """, "stop"
 
     monkeypatch.setattr(
-        "pr_agent.algo.ai_handlers.litellm_ai_handler.LiteLLMAIHandler.chat_completion",
+        "pr_agent.algo.ai_handlers.agent_ai_handler.AgentAIHandler.chat_completion",
         fake_chat_completion,
     )
     monkeypatch.chdir(tmp_path)
@@ -762,7 +768,7 @@ def test_plain_diff_describe_writes_json_from_model_response(
         return prediction, "stop"
 
     monkeypatch.setattr(
-        "pr_agent.algo.ai_handlers.litellm_ai_handler.LiteLLMAIHandler.chat_completion",
+        "pr_agent.algo.ai_handlers.agent_ai_handler.AgentAIHandler.chat_completion",
         fake_chat_completion,
     )
     monkeypatch.setattr("sys.stdin", io.StringIO(_DIFF))
@@ -780,7 +786,7 @@ def test_plain_diff_improve_writes_the_review_json_from_model_response(monkeypat
         return _CANNED_REVIEW, "stop"
 
     monkeypatch.setattr(
-        "pr_agent.algo.ai_handlers.litellm_ai_handler.LiteLLMAIHandler.chat_completion",
+        "pr_agent.algo.ai_handlers.agent_ai_handler.AgentAIHandler.chat_completion",
         fake_chat_completion,
     )
     monkeypatch.setattr("sys.stdin", io.StringIO(_DIFF))
@@ -799,7 +805,7 @@ def test_plain_diff_review_with_all_files_ignored_calls_no_model(command, monkey
         pytest.fail("A fully ignored diff must not call the model")
 
     monkeypatch.setattr(
-        "pr_agent.algo.ai_handlers.litellm_ai_handler.LiteLLMAIHandler.chat_completion",
+        "pr_agent.algo.ai_handlers.agent_ai_handler.AgentAIHandler.chat_completion",
         unexpected_model_call,
     )
     monkeypatch.setattr("sys.stdin", io.StringIO(_DIFF))
@@ -822,7 +828,7 @@ def test_plain_diff_describe_still_publishes_markdown_when_json_unwritable(
         )
 
     monkeypatch.setattr(
-        "pr_agent.algo.ai_handlers.litellm_ai_handler.LiteLLMAIHandler.chat_completion",
+        "pr_agent.algo.ai_handlers.agent_ai_handler.AgentAIHandler.chat_completion",
         fake_chat_completion,
     )
     monkeypatch.setattr("sys.stdin", io.StringIO(_DIFF))
@@ -842,7 +848,7 @@ def test_plain_diff_describe_fails_when_all_files_are_ignored(monkeypatch, tmp_p
         pytest.fail("A fully ignored diff must not call the model")
 
     monkeypatch.setattr(
-        "pr_agent.algo.ai_handlers.litellm_ai_handler.LiteLLMAIHandler.chat_completion",
+        "pr_agent.algo.ai_handlers.agent_ai_handler.AgentAIHandler.chat_completion",
         unexpected_model_call,
     )
     failure_recorder = Mock(wraps=record_command_failure)
@@ -867,7 +873,7 @@ def test_plain_diff_json_command_failure_returns_nonzero_without_error_propagati
             return True
 
     cfg("config.propagate_command_errors", False)
-    monkeypatch.setattr("pr_agent.cli.PRAgent", FailedAgent)
+    monkeypatch.setattr("pr_agent.cli.PRAgent", lambda **_kwargs: FailedAgent())
     monkeypatch.setattr("sys.stdin", io.StringIO(_DIFF))
 
     assert run(inargs=["--stdin", "--json-output", str(tmp_path / "result.json"), command]) == 1
@@ -878,7 +884,7 @@ def test_plain_diff_ask_keeps_output_after_command_settings(monkeypatch, tmp_pat
         return "The changed line is correct.", "stop"
 
     monkeypatch.setattr(
-        "pr_agent.algo.ai_handlers.litellm_ai_handler.LiteLLMAIHandler.chat_completion", answer,
+        "pr_agent.algo.ai_handlers.agent_ai_handler.AgentAIHandler.chat_completion", answer,
     )
     monkeypatch.setattr("sys.stdin", io.StringIO(_DIFF))
     output = tmp_path / "answer.md"
@@ -899,7 +905,7 @@ def test_plain_diff_ask_keeps_markdown_if_json_output_fails(monkeypatch, tmp_pat
         return "The change is correct.", "stop"
 
     monkeypatch.setattr(
-        "pr_agent.algo.ai_handlers.litellm_ai_handler.LiteLLMAIHandler.chat_completion", answer,
+        "pr_agent.algo.ai_handlers.agent_ai_handler.AgentAIHandler.chat_completion", answer,
     )
     monkeypatch.setattr("sys.stdin", io.StringIO(_DIFF))
     markdown = tmp_path / "answer.md"
@@ -928,7 +934,7 @@ def test_plain_diff_cli_preserves_context_text_in_prompts(monkeypatch, tmp_path,
         return "The changed line is correct.", "stop"
 
     monkeypatch.setattr(
-        "pr_agent.algo.ai_handlers.litellm_ai_handler.LiteLLMAIHandler.chat_completion", answer,
+        "pr_agent.algo.ai_handlers.agent_ai_handler.AgentAIHandler.chat_completion", answer,
     )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.stdin", io.StringIO(_DIFF))
@@ -950,7 +956,7 @@ def test_plain_diff_cli_encodes_context_with_issue_target(monkeypatch):
             captured.update(target=target, request=request)
             return True
 
-    monkeypatch.setattr("pr_agent.cli.PRAgent", FakeAgent)
+    monkeypatch.setattr("pr_agent.cli.PRAgent", lambda **_kwargs: FakeAgent())
     monkeypatch.setattr("sys.stdin", io.StringIO(_DIFF))
 
     run(inargs=["--stdin", "--issue_url", "https://example/issue/1", "ask",
@@ -1046,7 +1052,7 @@ def test_json_output_accepts_review_aliases(command, input_mode, monkeypatch, tm
             captured["shared_writer_path"] = review_json_output_path.get()
             return True
 
-    monkeypatch.setattr("pr_agent.cli.PRAgent", FakeAgent)
+    monkeypatch.setattr("pr_agent.cli.PRAgent", lambda **_kwargs: FakeAgent())
     input_args = _valid_input_args(input_mode, monkeypatch, tmp_path)
 
     output = tmp_path / "review.json"
@@ -1106,7 +1112,7 @@ def test_generate_labels_policy_skip_only_fails_when_json_is_required(
         async def handle_request(self, target, request, notify=None):
             return RequestOutcome.SKIPPED
 
-    monkeypatch.setattr("pr_agent.cli.PRAgent", SkippedAgent)
+    monkeypatch.setattr("pr_agent.cli.PRAgent", lambda **_kwargs: SkippedAgent())
     args = ["--pr_url", "https://example/pr/1"] if mode == "hosted" else ["--stdin"]
     if mode == "plain_diff":
         monkeypatch.setattr("sys.stdin", io.StringIO(_DIFF))
@@ -1128,7 +1134,7 @@ def test_plain_diff_policy_skip_only_fails_when_json_is_required(
         async def handle_request(self, target, request, notify=None):
             return RequestOutcome.SKIPPED
 
-    monkeypatch.setattr("pr_agent.cli.PRAgent", SkippedAgent)
+    monkeypatch.setattr("pr_agent.cli.PRAgent", lambda **_kwargs: SkippedAgent())
     monkeypatch.setattr("sys.stdin", io.StringIO(_DIFF))
     output = tmp_path / "result.json"
     args = ["--stdin"]
@@ -1188,7 +1194,7 @@ def test_near_match_after_command_remains_a_command_argument(monkeypatch):
             captured["request"] = request
             return True
 
-    monkeypatch.setattr("pr_agent.cli.PRAgent", FakeAgent)
+    monkeypatch.setattr("pr_agent.cli.PRAgent", lambda **_kwargs: FakeAgent())
     monkeypatch.setattr("sys.stdin", io.StringIO(_DIFF))
 
     run(inargs=["--stdin", "review", "--output-format=markdown"])
@@ -1207,7 +1213,7 @@ def test_diff_mode_forces_publish_output(cfg, monkeypatch):
             captured["publish_output"] = get_settings().config.publish_output
             return True
 
-    monkeypatch.setattr("pr_agent.cli.PRAgent", FakeAgent)
+    monkeypatch.setattr("pr_agent.cli.PRAgent", lambda **_kwargs: FakeAgent())
     monkeypatch.setattr("sys.stdin", io.StringIO(_DIFF))
     run(inargs=["--stdin", "review"])
     assert captured["publish_output"] is True
@@ -1222,7 +1228,7 @@ def test_diff_mode_sets_json_output_path(cfg, monkeypatch, tmp_path):
             return True
 
     output = tmp_path / "review.json"
-    monkeypatch.setattr("pr_agent.cli.PRAgent", FakeAgent)
+    monkeypatch.setattr("pr_agent.cli.PRAgent", lambda **_kwargs: FakeAgent())
     monkeypatch.setattr("sys.stdin", io.StringIO(_DIFF))
 
     run(inargs=["--stdin", "--json-output", str(output), "review"])
@@ -1246,7 +1252,7 @@ def test_plain_diff_fake_handler_sees_eager_artifact_without_new_keyword(monkeyp
 
     monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
     monkeypatch.setenv("ARTIFACT_PATH", str(artifact))
-    monkeypatch.setattr("pr_agent.cli.PRAgent", FakeAgent)
+    monkeypatch.setattr("pr_agent.cli.PRAgent", lambda **_kwargs: FakeAgent())
     monkeypatch.setattr("sys.stdin", io.StringIO(_DIFF))
 
     run(inargs=["--stdin", "review"])

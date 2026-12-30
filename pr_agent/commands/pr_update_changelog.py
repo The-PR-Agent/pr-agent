@@ -4,8 +4,7 @@ import re
 from datetime import date
 from functools import partial
 
-from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
-from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
+from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler, resolve_ai_handler_factory
 from pr_agent.algo.code_fence import strip_wrapping_code_fence
 from pr_agent.algo.pr_processing import (
     OUTPUT_BUFFER_TOKENS_HARD_THRESHOLD,
@@ -29,7 +28,7 @@ CHANGELOG_LINES = 50
 
 
 class PRUpdateChangelog:
-    def __init__(self, pr_url: str, cli_mode=False, args=None, ai_handler: partial[BaseAiHandler,] = LiteLLMAIHandler):
+    def __init__(self, pr_url: str, cli_mode=False, args=None, ai_handler: partial[BaseAiHandler,] | None = None):
         changelog_path = get_settings().pr_update_changelog.changelog_path
         if (
             not isinstance(changelog_path, str)
@@ -75,7 +74,7 @@ class PRUpdateChangelog:
         self._get_changelog_file()  # self.changelog_file_str
 
         try:
-            self.ai_handler = ai_handler()
+            self.ai_handler = resolve_ai_handler_factory(ai_handler)()
             if self.main_language:
                 self.ai_handler.main_pr_language = self.main_language
 

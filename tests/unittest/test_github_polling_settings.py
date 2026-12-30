@@ -1,8 +1,12 @@
+import asyncio
 import copy
-from unittest.mock import AsyncMock, MagicMock, patch
+import os
+from contextlib import nullcontext
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 
+from pr_agent.agent.request_policy import RequestOutcome
 from pr_agent.config_loader import get_settings, global_settings
 from pr_agent.servers import github_polling
 
@@ -20,50 +24,17 @@ def fresh_global_settings():
         global_settings.set(section, copy.deepcopy(contents), merge=False)
 
 
-def test_process_comment_sync_scopes_settings_per_comment():
-    captured = {}
-    publish_progress_before = global_settings.get("CONFIG.PUBLISH_OUTPUT_PROGRESS")
-    describe_as_comment_before = global_settings.get("pr_description.publish_description_as_comment")
-
-    # Patch one level below run_handle_request so the real asyncio.run path
-    # executes and the test pins that the contextvar survives it.
-    async def fake_async_handle_request(pr_url, rest_of_comment, comment_id):
-        settings = get_settings()
-        captured["settings"] = settings
-        captured["publish_progress"] = settings.get("CONFIG.PUBLISH_OUTPUT_PROGRESS")
-        captured["describe_as_comment"] = settings.get("pr_description.publish_description_as_comment")
-        # Simulate what apply_repo_settings does mid-run: mutate the active settings.
-        settings.set("config.leaky_test_key", "from-another-pr")
-        return True
-
-    with (
-        patch.object(github_polling, "async_handle_request", side_effect=fake_async_handle_request),
-        patch.object(github_polling, "litellm_callbacks_registered", return_value=False),
-    ):
-        github_polling.process_comment_sync("https://example/pr/1", "/review", 123)
-
-    assert captured["settings"] is not global_settings
-    assert captured["publish_progress"] is False
-    assert captured["describe_as_comment"] is True
-    assert global_settings.get("config.leaky_test_key", None) is None
-    assert global_settings.get("CONFIG.PUBLISH_OUTPUT_PROGRESS") == publish_progress_before
-    assert global_settings.get("pr_description.publish_description_as_comment") == describe_as_comment_before
-
-
 def test_consecutive_comments_do_not_share_state():
     tickets_before = global_settings.get("related_tickets", None)
     seen = []
 
-    async def fake_async_handle_request(pr_url, rest_of_comment, comment_id):
+    async def fake_async_handle_request(pr_url, rest_of_comment, comment_id, _agent):
         settings = get_settings()
         seen.append(settings.get("related_tickets", None))
         settings.set("related_tickets", [{"ticket_id": 1, "pr": pr_url}])
         return True
 
-    with (
-        patch.object(github_polling, "async_handle_request", side_effect=fake_async_handle_request),
-        patch.object(github_polling, "litellm_callbacks_registered", return_value=False),
-    ):
+    with patch.object(github_polling, "async_handle_request", side_effect=fake_async_handle_request):
         github_polling.process_comment_sync("https://example/pr/1", "/review", 1)
         github_polling.process_comment_sync("https://example/pr/2", "/review", 2)
 
@@ -72,53 +43,62 @@ def test_consecutive_comments_do_not_share_state():
     assert global_settings.get("related_tickets", None) == tickets_before
 
 
-def test_failed_comment_does_not_pin_settings_on_the_calling_context():
-    # request_cycle_context has no try/finally around its yield, so an exception
-    # crossing the with-body would skip the ContextVar reset and leave this
-    # comment's settings active for everything that runs later in the task.
-    settings_before = get_settings()
-
-    with (
-        patch.object(github_polling, "async_handle_request", side_effect=ValueError("bad PR url")),
-        patch.object(github_polling, "litellm_callbacks_registered", return_value=False),
-    ):
-        github_polling.process_comment_sync("https://example/pr/3", "/review", 789)
-
-    assert get_settings() is settings_before
-
-
-def test_cancellation_does_not_pin_settings_on_the_calling_context():
-    # BaseException is not caught by the handlers' except Exception, so it must
-    # still leave the scope through _polling_settings_scope's finally.
-    settings_before = get_settings()
-
-    with patch.object(github_polling, "run_handle_request", side_effect=KeyboardInterrupt):
-        with pytest.raises(KeyboardInterrupt):
-            github_polling.process_comment_sync("https://example/pr/4", "/review", 999)
-
-    assert get_settings() is settings_before
-
-
-def test_sync_polling_gets_provider_only_when_notifying():
-    provider = MagicMock()
-    agent = MagicMock()
+@pytest.mark.parametrize("request_text, label, budget", [
+    ("/ask", None, 7), ('"/Review"', "review", 0), ("/nope", "unknown", 7),
+])
+@pytest.mark.parametrize("outcome", [True, RequestOutcome.SKIPPED, RuntimeError("boom"), asyncio.CancelledError()])
+def test_polled_comment_scopes_callback_ownership_and_settings(request_text, label, budget, outcome, tmp_path):
+    provider, agent, factory, scope = MagicMock(), MagicMock(), Mock(return_value="h"), MagicMock()
+    host_tracing, settings_before = Mock(return_value=scope), get_settings()
 
     async def handle(pr_url, command, notify):
+        settings = get_settings()
         getter.assert_not_called()
+        assert host_tracing.call_count == factory.call_count == 1 and settings is not global_settings
+        assert settings.get("CONFIG.PUBLISH_OUTPUT_PROGRESS") is False
+        assert settings.get("pr_description.publish_description_as_comment") is True
+        settings.set("config.leaky_test_key", "from-another-pr")
         notify()
-        return True
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
 
     agent.handle_request = AsyncMock(side_effect=handle)
+    host_file = tmp_path / "host.toml"
+    host_file.write_text('plain = 1\n[ai]\nenable_callbacks = true\ncallback_timeout_seconds = 0\n')
+    global_settings.update({"config.git_provider": "github", "config.extra_config_url": not budget and str(host_file),
+                            "ai.callback_timeout_seconds": 7, "ai.enable_callbacks": label == "unknown"})
     with (
         patch.object(github_polling, "get_git_provider", side_effect=AssertionError("eager provider")),
         patch.object(github_polling, "get_git_provider_with_context", return_value=provider) as getter,
-        patch.object(github_polling, "PRAgent", return_value=agent),
-        patch.object(github_polling, "litellm_callbacks_registered", return_value=False),
+        patch.object(github_polling, "PRAgent", return_value=agent) as pr_agent,
+        patch.object(github_polling, "get_version", return_value="1.2.3"),
+        patch("pr_agent.telemetry.attempt_tracing.host_attempt_tracing", host_tracing),
     ):
-        github_polling.process_comment_sync("https://example/pr/6", "/review", 6)
+        with pytest.raises(type(outcome)) if isinstance(outcome, asyncio.CancelledError) else nullcontext():
+            github_polling.process_comment_sync("https://example/pr/6", request_text, 6,
+                                                native_handler=factory)
 
     getter.assert_called_once_with("https://example/pr/6")
     provider.add_eyes_reaction.assert_called_once_with(6)
+    # request_cycle_context has no try/finally, so a failure or BaseException must still leave the scope reset.
+    assert get_settings() is settings_before
+    assert global_settings.get("config.leaky_test_key", None) is None
+    assert host_tracing.call_count == scope.__aexit__.await_count == 1
+    labels = {"run_name": label, "tags": ("github", label, "version:1.2.3")} if label else {}
+    (env, host), opts = host_tracing.call_args
+    assert env is os.environ and host is global_settings and opts == dict(callback_timeout_seconds=budget, **labels)
+    factory.assert_called_once_with(scope.__aenter__.return_value)
+    pr_agent.assert_called_once_with(ai_handler="h")
+
+
+def test_native_comment_without_host_destinations_builds_its_handler_without_tracing():
+    factory, agent = Mock(return_value="handler"), MagicMock(handle_request=AsyncMock(return_value=True))
+    with patch.dict(os.environ, clear=True), patch.object(github_polling, "PRAgent", return_value=agent):
+        github_polling.process_comment_sync("https://example/pr/7", "/review", 7, native_handler=factory)
+
+    factory.assert_called_once_with(None)
+    agent.handle_request.assert_awaited_once()
 
 
 @pytest.mark.parametrize("base_url, expected", [
