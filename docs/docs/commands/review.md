@@ -48,7 +48,8 @@ pr-agent --pr_url https://github.com/org/repo/pull/123 --json-output review.json
 The JSON file is written after the review completes. Place `--json-output` before `review` or `review_pr`.
 Its `coverage` object lists files omitted by the token budget or chunk-call limit, as well as
 deletions represented only by filename notices (`files_not_reviewed`), and those whose patches
-were clipped to fit the token budget (`files_partially_reviewed`).
+were clipped to fit the token budget or lost deletion-only hunks during chunk preparation
+(`files_partially_reviewed`).
 Files excluded by file-type filtering are not included in these coverage lists.
 Filename notices are optional context, not reviewed source; filtered-file notices take priority
 when both kinds compete for the remaining request budget.
@@ -763,6 +764,13 @@ reviewed.
 
 The verdict scans the complete PR diff, including ignored paths and files already reviewed by an incremental review.
 If the full diff or a trustworthy CI timestamp is unavailable, the verdict cannot be `no_concerns_found`.
+
+When PR-Agent merges two or more chunks, a clean recommendation requires complete coverage
+of the files selected for review. Each chunk must provide a merge recommendation and a
+valid findings list, which can be empty. Risk levels must be valid when supplied and are
+required for risk assessment or auto-approval, even on dry runs. Incomplete results require
+review and cannot override a stricter `changes_required` verdict. This warning is published
+even when `publish_output_no_suggestions` is false.
 
 ### Gated auto-approval
 

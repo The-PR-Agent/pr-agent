@@ -1118,8 +1118,9 @@ async def test_cached_chunks_are_used_when_fallback_diff_fits(chunking_enabled):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fallback_fits", [True, False])
 @pytest.mark.parametrize("filename", ["c.py", " c.py ", "c.py\n", r"c.py\n"])
+@pytest.mark.parametrize("omitted_deletions", [False, True])
 async def test_larger_fallback_includes_omitted_files_without_repeating_successes(
-    chunking_enabled, fallback_fits, filename,
+    chunking_enabled, fallback_fits, filename, omitted_deletions,
 ):
     reviewer = _make_reviewer()
     reviewer.token_handler.prompt_tokens = 0
@@ -1133,7 +1134,8 @@ async def test_larger_fallback_includes_omitted_files_without_repeating_successe
     with (
         patch("pr_agent.commands.pr_reviewer.get_pr_diff", side_effect=[
             (chunk_a, ["b.py", filename]),
-            (chunk_a + chunk_b + chunk_c, []),
+            PreparedPRDiff(chunk_a + chunk_b + chunk_c, [],
+                           file_dict={filename: {"omitted_deletions": True}} if omitted_deletions else None),
         ]) as get_diff,
         patch("pr_agent.commands.pr_reviewer.get_pr_multi_diffs",
               return_value=PackedPRDiffs([chunk_a, chunk_b], [filename], [])) as get_multi,
@@ -1156,6 +1158,7 @@ async def test_larger_fallback_includes_omitted_files_without_repeating_successe
     assert chunk_b in fallback_diff
     assert (chunk_c in fallback_diff) is fallback_fits
     assert reviewer.remaining_files_list == ([] if fallback_fits else [filename])
+    assert reviewer.partial_files_list == ([filename] if fallback_fits and omitted_deletions else [])
     assert reviewer.review_chunk_count == 2
     assert reviewer.review_failed_chunk_count == 0
 
