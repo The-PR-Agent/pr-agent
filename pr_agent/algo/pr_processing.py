@@ -640,6 +640,12 @@ def _get_pr_multi_diffs_from_prepared(prepared_diff: PreparedPRDiff,
                 tokens = token_handler.count_tokens(patch)
             file_dict[filename] = {**data, "patch": patch, "tokens": tokens}
 
+    # A clipped oversized patch can consume a whole slot. Keep the files that fit
+    # the single-call plan ahead of omitted files, preserving the order within each group.
+    omitted = set(prepared_diff.remaining_files_list)
+    if omitted and not omitted.isdisjoint(file_dict):
+        file_dict = {name: file_dict[name] for name in sorted(file_dict, key=omitted.__contains__)}
+
     return _pack_pr_multi_diffs(
         file_dict,
         token_handler,

@@ -658,6 +658,28 @@ async def test_final_fit_clipping_marks_a_review_chunk_failed(chunking_enabled):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [1, 3])
+async def test_clipping_large_patches_does_not_displace_files_that_fit(chunking_enabled, monkeypatch, limit):
+    get_settings().set("pr_reviewer.max_number_of_calls", limit)
+    monkeypatch.setitem(get_settings().config, "large_patch_policy", "clip")
+    monkeypatch.setitem(get_settings().pr_review_prompt, "system", "Review.")
+    monkeypatch.setitem(get_settings().pr_review_prompt, "user", "{{ diff }}")
+    reviewer = _make_file_notice_reviewer(4, True, include_notices=False)
+    files = reviewer.git_provider.get_diff_files.return_value
+    files.append(FilePatchInfo("x\n", "small_change\n", "@@ -1 +1 @@\n-x\n+small_change\n", "small.py",
+                               edit_type=EDIT_TYPE.MODIFIED))
+
+    with patch("pr_agent.algo.token_budget.get_max_tokens", return_value=4000):
+        await reviewer._prepare_prediction("gpt-4o")
+
+    prompts = reviewer.ai_handler.chat_completion.await_args_list
+    assert len(prompts) == limit
+    assert "small_change" in prompts[0].kwargs["user"]
+    assert "small.py" not in reviewer.remaining_files_list
+    assert "small.py" not in reviewer.partial_files_list
+
+
+@pytest.mark.asyncio
 async def test_chunked_review_reuses_the_prepared_diff_for_the_same_model_attempt(chunking_enabled):
     reviewer = _make_reviewer()
     reviewer._get_prediction = AsyncMock(side_effect=[CHUNK_A, CHUNK_B])
