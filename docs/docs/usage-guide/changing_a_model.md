@@ -210,6 +210,32 @@ effective context budget, and latency. Local deployment also requires sufficient
 model size, quantization, and serving configuration can affect the results.
 :::
 
+### Ollama Cloud
+
+To use [Ollama's cloud models](https://ollama.com/search?c=cloud), create an API key at [ollama.com/settings/keys](https://ollama.com/settings/keys) and set these environment variables. Set the base URL here, not with `[ollama] api_base`, which PR-Agent does not use to look up the model's context window:
+
+```bash
+export OLLAMA_API_KEY=...
+export OLLAMA_API_BASE=https://ollama.com
+```
+
+Then select a model with the `ollama_chat/` prefix and enable streaming:
+
+```toml
+[config]
+model = "ollama_chat/kimi-k3.1-pro"
+fallback_models = ["ollama_chat/glm-5.3"]
+
+[litellm]
+custom_llm_provider = "ollama_chat"
+force_streaming_custom_llm_provider = "ollama_chat"
+force_streaming_api_base_substrings = ["ollama.com"]
+```
+
+PR-Agent reads each model's context window from Ollama, so `custom_model_max_tokens` is not needed.
+
+Streaming keeps long reasoning runs on large pull requests from hitting `config.ai_timeout`. `custom_llm_provider` applies to fallback models too, so keep them on `ollama_chat/`.
+
 ### Hugging Face
 
 To use a model deployed with Hugging Face Inference Endpoints, such as [Gemma 4 12B IT](https://huggingface.co/google/gemma-4-12B-it), set:
