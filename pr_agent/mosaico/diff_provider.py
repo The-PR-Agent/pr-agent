@@ -30,7 +30,14 @@ class _PullRequestMimic:
 
 # git C-quotes a path (core.quotePath) holding '"', '\\', control or non-ASCII bytes.
 _QUOTED_PATH = r'"(?:[^"\\]|\\.)*"'
-_DIFF_GIT_RE = re.compile(rf'^diff --git (?P<a>{_QUOTED_PATH}|a/.+?) (?P<b>{_QUOTED_PATH}|b/.+)$')
+_DIFF_GIT = "diff --git "
+# git puts a/ and b/ before the two paths (swapped by -R), c/ i/ w/ o/ with diff.mnemonicPrefix,
+# and nothing with --no-prefix or diff.noprefix.
+_SIDE_PREFIX_LETTERS = "abciwo"
+_DIFF_GIT_RE = re.compile(
+    rf'^diff --git (?P<a>{_QUOTED_PATH}|[{_SIDE_PREFIX_LETTERS}]/.+?|\S+) '
+    rf'(?P<b>{_QUOTED_PATH}|[{_SIDE_PREFIX_LETTERS}]/.+|\S+)$'
+)
 _C_ESCAPE_RE = re.compile(rb'\\([0-7]{3}|.)')
 _C_ESCAPES = {b"a": b"\a", b"b": b"\b", b"t": b"\t", b"n": b"\n", b"v": b"\v", b"f": b"\f", b"r": b"\r"}
 
@@ -46,20 +53,48 @@ def _unquote_git_path(path: str) -> str:
     return _C_ESCAPE_RE.sub(decode, path[1:-1].encode()).decode(errors="replace")
 
 
-def _normalize_file_header_path(path: str) -> str:
+def _normalize_file_header_path(path: str, prefix: str) -> str:
     # git appends a tab to ---/+++ paths that contain a space
     path = _unquote_git_path(path.rstrip("\t"))
     if path == "/dev/null":
         return ""
-    if path.startswith(("a/", "b/")):
-        return path[2:]
+    if prefix and path.startswith(prefix):
+        return path[len(prefix):]
     return path
+
+
+def _side_prefixes(a_path: str, b_path: str) -> tuple[str, str]:
+    """Return the prefixes git wrote before the old and new path, or empty ones for --no-prefix."""
+    if (len(a_path) > 2 and len(b_path) > 2 and a_path[1] == b_path[1] == "/" and a_path[0] != b_path[0]
+            and a_path[0] in _SIDE_PREFIX_LETTERS and b_path[0] in _SIDE_PREFIX_LETTERS):
+        return a_path[:2], b_path[:2]
+    return "", ""
+
+
+def _diff_git_header_paths(header: str) -> tuple[str, str, str, str]:
+    """Return the old path, new path, old prefix and new prefix named by a ``diff --git`` line."""
+    rest = header[len(_DIFF_GIT):]
+    middle = len(rest) // 2
+    # Both sides name the same file unless it was renamed. Splitting at the midpoint is then
+    # the only unambiguous split when the path contains spaces or " b/".
+    if len(rest) % 2 and rest[middle] == " ":
+        a_path, b_path = _unquote_git_path(rest[:middle]), _unquote_git_path(rest[middle + 1:])
+        a_prefix, b_prefix = _side_prefixes(a_path, b_path)
+        if a_path[len(a_prefix):] == b_path[len(b_prefix):]:
+            return a_path[len(a_prefix):], b_path[len(b_prefix):], a_prefix, b_prefix
+    m = _DIFF_GIT_RE.match(header)
+    if not m:
+        return "", "", "", ""
+    a_path, b_path = _unquote_git_path(m.group("a")), _unquote_git_path(m.group("b"))
+    a_prefix, b_prefix = _side_prefixes(a_path, b_path)
+    return a_path[len(a_prefix):], b_path[len(b_prefix):], a_prefix, b_prefix
 
 
 def parse_unified_diff(diff_text: str) -> list[FilePatchInfo]:
     """Parse a supplied unified diff (git format) into a list of FilePatchInfo.
 
-    Splits on ``diff --git a/<f> b/<f>`` headers; per file: filename = the b/ path,
+    Splits on ``diff --git`` headers, whatever path prefixes git wrote (``a/ b/``,
+    mnemonic ones or none); per file: filename = the b/ path,
     patch = that file's hunk body, edit_type inferred from new/deleted/rename file
     modes, and head/base file content reconstructed best-effort from +/-/context
     lines. File paths are taken from the ``---``/``+++`` headers when present, since
@@ -69,8 +104,9 @@ def parse_unified_diff(diff_text: str) -> list[FilePatchInfo]:
         return []
 
     lines = list(io.StringIO(diff_text, newline="\n"))
-    # Find the start index of each "diff --git" section.
-    starts = [i for i, ln in enumerate(lines) if _DIFF_GIT_RE.match(ln.rstrip("\r\n"))]
+    # Find the start index of each "diff --git" section. Hunk lines start with " ", "+", "-"
+    # or "\\", so this cannot match file content, whatever prefixes or quoting the paths use.
+    starts = [i for i, ln in enumerate(lines) if ln.startswith(_DIFF_GIT)]
     if not starts:
         return []
     starts.append(len(lines))
@@ -79,28 +115,19 @@ def parse_unified_diff(diff_text: str) -> list[FilePatchInfo]:
     for idx in range(len(starts) - 1):
         section = lines[starts[idx]:starts[idx + 1]]
         header = section[0].rstrip("\r\n")
-        m = _DIFF_GIT_RE.match(header)
-        a_path = _normalize_file_header_path(m.group("a")) if m else ""
-        b_path = _normalize_file_header_path(m.group("b")) if m else ""
-        # Split at the midpoint instead of searching ambiguous " b/" substrings.
-        if header.startswith("diff --git a/"):
-            rest = header[len("diff --git a/"):]
-            path_length = (len(rest) - 3) // 2
-            if (path_length > 0 and len(rest) == 2 * path_length + 3
-                    and rest[path_length:path_length + 3] == " b/"
-                    and rest[:path_length] == rest[path_length + 3:]):
-                a_path = b_path = rest[:path_length]
+        a_path, b_path, a_prefix, b_prefix = _diff_git_header_paths(header)
 
         edit_type = EDIT_TYPE.MODIFIED
         old_filename = None
+        renamed_to = None
         for ln in section[1:]:
             s = ln.rstrip("\r\n")
             if s.startswith("@@"):
                 break
             if s.startswith("--- "):
-                a_path = _normalize_file_header_path(s[4:])
+                a_path = _normalize_file_header_path(s[4:], a_prefix)
             elif s.startswith("+++ "):
-                b_path = _normalize_file_header_path(s[4:])
+                b_path = _normalize_file_header_path(s[4:], b_prefix)
             if s.startswith("new file mode"):
                 edit_type = EDIT_TYPE.ADDED
             elif s.startswith("deleted file mode"):
@@ -110,8 +137,12 @@ def parse_unified_diff(diff_text: str) -> list[FilePatchInfo]:
                 old_filename = _unquote_git_path(s[len("rename from "):])
             elif s.startswith("rename to "):
                 edit_type = EDIT_TYPE.RENAMED
-                # The diff header is ambiguous when paths contain " b/".
-                b_path = _unquote_git_path(s[len("rename to "):])
+                renamed_to = _unquote_git_path(s[len("rename to "):])
+        # git writes rename paths without prefixes, so they settle what the diff header and the
+        # ---/+++ lines leave ambiguous: " b/" inside a path, or real c/ and w/ folders in a
+        # --no-prefix diff that look like mnemonic prefixes.
+        if renamed_to is not None:
+            b_path = renamed_to
         if (
             edit_type not in (EDIT_TYPE.ADDED, EDIT_TYPE.DELETED)
             and a_path != b_path
