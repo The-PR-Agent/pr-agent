@@ -14,7 +14,8 @@ import gc
 import importlib
 import inspect
 import time
-from types import FunctionType
+from types import FunctionType, SimpleNamespace
+from unittest.mock import AsyncMock
 
 import litellm
 import pytest
@@ -755,17 +756,21 @@ async def test_uninspectable_registry_entry_does_not_block_datadog_loggers(clean
 
 def test_named_batch_callback_types_match_litellm_classes():
     from litellm.integrations.custom_batch_logger import CustomBatchLogger
+    from litellm.integrations.custom_logger_v2.rust import RustLogger
 
     task_methods = {"async_send_batch", "async_send_message", "async_upload_data_to_s3"}
     assert callable(getattr(CustomBatchLogger, "flush_queue", None))
     assert inspect.iscoroutinefunction(CustomBatchLogger.flush_queue)
     assert set(_LITELLM_BATCH_CALLBACK_TYPES) <= set(litellm._known_custom_logger_compatible_callbacks)
-    for module_name, class_name in _LITELLM_BATCH_CALLBACK_TYPES.values():
+    for name, (module_name, class_name) in _LITELLM_BATCH_CALLBACK_TYPES.items():
         callback_type = getattr(importlib.import_module(module_name), class_name)
         assert callback_type.__module__ == module_name
         assert callback_type.__name__ == class_name
-        assert issubclass(callback_type, CustomBatchLogger)
         assert inspect.iscoroutinefunction(callback_type.flush_queue)
+        if name == "s3_v2":
+            assert issubclass(callback_type, RustLogger)
+            continue
+        assert issubclass(callback_type, CustomBatchLogger)
         implemented_tasks = {
             (parent_type.__module__, method)
             for parent_type in callback_type.__mro__
@@ -776,6 +781,25 @@ def test_named_batch_callback_types_match_litellm_classes():
             owner_module.startswith("litellm.integrations.") and method in task_methods
             for owner_module, method in implemented_tasks
         ), class_name
+
+
+@pytest.mark.parametrize("also_register_instance", (False, True))
+@pytest.mark.asyncio
+async def test_drain_flushes_native_s3_sink_once(monkeypatch, also_register_instance):
+    from litellm.integrations.s3_v2 import S3Logger
+    from litellm.litellm_core_utils import litellm_logging
+
+    # Keep the actual logger's flush method without initializing a live S3 sink.
+    logger = object.__new__(S3Logger)
+    flush = AsyncMock(return_value=None)
+    monkeypatch.setattr(logger, "sink", SimpleNamespace(flush=flush), raising=False)
+    callbacks = ["s3_v2", logger] if also_register_instance else ["s3_v2"]
+    monkeypatch.setattr(litellm, "callbacks", callbacks)
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [logger])
+
+    await drain_litellm_callbacks(timeout=5)
+
+    flush.assert_awaited_once_with()
 
 
 @pytest.mark.parametrize(
@@ -2344,15 +2368,10 @@ def test_litellm_core_task_names_match_installed_version():
     for method in ("async_service_success_hook", "async_service_failure_hook"):
         assert_task_function(getattr(ServiceLogging, method, None), "litellm._service_logger", method)
 
-    integration_task_methods = {
-        "aws_sqs": ("async_send_batch", "async_send_message"),
-        "s3_v2": ("async_send_batch", "async_upload_data_to_s3"),
-    }
-    for callback_name, methods in integration_task_methods.items():
-        module_name, class_name = _LITELLM_BATCH_CALLBACK_TYPES[callback_name]
-        callback_class = getattr(importlib.import_module(module_name), class_name)
-        for method in methods:
-            assert_task_function(getattr(callback_class, method, None), module_name, method)
+    module_name, class_name = _LITELLM_BATCH_CALLBACK_TYPES["aws_sqs"]
+    callback_class = getattr(importlib.import_module(module_name), class_name)
+    for method in ("async_send_batch", "async_send_message"):
+        assert_task_function(getattr(callback_class, method, None), module_name, method)
 
     worker = _get_global_logging_worker()
     assert worker is not None

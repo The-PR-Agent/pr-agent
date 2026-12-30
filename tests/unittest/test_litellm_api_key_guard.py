@@ -2845,6 +2845,24 @@ async def test_keyless_openai_placeholder_is_request_local(monkeypatch):
     assert openai.api_key is None
 
 
+@pytest.mark.parametrize(("first", "second", "expected"), [
+    ("first-key", "second-key", "first-key"),
+    ("", "second-key", "second-key"),
+    (None, None, None),
+])
+def test_perplexity_orchestrator_key_aliases(monkeypatch, first, second, expected):
+    for name, value in (("PERPLEXITYAI_API_KEY", first), ("PERPLEXITY_API_KEY", second)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+
+    keys = LiteLLMAIHandler._snapshot_provider_environment_api_keys()
+
+    assert keys.get("perplexity_orchestrator") == expected
+    assert litellm_handler._has_live_provider_api_key_environment("perplexity_orchestrator") == bool(expected)
+
+
 def test_keyless_registry_provider_does_not_read_a_missing_environment_name(monkeypatch):
     provider_config = type("ProviderConfig", (), {"api_key_env": None})()
     registry = MagicMock()
@@ -7716,7 +7734,7 @@ def test_json_responses_native_config_contract():
     assert providers == {
         "neosantara", "tensormesh", "parasail", "empiriolabs", "meta", "pinstripes",
         "cortecs", "prism", "sail", "coralbricks", "inferenceapis", "aiand", "openinfer",
-        "refuseless", "zerogpu",
+        "refuseless", "zerogpu", "perplexity_orchestrator",
     }
     assert providers <= {provider.value for provider in litellm.LlmProviders}
     for provider in providers:
