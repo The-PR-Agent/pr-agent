@@ -202,20 +202,12 @@ def process_patch_lines(patch_str, original_file_str, patch_extra_lines_before, 
                             found_header = False
                             for i, line in enumerate(lines_before_original):
                                 if section_header in line:
-                                    # Update start and size in one line each
+                                    if lines_before_original[i:] != lines_before_new[i:]:
+                                        continue
                                     extended_start1, extended_start2 = extended_start1 + i, extended_start2 + i
                                     extended_size1, extended_size2 = extended_size1 - i, extended_size2 - i
-                                    lines_before_original_dynamic_context = lines_before_original[i:]
-                                    lines_before_new_dynamic_context = lines_before_new[i:]
-                                    if lines_before_original_dynamic_context == lines_before_new_dynamic_context:
-                                        # get_logger().debug(f"found dynamic context match for section "
-                                        #                   f"header: {section_header}")
-                                        found_header = True
-                                        section_header = ''
-                                    else:
-                                        # It's ok to be here. We can't apply dynamic context if the
-                                        # lines are different in 'old' and 'new' hunks
-                                        pass
+                                    found_header = True
+                                    section_header = ''
                                     break
 
                             if not found_header:

@@ -197,6 +197,29 @@ class TestExtendPatch:
         assert extended.splitlines()[1].startswith("@@ -6,6 +6,6 @@")
         assert extended.splitlines()[2:7] == [*(f" line{i}" for i in range(6, 11))]
 
+    @pytest.mark.parametrize(("new_limit", "expected_context"), [
+        ("    limit = 80", "\n@@ -5,4 +5,5 @@ \n def price():\n     limit = 80\n     total = subtotal()"),
+        ("    limit = 90", "\n@@ -7,2 +7,3 @@ def price():\n     total = subtotal()"),
+    ])
+    def test_dynamic_context_skips_mismatched_headings(self, monkeypatch, new_limit, expected_context):
+        settings = get_settings(use_context=False)
+        monkeypatch.setitem(settings.config, "allow_dynamic_context", True)
+        monkeypatch.setitem(settings.config, "max_extra_lines_before_dynamic_context", 10)
+        original = "\n".join([
+            "# Pricing", "# def price(): obsolete", "def price():", "    return 0",
+            "def price():", "    limit = 80", "    total = subtotal()", "    return total",
+        ])
+        new = "\n".join([
+            "# Pricing", "# Legacy", "def price():", "    return 1",
+            "def price():", new_limit, "    total = subtotal()", "    check(total)", "    return min(total, limit)",
+        ])
+        changes = "\n-    return total\n+    check(total)\n+    return min(total, limit)"
+        patch = "@@ -8 +8,2 @@ def price():" + changes
+
+        extended = extend_patch(original, patch, patch_extra_lines_before=1, new_file_str=new)
+
+        assert extended == expected_context + changes
+
     def test_dynamic_context_resets_for_headerless_second_hunk(self, monkeypatch):
         settings = get_settings(use_context=False)
         monkeypatch.setitem(settings.config, "allow_dynamic_context", True)
