@@ -642,12 +642,27 @@ async def _perform_auto_commands_github(commands_conf: str, agent: PRAgent, body
         get_logger().info(f"No {commands_conf} configured, skipping auto commands")
         return
     get_settings().set("config.is_auto_command", True)
-    provider = _check_run_provider(api_url)
     try:
         command_provider = get_git_provider_with_context(pr_url=api_url)
     except Exception as e:
         get_logger().warning(f"Cannot access the GitHub provider for cache reset, {api_url=}: {e}")
         command_provider = None
+    if commands_conf == "push_commands":
+        refresh_pr = getattr(command_provider, "refresh_pr_for_command", None)
+        if callable(refresh_pr):
+            try:
+                await asyncio.to_thread(refresh_pr)
+            except Exception:
+                get_logger().exception(f"Could not refresh PR before running push commands for {api_url=}")
+                return False
+            current_pr = getattr(command_provider, "pr", None)
+            if getattr(current_pr, "state", None) == "closed":
+                get_logger().info(f"Skipping closed PR {api_url=}")
+                return
+            if not feedback_on_draft and getattr(current_pr, "draft", False) is True:
+                get_logger().info(f"Skipping draft PR {api_url=}")
+                return
+    provider = _check_run_provider(api_url)
     succeeded = True
     for command in commands:
         check_run = None

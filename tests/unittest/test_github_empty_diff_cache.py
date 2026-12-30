@@ -146,6 +146,51 @@ async def test_auto_commands_rebuild_diff_without_check_runs(monkeypatch, comman
     provider.pr.get_files.assert_called_once_with()
 
 
+@pytest.mark.parametrize("current_state", ["open", "closed", "draft", "unavailable"])
+async def test_push_commands_refresh_pr_snapshot(monkeypatch, current_state):
+    settings = deepcopy(get_settings())
+    settings.set("github_app.feedback_on_draft_pr", False)
+    settings.set("github_app.push_commands", ["/review"])
+    settings.set("config.disable_auto_feedback", False)
+    settings.set("github.publish_as_check_run", False)
+    provider = _provider([_file("queued.py")], real_files=True)
+    provider._pr_revision_loaded = provider._pr_revision(provider.pr)
+    latest_file = _file("latest.py")
+    head = SimpleNamespace(sha="latest-head")
+    current_pr = SimpleNamespace(
+        base=provider.pr.base,
+        head=head,
+        changed_files=1,
+        state="closed" if current_state == "closed" else "open",
+        draft=current_state == "draft",
+        get_commits=Mock(return_value=[head]),
+        get_files=Mock(return_value=[latest_file]),
+    )
+    provider._get_pr.return_value = current_pr
+    if current_state == "unavailable":
+        provider._get_pr.side_effect = RuntimeError("PR metadata unavailable")
+
+    async def read_latest_files(*_args, **_kwargs):
+        assert provider.get_files() == [latest_file]
+        return True
+
+    handler = AsyncMock(side_effect=read_latest_files)
+    agent = SimpleNamespace(handle_request=handler)
+    monkeypatch.setattr(github_app, "should_process_pr_logic", lambda _body: True)
+    api_url = "https://api.github.com/repos/org/repo/pulls/1"
+    with request_cycle_context({"settings": settings, "git_provider": {api_url: provider}}):
+        result = await github_app._perform_auto_commands_github(
+            "push_commands", agent, {"action": "synchronize", "pull_request": {"draft": False}}, api_url, {}
+        )
+
+    if current_state == "open":
+        assert result is True
+        handler.assert_awaited_once()
+    else:
+        handler.assert_not_awaited()
+        assert result is (False if current_state == "unavailable" else None)
+
+
 @pytest.mark.parametrize(
     "provider",
     [Mock(spec=[]), SimpleNamespace(get_incremental_commits=lambda incremental: None)],
