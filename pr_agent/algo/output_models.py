@@ -1,5 +1,6 @@
 """Pydantic models for structured outputs described by prompt templates."""
 
+from collections.abc import Iterator
 from enum import StrEnum
 from typing import Literal
 
@@ -103,6 +104,15 @@ def _squash(text: str) -> str:
     return " ".join(text.split())
 
 
+def iter_valid_artifact_findings(value: object) -> Iterator[dict]:
+    """Validate model output before deduplication, without truncating or redacting evidence."""
+    for entry in value if isinstance(value, list) else []:
+        try:
+            yield ArtifactFinding.model_validate(entry).model_dump()
+        except ValidationError:
+            continue
+
+
 def parse_artifact_findings(value: object, artifact_context: dict | None) -> list[dict]:
     """Keep at most five findings, cap each fact, and mark evidence that is not quoted from the artifact."""
     # Imported here: git_provider imports pr_agent.algo.utils, which imports this module.
@@ -112,11 +122,7 @@ def parse_artifact_findings(value: object, artifact_context: dict | None) -> lis
     artifact_text = "\n".join(_squash(context.get("content", "")) for context in contexts)
     artifact_lines = {_squash(line) for context in contexts for line in context.get("content", "").splitlines()}
     findings, seen = [], set()
-    for entry in value if isinstance(value, list) else []:
-        try:
-            finding = ArtifactFinding.model_validate(entry).model_dump()
-        except ValidationError:
-            continue
+    for finding in iter_valid_artifact_findings(value):
         fact_words = _squash(redact_credentials(finding["fact"])).split(" ")
         finding["fact"] = " ".join(fact_words[:MAX_ARTIFACT_FACT_WORDS]) + (
             " …" if len(fact_words) > MAX_ARTIFACT_FACT_WORDS else ""
