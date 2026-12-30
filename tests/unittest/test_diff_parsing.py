@@ -73,6 +73,29 @@ def test_parse_rename():
     assert (f.num_plus_lines, f.num_minus_lines) == (0, 0)
 
 
+@pytest.mark.parametrize("hunk", ["@@ -0,0 +1 @@\n+import math\n", "@@ -1 +0,0 @@\n-import math\n"])
+def test_zero_context_edit_at_start_keeps_existing_file(hunk):
+    diff = f"diff --git a/foo.py b/foo.py\n--- a/foo.py\n+++ b/foo.py\n{hunk}"
+    [file] = parse_unified_diff(diff)
+    assert file.edit_type == EDIT_TYPE.MODIFIED
+    assert file.filename == "foo.py"
+
+
+def test_zero_context_removal_at_start_of_rename_keeps_target_path():
+    diff = """diff --git a/old.py b/new.py
+similarity index 90%
+rename from old.py
+rename to new.py
+--- a/old.py
++++ b/new.py
+@@ -1 +0,0 @@
+-import math
+"""
+    [file] = parse_unified_diff(diff)
+    assert file.edit_type == EDIT_TYPE.RENAMED
+    assert (file.old_filename, file.filename) == ("old.py", "new.py")
+
+
 _PATCH = """--- a/foo.py
 +++ b/foo.py
 @@ -1,3 +1,3 @@

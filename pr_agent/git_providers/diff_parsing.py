@@ -2,7 +2,7 @@ import io
 import re
 
 from unidiff import PatchSet
-from unidiff.constants import LINE_TYPE_NO_NEWLINE
+from unidiff.constants import DEV_NULL, LINE_TYPE_NO_NEWLINE
 from unidiff.errors import UnidiffParseError
 
 from pr_agent.algo.git_patch_processing import split_diff_lines
@@ -68,19 +68,19 @@ def parse_unified_diff(diff_text: str) -> list[FilePatchInfo]:
         if pf.is_binary_file:
             get_logger().info(f"Skipping binary file in diff: {pf.path}")
             continue
-        if pf.is_added_file:
+        # A single -U0 hunk at the start of an existing file can also have a
+        # zero-length side. Use the file headers, including Git mode changes
+        # that unidiff already represents with /dev/null.
+        if pf.source_file == DEV_NULL:
             edit_type = EDIT_TYPE.ADDED
-        elif pf.is_removed_file:
+        elif pf.target_file == DEV_NULL:
             edit_type = EDIT_TYPE.DELETED
         elif pf.is_rename:
             edit_type = EDIT_TYPE.RENAMED
         else:
             edit_type = EDIT_TYPE.MODIFIED
 
-        if pf.is_removed_file:  # target is /dev/null: use source path as the name
-            filename = _strip_prefix(pf.source_file)
-        else:
-            filename = _strip_prefix(pf.target_file)
+        filename = _strip_prefix(pf.source_file if edit_type == EDIT_TYPE.DELETED else pf.target_file)
         old_filename = _strip_prefix(pf.source_file) if pf.is_rename else None
 
         files.append(
