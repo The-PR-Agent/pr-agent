@@ -50,7 +50,9 @@ def _html_text_spans(text: str, start: int, end: int) -> list[tuple[int, int]]:
     return [*spans, (start, end)]
 
 
-def _unlinked_spans(text: str) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+def _unlinked_spans(
+    text: str, destinations: list[tuple[int, int]]
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
     code_by_start, boundaries, html_starts = line_flags(text)
     masked = _CONTAINER_PREFIX_RE.sub(lambda prefix: " " * len(prefix.group()), text)
     ticks: dict[int, list[int]] = {}
@@ -68,7 +70,7 @@ def _unlinked_spans(text: str) -> tuple[list[tuple[int, int]], list[tuple[int, i
             cells = boundaries[bisect_right(boundaries, run_start):bisect_left(boundaries, offset - 1)]
             cell_start = run_start
             for cell_end in [*cells, offset - 1]:
-                found, linked = open_bracket_spans(masked, cell_start, cell_end, ticks, urls)
+                found, linked = open_bracket_spans(masked, cell_start, cell_end, ticks, urls, destinations)
                 spans += found
                 extents += linked
                 cell_start = cell_end
@@ -84,12 +86,16 @@ def _unlinked_spans(text: str) -> tuple[list[tuple[int, int]], list[tuple[int, i
 
 
 def gitlab_autolinks(text: str) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
-    return [match.span() for match in _GITLAB_URL_RE.finditer(text)], []
+    spans = [match.span() for match in _GITLAB_URL_RE.finditer(text)]
+    if "](" not in text:
+        return spans, []
+    _unlinked_spans(text, spans)
+    return _merge_spans(spans), []
 
 
 def github_autolinks(text: str) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
     spans = [match.span() for match in _ANGLE_RE.finditer(text)]
-    unlinked, extents = _unlinked_spans(text)
+    unlinked, extents = _unlinked_spans(text, spans)
     unlinked_starts = [start for start, _ in unlinked]
     covered = 0
     for match in _GITHUB_URL_RE.finditer(text):
@@ -104,10 +110,14 @@ def github_autolinks(text: str) -> tuple[list[tuple[int, int]], list[tuple[int, 
             covered = _TAIL_RE.match(text, match.end()).end()
             spans.append((match.start(), covered))
 
+    return _merge_spans(spans), extents
+
+
+def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
     merged: list[tuple[int, int]] = []
     for start, end in sorted(spans):
         if merged and start <= merged[-1][1]:
             merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
         else:
             merged.append((start, end))
-    return merged, extents
+    return merged

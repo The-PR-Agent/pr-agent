@@ -42,17 +42,18 @@ def _bare_destination_end(text: str, pos: int, end: int) -> int | None:
     return pos if pos < end and not depth else None
 
 
-def _link_tail_end(text: str, pos: int, end: int) -> int | None:
+def _link_tail(text: str, pos: int, end: int) -> tuple[int, tuple[int, int]] | None:
     pos = _SPACES_RE.match(text, pos + 1, end).end()
     angle = _ANGLE_DEST_RE.match(text, pos, end) if text.startswith("<", pos, end) else None
     dest_end = angle.end() if angle else _bare_destination_end(text, pos, end)
     if dest_end is None:
         return None
+    destination = (pos, dest_end)
     pos = _SPACES_RE.match(text, dest_end, end).end()
     title = _TITLE_RE.match(text, pos, end) if pos > dest_end else None
     if title:
         pos = _SPACES_RE.match(text, title.end(), end).end()
-    return pos + 1 if text.startswith(")", pos, end) else None
+    return (pos + 1, destination) if text.startswith(")", pos, end) else None
 
 
 def _raw_html_end(text: str, pos: int, end: int, last: dict[str, int]) -> int | None:
@@ -78,7 +79,12 @@ def _spills(text: str, start: int, stop: int, end: int, last: dict[str, int]) ->
 
 
 def open_bracket_spans(
-    text: str, start: int, end: int, ticks: dict[int, list[int]], urls: dict[int, int]
+    text: str,
+    start: int,
+    end: int,
+    ticks: dict[int, list[int]],
+    urls: dict[int, int],
+    destinations: list[tuple[int, int]],
 ) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
     spans = []
     extents = []
@@ -108,9 +114,13 @@ def open_bracket_spans(
             depth += 1
         elif char == "]" and depth and not lax:
             depth -= 1
-            tail_end = _link_tail_end(text, step, end) if text.startswith("(", step, end) else None
-            lax = bool(tail_end) and _spills(text, step, tail_end, end, last)
-            if tail_end and not lax:
+            tail = _link_tail(text, step, end) if text.startswith("(", step, end) else None
+            lax = bool(tail) and _spills(text, step, tail[0], end, last)
+            if tail and not lax:
+                tail_end, destination = tail
+                # A nested link can leave its outer "destination" visible as ordinary prose.
+                if not depth and text.find("[", opened + 1, pos) == -1:
+                    destinations.append(destination)
                 depth += text.count("[", step, tail_end)
                 step = tail_end
         elif not depth and pos in urls:
