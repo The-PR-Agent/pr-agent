@@ -12,6 +12,7 @@ from pr_agent.agent.request_policy import policy_metadata, policy_value
 from ..algo.file_filter import filter_ignored
 from ..algo.git_patch_processing import count_patch_lines, decode_if_bytes, split_diff_lines
 from ..algo.language_handler import is_valid_file
+from ..algo.suggestion_checks import get_committable_code_suggestions
 from ..algo.types import EDIT_TYPE, FilePatchInfo
 from ..algo.utils import find_line_number_of_relevant_line_in_file, load_large_diff, replace_suggestion_blocks
 from ..config_loader import get_settings, get_verbosity_level
@@ -183,7 +184,8 @@ class BitbucketServerProvider(GitProvider):
     def _prepare_code_suggestion(self, suggestion: dict) -> dict | None:
         body = suggestion["body"]
         original_suggestion = suggestion.get('original_suggestion', None)  # needed for diff code
-        if original_suggestion:
+        # A committable fix keeps its ```suggestion block for Bitbucket's "Apply suggestion" button.
+        if original_suggestion and not get_committable_code_suggestions():
             try:
                 existing_code = original_suggestion['existing_code'].rstrip(" \t\r\n") + "\n"
                 improved_code = original_suggestion['improved_code'].rstrip(" \t\r\n") + "\n"
@@ -203,9 +205,6 @@ class BitbucketServerProvider(GitProvider):
         relevant_lines_start = suggestion["relevant_lines_start"]
         relevant_lines_end = suggestion["relevant_lines_end"]
         if relevant_lines_end > relevant_lines_start:
-            # Render multi-line suggestions as a code block because Bitbucket does not support them.
-            # See https://jira.atlassian.com/browse/BSERV-4553.
-            body = body.replace("```suggestion", "```")
             return {
                 "body": body,
                 "path": suggestion["relevant_file"],
@@ -523,25 +522,44 @@ class BitbucketServerProvider(GitProvider):
                                    "to publish an inline comment")
                 return False
             relevant_file, relevant_line_in_file = comment["path"], comment["position"]
+        return self._post_inline_comment(body, relevant_file, relevant_line_in_file)
+
+    def _post_inline_comment(self, body: str, relevant_file: str, from_line: int, to_line: int = None) -> bool:
+        # Bitbucket Data Center anchors a span on its last line with a multiline marker, so a ```suggestion
+        # block in it replaces the whole range. Anything that is not a real span is posted on a single line.
         body = self.limit_output_characters(body, MAX_PR_COMMENT_BITBUCKET_SERVER_LENGTH)
+        anchor = {
+            "diffType": "EFFECTIVE",
+            "path": relevant_file,
+            "lineType": "ADDED",
+            "line": from_line,
+            "fileType": "TO"
+        }
+        is_multiline = isinstance(to_line, int) and to_line > from_line
+        if is_multiline:
+            anchor["line"] = to_line
+            anchor["multilineMarker"] = {"startLine": from_line, "startLineType": "ADDED"}
+            anchor["multilineSpan"] = {"dstSpanStart": from_line, "dstSpanEnd": to_line}
+            location = f"lines {from_line}-{to_line}"
+        else:
+            location = f"line {from_line}"
         payload = {
             "text": body,
             "severity": "NORMAL",
-            "anchor": {
-                "diffType": "EFFECTIVE",
-                "path": relevant_file,
-                "lineType": "ADDED",
-                "line": relevant_line_in_file,
-                "fileType": "TO"
-            }
+            "anchor": anchor,
         }
 
         try:
             self.bitbucket_client.post(self._get_pr_comments_path(), data=payload)
         except Exception as e:
+            if is_multiline and isinstance(e, HTTPError) and getattr(e.response, "status_code", None) == 400:
+                # Versions without multi-line comments reject the marker (BSERV-4553). On a single line,
+                # "Apply suggestion" would replace only that line, so show the fix as a plain code block.
+                get_logger().info(f"Bitbucket rejected a multi-line comment on '{relevant_file}', "
+                                  f"posting it on line {from_line} instead")
+                return self._post_inline_comment(body.replace("```suggestion", "```"), relevant_file, from_line)
             get_logger().error(
-                f"Failed to publish inline comment to '{relevant_file}' at line "
-                f"{relevant_line_in_file}, error: {e}"
+                f"Failed to publish inline comment to '{relevant_file}' at {location}, error: {e}"
             )
             return False
         return True
@@ -559,11 +577,12 @@ class BitbucketServerProvider(GitProvider):
         publishable_count = 0
         published_count = 0
         for comment in comments:
+            to_line = None
             if 'position' in comment:
                 from_line = comment['position']
-            elif 'start_line' in comment: # multi-line comment
-                # note that bitbucket does not seem to support range - only a comment on a single line - https://community.developer.atlassian.com/t/api-post-endpoint-for-inline-pull-request-comments/60452
+            elif 'start_line' in comment:  # multi-line comment
                 from_line = comment['start_line']
+                to_line = comment.get('line')
             elif 'line' in comment: # single-line comment
                 from_line = comment['line']
             else:
@@ -571,7 +590,11 @@ class BitbucketServerProvider(GitProvider):
                 continue
 
             publishable_count += 1
-            if self.publish_inline_comment(comment['body'], comment['path'], from_line):
+            if to_line is None:
+                published = self.publish_inline_comment(comment['body'], comment['path'], from_line)
+            else:
+                published = self._post_inline_comment(comment['body'], comment['path'], from_line, to_line)
+            if published:
                 published_count += 1
 
         # A partial failure must not report failure: the caller republishes the whole
