@@ -207,12 +207,12 @@ jobs:
 
 #### Basic Configuration with Command Controls
 
-Start with this enhanced workflow that includes command configuration:
+Start with this enhanced workflow that includes command configuration. The workflow must subscribe to the pull request events listed in `github_action_config.pr_actions`:
 
 ```yaml
 on:
   pull_request:
-    types: [opened, reopened, ready_for_review]
+    types: [opened, reopened, ready_for_review, review_requested]
   issue_comment:
 jobs:
   pr_agent_job:
