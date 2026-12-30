@@ -199,6 +199,52 @@ def test_render_checks_for_gfm_and_plain_markdown():
     assert "- ✅" in plain and "- ⚠️" in plain
 
 
+def test_check_rows_keep_english_text_and_carry_catalog_keys():
+    result = _verdict()
+    ci = next(check for check in result["checks"] if check["name"] == "CI on reviewed head")
+    assert ci["detail"] == "passed"
+    assert ci["name_key"] == "merge_verdict.check_ci_on_reviewed_head"
+    assert ci["detail_key"] == "merge_verdict.ci_passed"
+    assert ci["detail_params"] == {}
+    lines = next(check for check in result["checks"]
+                 if check["name"] == "Changed lines within cap")
+    assert lines["detail_key"] == "merge_verdict.changed_lines_within_cap"
+    assert lines["detail_params"] == {"total": 10, "cap": 100}
+
+
+def test_renderer_translates_rows_in_the_response_language():
+    settings = get_settings()
+    snapshot = snapshot_settings(["config.response_language"])
+    try:
+        settings.set("config.response_language", "zh-CN")
+        gfm = mv.render_merge_recommendation_checks(_verdict()["checks"], True)
+    finally:
+        restore_settings(snapshot)
+    assert "合并建议检查" in gfm
+    assert "被审查 HEAD 的 CI: 已通过" in gfm
+    assert "变更行数在上限内: 10 行变更（上限 100）" in gfm
+    assert "CI on reviewed head" not in gfm
+
+
+def test_renderer_falls_back_to_stored_text_for_unknown_keys():
+    checks = [{"name": "Custom check", "passed": True, "detail": "custom detail",
+               "name_key": "merge_verdict.no_such_key", "detail_key": ""}]
+    assert "Custom check: custom detail" in mv.render_merge_recommendation_checks(checks, True)
+
+
+def test_model_veto_rows_render_translated_details():
+    settings = get_settings()
+    snapshot = snapshot_settings(["config.response_language"])
+    try:
+        settings.set("config.response_language", "zh-CN")
+        result = _verdict(model_recommendation="changes_required")
+        gfm = mv.render_merge_recommendation_checks(result["checks"], True)
+    finally:
+        restore_settings(snapshot)
+    assert "model merge recommendation: changes_required" in result["decided_by"]
+    assert "模型合并建议: 需要更改" in gfm
+
+
 def test_with_merge_verdict_keeps_checks_next_to_the_recommendation():
     review = {"risk_level": "low", "merge_recommendation": "no_concerns_found", "key_issues_to_review": []}
     result = _verdict()
