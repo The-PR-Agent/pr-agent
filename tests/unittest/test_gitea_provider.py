@@ -3095,14 +3095,13 @@ class TestGiteaAddedFileBaseFetch:
 
         file = provider.get_diff_files()[0]
 
-        expected_refs = ["head-sha", "latest-sha"] if active_incremental else ["base-sha"]
+        expected_refs = ["latest-sha"] if active_incremental else ["base-sha"]
         assert [(call.kwargs["filepath"], call.kwargs["commit_sha"])
                 for call in repo_api.get_file_content.call_args_list] == [
                     ("gone.py", ref) for ref in expected_refs
                 ]
-        expected_head = "head-sha" if active_incremental else ""
-        assert file.head_file == expected_head
-        assert provider.file_contents == {"gone.py": expected_head}
+        assert file.head_file == ""
+        assert provider.file_contents == {"gone.py": ""}
         assert file.base_file == ("latest-sha" if active_incremental else "base-sha")
         assert file.patch == patch_text
         assert provider.unreviewed_files_map == ({"gone.py": patch_text} if active_incremental else {})
@@ -3382,3 +3381,189 @@ class TestGiteaAddedFileBaseFetch:
         assert "broken.py" in warnings
         assert "ok.py" not in warnings
         assert "empty.py" not in warnings
+
+
+class TestGiteaIncrementalCommits:
+    """`/review -i`: the commits pushed since the previous PR-Agent review (get_incremental_commits)."""
+
+    GITEA_SETTINGS = TestGiteaAddedFileBaseFetch.GITEA_SETTINGS
+    _provider = TestGiteaAddedFileBaseFetch._provider
+    REVIEW_TIME = "2026-01-02T10:00:00Z"
+
+    @staticmethod
+    def _commit(sha, committed, parents=("p",), authored=None):
+        when = {"date": committed}
+        return {
+            "sha": sha,
+            "html_url": f"https://forge/c/{sha}",
+            "parents": [{"sha": p} for p in parents],
+            "commit": {"message": sha, "committer": when, "author": {"date": authored or committed}},
+        }
+
+    @staticmethod
+    def _comment(body, login="review-bot", created="2026-01-02T10:00:00Z"):
+        return SimpleNamespace(body=body, user=SimpleNamespace(login=login), created_at=created)
+
+    def _setup(self, mock_get_settings, mock_repo_api_cls, commits, comments, files=None, commit_files=None):
+        provider, repo_api = self._provider(files or [], mock_get_settings, mock_repo_api_cls)
+        repo_api.get_pr_commits.return_value = list(reversed(commits))  # Gitea answers newest-first
+        repo_api.list_all_comments.return_value = comments
+        repo_api.get_commit_files.side_effect = lambda owner, repo, sha: (commit_files or {}).get(sha, [])
+        provider.pr_number = 1
+        provider.pr_commits = None
+        provider._cached_agent_login = "review-bot"
+        provider.sha = commits[-1]["sha"] if commits else "head-sha"
+        return provider, repo_api
+
+    def _review(self):
+        from pr_agent.algo.comment_identity import PRReviewHeader
+        return self._comment(f"{PRReviewHeader.REGULAR.value}\nbody")
+
+    def _run(self, provider):
+        from pr_agent.git_providers.git_provider import IncrementalPR
+        provider.get_incremental_commits(IncrementalPR(True))
+        return provider.incremental
+
+    @patch("pr_agent.git_providers.gitea_provider.giteapy.ApiClient")
+    @patch("pr_agent.git_providers.gitea_provider.RepoApi")
+    @patch("pr_agent.git_providers.gitea_provider.get_settings")
+    def test_selects_commits_after_previous_review(self, gs, ra, ac):
+        commits = [self._commit("c1", "2026-01-02T09:00:00Z"), self._commit("c2", "2026-01-02T11:00:00Z")]
+        provider, _ = self._setup(gs, ra, commits, [self._review()],
+                                  commit_files={"c2": [{"filename": "a.py", "status": "modified"}]})
+        inc = self._run(provider)
+        assert inc.is_incremental
+        assert [c.sha for c in inc.commits_range] == ["c2"]
+        assert inc.last_seen_commit_sha == "c1" and inc.first_new_commit_sha == "c2"
+        assert list(provider.unreviewed_files_map) == ["a.py"]
+
+    @patch("pr_agent.git_providers.gitea_provider.giteapy.ApiClient")
+    @patch("pr_agent.git_providers.gitea_provider.RepoApi")
+    @patch("pr_agent.git_providers.gitea_provider.get_settings")
+    def test_committer_date_wins_over_author_date(self, gs, ra, ac):
+        # A rebased commit keeps its old author date but has a new committer date.
+        commits = [self._commit("c1", "2026-01-02T09:00:00Z"),
+                   self._commit("c2", "2026-01-02T11:00:00Z", authored="2026-01-01T00:00:00Z")]
+        provider, _ = self._setup(gs, ra, commits, [self._review()])
+        assert [c.sha for c in self._run(provider).commits_range] == ["c2"]
+
+    @patch("pr_agent.git_providers.gitea_provider.giteapy.ApiClient")
+    @patch("pr_agent.git_providers.gitea_provider.RepoApi")
+    @patch("pr_agent.git_providers.gitea_provider.get_settings")
+    def test_no_previous_review_falls_back_to_full(self, gs, ra, ac):
+        provider, _ = self._setup(gs, ra, [self._commit("c1", "2026-01-02T09:00:00Z")], [])
+        assert not self._run(provider).is_incremental
+
+    @patch("pr_agent.git_providers.gitea_provider.giteapy.ApiClient")
+    @patch("pr_agent.git_providers.gitea_provider.RepoApi")
+    @patch("pr_agent.git_providers.gitea_provider.get_settings")
+    def test_review_comment_by_someone_else_is_not_an_anchor(self, gs, ra, ac):
+        from pr_agent.algo.comment_identity import PRReviewHeader
+        other = self._comment(f"{PRReviewHeader.REGULAR.value}\nx", login="mallory")
+        provider, _ = self._setup(gs, ra, [self._commit("c1", "2026-01-02T09:00:00Z")], [other])
+        assert not self._run(provider).is_incremental
+
+    @patch("pr_agent.git_providers.gitea_provider.giteapy.ApiClient")
+    @patch("pr_agent.git_providers.gitea_provider.RepoApi")
+    @patch("pr_agent.git_providers.gitea_provider.get_settings")
+    def test_every_commit_newer_than_review_falls_back_to_full(self, gs, ra, ac):
+        provider, _ = self._setup(gs, ra, [self._commit("c1", "2026-01-02T11:00:00Z")], [self._review()])
+        assert not self._run(provider).is_incremental
+
+    @patch("pr_agent.git_providers.gitea_provider.giteapy.ApiClient")
+    @patch("pr_agent.git_providers.gitea_provider.RepoApi")
+    @patch("pr_agent.git_providers.gitea_provider.get_settings")
+    def test_head_mismatch_falls_back_to_full(self, gs, ra, ac):
+        provider, _ = self._setup(gs, ra, [self._commit("c1", "2026-01-02T09:00:00Z")], [self._review()])
+        provider.sha = "something-else"
+        assert not self._run(provider).is_incremental
+
+    @patch("pr_agent.git_providers.gitea_provider.giteapy.ApiClient")
+    @patch("pr_agent.git_providers.gitea_provider.RepoApi")
+    @patch("pr_agent.git_providers.gitea_provider.get_settings")
+    def test_merge_commits_are_skipped(self, gs, ra, ac):
+        commits = [self._commit("c1", "2026-01-02T09:00:00Z"),
+                   self._commit("m", "2026-01-02T11:00:00Z", parents=("c1", "x")),
+                   self._commit("c3", "2026-01-02T12:00:00Z")]
+        provider, repo_api = self._setup(gs, ra, commits, [self._review()],
+                                         commit_files={"m": [{"filename": "merged.py"}],
+                                                       "c3": [{"filename": "b.py"}]})
+        self._run(provider)
+        assert list(provider.unreviewed_files_map) == ["b.py"]
+        looked_up = [call.args[2] for call in repo_api.get_commit_files.call_args_list]
+        assert looked_up == ["c3"]
+
+    @patch("pr_agent.git_providers.gitea_provider.giteapy.ApiClient")
+    @patch("pr_agent.git_providers.gitea_provider.RepoApi")
+    @patch("pr_agent.git_providers.gitea_provider.get_settings")
+    def test_rename_sources_are_recorded(self, gs, ra, ac):
+        commits = [self._commit("c1", "2026-01-02T09:00:00Z"), self._commit("c2", "2026-01-02T11:00:00Z")]
+        provider, _ = self._setup(gs, ra, commits, [self._review()], commit_files={
+            "c2": [{"filename": "new.py", "previous_filename": "old.py", "status": "renamed"}]})
+        self._run(provider)
+        assert provider.unreviewed_rename_sources == ["old.py"]
+
+    @patch("pr_agent.git_providers.gitea_provider.giteapy.ApiClient")
+    @patch("pr_agent.git_providers.gitea_provider.RepoApi")
+    @patch("pr_agent.git_providers.gitea_provider.get_settings")
+    def test_commit_file_lookup_failure_falls_back_to_full(self, gs, ra, ac):
+        commits = [self._commit("c1", "2026-01-02T09:00:00Z"), self._commit("c2", "2026-01-02T11:00:00Z")]
+        provider, repo_api = self._setup(gs, ra, commits, [self._review()])
+        repo_api.get_commit_files.side_effect = RuntimeError("boom")
+        inc = self._run(provider)
+        assert not inc.is_incremental and provider.unreviewed_files_map == {}
+
+    @patch("pr_agent.git_providers.gitea_provider.giteapy.ApiClient")
+    @patch("pr_agent.git_providers.gitea_provider.RepoApi")
+    @patch("pr_agent.git_providers.gitea_provider.get_settings")
+    def test_non_incremental_call_resets_state(self, gs, ra, ac):
+        provider, _ = self._setup(gs, ra, [self._commit("c1", "2026-01-02T09:00:00Z")], [self._review()])
+        provider.unreviewed_files_map = {"stale": 1}
+        provider.get_incremental_commits()
+        assert not provider.incremental.is_incremental and provider.unreviewed_files_map == {}
+
+    @patch("pr_agent.git_providers.gitea_provider.giteapy.ApiClient")
+    @patch("pr_agent.git_providers.gitea_provider.RepoApi")
+    @patch("pr_agent.git_providers.gitea_provider.get_settings")
+    def test_diff_files_cover_only_new_files_against_last_seen_commit(self, gs, ra, ac):
+        files = [{"filename": "a.py", "additions": 1, "deletions": 1, "status": "modified"},
+                 {"filename": "old.py", "additions": 1, "deletions": 1, "status": "modified"}]
+        commits = [self._commit("c1", "2026-01-02T09:00:00Z"), self._commit("c2", "2026-01-02T11:00:00Z")]
+        provider, repo_api = self._setup(gs, ra, commits, [self._review()], files=files,
+                                         commit_files={"head-sha": [{"filename": "a.py", "status": "modified"}]})
+        repo_api.get_file_content.side_effect = lambda **kw: "new\n" if kw["commit_sha"] == "head-sha" else "old\n"
+        provider.sha = "head-sha"
+        repo_api.get_pr_commits.return_value = [self._commit("head-sha", "2026-01-02T11:00:00Z"),
+                                                self._commit("c1", "2026-01-02T09:00:00Z")]
+        inc = self._run(provider)
+        assert inc.is_incremental, provider.unreviewed_files_map
+        diff_files = provider.get_diff_files()
+        assert [f.filename for f in diff_files] == ["a.py"]
+        assert diff_files[0].base_file == "old\n" and diff_files[0].head_file == "new\n"
+        assert "-old" in diff_files[0].patch and "+new" in diff_files[0].patch
+        refs = {c.kwargs["commit_sha"] for c in repo_api.get_file_content.call_args_list
+                if c.kwargs["filepath"] == "a.py"}
+        assert refs == {"c1", "head-sha"}
+
+    @patch("pr_agent.git_providers.gitea_provider.giteapy.ApiClient")
+    @patch("pr_agent.git_providers.gitea_provider.RepoApi")
+    @patch("pr_agent.git_providers.gitea_provider.get_settings")
+    def test_nothing_new_since_review_keeps_empty_range(self, gs, ra, ac):
+        provider, _ = self._setup(gs, ra, [self._commit("c1", "2026-01-02T09:00:00Z")], [self._review()])
+        inc = self._run(provider)
+        assert inc.is_incremental and inc.commits_range == []
+
+    def test_commit_adapter_exposes_parents_and_committer_date(self):
+        from pr_agent.git_providers.gitea_provider import _GiteaCommitAdapter
+        adapter = _GiteaCommitAdapter(
+            self._commit("c", "2026-01-02T09:00:00Z", parents=("a", "b"), authored="2025-01-01T00:00:00Z"))
+        assert adapter.parents == ("a", "b") and adapter.timeline_date.year == 2026
+        assert _GiteaCommitAdapter({"sha": "x"}).parents is None
+
+    @patch("pr_agent.git_providers.gitea_provider.giteapy.ApiClient")
+    @patch("pr_agent.git_providers.gitea_provider.RepoApi")
+    @patch("pr_agent.git_providers.gitea_provider.get_settings")
+    def test_author_without_login_cannot_be_verified(self, gs, ra, ac):
+        provider, _ = self._setup(gs, ra, [self._commit("c1", "2026-01-02T09:00:00Z")], [])
+        with pytest.raises(RuntimeError):
+            provider.is_comment_authored_by_pr_agent(SimpleNamespace(user=None))
