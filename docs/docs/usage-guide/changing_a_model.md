@@ -598,7 +598,7 @@ To use deepseek-v4 model with DeepSeek, for example, set:
 ```toml
 [config] # in configuration.toml
 model = "deepseek/deepseek-v4-pro"
-fallback_models=["deepseek/deepseek-v4-flash"]
+fallback_models=["deepseek/deepseek-flash"]
 ```
 
 and fill up your key
