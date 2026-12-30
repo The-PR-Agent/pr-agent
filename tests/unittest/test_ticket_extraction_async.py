@@ -1941,6 +1941,7 @@ class TestGitLabExtraction:
                 [("group/repo", 42)],
             ),
             ("See [#6211][release]\n\n[release]: https://example.com/changelog", []),
+            ("@&#8203;contributor, &#65; and #42", [("group/repo", 42)]),
             ('<a href="https://example.com/changelog">#42</a> Fixes #7', [("group/repo", 7)]),
             ('class="bg-[#121212]" dark:bg-[#123456]', []),
             ("#0 group/proj#0 https://gitlab.com/group/repo/-/issues/000", []),
