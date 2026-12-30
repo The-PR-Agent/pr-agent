@@ -1,5 +1,11 @@
 # Fixed text of PR-Agent comments, in German. Keys mirror en.toml.
 
+[description_coverage]
+heading = "Abdeckung der Beschreibung:"
+summary = "Fehlgeschlagene oder unvollständige Abschnitte der Dateibeschreibung: {failed} von {total}. Für einige geänderte Dateien sind keine ausführlichen Zusammenfassungen verfügbar."
+possibly_uncovered_files = "Dateien aus fehlgeschlagenen oder unvollständigen Abschnitten sind möglicherweise nicht abgedeckt:"
+more_files = "... und {count} weitere"
+
 [review]
 intro = "Hier sind einige wichtige Beobachtungen zur Unterstützung der Review:"
 estimated_effort = "Geschätzter Review-Aufwand"

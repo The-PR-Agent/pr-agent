@@ -1,5 +1,11 @@
 # Fixed text of PR-Agent comments, in Bengali. Keys mirror en.toml.
 
+[description_coverage]
+heading = "বিবরণের আওতা:"
+summary = "ফাইলের বিবরণ তৈরির ব্যর্থ বা অসম্পূর্ণ অংশ: মোট {failed}টি, সব মিলিয়ে {total}টির মধ্যে। কিছু পরিবর্তিত ফাইলের বিস্তারিত সারাংশ পাওয়া যায়নি।"
+possibly_uncovered_files = "ব্যর্থ বা অসম্পূর্ণ অংশের ফাইলগুলো বিবরণে নাও থাকতে পারে:"
+more_files = "... এবং আরও {count}টি ফাইল"
+
 [review]
 intro = "পর্যালোচনায় সাহায্য করার জন্য কয়েকটি গুরুত্বপূর্ণ পর্যবেক্ষণ:"
 estimated_effort = "পর্যালোচনার জন্য আনুমানিক শ্রম"

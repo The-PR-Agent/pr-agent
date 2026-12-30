@@ -15,6 +15,7 @@ from pr_agent.algo.artifacts import get_artifact_context
 from pr_agent.algo.chunk_runner import run_chunk_batch
 from pr_agent.algo.code_fence import strip_wrapping_code_fence
 from pr_agent.algo.comment_identity import PRDescriptionHeader
+from pr_agent.algo.i18n import t
 from pr_agent.algo.language_handler import filter_bad_extensions
 from pr_agent.algo.markdown_span import _markdown_code_span
 from pr_agent.algo.output_models import PRDescriptionAssembled
@@ -794,20 +795,18 @@ class PRDescription:
             return ""
 
         total_chunk_count = getattr(self, "description_total_chunk_count", failed_chunk_count)
-        footer = (
-            f"\n\n⚠️ **Description coverage:** {failed_chunk_count} of {total_chunk_count} "
-            "file-description chunks failed or were incomplete; detailed summaries are unavailable for some "
-            "changed files."
-        )
+        heading = t("description_coverage.heading")
+        summary = t("description_coverage.summary", failed=failed_chunk_count, total=total_chunk_count)
+        footer = f"\n\n⚠️ **{heading}** {summary}"
         failed_files = getattr(self, "description_failed_files", [])
         if failed_files:
             displayed_files = failed_files[:MAX_DESCRIPTION_COVERAGE_FILES]
-            footer += "\n\nFiles from failed or incomplete chunks may not be covered:\n" + "\n".join(
-                f"- {_markdown_code_span(filename)}" for filename in displayed_files
-            )
+            files_heading = t("description_coverage.possibly_uncovered_files")
+            files = "\n".join(f"- {_markdown_code_span(filename)}" for filename in displayed_files)
+            footer += f"\n\n{files_heading}\n{files}"
             remaining_count = len(failed_files) - len(displayed_files)
             if remaining_count:
-                footer += f"\n... and {remaining_count} more"
+                footer += "\n" + t("description_coverage.more_files", count=remaining_count)
         return footer
 
     async def extend_uncovered_files(self, original_prediction: str) -> str:

@@ -1,5 +1,11 @@
 # Fixed text of PR-Agent comments, in Polish. Keys mirror en.toml.
 
+[description_coverage]
+heading = "Zakres opisu:"
+summary = "Nieudane lub niekompletne fragmenty opisów plików: {failed} z {total}. Szczegółowe podsumowania części zmienionych plików są niedostępne."
+possibly_uncovered_files = "Pliki z nieudanych lub niekompletnych fragmentów mogą nie być objęte opisem:"
+more_files = "... i jeszcze {count}"
+
 [review]
 intro = "Oto najważniejsze spostrzeżenia pomocne podczas przeglądu:"
 estimated_effort = "Szacowany nakład pracy na przegląd"

@@ -1,5 +1,11 @@
 # Fixed text of PR-Agent comments, in Hungarian. Keys mirror en.toml.
 
+[description_coverage]
+heading = "A leírás lefedettsége:"
+summary = "Sikertelen vagy hiányos fájlleírási részek: {failed}/{total}. Egyes módosított fájlokhoz nem érhető el részletes összefoglaló."
+possibly_uncovered_files = "Előfordulhat, hogy a sikertelen vagy hiányos részek fájljai nem szerepelnek a leírásban:"
+more_files = "... és további {count} fájl"
+
 [review]
 intro = "Néhány fontos észrevétel az átvizsgálás megkönnyítéséhez:"
 estimated_effort = "Az átvizsgálás becsült ráfordítása"

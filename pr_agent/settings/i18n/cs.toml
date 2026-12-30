@@ -1,5 +1,11 @@
 # Fixed text of PR-Agent comments, in Czech. Keys mirror en.toml.
 
+[description_coverage]
+heading = "Pokrytí popisem:"
+summary = "Počet neúspěšných nebo neúplných částí popisu souborů: {failed} z {total}. Pro některé změněné soubory nejsou k dispozici podrobné souhrny."
+possibly_uncovered_files = "Soubory z neúspěšných nebo neúplných částí nemusí být pokryty:"
+more_files = "... a další soubory (počet: {count})"
+
 [review]
 intro = "Zde jsou klíčové postřehy, které usnadní kontrolu:"
 estimated_effort = "Odhadovaná náročnost kontroly"

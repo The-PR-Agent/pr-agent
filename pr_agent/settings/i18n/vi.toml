@@ -1,5 +1,11 @@
 # Fixed text of PR-Agent comments, in Vietnamese. Keys mirror en.toml.
 
+[description_coverage]
+heading = "Phạm vi mô tả:"
+summary = "Số phần mô tả tệp bị lỗi hoặc chưa đầy đủ: {failed} trên {total}. Một số tệp đã thay đổi không có bản tóm tắt chi tiết."
+possibly_uncovered_files = "Các tệp thuộc những phần bị lỗi hoặc chưa đầy đủ có thể chưa được mô tả:"
+more_files = "... và {count} tệp khác"
+
 [review]
 intro = "Dưới đây là một số nhận xét quan trọng giúp ích cho quá trình đánh giá:"
 estimated_effort = "Công sức đánh giá ước tính"

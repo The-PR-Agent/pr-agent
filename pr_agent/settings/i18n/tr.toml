@@ -1,5 +1,11 @@
 # Fixed text of PR-Agent comments, in Turkish. Keys mirror en.toml.
 
+[description_coverage]
+heading = "Açıklama kapsamı:"
+summary = "Başarısız veya eksik dosya açıklaması parçalarının sayısı: {failed}/{total}. Bazı değiştirilen dosyalar için ayrıntılı özet bulunmuyor."
+possibly_uncovered_files = "Başarısız veya eksik parçalardaki dosyalar açıklamaya dahil edilmemiş olabilir:"
+more_files = "... ve {count} dosya daha"
+
 [review]
 intro = "İncelemeye yardımcı olacak bazı önemli gözlemler:"
 estimated_effort = "Tahmini inceleme çabası"

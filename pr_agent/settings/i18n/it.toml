@@ -1,5 +1,11 @@
 # Fixed text of PR-Agent comments, in Italian. Keys mirror en.toml.
 
+[description_coverage]
+heading = "Copertura della descrizione:"
+summary = "Blocchi non riusciti o incompleti nella descrizione dei file: {failed} su {total}. Per alcuni file modificati non sono disponibili riepiloghi dettagliati."
+possibly_uncovered_files = "I file dei blocchi non riusciti o incompleti potrebbero non essere coperti:"
+more_files = "... altri file: {count}"
+
 [review]
 intro = "Ecco alcune osservazioni chiave per agevolare la revisione:"
 estimated_effort = "Impegno stimato per la revisione"

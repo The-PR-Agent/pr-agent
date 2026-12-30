@@ -1,5 +1,11 @@
 # Fixed text of PR-Agent comments, in Hebrew. Keys mirror en.toml; a missing key falls back to English.
 
+[description_coverage]
+heading = "כיסוי התיאור:"
+summary = "מקטעי תיאור קבצים שנכשלו או לא הושלמו: {failed} מתוך {total}. אין סיכומים מפורטים לחלק מהקבצים שהשתנו."
+possibly_uncovered_files = "ייתכן שקבצים ממקטעים שנכשלו או לא הושלמו אינם מכוסים:"
+more_files = "... ועוד {count}"
+
 [review]
 intro = "להלן כמה ממצאים מרכזיים שיסייעו בתהליך הסקירה:"
 estimated_effort = "מאמץ משוער לסקירה"

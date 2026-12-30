@@ -1,5 +1,11 @@
 # Fixed text of PR-Agent comments, in Persian. Keys mirror en.toml; a missing key falls back to English.
 
+[description_coverage]
+heading = "پوشش توضیح:"
+summary = "تعداد بخش‌های ناموفق یا ناقصِ توضیح فایل‌ها: {failed} از {total}. خلاصهٔ مفصل برخی فایل‌های تغییرکرده در دسترس نیست."
+possibly_uncovered_files = "ممکن است فایل‌های بخش‌های ناموفق یا ناقص پوشش داده نشده باشند:"
+more_files = "... و {count} فایل دیگر"
+
 [review]
 intro = "در ادامه چند نکتهٔ مهم برای کمک به بازبینی آمده است:"
 estimated_effort = "تلاش برآوردشده برای بازبینی"
