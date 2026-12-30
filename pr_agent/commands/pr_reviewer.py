@@ -693,17 +693,20 @@ class PRReviewer:
                     self._deferred_commit_messages = True
                 # A commit that could not be loaded fails this run, which may publish no notice of its own.
                 self._keep_review_failure_notices = bool(unloaded)
+                failed_attempt = False
                 try:
                     await self._review_as_one(
                         f"{len(pending)} commits to review exceed max_commits_per_review={max_commits}",
                         f"There are {len(pending)} commits to review, more than the limit of {max_commits} for per "
                         f"commit review, so the whole PR was reviewed in one review instead.")
+                    failed_attempt = not self._review_done or command_failed()
                 finally:
                     self._keep_review_failure_notices = False
-                if self._review_done and not command_failed():
+                    # A partial review can re-raise the chunk error after publishing its feedback.
+                    if failed_attempt or self.review_failed_chunk_count:
+                        new_failures = {fingerprint: failures.get(fingerprint, 0) + 1 for _, fingerprint in pending}
+                if not new_failures:
                     new_records.update((commit.sha, fingerprint) for commit, fingerprint in pending)
-                else:
-                    new_failures = {fingerprint: failures.get(fingerprint, 0) + 1 for _, fingerprint in pending}
                 return
 
             for commit, fingerprint in pending:
@@ -721,8 +724,7 @@ class PRReviewer:
                     await self._run_review()
                     reviewed_count += 1
                     failed = failed or command_failed()
-                    done = self._review_done and not command_failed()
-                    unreviewed = unreviewed or bool(self.review_failed_chunk_count)
+                    done = self._review_done and not self.review_failed_chunk_count and not command_failed()
                 except IncompleteProviderPullRequestFilesError:
                     raise
                 except Exception as e:
@@ -836,6 +838,7 @@ class PRReviewer:
 
     async def _run_review(self) -> None:
         init_run_details()
+        self.review_failed_chunk_count = 0
         self.remaining_files_list = []
         self.partial_files_list = []
         for name in ("_chunked_patches_diff_list", "_chunked_remaining_files_list", "_chunked_partial_files_list",
@@ -988,7 +991,14 @@ class PRReviewer:
             # This intent applies to the review only - never to status comments or the output of other commands.
             review_thread_kwargs = {"as_thread": True} if self.git_provider.should_publish_review_as_thread() else {}
             state_block_reason = getattr(self, "_review_state_block_reason", None)
-            if state_blocked and (
+            if self.review_failed_chunk_count:
+                # Keep useful feedback without advancing the incremental baseline or marking the commit reviewed.
+                partial_review = self._as_non_authoritative_review(pr_review, partial=True)
+                persistent = get_settings().pr_reviewer.persistent_comment and not self.incremental.is_incremental
+                if not persistent or not self._publish_review_check_run(partial_review):
+                    self._review_output_touched = True
+                    self.git_provider.publish_comment(partial_review, **review_thread_kwargs)
+            elif state_blocked and (
                 state_block_reason == _STATE_BLOCK_INVALID_MARKER
                 or (
                     state_block_reason == _STATE_BLOCK_SIZE
@@ -1187,7 +1197,7 @@ class PRReviewer:
         return result is not None and result is not False
 
     @staticmethod
-    def _as_non_authoritative_review(pr_review: str) -> str:
+    def _as_non_authoritative_review(pr_review: str, *, partial: bool = False) -> str:
         identity_markers = {
             *hidden_marker_forms(PRReviewIdentity.REGULAR.value),
             *hidden_marker_forms(PRReviewIdentity.INCREMENTAL.value),
@@ -1197,6 +1207,8 @@ class PRReviewer:
             for line in str(pr_review).splitlines()
             if line.strip() not in identity_markers
         ).strip()
+        if partial:
+            return f"## Partial PR Review\n\n{markerless_review}"
         bot_display_name = get_bot_display_name()
         return (
             "## Standalone PR Review\n\n"
@@ -2344,7 +2356,7 @@ class PRReviewer:
         # The custom footer is added with the review state below, so it cannot crowd the state out.
         markdown_text = append_run_details(markdown_text, self.git_provider, include_footer=False)
 
-        if self._review_state_result is None:
+        if self._review_state_result is None or self.review_failed_chunk_count:
             markdown_text = (markdown_text or "") + show_custom_comment_footer()
         else:
             state_result = self._review_state_result
