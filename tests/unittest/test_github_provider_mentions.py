@@ -430,3 +430,24 @@ def test_code_spans_pair_up_like_github(text, expected):
 ])
 def test_html_table_and_link_scans_stay_linear(prefix):
     assert neutralize_github_mentions(prefix + "\n\n@b") == neutralize_github_mentions(prefix) + f"\n\n@{ZWSP}b"
+
+
+def test_balanced_brackets_in_html_comment_do_not_break_later_npm_url_autolink():
+    text = "Build passed <!-- [x] tests --> https://www.npmjs.com/package/@babel/core cc @alice"
+
+    assert neutralize_github_mentions(text) == text.replace("@alice", f"@{ZWSP}alice")
+
+
+@pytest.mark.parametrize("prefix", [
+    "[Open](https://example.org/issues?filter[status]=open) ",
+    "[x](http://[::1]/a?q[a]=1) ",
+    "[x](https://a.com \"t [a]\") ",
+    "<span title=\"[a]\">x</span> ",
+    "Build passed <!-- [x tests --> ",
+    "[a <!-- [ --> ] b ",
+])
+def test_balanced_brackets_in_skipped_spans_do_not_break_later_npm_url_autolink(prefix):
+    url = "https://www.npmjs.com/package/@babel/core"
+    text = prefix + url + " cc @alice"
+
+    assert neutralize_github_mentions(text) == prefix + url + f" cc @{ZWSP}alice"
