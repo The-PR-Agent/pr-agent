@@ -73,6 +73,8 @@
 .pra-side-bitbucket { --pra-side-logo: url('/img/logos/bitbucket.svg'); }
 .pra-side-azuredevops { --pra-side-logo: url('/img/logos/azuredevops.svg'); }
 .pra-side-gitea { --pra-side-logo: url('/img/logos/gitea.svg'); }
+.pra-side-gerrit { --pra-side-logo: url('/img/logos/gerrit.svg'); }
+.pra-side-codecommit { --pra-side-logo: url('/img/logos/codecommit.svg'); }
 .pra-side-terminal { --pra-side-logo: url('/img/logos/terminal.svg'); }
 
 /* Installation index: the list of ways to run PR-Agent, as a grid of cards. */

@@ -465,7 +465,7 @@ _This section only documents commented-out examples; see the [TOML source](https
 
 ## `[gerrit]` {#gerrit}
 
-See [Supported platforms](../overview/supported_platforms.md#gerrit-and-codecommit).
+See [Gerrit](../installation/gerrit.md#configuration).
 
 | Key | Default | Description |
 | --- | --- | --- |

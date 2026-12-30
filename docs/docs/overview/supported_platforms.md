@@ -78,6 +78,6 @@ Gerrit and CodeCommit are registered providers but are kept out of the main tabl
 | [CORE](../core-abilities/index.md) | [Agent skills (`SKILL.md`)](../core-abilities/agent_skills.md) and other core abilities |   ✅   |     ✅     |
 |       | [Repo context files (`AGENTS.md`)](../usage-guide/additional_configurations.md#bringing-per-repo-context-files-to-pr-agent) |        |            |
 
-Gerrit and CodeCommit do not support `gfm_markdown`, so `/describe` omits semantic file types and a few other sections. CodeCommit setup notes currently live in the [GitHub installation page](../installation/github.md); Gerrit has no dedicated installation page yet.
+Gerrit and CodeCommit do not support `gfm_markdown`, so `/describe` omits semantic file types and a few other sections. See the dedicated [Gerrit](../installation/gerrit.md) and [AWS CodeCommit](../installation/codecommit.md) installation pages for setup instructions.
 
 For Gerrit, the changed-file list and reviewed diff both respect `ignore.glob` and `ignore.regex`. Renamed files use their destination path, while deleted files retain their original path. Files with non-UTF-8 content remain in filename-based language detection but are omitted from the model diff.
