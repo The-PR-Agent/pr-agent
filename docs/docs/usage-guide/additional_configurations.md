@@ -747,6 +747,20 @@ ignore_pr_target_branches = ["qa"]
 Where the `ignore_pr_source_branches` and `ignore_pr_target_branches` are lists of regex patterns to match the source and target branches you want to ignore.
 They are not mutually exclusive, you can use them together or separately.
 
+### Keeping manual commands available on ignored PRs
+
+By default, the `ignore_*` rules (and `include_pr_labels`) also apply to commands typed in a comment, such as `/review` or `/ask`.
+To filter only the automatic runs (PR opened, updated or reopened, reviewer assigned, push commands) and still allow manual commands, set:
+
+```toml
+[config]
+ignore_pr_source_branches = ["^(renovate)/"]
+apply_ignore_rules_to_manual_commands = false
+```
+
+This is useful for dependency-update branches: no automatic `/describe` or `/review`, but `/review` and `/ask` work when someone asks for them.
+The key cannot be set from a command comment.
+
 ### Ignoring PRs from specific repositories
 
 To ignore PRs from specific repositories, you can add the following to your `configuration.toml` file:

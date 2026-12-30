@@ -2,6 +2,7 @@
 
 from enum import Enum
 
+from pr_agent.algo.setting_utils import _as_bool_setting
 from pr_agent.config_loader import get_settings
 from pr_agent.log import get_logger
 
@@ -38,6 +39,12 @@ def enforce_request_policy(pr_url, provider=None) -> bool:
     if get_settings().get("CONFIG.IS_AUTO_COMMAND", False) is True and host_settings_unavailable():
         get_logger().warning("Request ignored: host settings could not be loaded")
         return False
+
+    # Manual commands (comments, CLI) can opt out of the PR filters; only automatic triggers set is_auto_command.
+    if (get_settings().get("CONFIG.IS_AUTO_COMMAND", False) is not True
+            and not _as_bool_setting(get_settings().get("CONFIG.APPLY_IGNORE_RULES_TO_MANUAL_COMMANDS", True),
+                                     default=True, setting_name="config.apply_ignore_rules_to_manual_commands")):
+        return True
 
     include_pr_labels = get_include_pr_labels()
     # Read each rule as should_process_pr_logic does, so a numeric value such as 0 still requires its metadata.
