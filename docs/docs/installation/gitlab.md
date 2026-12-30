@@ -94,6 +94,111 @@ Note that if your base branches are not protected, don't set the variables as `p
 
 ### Optional pipeline configurations
 
+#### Local inference with Ollama
+
+For one cross-platform launcher that handles both GitLab and GitHub commands,
+see [One local-model launcher for GitHub and GitLab](./locally.md#one-local-model-launcher-for-github-and-gitlab).
+The pipeline recipe below remains available for shell-runner deployments.
+
+PR-Agent's GitLab integration does not require an OpenAI key when using a local
+model. The runnable [local-model pipeline example](https://github.com/the-pr-agent/pr-agent/blob/main/examples/gitlab-local-model.yml)
+uses a **Linux shell runner** tagged `pr-agent-local`, with PR-Agent and Ollama
+installed on the same machine:
+
+```bash
+git clone https://github.com/the-pr-agent/pr-agent.git
+cd pr-agent
+pip install ".[gitlab]"
+ollama pull qwen2.5-coder:1.5b
+OLLAMA_NO_CLOUD=1 OLLAMA_CONTEXT_LENGTH=16384 ollama serve
+```
+
+Set the context environment variable on the Ollama **server process**, restarting
+an existing server if necessary. This small model is a CPU-friendly starting point
+for experiments, not a recommendation for production reviews. Evaluate a larger
+model on representative merge requests before relying on its findings, and change
+both `CONFIG__MODEL` and `CONFIG__MODEL_WEAK` together. Match
+`CONFIG__CUSTOM_MODEL_MAX_TOKENS` to the server's effective context window.
+
+Copy the example job into your trusted CI configuration, or include a copy stored
+in your repository. It uses the default `test` stage; change that stage if your
+pipeline defines a different list of stages:
+
+```yaml
+include:
+  - local: /examples/gitlab-local-model.yml
+```
+
+Create the masked `GITLAB_PERSONAL_ACCESS_TOKEN` CI/CD variable as in the pipeline
+setup above. The example uses `private_token` authentication, calls `doctor` before
+processing the merge request, and stops on any command failure. It runs `describe`
+and `review`, not the duplicate `improve` alias. It skips fork merge requests.
+Use only a dedicated runner and trusted pipeline configuration; same-project
+branches can also modify CI scripts, so this rule is not a security boundary.
+Do not expose credentials or a persistent shell runner to untrusted contributors.
+
+The primary and weak models both use Ollama, cloud fallbacks and model-routing
+rules are disabled, and repository/global settings loading is disabled so those
+files cannot switch the configured model. LiteLLM uses its bundled cost map rather
+than downloading one at import time, and model callbacks/message logging are disabled.
+`OLLAMA_NO_CLOUD=1` disables Ollama's own cloud features on versions that support it.
+No OpenAI key is needed. Model downloads
+require internet initially, and reading/posting merge requests still requires
+GitLab API access; **local inference is not offline GitLab operation**.
+
+The loopback address in the example is correct only when Ollama and the shell job
+share a host. In a Docker executor, `127.0.0.1` points at the job container, not
+the runner host. Configure a reachable, operator-controlled Ollama endpoint instead;
+do not expose an unauthenticated Ollama server publicly.
+
+To try the same local model on Windows without a GitLab token or posting comments:
+
+```powershell
+$env:OLLAMA_CONTEXT_LENGTH = "16384"
+$env:OLLAMA_NO_CLOUD = "1"
+ollama serve
+```
+
+In another PowerShell terminal with PR-Agent installed:
+
+```powershell
+$env:CONFIG__MODEL = "ollama_chat/qwen2.5-coder:1.5b"
+$env:CONFIG__MODEL_WEAK = $env:CONFIG__MODEL
+$env:CONFIG__FALLBACK_MODELS = "[]"
+$env:MODEL_ROUTING__ENABLE = "false"
+$env:LITELLM__CUSTOM_LLM_PROVIDER = "ollama_chat"
+$env:LITELLM__ENABLE_CALLBACKS = "false"
+$env:LITELLM__TURN_OFF_MESSAGE_LOGGING = "true"
+$env:LITELLM_LOCAL_MODEL_COST_MAP = "True"
+$env:OLLAMA__API_BASE = "http://127.0.0.1:11434"
+$env:CONFIG__CUSTOM_MODEL_MAX_TOKENS = "16384"
+$env:CONFIG__MAX_OUTPUT_TOKENS = "4096"
+$env:CONFIG__AI_TIMEOUT = "600"
+ollama pull qwen2.5-coder:1.5b
+python -m pr_agent.cli doctor
+python -m pr_agent.cli --diff-file=change.diff --output=review.md review
+```
+
+Use a unified diff as `change.diff`. Plain-diff mode reads no GitLab repository
+settings and writes the review locally. See [local model configuration](../usage-guide/changing_a_model.md#ollama)
+for context sizing and model-quality considerations.
+
+Contributors can run the opt-in real-model smoke check after installing this
+repository's test dependencies:
+
+```powershell
+$env:PR_AGENT_TEST_OLLAMA = "1"
+$env:PYTHONPATH = "."
+python -m pytest tests\health_test\test_gitlab_local_model.py -q
+```
+
+It uses the example's model settings, checks `doctor`, and reviews a synthetic
+diff locally, asserting that the introduced empty-input division error is found.
+The CLI subprocesses reject non-loopback network connections, so the test also
+checks that the workflow does not require a hosted inference call. It does not
+create or modify a GitLab merge request. Set
+`PR_AGENT_TEST_OLLAMA_URL` to a different loopback HTTP endpoint if needed.
+
 #### CI artifact context
 
 A file produced by an earlier job — a test report, a coverage summary, a linter or SAST output — can be handed to `/review`, `/describe` and `/ask` as extra context, so the model reviews the merge request with your pipeline's own findings in hand. Save the file as a job artifact, make the PR-Agent job depend on that job with `needs:`, and point PR-Agent at it with `ARTIFACT_PATH`. The job above runs from `/app`, so give the path in full:

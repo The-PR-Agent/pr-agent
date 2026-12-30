@@ -3,12 +3,122 @@ title: "Locally"
 sidebar_position: 3
 ---
 
-To run PR-Agent locally, you first need to acquire two keys:
+To run PR-Agent locally with a hosted model, you first need to acquire two keys:
 
 Local execution has two distinct cases: use the hosted-provider examples below for an existing PR/MR URL, or use the [Local Git Provider guide](../usage-guide/local_git_provider.md) for branch comparisons without a hosted PR/MR.
 
 1. An API key for your configured [language model provider](../usage-guide/changing_a_model.md). For OpenAI, create one <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer">here</a>.
 2. A personal access token from your Git platform (GitHub, GitLab, BitBucket, Gitea) with repo scope. GitHub token, for example, can be issued from <a href="https://github.com/settings/tokens" target="_blank" rel="noopener noreferrer">here</a>
+
+## One local-model launcher for GitHub and GitLab
+
+The [shared Ollama launcher](https://github.com/the-pr-agent/pr-agent/blob/main/examples/local_model.py)
+runs `review`, `describe`, and `ask` against either forge, or against a local
+unified diff. It works with Python 3.12 or later on Windows and Ubuntu 24.04.
+It is a source-checkout example, not a new installed `pr-agent` command.
+
+Install both provider extras from the checkout:
+
+```bash
+git clone https://github.com/the-pr-agent/pr-agent.git
+cd pr-agent
+python3 -m venv .venv
+. .venv/bin/activate
+pip install ".[github,gitlab]"
+ollama pull qwen2.5-coder:1.5b
+OLLAMA_NO_CLOUD=1 OLLAMA_CONTEXT_LENGTH=16384 ollama serve
+```
+
+On Windows, create the environment with `python -m venv .venv` and activate it
+with `.\.venv\Scripts\Activate.ps1`. Start Ollama in a separate terminal:
+
+```powershell
+$env:OLLAMA_NO_CLOUD = "1"
+$env:OLLAMA_CONTEXT_LENGTH = "16384"
+ollama serve
+```
+
+The model must already be downloaded. The 1.5B model is a CPU-friendly experimental
+baseline, not a guarantee of production-quality reviews. Select a larger installed
+model with `--model <tag>` and set `--context-tokens` to match the effective server
+context. The launcher uses the same model for primary and weak-model requests,
+disables cloud fallbacks, model routing, callbacks, message logging, and
+repository/global settings loading, and runs `doctor` before each command.
+`doctor` failure stops the operation; command failures return a nonzero exit code.
+The launcher accepts only loopback HTTP Ollama endpoints via `--api-base`.
+Start the Ollama server with cloud features disabled; setting that environment
+variable in a client does not reconfigure an already running server.
+
+Provide your forge token through its existing environment setting. In PowerShell:
+
+```powershell
+$env:GITHUB__USER_TOKEN = "<GitHub token>"
+python examples/local_model.py --provider github --pr-url https://github.com/owner/repo/pull/7 review
+
+$env:GITLAB__PERSONAL_ACCESS_TOKEN = "<GitLab token>"
+$env:GITLAB__AUTH_TYPE = "private_token"
+python examples/local_model.py --provider gitlab --pr-url https://gitlab.com/group/repo/-/merge_requests/7 describe
+python examples/local_model.py --provider gitlab --pr-url https://gitlab.com/group/repo/-/merge_requests/7 ask "Why does this change fail?"
+```
+
+On Ubuntu, use `export GITHUB__USER_TOKEN=...` or
+`export GITLAB__PERSONAL_ACCESS_TOKEN=...` instead. Provider selection is explicit
+so self-managed domains also work. Set `GITHUB__BASE_URL` for GitHub Enterprise
+or `GITLAB__URL` for self-managed GitLab as documented below.
+
+Hosted commands publish to the PR/MR by default. For an unpublished hosted
+`review`, use `--output review.md` before the command. To test without any forge
+token or remote writes:
+
+```bash
+python examples/local_model.py --diff-file change.diff --output review.md --json-output review.json review
+python examples/local_model.py --diff-file change.diff --json-output description.json describe
+python examples/local_model.py --diff-file change.diff --json-output answer.json ask "What happens on empty input?"
+```
+
+`--output` is supported only for `review`; `--json-output` supports all three
+commands. This avoids shell-specific quoting or environment setup for model
+selection. GitHub and GitLab API calls are still required for hosted operations;
+local inference does not mean offline forge access or that the launcher is a
+sandbox for arbitrary deployment configuration.
+
+### Reproducing Ubuntu 24.04 validation
+
+The [test Dockerfile](https://github.com/the-pr-agent/pr-agent/blob/main/examples/Dockerfile.ubuntu-local-model-test)
+uses Ubuntu 24.04, Python 3.12, the lockfile's runtime versions, and Ollama's CPU
+libraries. It also installs the other provider SDKs because some existing
+GitLab tests enumerate the entire lazy provider registry.
+From the checkout, build it:
+
+```bash
+docker build -f examples/Dockerfile.ubuntu-local-model-test -t pr-agent-local-ubuntu24 .
+```
+
+If your environment requires a package mirror, supply an HTTPS index without
+credentials using `--build-arg PYPI_INDEX_URL=https://your-mirror.example/simple`.
+The build exports exact dependency versions from `uv.lock` so the mirror can be
+used without changing the lockfile. Dependencies and image downloads require
+network access during setup.
+
+With `qwen2.5-coder:1.5b` already downloaded into the host Ollama model directory:
+
+```bash
+docker run --rm --network none --cpus 4 --memory 8g --pids-limit 256 \
+  --mount type=bind,source="$HOME/.ollama/models",target=/models,readonly \
+  -e OLLAMA_MODELS=/models pr-agent-local-ubuntu24 \
+  bash examples/test_local_model_ubuntu.sh
+```
+
+Use an absolute path to your actual model directory on Windows. No ports are
+published. The script verifies Ubuntu's version, runs GitHub/GitLab provider and
+CLI regression tests, then starts its own Ollama server and runs six real-model
+cases: `review`, `describe`, and `ask` with each provider selected. Those cases use
+synthetic local diffs, validate JSON output, and check the introduced empty-input
+division error in reviews and answers. The CLI processes reject non-loopback
+connections, and Docker's `--network none` isolates the whole container.
+The tests do **not** exercise live forge authentication, create remote PRs/MRs,
+or post comments. Dedicated live-provider credentials and sandbox repositories
+would be needed for that additional validation.
 
 ## Using Docker image
 
