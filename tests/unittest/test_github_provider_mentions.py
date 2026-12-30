@@ -418,6 +418,19 @@ def test_code_spans_pair_up_like_github(text, expected):
     assert neutralize_github_mentions(text) == expected
 
 
+@pytest.mark.parametrize("block", [
+    "```\ncode\n```\n",
+    "~~~\ncode\n~~~\n",
+    "   ```sh\na | b\n   ```\n",
+    "    code\n",
+])
+def test_code_block_after_a_table_ends_the_table(block):
+    prefix = f"| a | b |\n| --- | --- |\n| 1 | 2 |\n{block}"
+    assert neutralize_github_mentions(f"{prefix}Run `echo @alice | sort` then ask @bob.") == (
+        f"{prefix}Run `echo @alice | sort` then ask @{ZWSP}bob."
+    )
+
+
 @pytest.mark.parametrize("prefix", [
     "<div>\n" + "https://x.com/@a " * 20000,
     "<div>\n<a" + ' ="' * 50000,

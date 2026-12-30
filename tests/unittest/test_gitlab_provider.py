@@ -232,6 +232,13 @@ def test_neutralize_gitlab_mentions_keeps_a_code_span_across_a_soft_break():
     assert _neutralize_gitlab_mentions(text) == expected
 
 
+def test_neutralize_gitlab_mentions_ends_a_table_at_a_fence():
+    text = "| a | b |\n| --- | --- |\n| 1 | 2 |\n```\ncode\n```\nRun `echo @alice | sort` then ask @bob."
+    expected = text.replace("@bob", "@\u200bbob")
+
+    assert _neutralize_gitlab_mentions(text) == expected
+
+
 def test_neutralize_gitlab_mentions_leaves_indented_code_inside_a_list():
     text = "- item\n\n      @literal-code\n@active"
     expected = "- item\n\n      @literal-code\n@\u200bactive"
