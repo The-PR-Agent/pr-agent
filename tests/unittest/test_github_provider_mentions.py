@@ -371,6 +371,7 @@ def test_tag_runs_stay_linear(text):
     "<div\nhref=https://medium.com/@user>",
     "https://x.com/a[b https://medium.com/@user",
     "| a | b |\n|---|---|\n| [ | https://medium.com/@user |",
+    '[<span title="<!--">start</span>](docs) <span title="-->">end</span> https://medium.com/@alice',
 ])
 def test_github_autolinks_keep_their_mentions(text):
     assert neutralize_github_mentions(text) == text
