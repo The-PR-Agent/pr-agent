@@ -1605,3 +1605,72 @@ class TestCodeCommitProvider:
         input = "## PR Feedback\n<details><summary>Code feedback:</summary>\nfile foo\n</summary>\n"
         expect = "## PR Feedback\nCode feedback:\nfile foo\n\n"
         assert CodeCommitProvider._remove_markdown_html(input) == expect
+
+    @pytest.mark.parametrize(
+        "comment, expected",
+        [
+            pytest.param(
+                "<details><summary>Fix</summary>\n```html\n<details>\n<summary>a</summary>\n</details>\n```\n</details>",
+                "Fix\n```html\n<details>\n<summary>a</summary>\n</details>\n```\n",
+                id="backtick-fence",
+            ),
+            pytest.param(
+                "<summary>a</summary>\n~~~\n<summary>\n```\n</summary>\n~~~\n</details>",
+                "a\n~~~\n<summary>\n```\n</summary>\n~~~\n",
+                id="tilde-fence",
+            ),
+            pytest.param(
+                "````md\n```\n<details>\n```\n</details>\n`````\n</details>",
+                "````md\n```\n<details>\n```\n</details>\n`````\n",
+                id="longer-fence",
+            ),
+            pytest.param(
+                "<details>\n```\n<summary>",
+                "\n```\n<summary>",
+                id="unclosed-fence",
+            ),
+            pytest.param(
+                "<details>```\n<summary>\n```</details>\n<summary>b</summary>",
+                "```\n<summary>\n```\nb",
+                id="fences-sharing-a-line-with-tags",
+            ),
+            pytest.param(
+                "```html\n<summary>```</summary>\n<details>\n```\n</details>",
+                "```html\n<summary>```</summary>\n<details>\n```\n",
+                id="tags-around-backticks-in-code",
+            ),
+            pytest.param(
+                "~~~html\n</details>~~~\n<details>\n~~~\n</details>",
+                "~~~html\n</details>~~~\n<details>\n~~~\n",
+                id="tag-before-tildes-in-code",
+            ),
+            pytest.param(
+                "```html\n```<summary>```\n``<details>``\n<details>\n```\n</details>",
+                "```html\n```<summary>```\n``<details>``\n<details>\n```\n",
+                id="tag-between-backticks-in-code",
+            ),
+            pytest.param(
+                "```\r\n<summary>\r\n```\r\n</details>\r\n",
+                "```\r\n<summary>\r\n```\r\n\r\n",
+                id="crlf",
+            ),
+            pytest.param(
+                "```a``` is a code span\n<summary>b</summary>",
+                "```a``` is a code span\nb",
+                id="code-span-is-not-a-fence",
+            ),
+        ],
+    )
+    def test_remove_markdown_html_keeps_tags_in_fenced_code(self, comment, expected):
+        assert CodeCommitProvider._remove_markdown_html(comment) == expected
+
+    def test_add_additional_newlines_does_not_treat_a_code_span_as_a_fence(self):
+        assert CodeCommitProvider._add_additional_newlines("```a``` is code\nb\nc") == "```a``` is code\n\nb\n\nc"
+
+    def test_prepare_comment_body_keeps_doc_comment_tags_in_suggested_code(self):
+        provider = self._make_persistent_provider()
+        suggestion = "```suggestion\n/// <summary>\n/// Adds two numbers.\n/// </summary>\nint Add(int a, int b)\n```"
+
+        prepared = provider._prepare_comment_body(f"<details><summary>Docs</summary>\n{suggestion}\n</details>")
+
+        assert prepared == f"Docs\n\n{suggestion}\n\n"
