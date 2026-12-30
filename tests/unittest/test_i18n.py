@@ -170,6 +170,20 @@ def test_lookup_falls_back_to_english_per_key(catalog_dir, language):
         t("demo.unknown")
 
 
+def test_invalid_string_index_falls_back_to_english(catalog_dir, language):
+    (catalog_dir / "en.toml").write_text('[demo]\ngreeting = "Hello {name}"\n', encoding="utf-8")
+    (catalog_dir / "es.toml").write_text('[demo]\ngreeting = "Hola {name[first]}"\n', encoding="utf-8")
+    language("es")
+    assert t("demo.greeting", name="Ana") == "Hello Ana"
+
+
+def test_invalid_string_index_in_english_still_raises(catalog_dir, language):
+    (catalog_dir / "en.toml").write_text('[demo]\ngreeting = "Hello {name[first]}"\n', encoding="utf-8")
+    language("en")
+    with pytest.raises(TypeError):
+        t("demo.greeting", name="Ana")
+
+
 def test_unreadable_catalog_falls_back_to_english(catalog_dir, language):
     (catalog_dir / "en.toml").write_text('[demo]\ngreeting = "Hello"\n', encoding="utf-8")
     (catalog_dir / "es.toml").write_text('[demo\ngreeting = "Hola"\n', encoding="utf-8")

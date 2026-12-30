@@ -84,7 +84,7 @@ def t(key: str, **values) -> str:
             continue
         try:
             return text.format_map(replacements)
-        except (KeyError, IndexError, ValueError, AttributeError) as e:
+        except (KeyError, IndexError, ValueError, AttributeError, TypeError) as e:
             if locale == DEFAULT_LOCALE:
                 raise
             get_logger().warning(f"Invalid '{key}' text in the '{locale}' catalog; using a fallback: {e}")
