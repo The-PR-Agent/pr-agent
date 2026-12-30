@@ -489,14 +489,14 @@ async def test_polling_loop_rolls_back_validation_ids_when_mark_read_fails(monke
     # Thread IDs are strings even when their digits match numeric comment IDs.
     preexisting_notification = {"id": "100"}
     pr_url = "https://api.github.com/repos/owner/repo/pulls/1"
-    latest_url = "https://api.github.com/repos/owner/repo/issues/comments/100"
+    latest_url = "https://api.github.com/repos/owner/repo/pulls/comments/100"
     notification = {
         "id": "99", "reason": "mention",
         "repository": {"full_name": "owner/repo"},
         "subject": {"type": "PullRequest", "url": pr_url, "latest_comment_url": latest_url},
     }
     comment = {"id": 99, "body": comment_body, "user": {"login": "human"}}
-    latest_comment = {"id": 100, "body": "Other discussion", "user": {"login": "human"}}
+    latest_comment = {"id": 100, "body": "Other discussion", "user": {"login": "human"}, "pull_request_review_id": 42}
     expected_comment_ids = {99, 100} if valid_command else {100}
     large_preexisting_ids = set(range(10_000, 20_000))
     handled_at_validation = []
@@ -597,7 +597,8 @@ async def test_polling_loop_rolls_back_validation_ids_when_mark_read_fails(monke
     assert mark_attempts == 3
     assert len(requests) == 2
     assert "If-Modified-Since" not in requests[1]["headers"]
-    expected_dispatch = [(github_polling.process_comment_sync, (pr_url, expected_request, 99))] if valid_command else []
+    expected_args = (pr_url, expected_request, 99, False)
+    expected_dispatch = [(github_polling.process_comment_sync, expected_args)] if valid_command else []
     assert dispatched == expected_dispatch
     assert large_preexisting_ids <= handled_references[-1]
     assert expected_comment_ids <= handled_references[-1]
@@ -727,7 +728,8 @@ async def test_polling_loop_preserves_queued_work_when_mark_read_fails(workers, 
                         "subject": {
                             "type": "PullRequest", "url": f"{pr_url}/{number}",
                             "latest_comment_url": (
-                                f"https://api.github.com/repos/owner/repo/issues/comments/{100 + number}"
+                                f"https://api.github.com/repos/owner/repo/"
+                                f"{'pulls' if number == 2 else 'issues'}/comments/{100 + number}"
                             ),
                         },
                     }
@@ -737,6 +739,8 @@ async def test_polling_loop_preserves_queued_work_when_mark_read_fails(workers, 
                 self.body = {
                     "id": int(url.rsplit("/", 1)[1]), "body": "@bot /review", "user": {"login": "human"}
                 }
+                if "/pulls/comments/" in url:
+                    self.body["pull_request_review_id"] = 42
             return self
 
         def patch(self, url, **kwargs):
@@ -759,7 +763,7 @@ async def test_polling_loop_preserves_queued_work_when_mark_read_fails(workers, 
         await github_polling.polling_loop()
 
     assert [process.args for process in created] == [
-        (f"{pr_url}/{number}", "/review", 100 + number) for number in (1, 2, 3)
+        (f"{pr_url}/{number}", "/review", 100 + number, number == 2) for number in (1, 2, 3)
     ]
     assert all(process.target is github_polling.process_comment_sync for process in created)
     assert all(process.pid is not None for process in created)

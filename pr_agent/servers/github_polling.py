@@ -211,15 +211,17 @@ def now() -> str:
     now_utc = now_utc.replace("+00:00", "Z")
     return now_utc
 
-async def async_handle_request(pr_url, rest_of_comment, comment_id):
-    agent = PRAgent()
-    return await agent.handle_request(
-        pr_url,
-        rest_of_comment,
-        notify=lambda: get_git_provider_with_context(pr_url).add_eyes_reaction(comment_id)
-    )
+async def async_handle_request(pr_url, rest_of_comment, comment_id, review_comment=False):
+    def notify():
+        provider = get_git_provider_with_context(pr_url)
+        if review_comment and hasattr(provider, "mark_review_comment"):
+            provider.mark_review_comment(comment_id)
+        return provider.add_eyes_reaction(comment_id)
 
-async def _handle_request_and_drain(pr_url, rest_of_comment, comment_id):
+    agent = PRAgent()
+    return await agent.handle_request(pr_url, rest_of_comment, notify=notify)
+
+async def _handle_request_and_drain(pr_url, rest_of_comment, comment_id, review_comment=False):
     """
     Run the request, then flush litellm's deferred callbacks before the loop closes.
 
@@ -228,7 +230,7 @@ async def _handle_request_and_drain(pr_url, rest_of_comment, comment_id):
     completion's callback is dropped.
     """
     try:
-        return await async_handle_request(pr_url, rest_of_comment, comment_id)
+        return await async_handle_request(pr_url, rest_of_comment, comment_id, review_comment)
     finally:
         if litellm_callbacks_registered():
             await drain_litellm_callbacks(
@@ -236,8 +238,8 @@ async def _handle_request_and_drain(pr_url, rest_of_comment, comment_id):
             )
 
 
-def run_handle_request(pr_url, rest_of_comment, comment_id):
-    return asyncio.run(_handle_request_and_drain(pr_url, rest_of_comment, comment_id))
+def run_handle_request(pr_url, rest_of_comment, comment_id, review_comment=False):
+    return asyncio.run(_handle_request_and_drain(pr_url, rest_of_comment, comment_id, review_comment))
 
 
 def _polling_request_settings():
@@ -261,10 +263,10 @@ def _polling_settings_scope():
         yield
 
 
-def process_comment_sync(pr_url, rest_of_comment, comment_id):
+def process_comment_sync(pr_url, rest_of_comment, comment_id, review_comment=False):
     try:
         with _polling_settings_scope():
-            run_handle_request(pr_url, rest_of_comment, comment_id)
+            run_handle_request(pr_url, rest_of_comment, comment_id, review_comment)
     except Exception as e:
         get_logger().error(f"Error processing comment: {e}", artifact={"traceback": traceback.format_exc()})
 
@@ -561,12 +563,15 @@ async def polling_loop():
                                 _, handled_ids, comment, comment_body, pr_url, user_tag = output
                                 rest_of_comment = comment_body.split(user_tag, 1)[1].strip()
                                 comment_id = comment['id']
+                                review_comment = 'pull_request_review_id' in comment
 
                                 # Add to the task queue
                                 get_logger().info(
                                     f"Adding comment processing to task queue for PR, {pr_url},"
                                     f" comment_body: {comment.get('body', comment_body)}")
-                                task_queue.append((process_comment_sync, (pr_url, rest_of_comment, comment_id)))
+                                task_queue.append((process_comment_sync, (
+                                    pr_url, rest_of_comment, comment_id, review_comment,
+                                )))
                                 get_logger().info(f"Queued comment processing for PR: {pr_url}")
                             else:
                                 get_logger().debug("Skipping comment processing for PR")

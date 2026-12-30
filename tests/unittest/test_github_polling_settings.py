@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from pr_agent.config_loader import get_settings, global_settings
+from pr_agent.git_providers.github_provider import GithubProvider
 from pr_agent.servers import github_polling
 
 
@@ -27,7 +28,7 @@ def test_process_comment_sync_scopes_settings_per_comment():
 
     # Patch one level below run_handle_request so the real asyncio.run path
     # executes and the test pins that the contextvar survives it.
-    async def fake_async_handle_request(pr_url, rest_of_comment, comment_id):
+    async def fake_async_handle_request(pr_url, rest_of_comment, comment_id, review_comment):
         settings = get_settings()
         captured["settings"] = settings
         captured["publish_progress"] = settings.get("CONFIG.PUBLISH_OUTPUT_PROGRESS")
@@ -54,7 +55,7 @@ def test_consecutive_comments_do_not_share_state():
     tickets_before = global_settings.get("related_tickets", None)
     seen = []
 
-    async def fake_async_handle_request(pr_url, rest_of_comment, comment_id):
+    async def fake_async_handle_request(pr_url, rest_of_comment, comment_id, review_comment):
         settings = get_settings()
         seen.append(settings.get("related_tickets", None))
         settings.set("related_tickets", [{"ticket_id": 1, "pr": pr_url}])
@@ -99,8 +100,14 @@ def test_cancellation_does_not_pin_settings_on_the_calling_context():
     assert get_settings() is settings_before
 
 
-def test_sync_polling_gets_provider_only_when_notifying():
-    provider = MagicMock()
+@pytest.mark.parametrize(("review_comment", "endpoint"), [(True, "pulls"), (False, "issues")])
+def test_sync_polling_gets_provider_only_when_notifying(review_comment, endpoint):
+    provider = GithubProvider.__new__(GithubProvider)
+    provider.repo = "owner/repo"
+    provider.base_url = "https://api.github.com"
+    provider.pr = MagicMock()
+    post = provider.pr._requester.requestJsonAndCheck
+    post.return_value = {}, {"id": 17}
     agent = MagicMock()
 
     async def handle(pr_url, command, notify):
@@ -115,10 +122,12 @@ def test_sync_polling_gets_provider_only_when_notifying():
         patch.object(github_polling, "PRAgent", return_value=agent),
         patch.object(github_polling, "litellm_callbacks_registered", return_value=False),
     ):
-        github_polling.process_comment_sync("https://example/pr/6", "/review", 6)
+        github_polling.process_comment_sync("https://example/pr/6", "/review", 6, review_comment)
 
     getter.assert_called_once_with("https://example/pr/6")
-    provider.add_eyes_reaction.assert_called_once_with(6)
+    post.assert_called_once_with(
+        "POST", f"https://api.github.com/repos/owner/repo/{endpoint}/comments/6/reactions", input={"content": "eyes"}
+    )
 
 
 @pytest.mark.parametrize("base_url, expected", [
