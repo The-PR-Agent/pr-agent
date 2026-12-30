@@ -31,6 +31,7 @@ from pr_agent.git_providers.git_provider import (
     GitProvider,
     IncompleteProviderPullRequestFilesError,
     IncrementalPR,
+    InvalidProviderTargetError,
     cache_languages,
     redact_credentials,
 )
@@ -395,7 +396,10 @@ class GiteaProvider(GitProvider):
         so an instance served under a subpath (``https://host/gitea/owner/repo/pulls/1``)
         parses like a root install, then strip the ``/api/v1/repos`` API prefix.
         """
-        path = urlparse(url).path
+        try:
+            path = urlparse(url).path
+        except ValueError:
+            raise InvalidProviderTargetError("The provided URL is not a valid Gitea URL") from None
         for base_url in (get_settings().get("GITEA.URL", ""), get_settings().get("GITEA.WEB_URL", "")):
             base_path = urlparse(base_url or "").path.rstrip("/")
             if base_path and path.startswith(base_path + "/"):
@@ -406,13 +410,13 @@ class GiteaProvider(GitProvider):
 
     def _parse_pr_url(self, pr_url: str) -> tuple[str, str, int]:
         path_parts = self._url_path_parts(pr_url)
-        if len(path_parts) < 4 or path_parts[2] != 'pulls':
-            raise ValueError("The provided URL does not appear to be a Gitea PR URL")
+        if len(path_parts) < 4 or path_parts[2] != 'pulls' or not all(path_parts[:2]):
+            raise InvalidProviderTargetError("The provided URL does not appear to be a Gitea PR URL")
 
         try:
             pr_number = int(path_parts[3])
-        except ValueError as e:
-            raise ValueError("Unable to convert PR number to integer") from e
+        except ValueError:
+            raise InvalidProviderTargetError("Unable to convert PR number to integer") from None
 
         owner = path_parts[0]
         repo = path_parts[1]
@@ -421,13 +425,13 @@ class GiteaProvider(GitProvider):
 
     def _parse_issue_url(self, issue_url: str) -> tuple[str, str, int]:
         path_parts = self._url_path_parts(issue_url)
-        if len(path_parts) < 4 or path_parts[2] != 'issues':
-            raise ValueError("The provided URL does not appear to be a Gitea issue URL")
+        if len(path_parts) < 4 or path_parts[2] != 'issues' or not all(path_parts[:2]):
+            raise InvalidProviderTargetError("The provided URL does not appear to be a Gitea issue URL")
 
         try:
             issue_number = int(path_parts[3])
-        except ValueError as e:
-            raise ValueError("Unable to convert issue number to integer") from e
+        except ValueError:
+            raise InvalidProviderTargetError("Unable to convert issue number to integer") from None
 
         owner = path_parts[0]
         repo = path_parts[1]
@@ -436,29 +440,13 @@ class GiteaProvider(GitProvider):
 
     def __set_repo_and_owner_from_pr(self):
         """Extract owner and repo from the PR URL"""
-        try:
-            owner, repo, pr_number = self._parse_pr_url(self.pr_url)
-            self.owner = owner
-            self.repo = repo
-            self.pr_number = pr_number
-            self.logger.info(f"Owner: {self.owner}, Repo: {self.repo}, PR Number: {self.pr_number}")
-        except ValueError as e:
-            self.logger.error(f"Error parsing PR URL: {str(e)}")
-        except Exception as e:
-            self.logger.error(f"Unexpected error: {str(e)}")
+        self.owner, self.repo, self.pr_number = self._parse_pr_url(self.pr_url)
+        self.logger.info(f"Owner: {self.owner}, Repo: {self.repo}, PR Number: {self.pr_number}")
 
     def __set_repo_and_owner_from_issue(self):
         """Extract owner and repo from the issue URL"""
-        try:
-            owner, repo, issue_number = self._parse_issue_url(self.issue_url)
-            self.owner = owner
-            self.repo = repo
-            self.issue_number = issue_number
-            self.logger.info(f"Owner: {self.owner}, Repo: {self.repo}, Issue Number: {self.issue_number}")
-        except ValueError as e:
-            self.logger.error(f"Error parsing issue URL: {str(e)}")
-        except Exception as e:
-            self.logger.error(f"Unexpected error: {str(e)}")
+        self.owner, self.repo, self.issue_number = self._parse_issue_url(self.issue_url)
+        self.logger.info(f"Owner: {self.owner}, Repo: {self.repo}, Issue Number: {self.issue_number}")
 
     def get_pr_url(self) -> str:
         # Gitea sets url and html_url identically on the PR payload (the

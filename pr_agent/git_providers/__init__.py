@@ -6,7 +6,7 @@ from importlib import import_module
 from starlette_context import context
 
 from pr_agent.config_loader import get_settings
-from pr_agent.git_providers.git_provider import GitProvider
+from pr_agent.git_providers.git_provider import GitProvider, InvalidProviderTargetError
 
 _BUILTIN_GIT_PROVIDERS: dict[str, tuple[str, str]] = {
     "github": ("pr_agent.git_providers.github_provider", "GithubProvider"),
@@ -179,6 +179,9 @@ def get_git_provider_with_context(pr_url) -> GitProvider:
             if is_context_env:
                 context["git_provider"] = {pr_url: git_provider}
             return git_provider
+        except InvalidProviderTargetError:
+            # Its diagnostic is safe to expose without the original target URL.
+            raise
         except ImportError as e:
             raise ValueError(f"Failed to get git provider for {pr_url}: {e}") from e
         except Exception as e:
