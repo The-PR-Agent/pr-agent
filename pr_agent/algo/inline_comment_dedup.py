@@ -61,6 +61,8 @@ _LEAD_RE = re.compile(r"^\*\*Suggestion:\*\*\s*", re.IGNORECASE)
 _TAG_RE = re.compile(r"\[[^\]]+?,\s*importance:\s*\d+\]", re.IGNORECASE)
 _WS_RE = re.compile(r"\s+")
 _DIFF_OPEN_RE = re.compile(r"^ {0,3}(`{3,})diff[^\n]*\n", re.MULTILINE)
+# A run of backticks with another backtick later in the line is inline code, not a fence.
+_FENCE_LINE_RE = re.compile(r"^ {0,3}(`{3,}(?=[^`\n]*$)|~{3,})(.*)$", re.MULTILINE)
 
 
 def has_marker(body: str) -> bool:
@@ -83,13 +85,48 @@ def marker_fingerprints(body: str) -> set:
     return found
 
 
+def _split_code_blocks(body: str) -> Iterator[tuple[str, bool]]:
+    """Yield the consecutive parts of *body* with whether each one is a closed fenced code block.
+
+    A fence that is never closed starts no block: a clipped body can end inside
+    one, and the markers appended after it are still markers."""
+    fences = [(m.start(), m.end(), m.group(1), m.group(2).strip()) for m in _FENCE_LINE_RE.finditer(body)]
+    unclosed = {}  # shortest fence of each character that nothing below closes
+    position = 0
+    index = 0
+    while index < len(fences):
+        start, _, fence, _ = fences[index]
+        index += 1
+        if len(fence) >= unclosed.get(fence[0], len(fence) + 1):
+            continue
+        closer = next((i for i in range(index, len(fences))
+                       if fences[i][2].startswith(fence) and not fences[i][3]), None)
+        if closer is None:
+            unclosed[fence[0]] = len(fence)
+            continue
+        end = fences[closer][1]
+        yield body[position:start], False
+        yield body[start:end], True
+        position = end
+        index = closer + 1
+    yield body[position:], False
+
+
+def _text_outside_code_blocks(body: str) -> str:
+    return "\n".join(text for text, is_code in _split_code_blocks(body) if not is_code)
+
+
 def _strip_markers(body: str) -> str:
     """Remove embedded dedup markers so a pre-marked body fingerprints the
-    same as its original (markers are appended after marking)."""
-    body = BODY_MARKER_RE.sub("", body or "")
-    body = CODE_MARKER_RE.sub("", body)
-    body = KEY_ISSUE_LOCATION_MARKER_RE.sub("", body)
-    return body
+    same as its original (markers are appended after marking). Marker text
+    inside a code block is part of that code and stays."""
+    parts = []
+    for text, is_code in _split_code_blocks(body or ""):
+        if not is_code:
+            for marker_re in _MARKER_RES:
+                text = marker_re.sub("", text)
+        parts.append(text)
+    return "".join(parts)
 
 
 def strip_markers(body: str) -> str:
@@ -139,7 +176,7 @@ def code_fingerprint(relevant_file: str, target_line_no, body: str) -> str | Non
 
 
 def extract_suggestion_code(body: str) -> str | None:
-    body = _strip_markers(body)
+    body = body or ""
     block = next(iter_suggestion_blocks(body), None)
     if block is not None and block[2] is not None:
         return block[2].strip("\n")
@@ -201,10 +238,12 @@ def body_with_markers(body: str, body_fp: str, code_fp: str | None,
 
 def body_with_carried_markers(body: str, source: str, max_chars: int | None = None) -> str:
     """Append the markers of *source* that *body* lacks, so a rewritten comment stays recognisable."""
+    source_text = _text_outside_code_blocks(source or "")
+    body_text = _text_outside_code_blocks(body)
     found = []
     for marker_re in _MARKER_RES:
-        for match in marker_re.finditer(source or ""):
-            if match.group(0) not in body and match.group(0) not in found:
+        for match in marker_re.finditer(source_text):
+            if match.group(0) not in body_text and match.group(0) not in found:
                 found.append(match.group(0))
     return _append_markers(body, "\n".join(found), max_chars) if found else body
 
