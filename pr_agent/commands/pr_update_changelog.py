@@ -7,6 +7,7 @@ from functools import partial
 from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
 from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
 from pr_agent.algo.code_fence import strip_wrapping_code_fence
+from pr_agent.algo.git_patch_processing import split_diff_lines
 from pr_agent.algo.pr_processing import (
     OUTPUT_BUFFER_TOKENS_HARD_THRESHOLD,
     OUTPUT_BUFFER_TOKENS_SOFT_THRESHOLD,
@@ -365,12 +366,14 @@ class PRUpdateChangelog:
             if self.git_provider.supports_changelog_update_review():
                 if written_commit is None:
                     raise ValueError("The changelog write did not return a commit for review")
+                end_line = max(1, len(split_diff_lines(answer)))
                 d = dict(
                     body=f"{self.changelog_path} update",
                     path=self.changelog_path,
-                    line=max(2, len(answer.splitlines())),
-                    start_line=1,
+                    line=end_line,
                 )
+                if end_line > 1:
+                    d["start_line"] = 1
                 self.git_provider.pr.create_review(commit=written_commit, event="COMMENT", comments=[d])
         except Exception:
             # we can't create a review for some reason, let's just publish a comment

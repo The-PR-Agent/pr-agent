@@ -775,8 +775,13 @@ class TestPRUpdateChangelog:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("changelog_path", ["CHANGELOG.md", "docs/HISTORY.md"])
+    @pytest.mark.parametrize(("answer", "anchor"), [
+        ("Fix the install command", {"line": 1}),
+        ("First line\nSecond line", {"start_line": 1, "line": 2}),
+        ("First\u2028entry\nSecond line", {"start_line": 1, "line": 2}),
+    ])
     async def test_push_changelog_update_creates_review_when_supported(
-        self, changelog_command, mock_git_provider, changelog_path
+        self, changelog_command, mock_git_provider, changelog_path, answer, anchor
     ):
         """When supported, pushing the changelog creates a PR review on the committed changes."""
         changelog_command.changelog_path = changelog_path
@@ -785,8 +790,7 @@ class TestPRUpdateChangelog:
         mock_git_provider.supports_changelog_update_review.return_value = True
         mock_git_provider.pr.get_commits.return_value = ["commit-123"]
         mock_git_provider.pr.create_review = MagicMock()
-        new_content = "# Updated changelog content"
-        answer = "Line 1\nLine 2"
+        new_content = answer
 
         with patch("pr_agent.commands.pr_update_changelog.get_settings") as mock_settings, patch(
             "pr_agent.commands.pr_update_changelog.asyncio.sleep", new_callable=AsyncMock
@@ -809,8 +813,7 @@ class TestPRUpdateChangelog:
                     dict(
                         body=f"{changelog_path} update",
                         path=changelog_path,
-                        line=2,
-                        start_line=1,
+                        **anchor,
                     )
                 ],
             )
