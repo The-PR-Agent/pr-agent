@@ -15,6 +15,7 @@ from urllib3.exceptions import ProxyError as Urllib3ProxyError
 
 import pr_agent.git_providers as providers
 from pr_agent.algo import inline_comment_dedup as dedup
+from pr_agent.algo.utils import get_suggestion_fence
 from pr_agent.git_providers.gitlab_provider import GitLabProvider
 
 
@@ -151,6 +152,27 @@ def test_flag_off_posts_live_discussions_and_skips_bulk_publish():
     assert p.mr.discussions.create.call_count == 1
     p.mr.draft_notes.create.assert_not_called()
     p.mr.draft_notes.bulk_publish.assert_not_called()
+
+
+@pytest.mark.parametrize(("info", "code", "end_line", "expected_info"), [
+    ("suggestion", "x = 2", 2, "suggestion:-0+0"),
+    ("suggestion", "```suggestion\nx = 2\n```", 3, "suggestion:-0+1"),
+    ("text fix", "```suggestion\nx = 2\n```", 3, "text fix"),
+])
+def test_range_applies_only_to_the_suggestion_opener(info, code, end_line, expected_info):
+    provider = _gl_provider()
+    fence = get_suggestion_fence(code)
+    header = "**Suggestion:** fix it\n"
+    rest = f"\n{code}\n{fence}\n\n<!-- marker -->"
+    suggestion = _suggestion(body=f"{header}{fence}{info}{rest}", improved_code=code, relevant_lines_end=end_line)
+    settings = _settings()
+    try:
+        assert provider.publish_code_suggestions([suggestion]) is True
+    finally:
+        settings.stop()
+
+    posted_body = provider.mr.discussions.create.call_args.args[0]["body"]
+    assert posted_body == f"{header}{fence}{expected_info}{rest}"
 
 
 def test_context_line_suggestion_sends_both_gitlab_line_numbers():
