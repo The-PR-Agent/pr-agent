@@ -23,6 +23,14 @@ lifecycle_reappeared = "- ↩️ Aiemman korjauksen jälkeen uudelleen ilmenneet
 lifecycle_still_open = "- ⏳ Edelleen avoimet havainnot: {count}"
 lifecycle_new = "- ✚ Tässä suorituksessa löydetyt uudet havainnot: {count}"
 
+[describe]
+progress = "Valmistellaan PR-kuvausta..."
+finished = "PR-kuvauksen luonti on päättynyt."
+update_failed = "PR-kuvauksen päivittäminen epäonnistui"
+description_link = "PR-kuvaus"
+updated = "{link} päivitetty uusimpaan commitiin {commit} asti"
+updated_until_commit = "Kuvaus päivitetty commitiin {commit} asti"
+
 [improve]
 alias_notice = "/improve on yhdistetty /review-komentoon ja poistetaan seuraavassa versiossa."
 merge_notice = "/improve yhdistetään komentoon /review seuraavassa versiossa."

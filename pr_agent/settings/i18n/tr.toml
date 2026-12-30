@@ -23,6 +23,14 @@ lifecycle_reappeared = "- ↩️ Önceki bir düzeltmeden sonra yeniden ortaya �
 lifecycle_still_open = "- ⏳ Hâlâ açık olan: {count}"
 lifecycle_new = "- ✚ Bu çalıştırmada yeni bulunan: {count}"
 
+[describe]
+progress = "PR açıklaması hazırlanıyor..."
+finished = "PR açıklaması oluşturma işlemi sona erdi."
+update_failed = "PR açıklaması güncellenemedi"
+description_link = "PR açıklaması"
+updated = "{link} en son commit'e kadar güncellendi {commit}"
+updated_until_commit = "Açıklama {commit} commit'ine kadar güncellendi"
+
 [improve]
 alias_notice = "/improve, /review ile birleştirildi ve sonraki sürümde kaldırılacak."
 merge_notice = "/improve, sonraki sürümde /review ile birleştirilecek."

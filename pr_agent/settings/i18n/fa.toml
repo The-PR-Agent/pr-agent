@@ -23,6 +23,14 @@ lifecycle_reappeared = "- ↩️ یافته‌های دوباره مشاهده�
 lifecycle_still_open = "- ⏳ یافته‌های همچنان باز: {count}"
 lifecycle_new = "- ✚ یافته‌های جدید در این اجرا: {count}"
 
+[describe]
+progress = "در حال آماده‌سازی توضیح درخواست ادغام..."
+finished = "ایجاد توضیح درخواست ادغام به پایان رسید."
+update_failed = "به‌روزرسانی توضیح درخواست ادغام ناموفق بود"
+description_link = "توضیح درخواست ادغام"
+updated = "{link} تا آخرین commit {commit} به‌روز شد"
+updated_until_commit = "توضیح تا commit {commit} به‌روز شد"
+
 [improve]
 alias_notice = "/improve در /review ادغام شده است و در نسخهٔ بعدی حذف خواهد شد."
 merge_notice = "در نسخهٔ بعدی، /improve در /review ادغام خواهد شد."

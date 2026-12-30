@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from pr_agent.algo import i18n
-from pr_agent.algo.comment_identity import PRReviewIdentity, render_hidden_marker
+from pr_agent.algo.comment_identity import PRDescriptionIdentity, PRReviewIdentity, render_hidden_marker
 from pr_agent.algo.i18n import locale_chain, t
 from pr_agent.algo.review_finding_state import append_review_state, parse_review_state, reconcile_review_findings
 from pr_agent.algo.run_details import init_run_details, record_ai_call, record_model_used
@@ -315,9 +315,12 @@ def test_persistent_update_header_is_translated_within_the_reserved_budget(langu
     assert reviewer._review_comment_max_chars() == 1000 - len(f"\n\n{header}") - len(marker) - 2
 
 
-def test_codecommit_persistent_header_is_translated(language):
+@pytest.mark.parametrize(("command", "marker", "header", "status"), [
+    ("review", PRReviewIdentity.REGULAR.value, "## Guía", "Revisión actualizada hasta el commit abc123"),
+    ("describe", PRDescriptionIdentity.PERSISTENT.value, "## Title", "Descripción actualizada hasta el commit abc123"),
+])
+def test_codecommit_persistent_header_is_translated(language, command, marker, header, status):
     language("es-AR")
-    marker = PRReviewIdentity.REGULAR.value
     body = CodeCommitProvider._persistent_body_for_target(
-        f"## Guía\n\n{marker}\n\nbody", True, "review", marker, {"source_commit": "abc123"})
-    assert f"{marker}\n\n#### (Revisión actualizada hasta el commit abc123)\n" in body
+        f"{header}\n\n{marker}\n\nbody", True, command, marker, {"source_commit": "abc123"})
+    assert f"{marker}\n\n#### ({status})\n" in body

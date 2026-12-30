@@ -23,6 +23,7 @@ from tests.unittest._settings_helpers import (
 
 _TRACKED_SETTINGS = (
     "config.publish_output",
+    "config.response_language",
     "config.is_auto_command",
     "config.propagate_command_errors",
     "pr_description.enable_help_comment",
@@ -296,6 +297,7 @@ def published_description(monkeypatch):
         monkeypatch.setattr(pr_description_module, "retry_with_fallback_models", AsyncMock())
         _configure_published_run()
         settings = get_settings()
+        settings.config.response_language = "en-US"
         settings.pr_description.enable_help_comment = False
         settings.pr_description.enable_help_text = False
         settings.pr_description.enable_semantic_files_types = False
@@ -310,11 +312,40 @@ def published_description(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("language", "progress", "finished", "notice"), [
+    (
+        "en-US", "Preparing PR description...", "PR description generation finished.",
+        "**[PR Description](https://example.test/pull/1)** updated to latest commit "
+        "(https://example.test/commit/123)",
+    ),
+    (
+        "zh-Hant", "正在準備 PR 描述...", "PR 描述產生作業已結束。",
+        "**[PR 描述](https://example.test/pull/1)** 已更新至最新 commit (https://example.test/commit/123)",
+    ),
+])
+async def test_run_localizes_description_status_comments(published_description, language, progress, finished, notice):
+    description, provider, progress_comment = published_description
+    get_settings().config.response_language = language
+
+    assert await description.run() == ""
+
+    assert provider.publish_comment.call_args_list == [call(progress, is_temporary=True), call(notice)]
+    provider.edit_comment.assert_called_once_with(progress_comment, finished)
+    provider.remove_comment.assert_called_once_with(progress_comment)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("propagate_command_errors", [False, True])
-async def test_run_reports_description_publication_failure(published_description, propagate_command_errors):
+@pytest.mark.parametrize(("language", "notice"), [
+    ("en-US", "Failed to update PR description"),
+    ("zh-TW", "無法更新 PR 描述"),
+])
+async def test_run_reports_description_publication_failure(published_description, propagate_command_errors, language,
+                                                          notice):
     description, provider, progress_comment = published_description
     provider.publish_description.side_effect = RuntimeError("permission denied")
     get_settings().config.propagate_command_errors = propagate_command_errors
+    get_settings().config.response_language = language
 
     if propagate_command_errors:
         with pytest.raises(RuntimeError, match="permission denied"):
@@ -324,7 +355,7 @@ async def test_run_reports_description_publication_failure(published_description
 
     provider.publish_description.assert_called_once()
     assert command_failed()
-    provider.publish_command_failure.assert_called_once_with("describe", "Failed to update PR description")
+    provider.publish_command_failure.assert_called_once_with("describe", notice)
     provider.get_latest_commit_url.assert_not_called()
     provider.remove_comment.assert_called_once_with(progress_comment)
 

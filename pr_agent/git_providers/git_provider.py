@@ -58,6 +58,8 @@ def format_persistent_update_header(name: str, commit: str) -> str:
     """Return the `#### (... updated until commit ...)` line placed after a persistent comment's identity."""
     if name == "review":
         text = t("review.updated_until_commit", commit=commit)
+    elif name == "describe":
+        text = t("describe.updated_until_commit", commit=commit)
     else:
         text = f"{name.capitalize()} updated until commit {commit}"
     return f"#### ({text})\n"

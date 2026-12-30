@@ -23,6 +23,14 @@ lifecycle_reappeared = "- ↩️ Liczba uwag, które pojawiły się ponownie po 
 lifecycle_still_open = "- ⏳ Liczba nadal otwartych uwag: {count}"
 lifecycle_new = "- ✚ Liczba nowych uwag w tym uruchomieniu: {count}"
 
+[describe]
+progress = "Przygotowywanie opisu PR..."
+finished = "Zakończono tworzenie opisu PR."
+update_failed = "Nie udało się zaktualizować opisu PR"
+description_link = "Opis PR"
+updated = "{link} zaktualizowany do najnowszego commita {commit}"
+updated_until_commit = "Opis zaktualizowany do commita {commit}"
+
 [improve]
 alias_notice = "/improve został połączony z /review i zostanie usunięty w następnej wersji."
 merge_notice = "W następnej wersji /improve zostanie połączone z /review."

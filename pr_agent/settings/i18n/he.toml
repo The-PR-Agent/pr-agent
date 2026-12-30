@@ -23,6 +23,14 @@ lifecycle_reappeared = "- ↩️ ממצאים שהופיעו שוב לאחר ת�
 lifecycle_still_open = "- ⏳ ממצאים שעדיין פתוחים: {count}"
 lifecycle_new = "- ✚ ממצאים חדשים שהתגלו בהרצה זו: {count}"
 
+[describe]
+progress = "תיאור בקשת המשיכה בהכנה..."
+finished = "יצירת תיאור בקשת המשיכה הסתיימה."
+update_failed = "לא ניתן לעדכן את תיאור בקשת המשיכה"
+description_link = "תיאור בקשת המשיכה"
+updated = "{link} עודכן עד ל־commit האחרון {commit}"
+updated_until_commit = "התיאור עודכן עד ל־commit {commit}"
+
 [improve]
 alias_notice = "הפקודה /improve מוזגה לתוך /review ותוסר בגרסה הבאה."
 merge_notice = "בגרסה הבאה, /improve ימוזג לתוך /review."

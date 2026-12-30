@@ -23,6 +23,14 @@ lifecycle_reappeared = "- ↩️ 此前修复后再次出现 {count} 项：{item
 lifecycle_still_open = "- ⏳ 仍未解决：{count} 项"
 lifecycle_new = "- ✚ 本次新发现：{count} 项"
 
+[describe]
+progress = "正在准备 PR 描述..."
+finished = "PR 描述生成流程已结束。"
+update_failed = "无法更新 PR 描述"
+description_link = "PR 描述"
+updated = "{link} 已更新至最新提交 {commit}"
+updated_until_commit = "描述已更新至提交 {commit}"
+
 [improve]
 alias_notice = "/improve 已合并到 /review，并将在下一个版本中移除。"
 merge_notice = "/improve 将在下一个版本中并入 /review。"

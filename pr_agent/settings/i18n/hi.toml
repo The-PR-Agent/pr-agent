@@ -23,6 +23,14 @@ lifecycle_reappeared = "- ↩️ पहले सुधार के बाद �
 lifecycle_still_open = "- ⏳ अब भी खुले निष्कर्षों की संख्या: {count}"
 lifecycle_new = "- ✚ इस बार मिले नए निष्कर्षों की संख्या: {count}"
 
+[describe]
+progress = "पुल रिक्वेस्ट का विवरण तैयार किया जा रहा है..."
+finished = "पुल रिक्वेस्ट का विवरण तैयार करने की प्रक्रिया समाप्त हुई।"
+update_failed = "पुल रिक्वेस्ट का विवरण अपडेट नहीं हो सका"
+description_link = "पुल रिक्वेस्ट का विवरण"
+updated = "{link} नवीनतम commit {commit} तक अपडेट किया गया"
+updated_until_commit = "विवरण commit {commit} तक अपडेट किया गया"
+
 [improve]
 alias_notice = "/improve को /review में मिला दिया गया है और अगले संस्करण में हटा दिया जाएगा।"
 merge_notice = "/improve अगले संस्करण में /review में मिला दिया जाएगा।"
