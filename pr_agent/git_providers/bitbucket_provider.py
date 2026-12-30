@@ -603,6 +603,23 @@ class BitbucketProvider(GitProvider):
             get_logger().warning(f"Failed to get head SHA, error: {e}")
             return ""
 
+    def get_pr_url(self) -> str:
+        pr_url = getattr(self, "pr_url", "") or ""
+        if not isinstance(pr_url, str) or not pr_url:
+            return ""
+        parsed_url = urlparse(pr_url)
+        workspace_slug = getattr(self, "workspace_slug", None)
+        repo_slug = getattr(self, "repo_slug", None)
+        pr_num = getattr(self, "pr_num", None)
+        if not (workspace_slug and repo_slug and pr_num is not None):
+            try:
+                workspace_slug, repo_slug, pr_num = self._parse_pr_url(pr_url)
+            except ValueError:
+                return pr_url
+        if parsed_url.scheme and parsed_url.netloc and workspace_slug and repo_slug and pr_num is not None:
+            return f"{parsed_url.scheme}://{parsed_url.netloc}/{workspace_slug}/{repo_slug}/pull-requests/{pr_num}"
+        return pr_url
+
     def get_pr_identity(self) -> dict:
         repo = "/".join(
             str(part) for part in (self.workspace_slug, self.repo_slug) if part
@@ -742,11 +759,7 @@ class BitbucketProvider(GitProvider):
 
     def get_line_link(self, relevant_file: str, relevant_line_start: int, relevant_line_end: int = None) -> str:
         # Build on the canonical PR URL: _parse_pr_url also accepts a trailing slash and text after the PR number.
-        parsed_url = urlparse(self.pr_url)
-        pr_web_url = (
-            f"{parsed_url.scheme}://{parsed_url.netloc}/{self.workspace_slug}/{self.repo_slug}"
-            f"/pull-requests/{self.pr_num}"
-        )
+        pr_web_url = self.get_pr_url()
         relevant_file = quote(relevant_file, safe="/")
         if relevant_line_start == -1:
             link = f"{pr_web_url}/#L{relevant_file}"

@@ -1605,3 +1605,38 @@ class TestCodeCommitProvider:
         input = "## PR Feedback\n<details><summary>Code feedback:</summary>\nfile foo\n</summary>\n"
         expect = "## PR Feedback\nCode feedback:\nfile foo\n\n"
         assert CodeCommitProvider._remove_markdown_html(input) == expect
+
+    def test_get_pr_url_returns_empty_when_uninitialized(self):
+        assert CodeCommitProvider.__new__(CodeCommitProvider).get_pr_url() == ""
+
+    @pytest.mark.parametrize(
+        "suffix",
+        [
+            "",
+            "/",
+            "/changes",
+            "/activity",
+            "/commits",
+            "?region=us-east-1",
+            "#comment-1",
+            "/changes?region=us-east-1#x",
+        ],
+    )
+    @pytest.mark.parametrize("populated", [True, False])
+    def test_get_pr_url_and_comment_url_strip_browser_suffixes(self, suffix, populated):
+        expected = (
+            "https://us-east-1.console.aws.amazon.com"
+            "/codesuite/codecommit/repositories/my_test_repo/pull-requests/321"
+        )
+        provider = CodeCommitProvider.__new__(CodeCommitProvider)
+        provider.pr_url = expected + suffix
+        provider.pr = None
+        if populated:
+            provider.repo_name, provider.pr_num = provider._parse_pr_url(provider.pr_url)
+        else:
+            provider.repo_name = None
+            provider.pr_num = None
+
+        assert provider.get_pr_url() == expected
+        assert provider.get_comment_url(None) == expected
+        assert provider.get_pr_identity()["url"] == expected

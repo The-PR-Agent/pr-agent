@@ -1830,6 +1830,39 @@ class GitLabProvider(GitProvider):
             get_logger().exception(f"Could not publish merge recommendation status: {e}")
             return False
 
+    def get_pr_url(self) -> str:
+        mr_web_url = getattr(getattr(self, "mr", None), "web_url", None)
+        if isinstance(mr_web_url, str) and mr_web_url.rstrip("/"):
+            return mr_web_url.rstrip("/")
+        if (
+            getattr(self, "id_project", None)
+            and getattr(self, "id_mr", None) is not None
+            and isinstance(getattr(getattr(self, "gl", None), "url", None), str)
+            and self.gl.url
+        ):
+            project_path = str(self.id_project)
+            if project_path.isascii() and project_path.isdigit():
+                project_path = f"projects/{project_path}"
+            return f"{self.gl.url.rstrip('/')}/{project_path}/-/merge_requests/{self.id_mr}"
+        pr_url = getattr(self, "pr_url", "") or ""
+        if not isinstance(pr_url, str) or not pr_url:
+            return ""
+        parsed = urlparse(pr_url)
+        path_parts = [part for part in parsed.path.split("/") if part]
+        resource_index = self._url_resource_index(path_parts)
+        if (
+            parsed.scheme
+            and parsed.netloc
+            and resource_index is not None
+            and path_parts[resource_index] == "merge_requests"
+            and len(path_parts) > resource_index + 1
+            and path_parts[resource_index + 1].isascii()
+            and path_parts[resource_index + 1].isdigit()
+        ):
+            canonical_path = "/" + "/".join(path_parts[:resource_index + 2])
+            return parsed._replace(path=canonical_path, params="", query="", fragment="").geturl()
+        return pr_url
+
     def get_pr_identity(self) -> dict:
         repo = getattr(self, "id_project", None)
         repo = repo if isinstance(repo, str) else ("" if repo is None else str(repo))
@@ -1838,7 +1871,7 @@ class GitLabProvider(GitProvider):
             if isinstance(project_path, str) and project_path:
                 repo = project_path
         return {
-            "url": getattr(self.mr, "web_url", None) or self.get_pr_url() or "",
+            "url": self.get_pr_url() or "",
             "provider": "gitlab",
             "repo": repo,
             "number": self.id_mr if self.id_mr is not None else "",

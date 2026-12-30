@@ -3418,3 +3418,63 @@ def test_server_get_canonical_url_parts_keeps_dot_git_inside_repo_name():
         "https://bitbucket.example.com/projects/PROJ/repos/site.github.io/browse",
         "?at=refs%2Fheads%2Fmain",
     )
+
+
+def test_bitbucket_get_pr_url_returns_empty_when_uninitialized():
+    assert BitbucketProvider.__new__(BitbucketProvider).get_pr_url() == ""
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    ["", "/", "/diff", "/commits", "?tab=files", "#comment-7", "/diff?tab=files#comment-7"],
+)
+@pytest.mark.parametrize("populated", [True, False])
+def test_bitbucket_get_pr_url_strips_browser_suffixes(suffix, populated):
+    expected = "https://bitbucket.org/WORKSPACE_XYZ/MY_TEST_REPO/pull-requests/321"
+    provider = BitbucketProvider.__new__(BitbucketProvider)
+    provider.pr_url = expected + suffix
+    provider.pr = None
+    if populated:
+        provider.workspace_slug, provider.repo_slug, provider.pr_num = provider._parse_pr_url(provider.pr_url)
+    else:
+        provider.workspace_slug = None
+        provider.repo_slug = None
+        provider.pr_num = None
+
+    assert provider.get_pr_url() == expected
+    assert provider.get_pr_identity()["url"] == expected
+    if populated:
+        assert provider.get_line_link("src/a b.py", 12) == f"{expected}/#Lsrc/a%20b.pyT12"
+
+
+def test_bitbucket_server_get_pr_url_returns_empty_when_uninitialized():
+    assert BitbucketServerProvider.__new__(BitbucketServerProvider).get_pr_url() == ""
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://git.example.com/projects/PROJ/repos/repo/pull-requests/7",
+        "https://git.example.com/users/alice/repos/repo/pull-requests/7",
+        "https://git.example.com/bitbucket/projects/PROJ/repos/repo/pull-requests/7",
+        "http://git.example.com:7990/apps/bitbucket/users/alice/repos/repo/pull-requests/7",
+    ],
+)
+@pytest.mark.parametrize(
+    "suffix",
+    ["", "/", "/overview", "/diff", "/commits", "?commentId=9", "#activity", "/overview?commentId=9#activity"],
+)
+@pytest.mark.parametrize("populated", [True, False])
+def test_bitbucket_server_get_pr_url_strips_browser_suffixes(base_url, suffix, populated):
+    provider = BitbucketServerProvider.__new__(BitbucketServerProvider)
+    provider.pr_url = base_url + suffix
+    provider.pr = SimpleNamespace(fromRef={"latestCommit": ""})
+    if populated:
+        provider.workspace_slug, provider.repo_slug, provider.pr_num = provider._parse_pr_url(provider.pr_url)
+    else:
+        provider.workspace_slug = None
+        provider.repo_slug = None
+        provider.pr_num = None
+
+    assert provider.get_pr_url() == base_url
+    assert provider.get_pr_identity()["url"] == base_url

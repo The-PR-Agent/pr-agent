@@ -1912,7 +1912,7 @@ class AzureDevopsProvider(GitProvider):
     def get_pr_url(self) -> str:
         parsed = urlparse(getattr(self, "pr_url", "") or "")
         # Encode each component once, retaining escaped slashes and literal percent signs in names.
-        path = "/".join(quote(unquote(part), safe="") for part in parsed.path.split("/"))
+        path = "/".join(quote(unquote(part), safe="") for part in parsed.path.split("/")).rstrip("/")
         # Drop any browser query or fragment (e.g. "?_a=overview") so callers can append their own.
         return parsed._replace(path=path, params="", query="", fragment="").geturl()
 

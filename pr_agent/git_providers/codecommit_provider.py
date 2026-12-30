@@ -458,6 +458,32 @@ class CodeCommitProvider(GitProvider):
         except AttributeError:
             return ""
 
+    def get_pr_url(self) -> str:
+        pr_url = getattr(self, "pr_url", "") or ""
+        if not isinstance(pr_url, str) or not pr_url:
+            return ""
+        parsed = urlparse(pr_url)
+        path_parts = parsed.path.strip("/").split("/")
+        if (
+            parsed.scheme
+            and parsed.netloc
+            and len(path_parts) >= 6
+            and path_parts[0] == "codesuite"
+            and path_parts[1] == "codecommit"
+            and path_parts[2] == "repositories"
+            and path_parts[4] == "pull-requests"
+        ):
+            repo_name = getattr(self, "repo_name", None) or path_parts[3]
+            pr_num = getattr(self, "pr_num", None)
+            if pr_num is None:
+                try:
+                    pr_num = int(path_parts[5])
+                except ValueError:
+                    return pr_url
+            canonical_path = f"/codesuite/codecommit/repositories/{repo_name}/pull-requests/{pr_num}"
+            return parsed._replace(path=canonical_path, params="", query="", fragment="").geturl()
+        return pr_url
+
     def get_pr_identity(self) -> dict:
         head_sha = getattr(self.pr, "source_commit", "") if self.pr is not None else ""
         return {

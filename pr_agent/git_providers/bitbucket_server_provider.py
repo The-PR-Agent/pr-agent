@@ -650,6 +650,24 @@ class BitbucketServerProvider(GitProvider):
             get_logger().warning(f"Failed to get head SHA, error: {e}")
             return ""
 
+    def get_pr_url(self) -> str:
+        pr_url = getattr(self, "pr_url", "") or ""
+        if not isinstance(pr_url, str) or not pr_url:
+            return ""
+        parsed = urlparse(pr_url)
+        path_parts = parsed.path.strip("/").split("/")
+        pr_path_index = self._pr_path_index(path_parts)
+        if parsed.scheme and parsed.netloc and pr_path_index is not None:
+            pr_num = getattr(self, "pr_num", None)
+            if pr_num is None:
+                try:
+                    _, _, pr_num = self._parse_pr_url(pr_url)
+                except ValueError:
+                    return pr_url
+            repo_prefix = "/".join(path_parts[:pr_path_index + 4])
+            return f"{parsed.scheme}://{parsed.netloc}/{repo_prefix}/pull-requests/{pr_num}"
+        return pr_url
+
     def get_pr_identity(self) -> dict:
         repo = "/".join(
             str(part) for part in (self.workspace_slug, self.repo_slug) if part
