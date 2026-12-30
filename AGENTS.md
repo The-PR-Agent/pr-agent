@@ -111,7 +111,7 @@ Ruff is the single linting tool: `pyproject.toml` configures it and the pre-comm
 - Follow `CONTRIBUTING.md`: keep changes focused, add or update tests, and use Conventional Commit-style messages (e.g., `fix: handle missing repo settings gracefully`).
 - Target branch names follow `feature/<name>` or `fix/<issue>` patterns for substantial work.
 - Reference related issues and update README or docs when user-facing behavior shifts.
-- Before requesting review, run the relevant local checks above and make sure the corresponding CI workflows (`build-and-test`, `pre-commit`) pass; coverage is collected and uploaded by `build-and-test` except on docs-page-only PRs, which run packaging and documentation checks instead; `docs-ci` builds the documentation on every pull request that touches `docs/**` (publishing only on pushes to `main` and `add-docs-portal`). That build fails on broken links and anchors, and also runs `scripts/check_docs_urls.py` to confirm the documentation URLs hardcoded in `pr_agent/` and the README still resolve.
+- Before requesting review, run the relevant local checks above and make sure the corresponding CI workflows (`build-and-test`, `pre-commit`) pass. `build-and-test` collects and uploads coverage. For PRs that change only `.md` or `.mdx` pages under `docs/docs/`, it runs the packaging and documentation checks and skips coverage. `docs-ci` builds the documentation on every pull request that touches `docs/**` and publishes it only on pushes to `main` and `add-docs-portal`. The build fails on broken links and anchors. It also runs `scripts/check_docs_urls.py` to confirm that the documentation URLs hardcoded in `pr_agent/` and the README still resolve.
 - Include screenshots or terminal captures when modifying user-visible output or documentation previews.
 
 ## Safety and Permissions
@@ -124,6 +124,6 @@ Ruff is the single linting tool: `pyproject.toml` configures it and the pre-comm
 
 ## Security and Configuration Tips
 
-- Secrets should be supplied through environment variables (see usages in `tests/e2e_tests/test_github_app.py` and `tests/health_test/main.py`); do not persist them in code or configuration files.
+- Prefer environment variables for secrets (see usages in `tests/e2e_tests/test_github_app.py` and `tests/health_test/main.py`). For local use, you may store secrets in `pr_agent/settings/.secrets.toml` or `pr_agent/settings_prod/.secrets.toml`, both of which Git ignores. Do not persist secrets in code or other configuration files.
 - Adjust runtime behavior by overriding keys in `.pr_agent.toml` or by supplying repository-specific Dynaconf files; keep overrides minimal and documented inside the PR description.
 - Review `SECURITY.md` before disclosing vulnerabilities and follow its contact instructions for responsible reporting.
