@@ -141,8 +141,14 @@ def _commenter_has_write_access(event_payload, github_token) -> bool:
     except Exception:
         get_logger().info("Skipping comment command: commenter permission check failed")
         return False
-    role = str(payload.get("role_name") or payload.get("permission") or "").strip().lower()
-    if role not in _WRITE_ACCESS_ROLES:
+    # A custom repository role based on write reports its custom name in
+    # role_name and "write" in permission, so accept either field showing
+    # write access instead of letting role_name shadow the effective level.
+    roles = {
+        str(payload.get(field) or "").strip().lower()
+        for field in ("permission", "role_name")
+    }
+    if not roles & _WRITE_ACCESS_ROLES:
         get_logger().info("Skipping comment command: commenter does not have write access")
         return False
     return True
