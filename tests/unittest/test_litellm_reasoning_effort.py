@@ -1971,6 +1971,40 @@ class TestLiteLLMReasoningEffortGrok:
         assert handler._resolve_reasoning_effort(model, configured) == expected
 
     @pytest.mark.parametrize(
+        ("model", "configured", "expected"),
+        [
+            # Sarvam's GLM models accept only low/high/max.
+            ("sarvam/glm5.3", "none", "low"),
+            ("sarvam/glm5.3", "minimal", "low"),
+            ("sarvam/glm5.3", "low", "low"),
+            ("sarvam/glm5.3", "medium", "high"),
+            ("sarvam/glm5.3-flash", "medium", "high"),
+            ("sarvam/glm5.3-flash", "high", "high"),
+            ("sarvam/glm5.3-flash", "xhigh", "max"),
+            ("sarvam/glm5.3-flash", "max", "max"),
+            # Sarvam's other models accept every level.
+            ("sarvam/sarvam-105b", "medium", "medium"),
+            ("sarvam/sarvam-105b", "max", "high"),
+            ("sarvam/sarvam-105b", "xhigh", "high"),
+            ("sarvam/sarvam-105b", "minimal", "low"),
+            ("sarvam/deepseekv4.1-flash-1017", "none", "none"),
+            ("sarvam/deepseekv4.1-flash-1017", "medium", "high"),
+            ("sarvam/deepseekv4.1-flash-1214", "none", "none"),
+            ("sarvam/deepseekv4.1-flash-1214", "xhigh", "max"),
+            ("sarvam/qwen38-27b", "none", "none"),
+            ("sarvam/qwen38-27b", "high", "high"),
+            ("sarvam/gemma4", "medium", "high"),
+            ("sarvam/gemma4", "minimal", "low"),
+            ("sarvam/gemma4", "xhigh", "max"),
+            # The mapping is specific to Sarvam's GLM route.
+            ("zai/glm-5.2", "medium", "medium"),
+        ],
+    )
+    def test_resolve_reasoning_effort_maps_sarvam_glm_levels(self, model, configured, expected):
+        handler = object.__new__(LiteLLMAIHandler)
+        assert handler._resolve_reasoning_effort(model, configured) == expected
+
+    @pytest.mark.parametrize(
         ("model", "effort"),
         [
             ("grok-4.5", "low"),
