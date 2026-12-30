@@ -247,6 +247,103 @@ def test_scan_file_diff_removed_functions(line, expected_cat):
 
 
 @pytest.mark.parametrize(
+    ("filename", "line", "expected_description"),
+    [
+        ("app/models/build.rb", "-  def resolve_builds(bundle_id)", "Removed Ruby method"),
+        ("app/models/build.rb", "-  def ready?", "Removed Ruby method"),
+        ("app/models/build.rb", "-  def self.lookup id", "Removed Ruby method"),
+        ("lib/tasks/cleanup.rake", "-def name=(value)", "Removed Ruby method"),
+        ("service.py", "-def calculate_discount(price, user):", "Removed Python function"),
+        ("types.pyi", "-def calculate_discount(price: int) -> int: ...", "Removed Python function"),
+        ("Main.scala", "-  def total(items: Seq[Item]): Int = {", "Removed function"),
+    ],
+)
+def test_scan_file_diff_labels_def_by_file_extension(filename, line, expected_description):
+    patch = f"@@ -1,3 +1,2 @@\n context\n{line}\n context"
+    findings = dr.scan_file_diff(_file(filename, patch))
+    assert [item["description"] for item in findings if item["category"] == "removed_function"] == [
+        expected_description
+    ]
+
+
+@pytest.mark.parametrize(
+    ("filename", "removed", "added"),
+    [
+        ("app/models/build.rb", "-  def resolve_builds(bundle_id)", "+  def resolve_builds(bundle_id, abi)"),
+        ("app/models/build.rb", "-  def ready?", "+  def ready?(strict: false)"),
+        ("service.py", "-def fetch(user_id):", "+async def fetch(user_id, timeout=5):"),
+        ("app.ts", "-export function load(id) {", "+export async function load(id, opts) {"),
+        ("main.go", "-func Validate(req *Request) bool {", "+func Validate(ctx context.Context, req *Request) bool {"),
+        ("lib.rs", "-pub fn verify(data: &[u8]) -> bool {", "+pub fn verify(data: &[u8], key: &Key) -> bool {"),
+    ],
+)
+def test_scan_file_diff_signature_change_is_not_a_removal(filename, removed, added):
+    patch = f"@@ -1,3 +1,3 @@\n context\n{removed}\n{added}\n context"
+    findings = dr.scan_file_diff(_file(filename, patch))
+    assert not [item for item in findings if item["category"] == "removed_function"]
+
+
+def test_scan_file_diff_redefinition_must_be_in_the_same_file():
+    removed = dr.scan_file_diff(_file("a.rb", "@@ -1,2 +1 @@\n context\n-  def resolve_builds(bundle_id)"))
+    added = dr.scan_file_diff(_file("b.rb", "@@ -1 +1,2 @@\n context\n+  def resolve_builds(bundle_id, abi)"))
+    assert [item["category"] for item in removed] == ["removed_function"]
+    assert added == []
+
+
+@pytest.mark.parametrize(
+    ("filename", "patch", "expected_line"),
+    [
+        # Same name on a different Go receiver.
+        (
+            "auth.go",
+            "@@ -1,4 +1,2 @@\n-func (a *Admin) Validate() error {\n context\n"
+            "-func (u *User) Validate() error {\n+func (u *User) Validate(ctx context.Context) error {",
+            "func (a *Admin) Validate() error {",
+        ),
+        # Same name in two Python classes: one deleted, one changed.
+        (
+            "auth.py",
+            "@@ -1,6 +1,4 @@\n class Admin:\n-    def validate(self):\n context\n class User:\n"
+            "-    def validate(self):\n+    def validate(self, strict):",
+            "def validate(self):",
+        ),
+        # Ruby singleton method deleted, instance method with the same name changed.
+        (
+            "build.rb",
+            "@@ -1,4 +1,2 @@\n-  def self.lookup(id)\n context\n-  def lookup(id)\n+  def lookup(id, abi)",
+            "def self.lookup(id)",
+        ),
+    ],
+)
+def test_scan_file_diff_same_name_removal_is_not_hidden_by_signature_change(filename, patch, expected_line):
+    findings = dr.scan_file_diff(_file(filename, patch))
+    removed = [item for item in findings if item["category"] == "removed_function"]
+    assert [item["line"] for item in removed] == [expected_line]
+
+
+def test_signature_change_pairs_with_the_nearest_removed_definition():
+    patch = (
+        "@@ -1,8 +1,6 @@\n class Admin:\n-    def validate(self):\n-        return True\n context\n class User:\n"
+        "-    def validate(self):\n+    def validate(self, strict):\n         return strict"
+    )
+    diff_lines = patch.split("\n")
+    replaced = dr._signature_change_lines(diff_lines, dr._function_patterns("auth.py"))
+    assert replaced == {6}
+
+
+def test_scan_file_diff_definition_moved_up_is_not_a_removal():
+    patch = "@@ -1,3 +1,3 @@\n+def helper(a, b):\n context\n-def helper(a):"
+    findings = dr.scan_file_diff(_file("util.py", patch))
+    assert not [item for item in findings if item["category"] == "removed_function"]
+
+
+def test_scan_file_diff_anonymous_removed_function_is_still_flagged():
+    patch = "@@ -1,2 +1,2 @@\n-export default function (req) {\n+export default function (req, res) {"
+    findings = dr.scan_file_diff(_file("handler.js", patch))
+    assert [item["category"] for item in findings] == ["removed_function"]
+
+
+@pytest.mark.parametrize(
     ("patch", "expected_categories"),
     [
         ("@@ -1 +1 @@\n+const sql = \"safe\u2028DROP TABLE users;\";", ["destructive_sql"]),
