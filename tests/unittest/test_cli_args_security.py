@@ -599,3 +599,30 @@ def test_validate_user_args_rejects_mapping_value_beyond_visit_limit():
     ok, offending = CliArgs.validate_user_args([f"--qdrant={wide}"])
     assert ok is False
     assert offending == _MAPPING_TOO_COMPLEX_ARG
+
+
+@pytest.mark.asyncio
+async def test_handle_request_records_the_setting_arguments_for_the_run_details(monkeypatch):
+    """The command sees the setting arguments it was invoked with, and a later request
+    without arguments does not inherit them."""
+    from pr_agent.algo.run_details import get_command_arguments
+
+    seen = []
+
+    class _Command:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def run(self):
+            seen.append(get_command_arguments())
+
+    monkeypatch.setattr(pr_agent_module, "enforce_request_policy", lambda _url: None)
+    monkeypatch.setattr(pr_agent_module, "apply_repo_settings", lambda pr_url: None)
+    monkeypatch.setattr(pr_agent_module, "update_settings_from_args", lambda args: [])
+    monkeypatch.setitem(pr_agent_module.command2class, "custom", _Command)
+    agent = pr_agent_module.PRAgent(ai_handler="fake-ai")
+
+    await agent._handle_request("https://example/pr/1", '/custom --config.model="litellm_proxy/x" --extended', Mock())
+    await agent._handle_request("https://example/pr/1", "/custom", Mock())
+
+    assert seen == [("--config.model=litellm_proxy/x",), ()]
