@@ -169,7 +169,7 @@ The setting is host-only: repository settings, namespace settings repositories, 
 
 The default response language for PR-Agent is **U.S. English**. However, some development teams may prefer to display information in a different language. For example, your team's workflow might improve if PR descriptions and code suggestions are set to your country's native language.
 
-To configure this, set the `response_language` parameter in the configuration file. This will prompt the model to respond in the specified language. Use a **standard locale code** based on [ISO 3166](https://en.wikipedia.org/wiki/ISO_3166) (country codes) and [ISO 639](https://en.wikipedia.org/wiki/ISO_639) (language codes) to define a language-country pair. See this [comprehensive list of locale codes](https://simplelocalize.io/data/locales/).
+Set `response_language` in the configuration file to prompt the model to respond in that language. Use a language tag such as `it` or `it-IT`.
 
 Example:
 
@@ -178,9 +178,9 @@ Example:
 response_language = "it-IT"
 ```
 
-This will set the response language globally for all the commands to Italian.
+This sets Italian as the default response language for commands that use this configuration.
 
-Command arguments override the repository's language setting, for example `/review --config.response_language=fr-FR`. To select English, use `/review --config.response_language=en-us`.
+Command arguments override the configured language, for example `/review --config.response_language=fr-FR`. To select English, use `/review --config.response_language=en-us`.
 
 Generated language guidance applies only while the command runs. Earlier generated directives do not override a later language selection, and user-authored `extra_instructions` are preserved.
 
@@ -188,7 +188,7 @@ Generated language guidance applies only while the command runs. Earlier generat
 
 ### Fixed text
 
-Some text in PR-Agent comments is written by PR-Agent, not by the model: labels, table headers and status lines. PR-Agent translates this text when it ships a catalog for the language of `response_language`. The tag is matched without regard to case or to `-` versus `_`, and region subtags are dropped until a catalog matches: `es-AR` uses the `es` catalog. When no catalog matches, or a catalog has no translation for a text, that text stays in U.S. English.
+PR-Agent uses `response_language` for fixed text with catalog entries, including selected labels, table headers, and status messages. Catalog lookup ignores case and accepts both `-` and `_` as separators. It tries progressively shorter tags, so `es-AR` can use the `es` catalog. For each string, PR-Agent uses the first usable translation. If no matching catalog provides one, it uses U.S. English.
 
 Catalogs ship for the following languages and regional variants:
 
@@ -232,9 +232,11 @@ Corrections from native speakers are welcome.
 
 Use `zh-CN` or `zh-TW` for Chinese, and `pt-BR` or `pt-PT` for Portuguese. There is no shared `zh` or `pt` catalog. Chinese and Mandarin script tags (`zh-Hans`, `zh-Hant`, `cmn-Hans`, `cmn-Hant`, and the extended `zh-cmn` forms) fall back to the corresponding `zh-cn` and `zh-tw` catalogs, including tags with other regions (for example, `zh-Hant-HK`). Other Chinese varieties without a shipped catalog (such as `zh-yue`) and the tag `zh` alone still fall back to English.
 
-In the `/review` comment, the intro line, the effort, tests, security and key-issue labels, the resolved-findings section, the finding lifecycle summary, the suggested-fix label, the persistent-review update lines and the "Preparing review..." message are translated. `/improve` and `/improve_code` now run `/review`; their one-line notice is also translated. The agent run details section is translated for every command. Other fixed text stays in U.S. English: the review heading (set it with `pr_reviewer.review_heading`), the other `/review` fields (ticket compliance, risk level, failure modes and the other opt-in fields), the review coverage footer, chunk progress, other commands' comments outside their run details, and the labels added to the PR. Numbers keep the U.S. format.
+In the `/review` comment, the intro line, the effort, tests, security and key-issue labels, the resolved-findings section, the finding lifecycle summary, the suggested-fix label, the persistent-review update lines and the "Preparing review..." message are translated. `/improve` and `/improve_code` now run `/review`; their one-line notice is also translated. The fallback-model notice and optional agent run details section use translations when they appear.
 
-To add a language, copy `pr_agent/settings/i18n/en.toml` to a file named after the language code, such as `pt.toml` or `pt-br.toml`, and translate its values. Keep each `{placeholder}` unchanged.
+Fixed text that stays in U.S. English includes the default review heading (set it with `pr_reviewer.review_heading`), other `/review` fields such as ticket compliance, risk level, and failure modes, the review coverage footer, chunk progress, and built-in PR labels. Numbers in fixed text keep the U.S. format.
+
+To add a locale, copy `pr_agent/settings/i18n/en.toml` to a file named after the language tag, such as `es-ar.toml` for Spanish (Argentina), and translate its values. Keep each `{placeholder}` unchanged.
 
 [//]: # (## Working with large PRs)
 
