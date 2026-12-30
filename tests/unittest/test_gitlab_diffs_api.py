@@ -659,6 +659,41 @@ def test_flagged_excluded_file_does_not_abort_or_fetch_blobs(provider_factory, m
     assert all(entry.args[0] != excluded for entry in provider.get_pr_file_content.call_args_list)
 
 
+@pytest.mark.parametrize("setting, expected", [
+    (False, ["visible.py", "generated.xml", "unmarked.py"]),
+    (True, ["visible.py", "unmarked.py"]),
+    ("true", ["visible.py", "unmarked.py"]),
+    ("false", ["visible.py", "generated.xml", "unmarked.py"]),
+])
+def test_generated_files_are_skipped_only_when_enabled(provider_factory, monkeypatch, setting, expected):
+    monkeypatch.setitem(get_settings().config, "ignore_generated_files", setting)
+    provider, _ = provider_factory(
+        _pages(
+            [_change("visible.py", generated_file=False), _change("generated.xml", generated_file=True)],
+            [_change("unmarked.py")],
+        ),
+        count="3",
+    )
+
+    assert [file.filename for file in provider.get_diff_files()] == expected
+    read_paths = {entry.args[0] for entry in provider.get_pr_file_content.call_args_list}
+    assert ("generated.xml" in read_paths) is ("generated.xml" in expected)
+
+
+def test_incremental_review_takes_generated_flag_from_mr_diffs(provider_factory, monkeypatch):
+    monkeypatch.setitem(get_settings().config, "ignore_generated_files", True)
+    provider, _ = provider_factory(
+        _pages([_change("a.py", generated_file=False)], [_change("b.py", generated_file=True)])
+    )
+    _prepare_incremental(provider)
+    provider.gl.projects.get.return_value.repository_compare.return_value = {
+        "diffs": [_change("a.py", generated_file=None), _change("b.py", generated_file=None)],
+    }
+    provider._get_incremental_commits()
+
+    assert [file.filename for file in provider.get_diff_files()] == ["a.py"]
+
+
 @pytest.mark.parametrize("ref", ["base_sha", "start_sha", "head_sha"])
 def test_incremental_ref_movement_falls_back_to_fresh_full_collection(provider_factory, ref):
     fresh = _metadata(**{ref: "fresh-ref"})
