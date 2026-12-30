@@ -8,9 +8,9 @@ sidebar_position: 9
 The `help` command provides a list of all the available commands and their descriptions.
 Invoke commands by posting their slash commands. The checkboxes shown on GitHub do not execute commands when checked.
 
-On Bitbucket Cloud, Gerrit and CodeCommit, `/help` without a question displays an unsupported-format notice instead of the command list. `/help <question>` can still answer questions from the documentation.
+On Bitbucket Cloud, Gerrit, and CodeCommit, `/help` without a question renders a plain-Markdown bullet list of commands. `/help <question>` can still answer questions from the documentation.
 
-Local mode only displays the unsupported-format notice for `/help`. Plain-diff mode supports the command list, but `/help <question>` is currently unavailable in both local and plain-diff modes.
+Local and plain-diff modes support the `/help` command list, but `/help <question>` is currently unavailable in both modes.
 
 It can be invoked manually by commenting on any PR:
 
