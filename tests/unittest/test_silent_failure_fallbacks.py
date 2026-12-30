@@ -150,6 +150,95 @@ def test_matching_hunk_is_still_valid():
     assert check_if_hunk_lines_matches_to_file(0, original_lines, patch_lines, 1) is True
 
 
+def test_matching_indented_hunk_is_valid_with_crlf_normalization():
+    original_lines = ["    load()\r\n", "    check()\r\n"]
+    patch_lines = ["@@ -1,2 +1,2 @@", "     load()\n"]
+
+    assert check_if_hunk_lines_matches_to_file(0, original_lines, patch_lines, 1) is True
+
+
+@pytest.mark.parametrize(
+    ("original_line", "patch_context_line"),
+    [
+        ("    load()", " load()"),
+        ("load()", "     load()"),
+        ("\tload()", "     load()"),
+    ],
+)
+def test_hunk_indentation_mismatch_is_reported_invalid(original_line, patch_context_line):
+    """Regression (#5355): .strip() used to hide indentation differences between revisions."""
+    original_lines = [original_line, "check()"]
+    patch_lines = ["@@ -1,2 +1,2 @@", patch_context_line]
+
+    assert check_if_hunk_lines_matches_to_file(0, original_lines, patch_lines, 1) is False
+
+
+def test_hunk_header_with_non_positive_start_is_reported_invalid():
+    """start1 <= 0 must not wrap around via negative list indexing."""
+    original_lines = ["first", "last"]
+    patch_lines = ["@@ -0,1 +1,1 @@", " last"]
+
+    assert check_if_hunk_lines_matches_to_file(0, original_lines, patch_lines, 0) is False
+
+
+def test_extend_patch_skips_extension_on_divergent_python_indentation():
+    """Regression (#5355): incompatible target indentation must not splice shifted control flow."""
+    diverged_target = "\n".join(
+        [
+            "if enabled:",
+            "    prepare()",
+            "    load()",
+            "check()",
+            "setup()",
+            "version = 1",
+            "if ready:",
+            "    stage()",
+            "    save()",
+            "    publish()",
+        ]
+    )
+    feature = "\n".join(
+        [
+            "if enabled:",
+            "    prepare()",
+            "load()",
+            "check()",
+            "setup()",
+            "version = 2",
+            "if ready:",
+            "    stage()",
+            "    save()",
+            "publish()",
+        ]
+    )
+    patch = "\n".join(
+        [
+            "@@ -3,7 +3,7 @@ if enabled:",
+            " load()",
+            " check()",
+            " setup()",
+            "-version = 1",
+            "+version = 2",
+            " if ready:",
+            "     stage()",
+            "     save()",
+        ]
+    )
+
+    extended = extend_patch(
+        diverged_target,
+        patch,
+        patch_extra_lines_before=3,
+        patch_extra_lines_after=3,
+        filename="app.py",
+        new_file_str=feature,
+    )
+
+    assert "     publish()" not in extended
+    assert " load()" in extended
+    assert "+version = 2" in extended
+
+
 # ---------------------------------------------------------------------------
 # 3. language detection must not depend on hash randomization
 # ---------------------------------------------------------------------------
