@@ -12,6 +12,7 @@ import pytest
 
 from pr_agent.algo.inline_comment_dedup import extract_suggestion_code
 from pr_agent.algo.utils import (
+    get_diff_fence,
     get_suggestion_fence,
     iter_suggestion_blocks,
     replace_suggestion_blocks,
@@ -42,6 +43,39 @@ ORIGINAL = {"existing_code": EXISTING, "improved_code": IMPROVED}
 )
 def test_suggestion_fence_is_longer_than_any_backtick_run(code, fence):
     assert get_suggestion_fence(code) == fence
+
+
+@pytest.mark.parametrize(
+    ("patch", "fence"),
+    [
+        ("-old\n+new", "```"),
+        ("+" + "`" * 20_000 + "\n-" + "~" * 20_000, "```"),
+        (" ```\n+new", "~~~"),
+        ("-old\r```\r+new", "~~~"),
+        (" ```\n ~~~", "````"),
+    ],
+)
+def test_diff_fence_uses_shortest_safe_delimiter(patch, fence):
+    assert get_diff_fence(patch) == fence
+
+
+@pytest.mark.parametrize(
+    ("patch", "fence"),
+    [
+        ("-old\r```\x02\r+new", "~~~"),
+        ("-old\r`\x03``\r+new", "~~~"),
+        ("-old\r~~~\x03\r ```", "````"),
+    ],
+)
+def test_diff_fence_accounts_for_python_markdown_control_characters(patch, fence):
+    assert get_diff_fence(patch, python_markdown=True) == fence
+
+
+@pytest.mark.parametrize("control", ["\x02", "\x03"])
+def test_diff_fence_preserves_commonmark_short_fence(control):
+    patch = " " + "`" * 64 + control + "\n " + "~" * 64 + "\n-old\n+new"
+    assert get_diff_fence(patch) == "```"
+    assert get_diff_fence(patch, python_markdown=True) == "`" * 65
 
 
 def _assert_whole_block_replaced_by_diff(body):

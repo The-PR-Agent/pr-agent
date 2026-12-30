@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 from types import SimpleNamespace
@@ -1598,6 +1599,30 @@ index 1111111..2222222 100644
         assert f"-{existing_code}" in post_parameters[0]["body"]
         assert f"+{improved_code}" in post_parameters[0]["body"]
 
+    @pytest.mark.parametrize("at_limit", [False, True])
+    def test_publish_code_suggestion_keeps_mixed_line_endings_inside_diff_fence(self, at_limit):
+        provider = self._provider_for_code_suggestions()
+        suggestion = self._code_suggestion(2, 3)
+        existing_code = "Run:\r```bash\rmake run\r```\nContinue."
+        improved_code = "Run:\n```bash\nmake test\n```\nContinue."
+        suggestion["relevant_file"] = "README.md"
+        expected = (
+            "\n\n~~~diff\n-Run:\r```bash\rmake run\r```\n+Run:\n+```bash\n+make test\n+```\n Continue.\n~~~"
+        )
+        provider.max_comment_length = 31_000
+        prefix = "x" * (provider.max_comment_length - len(expected)) if at_limit else ""
+        suggestion["body"] = f"{prefix}````suggestion\n{improved_code}\n````"
+        suggestion["original_suggestion"] = {"existing_code": existing_code, "improved_code": improved_code}
+
+        with patch("pr_agent.git_providers.bitbucket_provider.requests.request",
+                   return_value=self._inline_comment_response(201)) as request:
+            assert provider.publish_code_suggestions([suggestion]) is True
+
+        request.assert_called_once()
+        payload = json.loads(request.call_args.kwargs["data"])
+        assert payload["content"]["raw"] == prefix + expected
+        assert payload["inline"] == {"start_to": 2, "to": 3, "path": "README.md"}
+
     def test_publish_code_suggestions_reports_http_failures(self):
         provider = self._provider_for_code_suggestions()
         responses = [self._inline_comment_response(403), self._inline_comment_response(500)]
@@ -2381,6 +2406,84 @@ class TestBitbucketServerProvider:
         assert len(post_parameters) == 1
         assert f"-{existing_code}" in post_parameters[0]["body"]
         assert f"+{improved_code}" in post_parameters[0]["body"]
+
+    @pytest.mark.parametrize("at_limit", [False, True])
+    def test_publish_code_suggestion_keeps_markdown_context_inside_diff_fence(self, at_limit):
+        provider = self._provider_for_code_suggestions()
+        suggestion = self._code_suggestion(2)
+        existing_code = "Run:\n```bash\nmake run\n```\nCheck old log."
+        improved_code = "Run:\n```bash\nmake run\n```\nCheck new log."
+        suggestion["relevant_file"] = "README.md"
+        suggestion["relevant_lines_end"] = 6
+        expected = (
+            "\n\n~~~diff\n Run:\n ```bash\n make run\n ```\n-Check old log.\n+Check new log.\n~~~"
+        )
+        prefix = "x" * (32_768 - len(expected)) if at_limit else ""
+        suggestion["body"] = f"{prefix}````suggestion\n{improved_code}\n````"
+        suggestion["original_suggestion"] = {"existing_code": existing_code, "improved_code": improved_code}
+
+        assert provider.publish_code_suggestions([suggestion]) is True
+
+        provider.bitbucket_client.post.assert_called_once()
+        payload = provider.bitbucket_client.post.call_args.kwargs["data"]
+        assert payload["text"] == prefix + expected
+        assert payload["anchor"]["path"] == "README.md"
+        assert payload["anchor"]["line"] == 2
+
+    def test_publish_code_suggestion_keeps_commonmark_fence_at_comment_limit(self):
+        provider = self._provider_for_code_suggestions()
+        suggestion = self._code_suggestion(2)
+        context = "`" * 64 + "\x02\n" + "~" * 64
+        existing_code = context + "\nold()"
+        improved_code = context + "\nnew()"
+        expected = "\n\n```diff\n " + context.replace("\n", "\n ") + "\n-old()\n+new()\n```"
+        prefix = "x" * (32_768 - len(expected))
+        fence = "`" * 65
+        suggestion["body"] = f"{prefix}{fence}suggestion\n{improved_code}\n{fence}"
+        suggestion["original_suggestion"] = {"existing_code": existing_code, "improved_code": improved_code}
+        suggestion["relevant_lines_end"] = 4
+
+        assert provider.publish_code_suggestions([suggestion]) is True
+
+        payload = provider.bitbucket_client.post.call_args.kwargs["data"]
+        assert payload["text"] == prefix + expected
+        assert payload["anchor"]["line"] == 2
+
+    def test_publish_code_suggestion_preserves_literal_suggestion_context(self):
+        provider = self._provider_for_code_suggestions()
+        suggestion = self._code_suggestion(2)
+        existing_code = "```suggestion\nold()"
+        improved_code = "```suggestion\nnew()"
+        suggestion["relevant_file"] = "README.md"
+        suggestion["relevant_lines_end"] = 3
+        suggestion["body"] = f"````suggestion\n{improved_code}\n````"
+        suggestion["original_suggestion"] = {"existing_code": existing_code, "improved_code": improved_code}
+
+        assert provider.publish_code_suggestions([suggestion]) is True
+
+        provider.bitbucket_client.post.assert_called_once()
+        payload = provider.bitbucket_client.post.call_args.kwargs["data"]
+        assert payload["text"] == "\n\n```diff\n ```suggestion\n-old()\n+new()\n```"
+        assert payload["anchor"]["path"] == "README.md"
+        assert payload["anchor"]["line"] == 2
+
+    @pytest.mark.parametrize("has_original", [False, True])
+    def test_publish_multiline_suggestion_without_rendered_diff_keeps_fallback(self, has_original):
+        provider = self._provider_for_code_suggestions()
+        suggestion = self._code_suggestion(2)
+        suggestion["relevant_lines_end"] = 3
+        suggestion["body"] = "```suggestion\nnew()"
+        if has_original:
+            # An unclosed wrapper cannot be replaced by the diff renderer.
+            suggestion["original_suggestion"] = {"existing_code": "old()", "improved_code": "new()"}
+        else:
+            suggestion["body"] += "\n```"
+
+        assert provider.publish_code_suggestions([suggestion]) is True
+
+        payload = provider.bitbucket_client.post.call_args.kwargs["data"]
+        assert payload["text"] == "```\nnew()" + ("" if has_original else "\n```")
+        assert payload["anchor"]["line"] == 2
 
     def test_publish_code_suggestions_reports_failures_and_continues(self):
         provider = self._provider_for_code_suggestions()

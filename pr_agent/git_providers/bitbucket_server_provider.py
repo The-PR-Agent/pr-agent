@@ -13,7 +13,12 @@ from ..algo.file_filter import filter_ignored
 from ..algo.git_patch_processing import count_patch_lines, decode_if_bytes, split_diff_lines
 from ..algo.language_handler import is_valid_file
 from ..algo.types import EDIT_TYPE, FilePatchInfo
-from ..algo.utils import find_line_number_of_relevant_line_in_file, load_large_diff, replace_suggestion_blocks
+from ..algo.utils import (
+    find_line_number_of_relevant_line_in_file,
+    get_diff_fence,
+    load_large_diff,
+    replace_suggestion_blocks,
+)
 from ..config_loader import get_settings, get_verbosity_level
 from ..log import get_logger
 from .git_provider import GitProvider, cache_languages, get_git_ssl_env
@@ -190,12 +195,13 @@ class BitbucketServerProvider(GitProvider):
                 diff = difflib.unified_diff(existing_code.split('\n'), improved_code.split('\n'), n=999)
                 patch_orig = "\n".join(diff)
                 patch = "\n".join(split_diff_lines(patch_orig)[5:]).strip('\n').rstrip(" \t\r\n")
-                diff_code = f"\n\n```diff\n{patch}\n```"
+                fence = get_diff_fence(patch)
+                diff_code = f"\n\n{fence}diff\n{patch}\n{fence}"
                 body = replace_suggestion_blocks(body, diff_code)
             except Exception as e:
                 get_logger().exception(f"Bitbucket failed to get diff code for publishing, error: {e}")
                 return None
-            return {**suggestion, "body": body}
+            return {**suggestion, "body": body, "_rendered_diff": body != suggestion["body"]}
         return suggestion
 
     def _build_code_suggestion_payload(self, suggestion: dict) -> dict:
@@ -205,7 +211,10 @@ class BitbucketServerProvider(GitProvider):
         if relevant_lines_end > relevant_lines_start:
             # Render multi-line suggestions as a code block because Bitbucket does not support them.
             # See https://jira.atlassian.com/browse/BSERV-4553.
-            body = body.replace("```suggestion", "```")
+            # A rendered diff may contain literal suggestion examples.
+            # Keep the legacy rewrite if no diff was actually inserted.
+            if not suggestion.get("_rendered_diff"):
+                body = body.replace("```suggestion", "```")
             return {
                 "body": body,
                 "path": suggestion["relevant_file"],
