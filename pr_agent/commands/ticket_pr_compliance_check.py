@@ -240,9 +240,11 @@ def find_jira_tickets(text):
     # normalized to upper case to match Jira's canonical form. A key never starts inside a
     # run of letters and digits, so part of a hex ID (4f3a9c1e-2716) or of a long word
     # (authentication-2) is not a key, while an underscore still separates one (feature_abc-123).
+    # The end follows the same rule: abc-123_fix holds a key, abc-123x does not.
     patterns = [
-        r'\b[A-Z][A-Z0-9]{1,9}-\d{1,7}\b',  # Standard JIRA ticket format (e.g., PROJ-123 or B2B-7)
-        r'(?:https?://[^\s/]+/browse/)?(?<![A-Z0-9])([A-Z][A-Z0-9]{1,9}-\d{1,7})\b'  # JIRA URL or just the ticket
+        r'\b[A-Z][A-Z0-9]{1,9}-\d{1,7}(?![A-Z0-9])',  # Standard JIRA ticket format (e.g., PROJ-123 or B2B-7)
+        # JIRA URL or just the ticket
+        r'(?:https?://[^\s/]+/browse/)?(?<![A-Z0-9])([A-Z][A-Z0-9]{1,9}-\d{1,7})(?![A-Z0-9])'
     ]
 
     # Preserve first-seen order while de-duplicating, so the MAX_TICKETS cap applied

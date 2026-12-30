@@ -122,6 +122,21 @@ class TestFindJiraTickets:
         or of a long word is not a key, while an underscore still separates one."""
         assert find_jira_tickets(text) == expected
 
+    @pytest.mark.parametrize("text, expected", [
+        ("feature/ABC-123_add-login", ["ABC-123"]),
+        ("feature_abc-123_add_login", ["ABC-123"]),
+        ("Implements _ABC-123_ as discussed", ["ABC-123"]),
+        ("_https://acme.atlassian.net/browse/ABC-123_", ["ABC-123"]),
+        ("ABC-123_x before DEF-2", ["ABC-123", "DEF-2"]),
+        ("修复ABC-123的问题", ["ABC-123"]),
+        ("ABC-123x", []),
+        ("ABC-12345678", []),
+    ])
+    def test_key_does_not_end_inside_a_word(self, text, expected):
+        """A letter or digit right after the number means it is not a key, while an underscore
+        separates one there as it does in front of the key."""
+        assert find_jira_tickets(text) == expected
+
 
 class TestExtractJiraTickets:
     """End-to-end extraction: find keys, fetch via the Jira client, map to ticket dicts."""
