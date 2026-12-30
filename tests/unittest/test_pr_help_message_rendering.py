@@ -386,6 +386,26 @@ async def test_walkthrough_uses_current_documentation_site(published_output, che
         ("/commands/improve.mdx", "Overview", f"{CURRENT_DOCS_URL}/commands/improve/#overview"),
         ("/index.mdx", "", f"{CURRENT_DOCS_URL}/"),
         ("/faq/index.mdx", "", f"{CURRENT_DOCS_URL}/faq/"),
+        (
+            "/installation/gitlab.md",
+            "### Step 2: Configure CI/CD variables\n",
+            f"{CURRENT_DOCS_URL}/installation/gitlab/#step-2-configure-cicd-variables",
+        ),
+        (
+            "/faq/index.md",
+            '#### Answer:<span style="display:none;">1</span>',
+            f"{CURRENT_DOCS_URL}/faq/#answer1",
+        ),
+        (
+            "/commands/describe.md",
+            "## Flowchart Support {#sequence-diagram-support}",
+            f"{CURRENT_DOCS_URL}/commands/describe/#sequence-diagram-support",
+        ),
+        (
+            "/usage-guide/configuration_reference.md",
+            "## `[otel]` {#otel-export spans}",
+            f"{CURRENT_DOCS_URL}/usage-guide/configuration_reference/#otel-export%20spans",
+        ),
     ],
 )
 def test_question_source_urls_use_canonical_documentation_paths(file_name, header, expected):

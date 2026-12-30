@@ -6,6 +6,7 @@ import difflib
 import html
 import re
 import textwrap
+import unicodedata
 from enum import StrEnum
 from io import StringIO
 from itertools import islice
@@ -1700,6 +1701,23 @@ def get_user_labels(current_labels: list[str] = None):
         get_logger().exception(f"Failed to get user labels: {e}")
         return current_labels
     return user_labels
+
+
+def format_markdown_header(header: str) -> str:
+    """Return the anchor GitHub and Docusaurus give a Markdown heading.
+
+    Both lowercase the rendered text, drop every character except letters, marks, digits, connectors
+    such as "_", hyphens and spaces, then turn each space into a hyphen without collapsing repeats.
+    """
+    # Inline HTML tags are not part of the rendered text, but the same characters in a code span are.
+    text = re.sub(r"(`[^`]*`)|</?[A-Za-z][^<>]*>", r"\1", header).strip("# \r\n\t").lower()
+    kept = "".join(
+        char for char in text
+        if char in " -" or unicodedata.category(char) in {
+            "Lu", "Ll", "Lt", "Lm", "Lo", "Mn", "Mc", "Me", "Nd", "Nl", "Pc"
+        }
+    )
+    return kept.replace(" ", "-")
 
 
 def replace_code_tags(text):
