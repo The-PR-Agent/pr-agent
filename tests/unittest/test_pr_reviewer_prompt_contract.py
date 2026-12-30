@@ -92,6 +92,24 @@ def test_ticket_compliance_examples_use_consumer_field(
     assert legacy_example not in user_prompt
 
 
+@pytest.mark.parametrize(("require_tests", "require_security"), [
+    (False, False), (False, True), (True, False), (True, True),
+])
+def test_review_prompt_examples_respect_section_settings(monkeypatch, require_tests, require_security):
+    reviewer = _build_reviewer(monkeypatch)
+    reviewer.vars.update(
+        require_tests=require_tests,
+        require_security_review=require_security,
+        duplicate_prompt_examples=True,
+    )
+    environment = Environment(autoescape=select_autoescape(default_for_string=False), undefined=StrictUndefined)
+    for half in ("system", "user"):
+        template = getattr(get_settings().pr_review_prompt, half)
+        prompt = environment.from_string(template).render(reviewer.vars)
+        assert ("\n  relevant_tests: |" in prompt) is require_tests
+        assert ("\n  security_concerns: |" in prompt) is require_security
+
+
 @pytest.mark.parametrize("half", ["system", "user"])
 def test_pr_review_prompt_variables_are_all_supplied(monkeypatch, half):
     reviewer = _build_reviewer(monkeypatch)
