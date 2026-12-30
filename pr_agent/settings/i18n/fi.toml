@@ -60,3 +60,11 @@ ai_calls = "Tekoälykutsut"
 estimated_cost = "Arvioitu API-kustannus"
 cost_unavailable = "ei saatavilla (yhdenkään kutsun hintaa ei voitu määrittää)"
 cost_partial = "osittainen: onnistuneita kutsuja, joiden hinta on laskettu: {priced}; onnistuneita kutsuja yhteensä: {calls}"
+
+[description_text]
+diagram_walkthrough = "Kaavion esittely"
+files_heading = "tiedostot:"
+help_heading = "Tarvitsetko apua?"
+help_command = "Kirjoita {command} kommenttiketjuun, jos sinulla on kysyttävää työkalun {bot} käytöstä."
+documentation = "dokumentaatiosta"
+help_docs = "Lisätietoa löydät {documentation}."

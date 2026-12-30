@@ -60,3 +60,11 @@ ai_calls = "Chiamate all’IA"
 estimated_cost = "Costo stimato dell’API"
 cost_unavailable = "non disponibile (impossibile calcolare il costo di qualsiasi chiamata)"
 cost_partial = "parziale: chiamate riuscite con costo calcolato: {priced}; totale delle chiamate riuscite: {calls}"
+
+[description_text]
+diagram_walkthrough = "Spiegazione del diagramma"
+files_heading = "file:"
+help_heading = "Hai bisogno di aiuto?"
+help_command = "Scrivi {command} nel thread dei commenti per fare domande sull’uso di {bot}."
+documentation = "documentazione"
+help_docs = "Consulta la {documentation} per ulteriori informazioni."

@@ -60,3 +60,11 @@ ai_calls = "استدعاءات الذكاء الاصطناعي"
 estimated_cost = "التكلفة التقديرية لواجهة API"
 cost_unavailable = "غير متاحة (تعذر حساب تكلفة أي استدعاء)"
 cost_partial = "جزئية: عدد الاستدعاءات الناجحة المحسوبة تكلفتها: {priced}؛ إجمالي الاستدعاءات الناجحة: {calls}"
+
+[description_text]
+diagram_walkthrough = "شرح المخطط"
+files_heading = "الملفات:"
+help_heading = "هل تحتاج إلى مساعدة؟"
+help_command = "اكتب {command} في سلسلة التعليقات لطرح أي سؤال عن استخدام {bot}."
+documentation = "الوثائق"
+help_docs = "اطّلع على {documentation} لمزيد من المعلومات."

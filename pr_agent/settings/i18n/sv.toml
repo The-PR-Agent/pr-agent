@@ -60,3 +60,11 @@ ai_calls = "AI-anrop"
 estimated_cost = "Uppskattad API-kostnad"
 cost_unavailable = "inte tillgänglig (kostnaden kunde inte beräknas för något anrop)"
 cost_partial = "delvis: kostnad beräknad för {priced} av {calls} lyckade anrop"
+
+[description_text]
+diagram_walkthrough = "Genomgång av diagrammet"
+files_heading = "filer:"
+help_heading = "Behöver du hjälp?"
+help_command = "Skriv {command} i kommentarstråden om du har frågor om hur du använder {bot}."
+documentation = "dokumentationen"
+help_docs = "Se {documentation} för mer information."

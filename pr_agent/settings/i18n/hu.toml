@@ -60,3 +60,11 @@ ai_calls = "AI-hívások"
 estimated_cost = "Becsült API-költség"
 cost_unavailable = "nem érhető el (egyetlen hívás költségét sem lehetett kiszámítani)"
 cost_partial = "részleges: a sikeres hívások közül {priced} hívás költségét számítottuk ki; a sikeres hívások teljes száma: {calls}"
+
+[description_text]
+diagram_walkthrough = "A diagram áttekintése"
+files_heading = "fájlok:"
+help_heading = "Segítségre van szüksége?"
+help_command = "Írja be a {command} parancsot a hozzászólások közé, ha kérdése van a(z) {bot} használatáról."
+documentation = "dokumentációt"
+help_docs = "További információért olvassa el a {documentation}."

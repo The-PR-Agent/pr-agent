@@ -60,3 +60,11 @@ ai_calls = "จำนวนครั้งที่เรียก AI"
 estimated_cost = "ค่าใช้จ่าย API โดยประมาณ"
 cost_unavailable = "ไม่มีข้อมูล (ไม่สามารถคำนวณค่าใช้จ่ายของการเรียกใดได้)"
 cost_partial = "บางส่วน: คำนวณค่าใช้จ่ายแล้ว {priced} ครั้ง จากการเรียกที่สำเร็จทั้งหมด {calls} ครั้ง"
+
+[description_text]
+diagram_walkthrough = "คำอธิบายแผนภาพ"
+files_heading = "ไฟล์:"
+help_heading = "ต้องการความช่วยเหลือไหม"
+help_command = "พิมพ์ {command} ในเธรดความคิดเห็นเพื่อถามวิธีใช้ {bot}"
+documentation = "เอกสาร"
+help_docs = "ดู {documentation} สำหรับข้อมูลเพิ่มเติม"

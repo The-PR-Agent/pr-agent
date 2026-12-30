@@ -60,3 +60,11 @@ ai_calls = "AI-aanroepen"
 estimated_cost = "Geschatte API-kosten"
 cost_unavailable = "niet beschikbaar (voor geen enkele aanroep konden de kosten worden berekend)"
 cost_partial = "gedeeltelijk: kosten bekend voor {priced} van {calls} geslaagde aanroepen"
+
+[description_text]
+diagram_walkthrough = "Toelichting op het diagram"
+files_heading = "bestanden:"
+help_heading = "Hulp nodig?"
+help_command = "Typ {command} in de reactiethread voor vragen over het gebruik van {bot}."
+documentation = "documentatie"
+help_docs = "Bekijk de {documentation} voor meer informatie."

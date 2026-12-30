@@ -60,3 +60,11 @@ ai_calls = "AI কল"
 estimated_cost = "আনুমানিক API খরচ"
 cost_unavailable = "পাওয়া যায়নি (কোনো কলের খরচ গণনা করা যায়নি)"
 cost_partial = "আংশিক: খরচ গণনা করা সফল কলের সংখ্যা: {priced}; মোট সফল কলের সংখ্যা: {calls}"
+
+[description_text]
+diagram_walkthrough = "চিত্রের ব্যাখ্যা"
+files_heading = "ফাইল:"
+help_heading = "সহায়তা প্রয়োজন?"
+help_command = "মন্তব্যের থ্রেডে {command} লিখে {bot} ব্যবহারের বিষয়ে প্রশ্ন করুন।"
+documentation = "নথি"
+help_docs = "আরও তথ্যের জন্য {documentation} দেখুন।"
