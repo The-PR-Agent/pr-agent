@@ -60,3 +60,8 @@ ai_calls = "AI 呼び出し回数"
 estimated_cost = "推定 API コスト"
 cost_unavailable = "算出不可（コストを算出できる呼び出しがありません）"
 cost_partial = "一部のみ：成功した呼び出し {calls} 回のうち、{priced} 回のコストを算出"
+
+[description_sections]
+user_description = "ユーザーによる説明"
+type = "プルリクエストの種類"
+description = "説明"

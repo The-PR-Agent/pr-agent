@@ -58,3 +58,8 @@ ai_calls = "Llamadas a la IA"
 estimated_cost = "Costo estimado de la API"
 cost_unavailable = "no disponible (no se pudo calcular el precio de ninguna llamada)"
 cost_partial = "parcial: {priced} de {calls} llamadas exitosas con precio"
+
+[description_sections]
+user_description = "Descripción del usuario"
+type = "Tipo de solicitud de incorporación"
+description = "Descripción"

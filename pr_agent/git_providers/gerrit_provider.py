@@ -281,6 +281,8 @@ def upload_patch(patch, path):
 
 
 class GerritProvider(GitProvider):
+    preserves_description_section_markers = False
+
 
     def get_request_policy_metadata(self, required_fields: set[str]) -> dict:
         # The checkout provides no reliable source/target branch names or review labels.

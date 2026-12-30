@@ -60,3 +60,8 @@ ai_calls = "Yapay zekâ çağrıları"
 estimated_cost = "Tahmini API maliyeti"
 cost_unavailable = "kullanılamıyor (hiçbir çağrının maliyeti hesaplanamadı)"
 cost_partial = "kısmi: {calls} başarılı çağrının {priced} tanesinin maliyeti hesaplandı"
+
+[description_sections]
+user_description = "Kullanıcı açıklaması"
+type = "Çekme isteği türü"
+description = "Açıklama"

@@ -60,3 +60,8 @@ ai_calls = "KI-Aufrufe"
 estimated_cost = "Geschätzte API-Kosten"
 cost_unavailable = "nicht verfügbar (Kosten konnten für keinen Aufruf berechnet werden)"
 cost_partial = "teilweise: Kosten für {priced} von {calls} erfolgreichen Aufrufen berechnet"
+
+[description_sections]
+user_description = "Benutzerbeschreibung"
+type = "PR-Typ"
+description = "Beschreibung"

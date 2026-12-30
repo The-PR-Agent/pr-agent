@@ -60,3 +60,8 @@ ai_calls = "Volání AI"
 estimated_cost = "Odhadované náklady API"
 cost_unavailable = "nedostupné (nepodařilo se vypočítat cenu žádného volání)"
 cost_partial = "částečné: počet úspěšných volání s vypočtenou cenou: {priced}; celkový počet úspěšných volání: {calls}"
+
+[description_sections]
+user_description = "Popis od uživatele"
+type = "Typ pull requestu"
+description = "Popis"

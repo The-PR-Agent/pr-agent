@@ -60,3 +60,8 @@ ai_calls = "استدعاءات الذكاء الاصطناعي"
 estimated_cost = "التكلفة التقديرية لواجهة API"
 cost_unavailable = "غير متاحة (تعذر حساب تكلفة أي استدعاء)"
 cost_partial = "جزئية: عدد الاستدعاءات الناجحة المحسوبة تكلفتها: {priced}؛ إجمالي الاستدعاءات الناجحة: {calls}"
+
+[description_sections]
+user_description = "الوصف الذي كتبه المستخدم"
+type = "نوع طلب السحب"
+description = "الوصف"

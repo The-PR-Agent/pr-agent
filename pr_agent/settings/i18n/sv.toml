@@ -60,3 +60,8 @@ ai_calls = "AI-anrop"
 estimated_cost = "Uppskattad API-kostnad"
 cost_unavailable = "inte tillgänglig (kostnaden kunde inte beräknas för något anrop)"
 cost_partial = "delvis: kostnad beräknad för {priced} av {calls} lyckade anrop"
+
+[description_sections]
+user_description = "Användarens beskrivning"
+type = "Typ av pull request"
+description = "Beskrivning"

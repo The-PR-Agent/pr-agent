@@ -1,5 +1,9 @@
 from unittest.mock import MagicMock
 
+import pytest
+
+from pr_agent.algo.comment_identity import render_description_with_author
+from pr_agent.git_providers import gitlab_provider
 from pr_agent.git_providers.gitlab_provider import (
     MAX_PR_DESCRIPTION_GITLAB_LENGTH,
     GitLabProvider,
@@ -50,3 +54,19 @@ def test_publish_description_preserves_title_when_none():
     assert provider.mr.title == "Existing title"
     assert provider.mr.description == "updated body"
     provider.mr.save.assert_called_once()
+
+
+def test_publish_description_leaves_merge_request_unchanged_when_author_notes_do_not_fit(monkeypatch):
+    provider = _provider()
+    provider.mr.description = "Existing description"
+    author = "Complete author notes."
+    rendered = render_description_with_author("Generated summary.", author, "使用者描述")
+    body = "<!-- pr-agent-generated -->\n" + rendered
+    monkeypatch.setattr(gitlab_provider, "MAX_PR_DESCRIPTION_GITLAB_LENGTH", len(author))
+
+    with pytest.raises(ValueError, match="cannot accommodate the complete author notes"):
+        provider.publish_description("AI title", body)
+
+    assert provider.mr.title == "Existing title"
+    assert provider.mr.description == "Existing description"
+    provider.mr.save.assert_not_called()
