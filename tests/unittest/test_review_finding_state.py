@@ -590,3 +590,61 @@ def test_resolved_finding_body_preserves_state_marker_integrity():
     assert "Preserve this explanation." in visible
     assert parsed.state["findings"][0]["body"] == prose
     assert parsed.state["findings"][0]["finding_id"] == active["findings"][0]["finding_id"]
+
+
+def test_finding_without_line_range_drops_previous_line_metadata():
+    previous = reconcile_review_findings(
+        None,
+        [_finding(start=10, end=12)],
+        allow_resolution=False,
+        head_sha="head-1",
+        timestamp="2026-01-01T00:00:00Z",
+    ).state
+    current = {"body": "The lock is never released.", "path": "app.py"}
+
+    result = reconcile_review_findings(
+        previous,
+        [current],
+        allow_resolution=False,
+        head_sha="head-1",
+        timestamp="2026-01-01T00:01:00Z",
+    )
+
+    finding = result.state["findings"][0]
+    assert finding["state"] == "ACTIVE"
+    assert "line_start" not in finding
+    assert "line_end" not in finding
+
+
+def test_reopened_finding_drops_stale_resolution_metadata():
+    previous = reconcile_review_findings(
+        None,
+        [_finding()],
+        allow_resolution=True,
+        head_sha="head-1",
+        timestamp="2026-01-01T00:00:00Z",
+    ).state
+    previous = reconcile_review_findings(
+        previous,
+        [],
+        allow_resolution=True,
+        head_sha="head-2",
+        run_id="run-resolve",
+        timestamp="2026-01-01T00:01:00Z",
+    ).state
+
+    result = reconcile_review_findings(
+        previous,
+        [_finding()],
+        allow_resolution=True,
+        head_sha="head-3",
+        timestamp="2026-01-01T00:02:00Z",
+    )
+
+    finding = result.state["findings"][0]
+    assert finding["state"] == "ACTIVE"
+    assert finding["reopened_count"] == 1
+    assert "reopened_at" in finding
+    assert "resolved_at" not in finding
+    assert "resolved_head_sha" not in finding
+    assert "resolution_run_id" not in finding
