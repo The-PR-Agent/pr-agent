@@ -108,6 +108,25 @@ class TestPRUpdateChangelog:
         mock_git_provider.remove_initial_comment.assert_called_once_with()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("entry", [
+        "```bash\napp --dry-run\n```",
+        "```bash\napp --dry-run\n```\n\nThen:\n\n```bash\napp --apply\n```",
+    ])
+    async def test_entry_code_blocks_survive_a_wrapped_response(
+        self, prediction_command, mock_ai_handler, mock_git_provider, entry
+    ):
+        """The wrapper is removed once; the entry's own code fences must not be removed again."""
+        mock_ai_handler.chat_completion.side_effect = [(f"````markdown\n{entry}\n````", "stop")]
+
+        with patch("pr_agent.commands.pr_update_changelog.push_outputs_async", new_callable=AsyncMock) as push:
+            await prediction_command.run()
+
+        assert mock_git_provider.create_or_update_pr_file.call_args.kwargs["contents"] == (
+            f"{entry}\n\n{prediction_command.changelog_file}"
+        )
+        assert push.await_args.kwargs["payload"]["entry"] == entry
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("commit", [False, True])
     async def test_all_empty_responses_stop_without_publishing_an_update(
         self, prediction_command, mock_ai_handler, mock_git_provider, commit
