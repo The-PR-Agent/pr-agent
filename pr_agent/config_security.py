@@ -202,6 +202,7 @@ def should_skip_config_key(section: str, key: str, skip_keys=()) -> bool:
 # model spend, and add_user_to_requests / litellm.add_session_id_to_requests send the PR's host and
 # repository path to the model provider. litellm.turn_off_message_logging sets a LiteLLM process
 # global, so one comment would silence callbacks for every later request on the server.
+# Automatic progress notes are a repository or host choice, since they apply to webhook commands.
 CLI_HOST_ONLY_KEYS_BY_SECTION = {
     "config": frozenset({
         "add_user_to_requests",
@@ -212,6 +213,7 @@ CLI_HOST_ONLY_KEYS_BY_SECTION = {
         "include_pr_labels",
         "num_retries",
         "output_relevant_configurations",
+        "publish_auto_command_progress",
         "reasoning_effort",
         "repo_context_files",
         "repo_context_max_glob_matches",

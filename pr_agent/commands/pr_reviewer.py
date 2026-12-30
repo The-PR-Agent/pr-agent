@@ -119,7 +119,11 @@ from pr_agent.algo.utils import (
     is_value_no,
     load_yaml,
 )
-from pr_agent.commands.progress_comment import ChunkProgressReporter
+from pr_agent.commands.progress_comment import (
+    ChunkProgressReporter,
+    gitlab_auto_progress_enabled,
+    publish_progress_comment,
+)
 from pr_agent.commands.ticket_pr_compliance_check import (
     extract_and_cache_pr_tickets,
     fit_related_tickets_to_prompt_budget,
@@ -335,6 +339,9 @@ def _with_merge_verdict(review: dict, verdict: dict) -> dict:
     return updated
 
 
+_NO_PER_COMMIT_PROGRESS_NOTE = object()
+
+
 class PRReviewer:
     """
     The PRReviewer class is responsible for reviewing a pull request and generating feedback using an AI model.
@@ -361,6 +368,7 @@ class PRReviewer:
     _review_output_touched = False
     _review_published = False
     _keep_review_failure_notices = False
+    _per_commit_progress_note = _NO_PER_COMMIT_PROGRESS_NOTE
 
     def __init__(self, pr_url: str, args: list = None,
                  ai_handler: partial[BaseAiHandler,] = LiteLLMAIHandler, alias_notice: str = ""):
@@ -489,7 +497,17 @@ class PRReviewer:
             _as_bool_setting(get_settings().pr_reviewer.get("per_commit_review", False))
             and not hosted_markdown_export.get()
         ):
-            await self._run_per_commit()
+            if gitlab_auto_progress_enabled():
+                note = self._per_commit_progress_note = publish_progress_comment(
+                    self.git_provider, t("review.progress"))
+                try:
+                    await self._run_per_commit()
+                finally:
+                    self._per_commit_progress_note = _NO_PER_COMMIT_PROGRESS_NOTE
+                    self._chunk_progress = self._progress_response = None
+                    self._remove_review_progress_comment(note)
+            else:
+                await self._run_per_commit()
             return
         guard = None
         # Incremental review already reviews only what is new.
@@ -523,7 +541,7 @@ class PRReviewer:
         record_command_failure()
         if (get_settings().config.publish_output
                 and _as_bool(get_settings().pr_reviewer.get("publish_review_failure_comment", True))
-                and not get_settings().config.get("is_auto_command", False)):
+                and (not get_settings().config.get("is_auto_command", False) or gitlab_auto_progress_enabled())):
             try:
                 self._publish_review_failure_notice(_review_failure_comment(error) + detail)
             except Exception as e:
@@ -604,6 +622,13 @@ class PRReviewer:
                 self.git_provider.remove_comment(comment)
             except Exception as e:
                 get_logger().warning(f"Failed to remove an earlier review failure notice, error: {e}")
+
+    def _remove_review_progress_comment(self, note) -> None:
+        if note is not None:
+            try:
+                self.git_provider.remove_comment(note)
+            except Exception as e:
+                get_logger().exception(f"Failed to remove review progress comment, error: {e}")
 
     async def _run_per_commit(self) -> None:
         init_run_details()
@@ -848,6 +873,8 @@ class PRReviewer:
         review_completed = False
         persistent_write_failed = False
         non_authoritative_review = False
+        borrowed_progress = self._per_commit_progress_note is not _NO_PER_COMMIT_PROGRESS_NOTE
+        previous_progress = getattr(self, "_chunk_progress", None) if borrowed_progress else None
         self._progress_response = None
         self._chunk_progress = None
         self._structured_review_data = None
@@ -861,6 +888,9 @@ class PRReviewer:
         if self._auto_approval_enabled():
             self._withdraw_auto_approval("a new review started")
         try:
+            if previous_progress is not None:
+                # Keep one note for the whole command but restart counts for each commit.
+                await previous_progress.reset_to_base()
             if not self.git_provider.get_files():
                 get_logger().info(f"PR has no files: {self.pr_url}, skipping review")
                 self._review_done = True
@@ -907,12 +937,13 @@ class PRReviewer:
                                     f"No files were changed since the [previous PR Review]({previous_review_url})")
                 return None
 
-            if get_settings().config.publish_output and not get_settings().config.get('is_auto_command', False):
-                progress_response = self.git_provider.publish_comment(
-                    t("review.progress"), is_temporary=True)
-                # A chunked run rewrites this temporary comment in place. The chunk count is
-                # only known once the diff is split, so the reporter is built there; all this
-                # run keeps is the handle.
+            # A chunked run rewrites this temporary comment in place. The chunk count is
+            # only known once the diff is split, so the reporter is built there; all this
+            # run keeps is the handle.
+            if borrowed_progress:
+                self._progress_response = self._per_commit_progress_note
+            else:
+                progress_response = publish_progress_comment(self.git_provider, t("review.progress"))
                 self._progress_response = progress_response
 
             # PyGithub fetches diff files synchronously; keep large fetches off the webhook event loop.
@@ -1113,12 +1144,9 @@ class PRReviewer:
             ):
                 raise
         finally:
-            self._chunk_progress = None
-            if progress_response is not None:
-                try:
-                    self.git_provider.remove_comment(progress_response)
-                except Exception as e:
-                    get_logger().exception(f"Failed to remove review progress comment, error: {e}")
+            if not borrowed_progress:
+                self._chunk_progress = None
+                self._remove_review_progress_comment(progress_response)
             if review_completed and not review_failed:
                 self._publish_merge_recommendation_status()
             if review_failed:
@@ -1135,6 +1163,7 @@ class PRReviewer:
                 and (
                     persistent_write_failed
                     or not get_settings().config.get("is_auto_command", False)
+                    or gitlab_auto_progress_enabled()
                 )
             ):
                 try:
@@ -1667,8 +1696,7 @@ class PRReviewer:
         settings = get_settings()
         if not settings.config.get("publish_output_progress", True):
             return None
-        # A missing comment falls through: create() then serves the check-run sink alone,
-        # which is the only progress channel automatic commands have.
+        # A missing comment falls through: create() then serves the check-run sink alone.
         return ChunkProgressReporter.create(
             self.git_provider,
             comment,

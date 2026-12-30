@@ -46,7 +46,11 @@ from pr_agent.algo.utils import (
 from pr_agent.algo.utils import (
     replace_code_tags as escape_and_replace_code_tags,
 )
-from pr_agent.commands.progress_comment import ChunkProgressReporter
+from pr_agent.commands.progress_comment import (
+    ChunkProgressReporter,
+    gitlab_auto_progress_enabled,
+    publish_progress_comment,
+)
 from pr_agent.commands.ticket_pr_compliance_check import (
     extract_and_cache_pr_tickets,
     fit_related_tickets_to_prompt_budget,
@@ -225,6 +229,8 @@ class PRDescription:
         self.progress_response = None
         self._description_degraded = False
         self._description_output_touched = False
+        write_failed = False
+        report_failure = False
         try:
             get_logger().info(f"Generating a PR description for pr_id: {self.pr_id}")
             json_path = review_json_output_path.get() if get_settings().config.publish_output else None
@@ -233,9 +239,7 @@ class PRDescription:
             relevant_configs = {'pr_description': dict(get_settings().pr_description),
                                 'config': dict(get_settings().config)}
             get_logger().debug("Relevant configs", artifact=relevant_configs)
-            if get_settings().config.publish_output and not get_settings().config.get('is_auto_command', False):
-                self.progress_response = self.git_provider.publish_comment(
-                    DESCRIBE_PROGRESS_COMMENT, is_temporary=True)
+            self.progress_response = publish_progress_comment(self.git_provider, DESCRIBE_PROGRESS_COMMENT)
 
             # PyGithub fetches diff files synchronously; keep large fetches off the webhook event loop.
             diff_files = await asyncio.to_thread(self.git_provider.get_diff_files)
@@ -393,6 +397,7 @@ class PRDescription:
                     try:
                         self.git_provider.publish_description(title_to_publish, pr_body)
                     except Exception:
+                        write_failed = True
                         try:
                             self.git_provider.publish_command_failure("describe", "Failed to update PR description")
                         except Exception as publication_error:
@@ -428,10 +433,10 @@ class PRDescription:
                                artifact={"traceback": traceback.format_exc()})
             # The status of the whole run must not read as success just because the error stopped here.
             record_command_failure()
-            if (
-                isinstance(e, IncompleteProviderPullRequestFilesError)
-                or get_settings().config.get("propagate_command_errors", False)
-            ):
+            incomplete_files = isinstance(e, IncompleteProviderPullRequestFilesError)
+            # The write failure above and incomplete-file failures each have their own notice.
+            report_failure = not (write_failed or incomplete_files) and gitlab_auto_progress_enabled()
+            if incomplete_files or get_settings().config.get("propagate_command_errors", False):
                 raise
         finally:
             if self.progress_response is not None:
@@ -447,6 +452,11 @@ class PRDescription:
                 except Exception as e:
                     get_logger().exception(
                         f"Failed to remove PR description progress comment, error: {e}")
+            if report_failure:
+                try:
+                    self.git_provider.publish_command_failure("describe", "Failed to generate PR description")
+                except Exception:
+                    get_logger().warning("Failed to publish automatic GitLab description failure notice")
 
         return ""
 
@@ -960,7 +970,7 @@ class PRDescription:
         # A single chunk has nothing to report: one "1 of 1" edit is a provider
         # write with no information, so skip the reporter like /improve does.
         # A missing comment falls through: create() then serves the check-run
-        # sink alone, which is the only progress channel automatic commands have.
+        # sink alone.
         if total < 2 or not settings.config.get("publish_output_progress", True):
             return None
         return ChunkProgressReporter.create(

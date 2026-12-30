@@ -194,6 +194,25 @@ For all supported filters, see [Ignoring automatic commands in PRs](../usage-gui
 
 10. The webhook server runs under gunicorn with multiple worker processes. See [Sizing a self-hosted webhook server](./index.md#sizing-a-self-hosted-webhook-server) for the `GUNICORN_WORKERS` / `GUNICORN_MAX_WORKERS` knobs and memory guidance — worth reading before setting a memory limit.
 
+### Automatic command progress
+
+Enable temporary progress notes for automatic `/review` and `/describe` commands in your
+shared configuration or repository `.pr_agent.toml`.
+
+```toml
+[config]
+publish_auto_command_progress = true
+```
+
+The option defaults to `false`. It applies to automatic commands configured under
+`gitlab.pr_commands`, `gitlab.push_commands`, and `gitlab.reviewer_commands`. Both
+`config.publish_output` and `config.publish_output_progress` must be enabled. The note
+shows which command is preparing, updates as chunks complete when the command reports
+chunk progress, and is removed when the command ends or is cancelled.
+
+A failed description can leave a short failure notice. The existing
+`pr_reviewer.publish_review_failure_comment` setting controls review failure notices.
+
 ## Deploy as a Lambda Function
 
 Note that since AWS Lambda env vars cannot have "." in the name, you can replace each "." in an env variable with "__".<br>

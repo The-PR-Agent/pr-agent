@@ -179,7 +179,13 @@ async def test_no_commit_with_changes_publishes_a_skip_notice(settings):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failing", ["get_pr_commits", "pr.commits"])
-async def test_commit_listing_error_takes_the_review_failure_path(settings, failing):
+@pytest.mark.parametrize("gitlab_auto_progress", [False, True])
+async def test_commit_listing_error_takes_the_review_failure_path(settings, monkeypatch, failing, gitlab_auto_progress):
+    if gitlab_auto_progress:
+        monkeypatch.setitem(settings.config, "git_provider", "gitlab")
+        monkeypatch.setitem(settings.config, "is_auto_command", True)
+        monkeypatch.setitem(settings.config, "publish_output_progress", True)
+        monkeypatch.setitem(settings.config, "publish_auto_command_progress", True)
     provider = _provider({})
     if failing == "get_pr_commits":
         provider.get_pr_commits.side_effect = RuntimeError("api down")
@@ -192,7 +198,11 @@ async def test_commit_listing_error_takes_the_review_failure_path(settings, fail
 
     run_review.assert_not_awaited()
     assert command_failed()
-    assert provider.publish_comment.call_args.args[0].startswith("Failed to review PR")
+    expected = [(('Failed to review PR',), {})]
+    if gitlab_auto_progress:
+        expected.insert(0, (("Preparing review...",), {"is_temporary": True}))
+        provider.remove_comment.assert_called_once_with(provider.publish_comment.return_value)
+    assert provider.publish_comment.call_args_list == expected
 
 
 @pytest.mark.asyncio

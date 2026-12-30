@@ -24,14 +24,18 @@ from pr_agent.commands.progress_comment import (
     supports_editable_progress_comment,
 )
 from pr_agent.config_loader import get_settings
+from pr_agent.git_providers.git_provider import PRCommit
 from tests.unittest._settings_helpers import restore_settings, snapshot_settings
 
 _REVIEW_KEYS = (
+    "config.git_provider",
     "config.publish_output",
     "config.publish_output_progress",
+    "config.publish_auto_command_progress",
     "config.is_auto_command",
     "pr_reviewer.enable_large_pr_chunking",
     "pr_reviewer.max_number_of_calls",
+    "pr_reviewer.per_commit_review",
     "pr_reviewer.persistent_comment",
 )
 
@@ -332,6 +336,133 @@ async def test_review_progress_is_skipped_for_an_auto_command(published_review):
         call.args[:1] != ("Preparing review...",)
         for call in provider.publish_comment.call_args_list
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("git_provider", "opt_in", "publish_output", "publish_progress", "expected"),
+    [
+        ("gitlab", True, True, True, True),
+        ("gitlab", False, True, True, False),
+        ("gitlab", "false", True, True, False),
+        ("github", True, True, True, False),
+        ("gitlab", True, False, True, False),
+        ("gitlab", True, True, False, False),
+    ],
+)
+async def test_gitlab_automatic_review_tracks_progress_only_when_enabled(
+    published_review, git_provider, opt_in, publish_output, publish_progress, expected,
+):
+    settings = get_settings()
+    settings.set("config.git_provider", git_provider)
+    settings.set("config.is_auto_command", True)
+    settings.set("config.publish_auto_command_progress", opt_in)
+    settings.set("config.publish_output", publish_output)
+    settings.set("config.publish_output_progress", publish_progress)
+    provider, edits = _review_progress_editor()
+    note = provider.publish_comment.return_value
+    reviewer = _make_reviewer(provider, [CHUNK_A, CHUNK_B])
+
+    await _run_chunked_review(reviewer)
+
+    assert settings.config.is_auto_command is True
+    notes = [c for c in provider.publish_comment.call_args_list if c.kwargs.get("is_temporary")]
+    if expected:
+        assert len(notes) == 1
+        assert notes[0].args == ("Preparing review...",)
+        assert edits == [
+            "Preparing review... analyzed 1 of 2 chunks",
+            "Preparing review... analyzed 2 of 2 chunks",
+        ]
+        provider.remove_comment.assert_called_once_with(note)
+    else:
+        assert not notes
+        assert not edits
+        provider.remove_comment.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_gitlab_automatic_progress_post_failure_does_not_abort_review(published_review):
+    settings = get_settings()
+    settings.set("config.git_provider", "gitlab")
+    settings.set("config.is_auto_command", True)
+    settings.set("config.publish_auto_command_progress", True)
+    provider, _ = _review_progress_editor()
+    publish = provider.publish_comment
+
+    def post(body, **kwargs):
+        if kwargs.get("is_temporary"):
+            raise RuntimeError("temporary note unavailable")
+        return publish.return_value
+
+    publish.side_effect = post
+    reviewer = _make_reviewer(provider, [CHUNK_A, CHUNK_B])
+
+    await _run_chunked_review(reviewer)
+
+    publish.assert_any_call("Preparing review...", is_temporary=True)
+    assert reviewer.review_chunk_count == 2
+    assert reviewer._review_done
+    provider.remove_comment.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_second_commit", [False, True])
+async def test_gitlab_automatic_per_commit_review_owns_one_note(published_review, cancel_second_commit):
+    settings = get_settings()
+    settings.set("config.git_provider", "gitlab")
+    settings.set("config.is_auto_command", True)
+    settings.set("config.publish_auto_command_progress", True)
+    settings.set("pr_reviewer.per_commit_review", True)
+    provider, edits = _review_progress_editor()
+    provider.unreviewed_files_map = {"a.py": object()}
+    note = provider.publish_comment.return_value
+    commits = [PRCommit("a" * 40, "first"), PRCommit("b" * 40, "second")]
+    calls = []
+
+    def publish(body, **kwargs):
+        if kwargs.get("is_temporary"):
+            calls.append("post")
+        return note
+
+    def list_commits():
+        calls.append("scan")
+        return commits
+
+    def set_scope(commit, _incremental):
+        calls.append(commit.message)
+        return commit.sha
+
+    provider.publish_comment.side_effect = publish
+    provider.get_pr_commits.side_effect = list_commits
+    provider.set_commit_review_scope.side_effect = set_scope
+    provider.remove_comment.side_effect = lambda _note: calls.append("delete")
+    reviewer = _make_reviewer(provider, [CHUNK_A, CHUNK_B, CHUNK_A, CHUNK_B])
+    reviewer._commit_review_records = lambda: ({}, {}, {})
+    reviewer._review_comment_authorship_available = lambda: True
+    predict = reviewer._get_prediction
+
+    async def predict_chunk(*args, **kwargs):
+        if cancel_second_commit and reviewer._review_commit == commits[1]:
+            raise asyncio.CancelledError
+        return await predict(*args, **kwargs)
+
+    reviewer._get_prediction = predict_chunk
+    if cancel_second_commit:
+        with pytest.raises(asyncio.CancelledError):
+            await _run_chunked_review(reviewer)
+    else:
+        await _run_chunked_review(reviewer)
+
+    assert calls == ["post", "scan", "first", "second", "first", "second", "delete"]
+    provider.remove_comment.assert_called_once_with(note)
+    chunk_counts = [
+        "Preparing review... analyzed 1 of 2 chunks",
+        "Preparing review... analyzed 2 of 2 chunks",
+    ]
+    assert edits[:3] == [*chunk_counts, "Preparing review..."]
+    if not cancel_second_commit:
+        assert edits[3:] == chunk_counts
 
 
 @pytest.mark.asyncio
