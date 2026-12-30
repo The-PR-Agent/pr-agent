@@ -4,6 +4,7 @@ import inspect
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from textwrap import dedent
 
 import pytest
@@ -19,6 +20,14 @@ def _run(code, state_dir=None):
     result = subprocess.run([sys.executable, "-c", dedent(code)], env=env, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
     return result.stdout
+
+
+def _run_workers(state_dir, first, second):
+    """Write separate PID-scoped metric files before scraping either worker."""
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(_run, code, state_dir) for code in (first, second)]
+        for future in futures:
+            future.result()
 
 
 @pytest.mark.parametrize("multiprocess", [False, True])
@@ -105,8 +114,7 @@ def test_overflow_across_workers(tmp_path):
         gauge = SimpleNamespace(name="worker_gauge", description="test", data=Gauge(points))
         PrometheusMetricExporter()._translate(gauge)
     '''
-    _run(worker, tmp_path)
-    _run(worker, tmp_path)
+    _run_workers(tmp_path, worker, worker)
     body = _run('''
         from pr_agent.telemetry.prometheus import prometheus_response
         print(prometheus_response().body.decode())
@@ -235,8 +243,9 @@ def test_reserved_label_across_workers(tmp_path):
                     data = Gauge([point])
                 exporter._translate(NS(name="worker_collision_" + kind, description="test", data=data))
     '''
-    _run(worker.replace("POINTS", "(normal, overflow)"), tmp_path)
-    _run(worker.replace("POINTS", "(overflow, normal)"), tmp_path)
+    _run_workers(
+        tmp_path, worker.replace("POINTS", "(normal, overflow)"), worker.replace("POINTS", "(overflow, normal)")
+    )
     body = _run('''
         from pr_agent.telemetry.prometheus import prometheus_response
         print(prometheus_response().body.decode())
@@ -308,8 +317,9 @@ def test_colon_and_underscore_reserved_labels_merge_across_workers(tmp_path):
             data = Sum([point], AggregationTemporality.DELTA, True)
             exporter._translate(NS(name="worker_colon", description="test", data=data))
     '''
-    _run(worker.replace("LABEL", '"otel:metric:overflow"'), tmp_path)
-    _run(worker.replace("LABEL", '"otel_metric_overflow"'), tmp_path)
+    _run_workers(
+        tmp_path, worker.replace("LABEL", '"otel:metric:overflow"'), worker.replace("LABEL", '"otel_metric_overflow"')
+    )
     body = _run('''
         from pr_agent.telemetry.prometheus import prometheus_response
         print(prometheus_response().body.decode())

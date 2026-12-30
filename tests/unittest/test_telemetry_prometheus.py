@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from textwrap import dedent
 
 import pytest
@@ -87,8 +88,13 @@ def test_multiple_workers_aggregate_at_scrape_time():
         "counter.add(1, {'pr_agent.command': 'review'})",
         "provider.shutdown()",
     ])
-    for _ in range(2):
-        subprocess.run([sys.executable, "-c", child_code], check=True, capture_output=True)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(subprocess.run, [sys.executable, "-c", child_code], check=True, capture_output=True)
+            for _ in range(2)
+        ]
+        for future in futures:
+            future.result()
 
     body = prometheus_response().body.decode()
     # Both workers' files are merged into one series at scrape time; the
