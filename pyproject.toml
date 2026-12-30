@@ -42,9 +42,9 @@ dependencies = [
   "Jinja2==3.1.6",
   "litellm==1.110.1",
   # filelock arrives through litellm and huggingface-hub, whose ranges still allow releases
-  # before 4.2.1. Declare the floor so pip installs get the patched lock as well; it follows
+  # before 4.3.0. Declare the floor so pip installs get the patched lock as well; it follows
   # the >=patched,<next-major convention above.
-  "filelock>=4.2.1,<5",
+  "filelock>=4.3.0,<5",
   "loguru==0.8.0",
   "openai>=1.55.3",
   "PyJWT>=2.15.1,<3",
