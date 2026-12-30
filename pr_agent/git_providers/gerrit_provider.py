@@ -14,7 +14,7 @@ from tempfile import mkdtemp
 
 import requests
 import urllib3.util
-from git import Repo
+from git import NULL_TREE, Repo
 
 from pr_agent.agent.request_policy import policy_metadata
 from pr_agent.algo.file_filter import filter_ignored, filter_ignored_with_status
@@ -317,10 +317,9 @@ class GerritProvider(GitProvider):
         self.pr = PullRequestMimic(self.get_pr_title(), self.get_diff_files())
 
     def get_pr_title(self):
-        """
-        Substitutes the branch-name as the PR-mimic title.
-        """
-        return self.repo.branches[0].name
+        """Use the branch name or, for a branchless clone, the patchset subject."""
+        branches = self.repo.branches
+        return branches[0].name if branches else self.repo.head.commit.summary
 
     def get_pr_identity(self) -> dict:
         number = ""
@@ -413,13 +412,12 @@ class GerritProvider(GitProvider):
         """
         diffs = getattr(self, '_commit_diffs', None)
         if diffs is None:
-            diffs = list(
-                self.repo.head.commit.diff(
-                    self.repo.head.commit.parents[0],  # previous commit
-                    create_patch=True,
-                    R=True
-                )
-            )
+            commit = self.repo.head.commit
+            parents = commit.parents
+            if parents:
+                diffs = list(commit.diff(parents[0], create_patch=True, R=True))
+            else:
+                diffs = list(commit.diff(NULL_TREE, create_patch=True))
             self._commit_diffs = diffs
         return diffs
 
