@@ -144,7 +144,7 @@ PR-Agent keeps its record in one comment on the PR, and edits it to say when a r
 - Output that belongs to one head commit is never left behind by a skip. `/review` always runs while `config.enable_auto_approval` or `pr_reviewer.publish_merge_recommendation_status` is on, and both commands always run while `github.publish_as_check_run` is on.
 - Some automatic runs are requested by a person: assigning PR-Agent as a GitLab reviewer (`gitlab.reviewer_commands`), a GitHub review request, or a GitHub review submitted with changes requested (`review_commands`). These are skipped too when nothing has changed; comment the command to run it.
 - Changing the configuration or model does not count as a change. Comment the command to run it again.
-- The setting works only on providers that can verify which comments PR-Agent wrote: GitHub, GitLab, and Azure DevOps when its identity is configured. On other providers every run goes ahead.
+- The setting works only on providers that can verify which comments PR-Agent wrote: GitHub, GitLab, Azure DevOps when its identity is configured, and Gitea when its token has the `read:user` scope. On other providers every run goes ahead.
 
 ### GitHub App
 

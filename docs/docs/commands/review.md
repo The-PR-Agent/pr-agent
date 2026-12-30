@@ -105,7 +105,7 @@ for the authoritative default values.
     <td>
       Set to false to suppress the "Failed to review PR" comment, including when a persistent review comment
       cannot be updated. Successful review output and the command's failure status are unchanged. Default is true.
-      On GitHub, GitLab, and Azure DevOps, when the comment author can be verified, repeated failures update one
+      On GitHub, GitLab, Azure DevOps, and Gitea, when the comment author can be verified, repeated failures update one
       comment instead of adding another, and the next review that completes removes it. If the provider rejects
       that edit or removal, the earlier comment stays and no other is added. A review in which some chunks failed
       keeps it; files left out for the token budget do not. With
@@ -135,12 +135,12 @@ for the authoritative default values.
   </tr>
   <tr>
     <td><b>persistent_finding_state</b></td>
-    <td>If set to true, PR-Agent persists structured review finding state across complete review runs, so findings can be resolved and reopened. Resolved findings retain the original Markdown formatting of their description. Incremental and partial reviews do not resolve absent findings. Default is true.</td>
+    <td>If set to true, PR-Agent persists structured review finding state across complete review runs, so findings can be resolved and reopened. Resolved findings retain the original Markdown formatting of their description. Incremental and partial reviews do not resolve absent findings. On Gitea and Forgejo, PR-Agent identifies its own comments through <code>GET /user</code>, which needs the token's <code>read:user</code> scope; without it PR-Agent logs a warning and keeps the ordinary persistent review. Default is true.</td>
 
   </tr>
   <tr>
     <td><b>max_previous_findings_chars</b></td>
-        <td>Character budget for the findings stored by earlier reviews (requires <code>persistent_finding_state</code>). They are given to the model so it repeats a still-valid finding with its earlier wording instead of re-raising it reworded, and does not re-raise a resolved one unless the code reintroduces it. On GitHub and GitLab, an inline key-issue thread that someone other than PR-Agent resolved is given as dismissed, with its last reply, so the model does not re-raise it unless the code makes it worse. Set to 0 to disable. Default is 8000.
+        <td>Character budget for the findings stored by earlier reviews (requires <code>persistent_finding_state</code>). They are given to the model so it repeats a still-valid finding with its earlier wording instead of re-raising it reworded, and does not re-raise a resolved one unless the code reintroduces it. On GitHub, GitLab and Gitea (including Forgejo), an inline key-issue thread that someone other than PR-Agent resolved is given as dismissed, with its last reply, so the model does not re-raise it unless the code makes it worse. Set to 0 to disable. Default is 8000.
       On Azure DevOps, verified PR-Agent inline key issues with <code>wontFix</code> or <code>byDesign</code>
       are also passed as dismissed when the status differs from <code>azure_devops.default_comment_status</code>.
       A matching default stays an ordinary prior finding. This infers a human decision; Azure does not identify

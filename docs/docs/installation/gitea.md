@@ -7,7 +7,7 @@ sidebar_position: 8
 
 1. In Gitea create a new user and give it write access to the intended repositories, either as a collaborator or through an organization team. See [Gitea repository permissions](https://docs.gitea.com/usage/access-control/permissions/).
 
-2. For the user from step 1. generate a personal access token under **User Settings → Applications**, with `write:repository` and `write:issue` scopes for reading pull requests and publishing descriptions, reviews, comments, and labels. See [Gitea API token permissions](https://docs.gitea.com/1.26/development/api-usage/#generating-and-listing-api-tokens).
+2. For the user from step 1. generate a personal access token under **User Settings → Applications**, with `write:repository` and `write:issue` scopes for reading pull requests and publishing descriptions, reviews, comments, and labels. Add `read:user` so PR-Agent can recognize its own comments. It needs this for [persistent finding state](../commands/review.md#configuration-options), which carries findings across reviews and skips key issues a reviewer resolved, and for `config.skip_unchanged_diff` and the single, updated review-failure comment. Without it, PR-Agent logs a warning on each review and updates its review comment as before. This applies to Forgejo too. See [Gitea API token permissions](https://docs.gitea.com/1.26/development/api-usage/#generating-and-listing-api-tokens).
 
 3. Generate a random secret for your app, and save it for later (`webhook_secret`). For example, you can use:
 

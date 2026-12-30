@@ -1154,6 +1154,14 @@ class GitProvider(ABC):
         """Return whether this provider can verify PR-Agent-authored review comments."""
         return False
 
+    def review_finding_state_fails_closed(self) -> bool:
+        """Whether /review refuses to update the canonical review while this provider cannot verify its identity.
+
+        A provider whose identity lookup needs an optional token scope returns False, so an unverifiable identity
+        keeps the ordinary persistent review instead of a standalone one.
+        """
+        return True
+
     def is_comment_authored_by_pr_agent(self, comment) -> bool:
         """Return whether a provider comment was authored by this PR-Agent identity."""
         return False
