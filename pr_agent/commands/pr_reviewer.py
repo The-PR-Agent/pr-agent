@@ -205,6 +205,20 @@ def _as_bool(value) -> bool:
     return _as_bool_setting(value)
 
 
+def _review_chunk_limit() -> int:
+    """Limit the plan to one chunk if the configured limit is invalid."""
+    value = get_settings().pr_reviewer.get("max_number_of_calls", 3)
+    if isinstance(value, str):
+        try:
+            value = int(value)
+        except ValueError:
+            value = None
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    get_logger().warning("Invalid pr_reviewer.max_number_of_calls, limiting review to one chunk")
+    return 1
+
+
 def _review_failure_comment(error: Exception) -> str:
     """Build an optional deterministic failure explanation from an allowlist of safe messages."""
     if not _as_bool(get_settings().pr_reviewer.get("publish_error_details", False)):
@@ -1589,7 +1603,10 @@ class PRReviewer:
                     ai_handler=ai_handler,
                     output_token_reserve=output_token_reserve,
                 )
-        chunking_enabled = get_settings().pr_reviewer.get("enable_large_pr_chunking", False)
+        chunking_enabled = _as_bool_setting(
+            get_settings().pr_reviewer.get("enable_large_pr_chunking", True),
+            setting_name="pr_reviewer.enable_large_pr_chunking",
+        )
         diff_kwargs = {
             "add_line_numbers_to_hunks": True,
             "disable_extra_lines": False,
@@ -1699,7 +1716,7 @@ class PRReviewer:
             self._include_newly_reviewable_files(model)
         if patches_diff_list is None:
             multi_diff_kwargs = {
-                "max_calls": get_settings().pr_reviewer.get("max_number_of_calls", 3),
+                "max_calls": _review_chunk_limit(),
                 "add_line_numbers": True,
                 "return_coverage": True,
                 "include_filtered_file_names": False,
@@ -1843,7 +1860,7 @@ class PRReviewer:
             OUTPUT_BUFFER_TOKENS_SOFT_THRESHOLD,
             preserve_minimum=True,
         )
-        max_calls = get_settings().pr_reviewer.get("max_number_of_calls", 3)
+        max_calls = _review_chunk_limit()
         resized, retained = [], {}
         original_plan = None
         remaining_files = set(getattr(self, "_chunked_remaining_files_list", []))
@@ -1900,7 +1917,7 @@ class PRReviewer:
             OUTPUT_BUFFER_TOKENS_SOFT_THRESHOLD,
             preserve_minimum=True,
         )
-        max_calls = get_settings().pr_reviewer.get("max_number_of_calls", 3)
+        max_calls = _review_chunk_limit()
         included = set()
         metadata_only = set(getattr(self, "_review_deleted_files", []))
         names_by_label = {f"## File: {quote_diff_filename(name)}": name for name in remaining}
