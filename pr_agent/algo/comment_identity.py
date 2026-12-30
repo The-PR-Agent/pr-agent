@@ -48,6 +48,12 @@ class PRDescriptionIdentity(StrEnum):
     PERSISTENT = "<!-- pr-agent:describe:persistent -->"
 
 
+MR_TYPE_HEADING = "### **mr type**"
+MR_TYPE_HEADING_MARKER = "<!-- pr-agent:describe:mr-type:"
+MR_TYPE_DOCUMENT_MARKER = "<!-- pr-agent:describe:mr-type-id:"
+MR_TYPE_COMPACT_MARKER = "<!-- mr-type:"
+
+
 class PRApprovalIdentity(StrEnum):
     AUTO = "<!-- pr-agent:review:auto-approval -->"
 

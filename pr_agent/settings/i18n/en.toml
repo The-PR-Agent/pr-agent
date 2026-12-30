@@ -61,3 +61,11 @@ ai_calls = "AI calls"
 estimated_cost = "Estimated API cost"
 cost_unavailable = "unavailable (no calls could be priced)"
 cost_partial = "partial: {priced} of {calls} successful calls priced"
+
+[describe_mr]
+progress = "Preparing MR description..."
+finished = "MR description generation finished."
+update_failed = "Failed to update MR description"
+description_link = "MR Description"
+updated = "{link} updated to latest commit {commit}"
+type = "MR Type"

@@ -60,3 +60,11 @@ ai_calls = "AI 呼び出し回数"
 estimated_cost = "推定 API コスト"
 cost_unavailable = "算出不可（コストを算出できる呼び出しがありません）"
 cost_partial = "一部のみ：成功した呼び出し {calls} 回のうち、{priced} 回のコストを算出"
+
+[describe_mr]
+progress = "MR の説明を準備しています..."
+finished = "MR の説明を生成する処理が終了しました。"
+update_failed = "MR の説明を更新できませんでした"
+description_link = "MR の説明"
+updated = "{link} を最新のコミット {commit} に合わせて更新しました"
+type = "マージリクエストの種類"

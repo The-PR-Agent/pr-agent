@@ -60,3 +60,11 @@ ai_calls = "Wywołania AI"
 estimated_cost = "Szacowany koszt API"
 cost_unavailable = "niedostępny (nie udało się obliczyć kosztu żadnego wywołania)"
 cost_partial = "częściowy: liczba udanych wywołań z obliczonym kosztem: {priced}; łączna liczba udanych wywołań: {calls}"
+
+[describe_mr]
+progress = "Przygotowywanie opisu MR..."
+finished = "Zakończono tworzenie opisu MR."
+update_failed = "Nie udało się zaktualizować opisu MR"
+description_link = "Opis MR"
+updated = "{link} zaktualizowany do najnowszego commita {commit}"
+type = "Typ merge requesta"

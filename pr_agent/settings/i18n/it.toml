@@ -60,3 +60,11 @@ ai_calls = "Chiamate all’IA"
 estimated_cost = "Costo stimato dell’API"
 cost_unavailable = "non disponibile (impossibile calcolare il costo di qualsiasi chiamata)"
 cost_partial = "parziale: chiamate riuscite con costo calcolato: {priced}; totale delle chiamate riuscite: {calls}"
+
+[describe_mr]
+progress = "Preparazione della descrizione della richiesta di merge..."
+finished = "La generazione della descrizione della richiesta di merge è terminata."
+update_failed = "Impossibile aggiornare la descrizione della richiesta di merge"
+description_link = "Descrizione della richiesta di merge"
+updated = "{link} aggiornata all’ultimo commit {commit}"
+type = "Tipo di richiesta di merge"

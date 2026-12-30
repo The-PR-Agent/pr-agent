@@ -60,3 +60,11 @@ ai_calls = "Tekoälykutsut"
 estimated_cost = "Arvioitu API-kustannus"
 cost_unavailable = "ei saatavilla (yhdenkään kutsun hintaa ei voitu määrittää)"
 cost_partial = "osittainen: onnistuneita kutsuja, joiden hinta on laskettu: {priced}; onnistuneita kutsuja yhteensä: {calls}"
+
+[describe_mr]
+progress = "Valmistellaan MR-kuvausta..."
+finished = "MR-kuvauksen luonti on päättynyt."
+update_failed = "MR-kuvauksen päivittäminen epäonnistui"
+description_link = "MR-kuvaus"
+updated = "{link} päivitetty uusimpaan commitiin {commit} asti"
+type = "Merge requestin tyyppi"
