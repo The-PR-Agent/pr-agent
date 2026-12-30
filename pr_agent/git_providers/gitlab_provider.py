@@ -74,6 +74,7 @@ from .git_provider import (
     IncrementalPR,
     PRCommit,
     commit_patch_fingerprint,
+    format_commit_entry,
     get_cached_global_settings,
     get_config_branch,
     redact_credentials,
@@ -3585,10 +3586,20 @@ class GitLabProvider(GitProvider):
         Returns:
             str: A string containing the commit messages of the pull request.
         """
-        max_tokens = get_settings().get("CONFIG.MAX_COMMITS_TOKENS", None)
+        settings = get_settings()
+        max_tokens = settings.get("CONFIG.MAX_COMMITS_TOKENS", None)
+        include_commit_authors = settings.get("CONFIG.INCLUDE_COMMIT_AUTHORS", False) is True
         try:
             commits = list(self.mr.commits(per_page=100)._list)
-            commit_messages_list = [commit['message'] for commit in commits]
+            commit_messages_list = [
+                format_commit_entry(
+                    commit['message'],
+                    include_commit_authors=include_commit_authors,
+                    author=(commit.get("author_name"), commit.get("author_email")),
+                    committer=(commit.get("committer_name"), commit.get("committer_email")),
+                )
+                for commit in commits
+            ]
             commit_messages_str = "\n".join([f"{i + 1}. {message}" for i, message in enumerate(commit_messages_list)])
             if commits:
                 self._cache_latest_commit_url(commits[0])

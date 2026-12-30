@@ -80,6 +80,19 @@ it from the first pull request target's destination commit, including on multi-t
 Other platforms retain their provider-specific settings source.
 :::
 
+### Commit author metadata
+
+`Platforms supported: GitHub, GitLab`
+
+By default, PR-Agent sends commit messages without author or committer metadata. To include the Git author and committer names and email addresses when available, set this in `.pr_agent.toml` or the deployment configuration. PR comment arguments cannot enable it.
+
+```toml
+[config]
+include_commit_authors = true
+```
+
+This setting affects commands that send commit messages to the model, including `/review`, `/describe`, and `/improve`. The metadata counts toward `config.max_commits_tokens`. Only enable this if the configured model may receive those email addresses. Git identities provide attribution context; they do not verify who wrote the code.
+
 ## Global configuration file
 
 `Platforms supported: GitHub, GitLab, Bitbucket (cloud), Bitbucket Server, Azure DevOps, Gitea`
