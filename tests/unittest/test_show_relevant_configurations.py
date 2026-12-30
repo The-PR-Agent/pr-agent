@@ -80,3 +80,34 @@ def test_hide_host_only_and_credential_like_keys_from_config_output(restore_conf
     assert "config.extra_config_url" not in config_output
     assert "config.global_settings_repo" not in config_output
     assert "config.api_token" not in config_output
+
+
+@pytest.mark.parametrize("value", [
+    "Prefer this style:\n```python\nx = 1\n```\nThanks",
+    "a\n```\nx = 1\n```\nb",
+    "a\n````\nx\n````\nb",
+])
+@pytest.mark.parametrize("setting", ["pr_reviewer.extra_instructions", "config.response_language"])
+def test_keep_a_value_with_a_code_fence_inside_the_yaml_block(restore_config, setting, value):
+    """Keep a setting value containing code fences inside its block, so the rest of the
+    comment still renders."""
+    restore_config.set(setting, value)
+
+    lines = show_relevant_configurations("pr_reviewer").splitlines()
+    fence_len, outside = None, []
+    for line in lines:
+        stripped = line.rstrip()
+        run = len(stripped) - len(stripped.lstrip("`"))
+        if fence_len is None:
+            if stripped.startswith("```"):
+                fence_len = run
+            else:
+                outside.append(line)
+        elif stripped.startswith("```") and run >= fence_len and run == len(stripped):
+            fence_len = None
+
+    assert fence_len is None
+    assert "</details>" in outside
+    assert "Thanks" not in outside
+    assert "b" not in outside
+    assert not any(line.startswith("num_max_findings") for line in outside)

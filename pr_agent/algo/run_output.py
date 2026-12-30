@@ -26,6 +26,7 @@ from pr_agent.algo.output_sinks import (
 )
 from pr_agent.algo.run_details import get_run_details
 from pr_agent.algo.setting_utils import _as_bool_setting, normalize_setting_list
+from pr_agent.algo.utils import get_suggestion_fence
 from pr_agent.config_loader import get_settings
 from pr_agent.config_security import should_skip_config_key
 from pr_agent.git_providers.git_provider import redact_credentials
@@ -284,18 +285,21 @@ def show_relevant_configurations(relevant_section: str) -> str:
         "(https://github.com/Codium-ai/pr-agent/blob/main/pr_agent/settings/configuration.toml)"
         " for this command:\n\n"
     )
-    markdown_text += "**[config**]\n```yaml\n\n"
+    # Size each fence to its body: a ``` line inside a value would otherwise close the block early.
+    config_body = ""
     for key, value in get_settings().config.items():
         if should_skip_config_key("config", key, skip_keys):
             continue
-        markdown_text += f"{key}: {_render_setting_value(value)}\n"
-    markdown_text += "\n```\n"
-    markdown_text += f"\n**[{relevant_section}]**\n```yaml\n\n"
+        config_body += f"{key}: {_render_setting_value(value)}\n"
+    fence = get_suggestion_fence(config_body)
+    markdown_text += f"**[config**]\n{fence}yaml\n\n{config_body}\n{fence}\n"
+    section_body = ""
     for key, value in get_settings().get(relevant_section, {}).items():
         if should_skip_config_key(relevant_section, key, skip_keys):
             continue
-        markdown_text += f"{key}: {_render_setting_value(value)}\n"
-    markdown_text += "\n```"
+        section_body += f"{key}: {_render_setting_value(value)}\n"
+    fence = get_suggestion_fence(section_body)
+    markdown_text += f"\n**[{relevant_section}]**\n{fence}yaml\n\n{section_body}\n{fence}"
     markdown_text += "\n</details>\n"
     return markdown_text
 
