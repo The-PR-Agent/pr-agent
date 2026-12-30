@@ -180,6 +180,7 @@ async def test_describe_external_payload_survives_rendering(
         if include_labels:
             command.data["labels"] = labels
         command.git_provider = MagicMock()
+        command.git_provider.pr.title = "Original title"
         command.git_provider.is_supported.side_effect = lambda capability: capability != "get_labels" or supports_labels
         command.git_provider.get_pr_labels.return_value = ["P0"]
         command._prepare_data = MagicMock()
