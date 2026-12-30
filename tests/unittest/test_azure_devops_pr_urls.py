@@ -40,6 +40,18 @@ def test_pr_file_and_comment_links_encode_path_segments_once(base, path, encoded
     assert provider.get_pr_url() == expected
 
 
+
+@pytest.mark.parametrize("suffix", ["?_a=overview", "?_a=files&path=%2Fa.py", "#discussion", "?_a=overview#x"])
+def test_pr_links_drop_browser_query_and_fragment(suffix):
+    expected = "https://dev.azure.com/org/My%20Proj/_git/repo/pullrequest/42"
+    provider = AzureDevopsProvider.__new__(AzureDevopsProvider)
+    provider.pr_url = expected + suffix
+
+    assert provider.get_pr_url() == expected
+    assert provider.get_comment_url(SimpleNamespace(thread_id=7)) == f"{expected}?discussionId=7"
+    assert provider.get_line_link("src/a b.py", 3, 4) == f"{expected}?_a=files&path=src%2Fa%20b.py"
+
+
 @pytest.mark.parametrize("project, repo, decoded_project, decoded_repo", [
     ("Dev%20Project", "My%20Repo", "Dev Project", "My Repo"),
     ("Dev%2520Project", "repo%2520name", "Dev%20Project", "repo%20name"),
