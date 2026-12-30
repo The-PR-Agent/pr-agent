@@ -3382,3 +3382,55 @@ class TestGiteaAddedFileBaseFetch:
         assert "broken.py" in warnings
         assert "ok.py" not in warnings
         assert "empty.py" not in warnings
+
+
+
+class TestGiteaProviderHeadPreservedAfterForcePush:
+    """Regression tests for #5385: lazily loading PR commits must not move the reviewed
+    revision when a force push replaced the head this provider was opened at."""
+
+    @staticmethod
+    def _provider():
+        provider = TestGiteaProviderPRCommits._provider([
+            {"sha": "head-b", "html_url": "url/head-b", "commit": {"message": "replacement"}},
+            {"sha": "parent", "html_url": "url/parent", "commit": {"message": "earlier"}},
+        ], head_sha="head-a")
+        provider.pr_commits = None
+        provider.last_commit = None
+        provider.last_commit_id = None
+        provider.enabled_pr = True
+        return provider
+
+    def test_commit_lookup_keeps_the_reviewed_head(self):
+        provider = self._provider()
+
+        provider.get_commit_messages()
+
+        assert provider.sha == "head-a"
+        assert provider.get_pr_head_sha() == "head-a"
+        assert provider.last_commit.sha == "head-a"
+        assert provider.last_commit_id is provider.last_commit
+        assert provider.get_latest_commit_url() == ""
+
+    def test_file_reads_use_the_reviewed_head(self):
+        provider = self._provider()
+        provider.repo_api.get_file_content.return_value = "content"
+
+        provider.get_commit_messages()
+        provider._get_file_content_from_latest_commit("main.py")
+
+        provider.repo_api.get_file_content.assert_called_once_with(
+            owner="owner",
+            repo="repo",
+            commit_sha="head-a",
+            filepath="main.py",
+            propagate_errors=True,
+        )
+
+    def test_newest_commit_is_still_used_when_the_head_sha_is_unknown(self):
+        provider = self._provider()
+        provider.sha = ""
+
+        provider._set_pr_commits()
+
+        assert provider.last_commit.sha == "head-b"
