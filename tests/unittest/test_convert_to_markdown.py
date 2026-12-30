@@ -626,6 +626,18 @@ class TestBR:
         assert "<code>Optional&lt;User&gt;</code>" in file_change_description_br
         assert "<User>" not in file_change_description_br
 
+    @pytest.mark.parametrize("marker", ["", "• ", "1. ", "  - "])
+    def test_br_restarts_count_after_each_line_break(self, marker):
+        # The count restarts at every real line break, so a short second line is not wrapped
+        # right after its bullet marker (or after nothing, leaving a blank line).
+        file_change_description = (
+            "Refactor the request handler so retries use exponential backoff now\n"
+            f"{marker}Add tests for timeouts"
+        )
+        file_change_description_br = insert_br_after_x_chars(file_change_description)
+        assert file_change_description_br.endswith(f"<br> {marker}Add tests for timeouts")
+        assert file_change_description_br.count("<br>") == 1
+
     def test_br_escapes_html_in_short_descriptions(self):
         file_change_description = "Return `Optional<User>` <img src=x.png>"
         file_change_description_br = insert_br_after_x_chars(file_change_description)
