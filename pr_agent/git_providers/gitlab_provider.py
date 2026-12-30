@@ -2240,6 +2240,26 @@ class GitLabProvider(GitProvider):
             sha = refs.get("start_sha") if isinstance(refs, dict) else None
         return sha if isinstance(sha, str) and sha else None
 
+    def is_pr_head_current(self, head_sha: str) -> bool | None:
+        """Re-read the merge request and compare its live head with ``head_sha``.
+
+        Same live read as ``_cleanup_revision_is_current``, but an unreadable
+        live MR returns None instead of False, so the caller keeps the current
+        behaviour instead of dropping a review on a transient error.
+        """
+        if not head_sha:
+            return None
+        try:
+            latest = self._get_merge_request()
+            refs = getattr(latest, "diff_refs", None)
+            latest_head = refs.get("head_sha") if isinstance(refs, dict) else None
+        except (GitlabError, RequestException, AttributeError, TypeError) as e:
+            get_logger().warning(f"Cannot verify GitLab MR head before publishing review, error: {e}")
+            return None
+        if not isinstance(latest_head, str) or not latest_head:
+            return None
+        return latest_head == head_sha
+
     def _cleanup_revision_is_current(self, head_sha: str) -> bool:
         """Verify live head and target revisions before resolving a discussion."""
         expected_start = self._cleanup_target_start_sha()

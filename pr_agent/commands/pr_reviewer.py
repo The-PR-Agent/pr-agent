@@ -927,6 +927,15 @@ class PRReviewer:
             # Do not retain uncached providers' prefetched contents during prediction.
             del diff_files
             self._raw_prompt_vars = copy.deepcopy(self.vars)
+            # The head the model call reviews; a push that lands during the call is
+            # detected after it returns, before anything is published.
+            # Fail-open, like _review_head_moved: an unreadable head keeps the
+            # current behaviour instead of dropping the review on an error.
+            try:
+                reviewed_head_sha = self._review_head_sha()
+            except Exception as e:
+                get_logger().warning(f"Cannot read PR head before review, error: {e}")
+                reviewed_head_sha = ""
             try:
                 await retry_with_fallback_models(self._prepare_prediction, model_type=ModelType.REGULAR,
                                                  git_provider=self.git_provider)
@@ -936,6 +945,8 @@ class PRReviewer:
                 partial_review_error = error
                 get_logger().warning("Fallback models exhausted; publishing successful review chunks")
             if not self.prediction:
+                return None
+            if self._review_head_moved(reviewed_head_sha):
                 return None
 
             pr_review = await self._run_prepare_pr_review()
@@ -1403,6 +1414,32 @@ class PRReviewer:
             if isinstance(value, str):
                 return value
         return ""
+
+    def _review_head_moved(self, reviewed_head_sha: str) -> bool:
+        """Whether the PR head moved since the model call started.
+
+        The provider re-reads the live head, so a push that landed during the
+        model call is detected. A moved head means the summary would describe a
+        commit that is no longer the head, so the run ends without publishing
+        and leaves the earlier persistent review, labels and threads untouched.
+        An empty reviewed head, or a provider that cannot verify the live head,
+        keeps the current behaviour and publishes as before.
+        """
+        if not reviewed_head_sha:
+            return False
+        try:
+            head_current = self.git_provider.is_pr_head_current(reviewed_head_sha)
+        except Exception as e:
+            get_logger().warning(f"Cannot verify PR head before publishing review, error: {e}")
+            return False
+        if head_current is False:
+            get_logger().info(
+                "Skipping publishing review: the PR head moved from "
+                f"{reviewed_head_sha} during the model call"
+            )
+            self._review_done = True
+            return True
+        return False
 
     def _review_run_id(self) -> str:
         try:
