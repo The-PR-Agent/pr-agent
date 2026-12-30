@@ -471,6 +471,88 @@ def test_run_forwards_target_option_text_after_correct_target(monkeypatch):
     assert request == ["ask", "why", "--pr_url", "matters"]
 
 
+_PR_URL = "--pr_url=https://example.com/org/repo/pull/1"
+_MISPLACED_MODEL = "--config.model must appear after the command (for example: review --config.model=<value>)"
+_HOST_ONLY_PROVIDER = (
+    "--config.git_provider cannot be set on the command line; use a host configuration file or an environment "
+    "variable (for example: CONFIG__GIT_PROVIDER=<value>)"
+)
+
+
+@pytest.mark.parametrize(
+    ("inargs", "message"),
+    [
+        (["--config.model=x", _PR_URL, "review"], _MISPLACED_MODEL),
+        ([_PR_URL, "--config.model", "x", "review"], _MISPLACED_MODEL),
+        (["--config.model", "review", _PR_URL, "review"], _MISPLACED_MODEL),
+        (["--config.model=x", _PR_URL, "review", "--pr_reviewer.num_max_findings=1"], _MISPLACED_MODEL),
+        (["--config-branch", "review", "--config.model=x", "review"], _MISPLACED_MODEL),
+        (["--stdin", "--bogus", "--config.model=x", "review"], _MISPLACED_MODEL),
+        ([_PR_URL, "--config.model=x"], _MISPLACED_MODEL),
+        ([_PR_URL, "--config.model"], _MISPLACED_MODEL),
+        (
+            ["--pr_reviewer.extra_instructions=be nice", _PR_URL, "improve"],
+            "--pr_reviewer.extra_instructions must appear after the command "
+            "(for example: improve --pr_reviewer.extra_instructions=<value>)",
+        ),
+        (
+            ["--config.model", "x", "--config.verbosity_level=2", "--config.model=y", "review"],
+            "--config.model, --config.verbosity_level must appear after the command "
+            "(for example: review --config.model=<value>)",
+        ),
+        ([_PR_URL, "--config.git_provider=gitea", "review"], _HOST_ONLY_PROVIDER),
+        (["--config.model=x", "--config.git_provider=gitea"], f"{_MISPLACED_MODEL}; {_HOST_ONLY_PROVIDER}"),
+        (
+            ["--config.model=x", "doctor"],
+            "--config.model cannot be set on the command line for doctor; use a host configuration file or an "
+            "environment variable (for example: CONFIG__MODEL=<value>)",
+        ),
+    ],
+)
+def test_run_explains_setting_override_before_command(capsys, inargs, message):
+    with pytest.raises(SystemExit) as exc_info:
+        cli.run(inargs=inargs)
+
+    assert exc_info.value.code == 2
+    assert capsys.readouterr().err.endswith(f"error: {message}\n")
+
+
+@pytest.mark.parametrize(
+    ("inargs", "message"),
+    [
+        (["--bogus", _PR_URL, "review"], "unrecognized arguments: --bogus"),
+        (["--bogus.=x", _PR_URL, "review"], "unrecognized arguments: --bogus.=x"),
+        ([_PR_URL, "nope", "--config.model=x"], "argument command: invalid choice: 'nope'"),
+        ([_PR_URL], "the following arguments are required: command"),
+        (["--pr_url", "--config.model=x", "review"], "argument --pr_url: expected one argument"),
+    ],
+)
+def test_run_keeps_argparse_error_without_misplaced_override(capsys, inargs, message):
+    with pytest.raises(SystemExit) as exc_info:
+        cli.run(inargs=inargs)
+
+    assert exc_info.value.code == 2
+    assert f"error: {message}" in capsys.readouterr().err
+
+
+def test_run_shows_help_despite_misplaced_override(capsys):
+    with pytest.raises(SystemExit) as exc_info:
+        cli.run(inargs=["--config.model=x", "--help"])
+
+    assert exc_info.value.code == 0
+    assert "usage:" in capsys.readouterr().out
+
+
+def test_run_reports_validation_error_for_preparsed_args(capsys):
+    args = cli.set_parser().parse_args(["--stdin", "--diff-file=changes.diff", "review"])
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.run(args=args)
+
+    assert exc_info.value.code == 2
+    assert "error: --stdin and --diff-file are mutually exclusive\n" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("raised", [RuntimeError, KeyboardInterrupt])
 def test_run_restores_outer_context_when_dispatch_raises(monkeypatch, raised):
     outer_settings = copy.deepcopy(global_settings)
