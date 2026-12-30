@@ -1,3 +1,4 @@
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -74,6 +75,49 @@ def test_code_fingerprint_whitespace_insensitive():
     fp1 = d.code_fingerprint("f.py", 1, "prose\n```suggestion\nfoo = 1\n```\n")
     fp2 = d.code_fingerprint("f.py", 1, "different prose\n```suggestion\n  foo   = 1  \n```")
     assert fp1 == fp2 and len(fp1) == 12
+
+
+def _suggestion_fingerprint(code):
+    return d.code_fingerprint("f.py", 1, f"prose\n```suggestion\n{code}\n```\n")
+
+
+def test_code_fingerprint_keeps_relative_indentation():
+    in_loop = "for x in xs:\n    out.append(x)\n    return out"
+    after_loop = "for x in xs:\n    out.append(x)\nreturn out"
+
+    assert _suggestion_fingerprint(in_loop) != _suggestion_fingerprint(after_loop)
+
+
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_code_fingerprint_keeps_whitespace_inside_strings(quote):
+    one_space = f"return {quote} {quote}.join(xs)"
+    two_spaces = f"return {quote}  {quote}.join(xs)"
+
+    assert _suggestion_fingerprint(one_space) != _suggestion_fingerprint(two_spaces)
+
+
+def test_code_fingerprint_keeps_whitespace_inside_multiline_strings():
+    one_blank = 'text = """a\n\nb  c"""'
+
+    assert _suggestion_fingerprint(one_blank) != _suggestion_fingerprint('text = """a\nb  c"""')
+    assert _suggestion_fingerprint(one_blank) != _suggestion_fingerprint('text = """a\n\nb c"""')
+
+
+@pytest.mark.parametrize("piece", ['\\"', "\\'", '"', "'", '"""', " ", "\\"])
+def test_code_fingerprint_is_fast_on_unbalanced_quotes(piece):
+    started = time.perf_counter()
+
+    assert _suggestion_fingerprint("# " + piece * 200_000 + "x")
+
+    # A linear scan takes well under a second. A quadratic one takes minutes.
+    assert time.perf_counter() - started < 10
+
+
+def test_code_fingerprint_ignores_shared_indentation_and_blank_lines():
+    code = "if x:\n    y  =  1\n\n    z = 2"
+    shifted = "    if x:  \n        y = 1\n        z = 2"
+
+    assert _suggestion_fingerprint(code) == _suggestion_fingerprint(shifted)
 
 
 def test_extract_suggestion_code_reads_rendered_diff_blocks():

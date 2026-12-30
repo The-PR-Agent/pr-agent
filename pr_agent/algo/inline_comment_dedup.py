@@ -16,9 +16,10 @@ Two fingerprints are computed per comment and matched with OR semantics:
   stripped and whitespace is collapsed first. The default compares the first
   80 characters; providers may compare the complete body.
 - Code fingerprint: SHA-256 over (relevant_file, anchor line, normalised
-  contents of the first ```suggestion fenced block). Returns None when the
-  body has no suggestion block, in which case matching falls back to the
-  body fingerprint alone.
+  contents of the first ```suggestion fenced block). Spacing is normalised,
+  but relative indentation and the text inside quotes are kept, since both can
+  change what the code does. Returns None when the body has no suggestion
+  block, in which case matching falls back to the body fingerprint alone.
 
 The OR-match catches both "same prose, different code" and "same code,
 different prose" re-emissions of the same defect, which are the two ways an
@@ -34,6 +35,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import textwrap
 from collections.abc import Iterator
 
 from pr_agent.algo.utils import iter_suggestion_blocks
@@ -60,6 +62,13 @@ TEXT_FIX_INFO = "text fix"
 _LEAD_RE = re.compile(r"^\*\*Suggestion:\*\*\s*", re.IGNORECASE)
 _TAG_RE = re.compile(r"\[[^\]]+?,\s*importance:\s*\d+\]", re.IGNORECASE)
 _WS_RE = re.compile(r"\s+")
+# Every alternative accepts a missing closing quote, so a match never fails and the scan stays linear.
+_QUOTED_RE = re.compile(
+    r'''("""(?:[^\\]|\\.)*?(?:"""|\\?\Z)|'''
+    r"""'''(?:[^\\]|\\.)*?(?:'''|\\?\Z)|"""
+    r'''"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?)''',
+    re.DOTALL,
+)
 _DIFF_OPEN_RE = re.compile(r"^ {0,3}(`{3,})diff[^\n]*\n", re.MULTILINE)
 
 
@@ -131,11 +140,25 @@ def code_fingerprint(relevant_file: str, target_line_no, body: str) -> str | Non
         return None
     # Do not lower-case: code is case-sensitive, so case-only differences
     # must produce distinct fingerprints.
-    code = _WS_RE.sub(" ", code).strip()
+    code = _normalise_code(code)
     if not code:
         return None
     key = f"{relevant_file}|{target_line_no}|code|{code}"
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+
+
+def _shorten_whitespace(match: re.Match) -> str:
+    """Reduce a run of whitespace to the next line's indentation, or to one space within a line."""
+    _, newline, indent = match[0].rpartition("\n")
+    return newline + indent if newline else " "
+
+
+def _normalise_code(code: str) -> str:
+    """Drop shared indentation, blank lines and extra spaces, but keep relative indentation and quoted text."""
+    # split() with one capture group puts the quoted strings at the odd positions.
+    parts = _QUOTED_RE.split("\n" + textwrap.dedent(code))
+    parts[::2] = [_WS_RE.sub(_shorten_whitespace, part) for part in parts[::2]]
+    return "".join(parts).strip("\n").rstrip()
 
 
 def extract_suggestion_code(body: str) -> str | None:
