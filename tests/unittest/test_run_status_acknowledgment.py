@@ -66,7 +66,7 @@ def _requests(provider):
 def test_start_check_run_creates_it_in_progress():
     provider = _github()
 
-    assert provider.start_check_run("review", "PR-Agent is running /review") is True
+    assert provider.start_check_run("review", "PR-Agent started /review") is True
 
     [(method, url, body)] = _requests(provider)
     assert (method, url) == ("POST", CHECK_RUNS_URL)
@@ -74,7 +74,7 @@ def test_start_check_run_creates_it_in_progress():
     assert body["head_sha"] == "abc123"
     assert body["status"] == "in_progress"
     assert "conclusion" not in body
-    assert body["output"] == {"title": "PR Agent - Review", "summary": "PR-Agent is running /review"}
+    assert body["output"] == {"title": "PR Agent - Review", "summary": "PR-Agent started /review"}
     assert provider._check_runs_in_progress == {"review"}
 
 
@@ -91,7 +91,7 @@ def test_start_check_run_reopens_the_run_already_on_the_commit():
 
 def test_update_check_run_progress_appends_the_line_to_a_started_run():
     provider = _github()
-    provider.start_check_run("review", "PR-Agent is running /review")
+    provider.start_check_run("review", "PR-Agent started /review")
 
     assert provider.update_check_run_progress("analyzed 2 of 3 chunks") is True
 
@@ -99,7 +99,28 @@ def test_update_check_run_progress_appends_the_line_to_a_started_run():
     assert (create_method, create_url) == ("POST", CHECK_RUNS_URL)
     assert (method, url) == ("PATCH", f"{CHECK_RUNS_URL}/101")
     assert "status" not in body  # the run stays in_progress
-    assert body["output"]["summary"] == "PR-Agent is running /review analyzed 2 of 3 chunks"
+    assert body["output"]["summary"] == "PR-Agent started /review\n\nLast reported progress: analyzed 2 of 3 chunks"
+
+
+@pytest.mark.parametrize("line", ["", "analyzed 2 of 3 chunks"])
+def test_verdict_only_completion_retains_historical_progress(line):
+    provider = _github()
+    name = github_app._start_auto_command_check_run(provider, "/review")
+    assert name == "review"
+    if line:
+        assert provider.update_check_run_progress(line)
+
+    assert provider.publish_merge_recommendation_status("needs_review")
+    github_app._finish_auto_command_check_run(provider, name, "/review", True)
+
+    writes = _requests(provider)
+    expected = "PR-Agent started /review"
+    if line:
+        expected += f"\n\nLast reported progress: {line}"
+    assert writes[-2][2]["output"]["summary"] == expected
+    assert writes[-1] == ("PATCH", f"{CHECK_RUNS_URL}/101", {"status": "completed", "conclusion": "neutral"})
+    assert [method for method, _, _ in writes] == ["POST"] + (["PATCH"] if line else []) + ["PATCH"]
+    assert provider.pr._requester.requestJsonAndCheck.call_count == len(writes) + 1
 
 
 def test_update_check_run_progress_without_a_started_run_is_a_noop():
@@ -281,7 +302,7 @@ async def test_a_command_opens_its_check_run_before_running_and_completes_it_aft
     result = await github_app._perform_auto_commands_github("pr_commands", agent, {}, API_URL, {})
 
     assert events == [
-        ("start", "review", "PR-Agent is running /review"),
+        ("start", "review", "PR-Agent started /review"),
         ("run", "/review"),
         ("finish", "review", "success", "PR-Agent ran /review"),
     ]
@@ -308,7 +329,7 @@ async def test_auto_command_check_run_uses_configured_bot_display_name(
     await github_app._perform_auto_commands_github("pr_commands", agent, {}, API_URL, {})
 
     assert events == [
-        ("start", "review", "Acme Bot is running /review"),
+        ("start", "review", "Acme Bot started /review"),
         ("run", "/review"),
         ("finish", "review", "success", "Acme Bot ran /review"),
     ]
@@ -340,7 +361,7 @@ async def test_a_cancelled_command_completes_its_check_run_as_cancelled(check_ru
         await github_app._perform_auto_commands_github("pr_commands", agent, {}, API_URL, {})
 
     assert events == [
-        ("start", "review", "PR-Agent is running /review"),
+        ("start", "review", "PR-Agent started /review"),
         ("finish", "review", "cancelled", "PR-Agent stopped /review: it was cancelled"),
     ]
 

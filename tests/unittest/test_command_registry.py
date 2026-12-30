@@ -158,7 +158,7 @@ async def test_auto_review_pr_opens_and_completes_the_review_check_run(monkeypat
         )
 
     assert result is succeeded
-    provider.start_check_run.assert_called_once_with("review", "PR-Agent is running /review_pr")
+    provider.start_check_run.assert_called_once_with("review", "PR-Agent started /review_pr")
     provider.finish_check_run.assert_called_once_with(
         "review", "success" if succeeded else "failure",
         "PR-Agent ran /review_pr" if succeeded else "PR-Agent could not finish /review_pr",
