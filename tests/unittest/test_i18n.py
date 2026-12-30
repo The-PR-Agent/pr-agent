@@ -285,8 +285,24 @@ def test_resolved_findings_section_is_translated_and_state_marker_survives(langu
     assert parsed.state["findings"][0]["body"] == "**Possible Issue**\n\nLeak."
 
 
-def test_persistent_update_header_is_translated_within_the_reserved_budget(language):
-    language("es-AR")
+@pytest.mark.parametrize(("locale", "expected_status", "expected_notice"), [
+    (
+        "es-AR",
+        "Revisión actualizada hasta el commit https://example.com/commit/123",
+        "**[Revisión persistente](https://example.com/comment/1)** "
+        "actualizada al último commit https://example.com/commit/123",
+    ),
+    (
+        "ko-KR",
+        "리뷰를 이 커밋까지 업데이트했습니다: https://example.com/commit/123",
+        "**[계속 업데이트되는 리뷰](https://example.com/comment/1)** "
+        "업데이트 완료: 최신 커밋 https://example.com/commit/123",
+    ),
+])
+def test_persistent_update_header_is_translated_within_the_reserved_budget(
+    language, locale, expected_status, expected_notice,
+):
+    language(locale)
     provider = BitbucketProvider.__new__(BitbucketProvider)
     provider.max_comment_length = 1000
     comment = SimpleNamespace(body=f"## Guía\n\n{PRReviewIdentity.REGULAR.value}\n\nold")
@@ -304,10 +320,9 @@ def test_persistent_update_header_is_translated_within_the_reserved_budget(langu
 
     body = provider.edit_comment.call_args.args[1]
     header = re.search(r"#### \(.*\)\n", body).group(0)
-    assert header == "#### (Revisión actualizada hasta el commit https://example.com/commit/123)\n"
+    assert header == f"#### ({expected_status})\n"
     notice = provider.publish_comment.call_args.args[0]
-    assert notice == ("**[Revisión persistente](https://example.com/comment/1)** "
-                      "actualizada al último commit https://example.com/commit/123")
+    assert notice == expected_notice
 
     reviewer = PRReviewer.__new__(PRReviewer)
     reviewer.git_provider = provider
