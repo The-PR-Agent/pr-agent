@@ -29,6 +29,7 @@ from tests.unittest._settings_helpers import restore_settings, snapshot_settings
 _REVIEW_KEYS = (
     "config.publish_output",
     "config.publish_output_progress",
+    "config.response_language",
     "config.is_auto_command",
     "pr_reviewer.enable_large_pr_chunking",
     "pr_reviewer.max_number_of_calls",
@@ -153,6 +154,14 @@ def test_chunk_progress_line_counts_completed_and_failed_chunks():
     assert chunk_progress_line(2, 3) == "analyzed 2 of 3 chunks"
     assert chunk_progress_line(2, 3, 1) == "analyzed 2 of 3 chunks, 1 chunk failed"
     assert chunk_progress_line(2, 3, 2) == "analyzed 2 of 3 chunks, 2 chunks failed"
+
+
+def test_chunk_progress_line_localizes_completed_and_failed_counts(monkeypatch):
+    monkeypatch.setitem(get_settings().config, "response_language", "fr-FR")
+
+    assert chunk_progress_line(1, 3) == "blocs analysés : 1 sur 3"
+    assert chunk_progress_line(2, 3, 1) == "blocs analysés : 2 sur 3, 1 bloc en échec"
+    assert chunk_progress_line(2, 3, 2) == "blocs analysés : 2 sur 3, 2 blocs en échec"
 
 
 def test_chunk_progress_line_needs_a_total_and_never_exceeds_it():
@@ -536,8 +545,15 @@ async def test_review_progress_without_a_comment_serves_the_check_run(published_
 
 
 @pytest.mark.asyncio
-async def test_review_progress_writes_the_comment_and_the_check_run_together(published_review):
+@pytest.mark.parametrize(("language", "placeholder", "lines"), [
+    ("en-US", "Preparing review...", ["analyzed 1 of 2 chunks", "analyzed 2 of 2 chunks"]),
+    ("zh-TW", "正在準備審查...", ["已分析 1 個片段，共 2 個", "已分析 2 個片段，共 2 個"]),
+])
+async def test_review_progress_writes_the_comment_and_the_check_run_together(
+    published_review, language, placeholder, lines,
+):
     """With both channels available, each settled chunk updates both sinks."""
+    get_settings().config.response_language = language
     provider, edits = _review_progress_editor()
     check_run_lines = []
     provider.update_check_run_progress.side_effect = (
@@ -546,11 +562,8 @@ async def test_review_progress_writes_the_comment_and_the_check_run_together(pub
 
     await _run_chunked_review(reviewer)
 
-    assert edits == [
-        "Preparing review... analyzed 1 of 2 chunks",
-        "Preparing review... analyzed 2 of 2 chunks",
-    ]
-    assert check_run_lines == ["analyzed 1 of 2 chunks", "analyzed 2 of 2 chunks"]
+    assert edits == [f"{placeholder} {line}" for line in lines]
+    assert check_run_lines == lines
 
 
 @pytest.mark.asyncio

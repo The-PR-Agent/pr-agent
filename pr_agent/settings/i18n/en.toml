@@ -41,6 +41,11 @@ high = "High"
 medium = "Medium"
 low = "Low"
 
+[chunk_progress]
+analyzed = "analyzed {completed} of {total} chunks"
+with_one_failure = "{progress}, {failed} chunk failed"
+with_failures = "{progress}, {failed} chunks failed"
+
 [run_details]
 title = "Agent run details"
 model = "Model"

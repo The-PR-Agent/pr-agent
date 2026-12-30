@@ -38,6 +38,11 @@ high = "Alto"
 medium = "Medio"
 low = "Bajo"
 
+[chunk_progress]
+analyzed = "bloques analizados: {completed} de {total}"
+with_one_failure = "{progress}, falló {failed} bloque"
+with_failures = "{progress}, fallaron {failed} bloques"
+
 [run_details]
 title = "Detalles de la ejecución del agente"
 model = "Modelo"

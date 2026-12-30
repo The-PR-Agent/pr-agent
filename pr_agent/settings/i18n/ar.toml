@@ -40,6 +40,11 @@ high = "مرتفع"
 medium = "متوسط"
 low = "منخفض"
 
+[chunk_progress]
+analyzed = "عدد الأجزاء التي حُلّلت: {completed} من أصل {total}"
+with_one_failure = "{progress}، عدد الأجزاء التي تعذّر تحليلها: {failed}"
+with_failures = "{progress}، عدد الأجزاء التي تعذّر تحليلها: {failed}"
+
 [run_details]
 title = "تفاصيل تشغيل الوكيل"
 model = "النموذج"

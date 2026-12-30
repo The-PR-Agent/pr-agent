@@ -40,6 +40,11 @@ high = "Високий"
 medium = "Середній"
 low = "Низький"
 
+[chunk_progress]
+analyzed = "проаналізовано фрагментів: {completed} із {total}"
+with_one_failure = "{progress}, фрагментів із помилками аналізу: {failed}"
+with_failures = "{progress}, фрагментів із помилками аналізу: {failed}"
+
 [run_details]
 title = "Відомості про запуск агента"
 model = "Модель"

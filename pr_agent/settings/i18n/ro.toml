@@ -40,6 +40,11 @@ high = "Ridicat"
 medium = "Mediu"
 low = "Scăzut"
 
+[chunk_progress]
+analyzed = "blocuri analizate: {completed} din {total}"
+with_one_failure = "{progress}, blocuri cu analiză eșuată: {failed}"
+with_failures = "{progress}, blocuri cu analiză eșuată: {failed}"
+
 [run_details]
 title = "Detalii despre execuția agentului"
 model = "Model"

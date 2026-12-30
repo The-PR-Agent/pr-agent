@@ -40,6 +40,11 @@ high = "高"
 medium = "中"
 low = "低"
 
+[chunk_progress]
+analyzed = "已分析 {completed}/{total} 个分块"
+with_one_failure = "{progress}，{failed} 个分块分析失败"
+with_failures = "{progress}，{failed} 个分块分析失败"
+
 [run_details]
 title = "Agent 运行详情"
 model = "模型"

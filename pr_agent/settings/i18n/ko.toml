@@ -40,6 +40,11 @@ high = "높음"
 medium = "중간"
 low = "낮음"
 
+[chunk_progress]
+analyzed = "청크 분석 진행: {completed}/{total}"
+with_one_failure = "{progress}, 분석 실패: 청크 {failed}개"
+with_failures = "{progress}, 분석 실패: 청크 {failed}개"
+
 [run_details]
 title = "에이전트 실행 세부 정보"
 model = "모델"

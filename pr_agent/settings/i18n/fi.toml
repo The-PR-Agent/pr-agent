@@ -40,6 +40,11 @@ high = "Suuri"
 medium = "Keskitasoinen"
 low = "Pieni"
 
+[chunk_progress]
+analyzed = "analysoitu {completed}/{total} osaa"
+with_one_failure = "{progress}, epäonnistuneet osat: {failed}"
+with_failures = "{progress}, epäonnistuneet osat: {failed}"
+
 [run_details]
 title = "Agentin suorituksen tiedot"
 model = "Malli"
