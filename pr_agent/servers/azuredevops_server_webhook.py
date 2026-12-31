@@ -40,7 +40,8 @@ from pr_agent.telemetry.prometheus import attach_metrics_endpoint, prometheus_me
 setup_logger(fmt=LoggingFormat.JSON, level=get_settings().get("CONFIG.LOG_LEVEL", "INFO"))
 security = HTTPBasic(auto_error=False)
 router = APIRouter()
-available_commands_rgx = re.compile(r"^\/(" + "|".join(command2class.keys()) + r")\s*")
+# Accept leading whitespace and any case, as the other webhooks and the dispatcher do.
+available_commands_rgx = re.compile(r"^\s*\/(" + "|".join(command2class.keys()) + r")\s*", re.IGNORECASE)
 # Match current Markdown mentions and legacy HTML mentions.
 _AZURE_MARKDOWN_MENTION_PATTERN = re.compile(
     r"^@<(?P<identity>[^>\r\n]+)>\s*(?:[:,\-]\s*)?(?P<question>\S.*)$",
@@ -72,7 +73,7 @@ async def handle_request_comment(url: str, body: str, thread_id: int, comment_id
             body = handle_line_comment(body, thread_id, comment_id, provider)
             if body is None:
                 return
-            is_question = body.startswith("/ask")
+            is_question = body.lower().startswith("/ask")
             handled = await agent.handle_request(
                 url, body, notify=lambda: provider.reply_to_thread(thread_id, "On it! ⏳", True),
                 # A command that fails internally returns normally while `propagate_command_errors` is
@@ -140,7 +141,7 @@ def handle_line_comment(body: str, thread_id: int, comment_id: int, provider: Az
     body = body.strip()
     cli_args = ""
     parts = body.split(maxsplit=1)
-    if parts and parts[0] in ("/ask", "/ask_question"):
+    if parts and parts[0].lower() in ("/ask", "/ask_question"):
         cli_args, question = _split_leading_cli_args(parts[1] if len(parts) > 1 else "")
     elif available_commands_rgx.match(body):
         return body

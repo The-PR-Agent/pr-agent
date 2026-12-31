@@ -179,6 +179,31 @@ async def test_question_outside_a_thread_on_a_whole_file_records_no_file_questio
     assert dispatched == [(URL, expected_request, dict.fromkeys(FILE_QUESTION_CONTEXT_KEYS))]
 
 
+@pytest.mark.parametrize(("comment", "expected_request"), [
+    ("/Review", "/Review"),
+    ("\n /IMPROVE -i", "/IMPROVE -i"),
+    (" /Ask Check This", "/ask --comment_id=22 --origin_comment_id=31 __pr_agent_encoded_text__:Check%20This"),
+    ("/ASK_question why", "/ask --comment_id=22 --origin_comment_id=31 __pr_agent_encoded_text__:why"),
+])
+async def test_command_is_recognized_with_any_case_and_leading_whitespace(comment, expected_request):
+    dispatched = await _dispatch_comment_event(comment, None)
+
+    assert [request for _, request, _ in dispatched] == [expected_request]
+
+
+async def test_mixed_case_ask_line_leaves_the_thread_open():
+    provider = MagicMock()
+    agent = MagicMock()
+    agent.handle_request = AsyncMock(return_value=True)
+
+    with patch.object(webhook, "PRAgent", return_value=agent), \
+            patch.object(webhook, "get_git_provider_with_context", return_value=provider):
+        await webhook.handle_request_comment(URL, "/Ask_line --line_start=1 --line_end=1 why?", 22, 31, {})
+
+    agent.handle_request.assert_awaited_once()
+    provider.set_thread_status.assert_not_called()
+
+
 def test_addressed_comment_uses_available_line_position():
     provider = MagicMock()
     provider.get_agent_mention_aliases.return_value = AGENT_ALIASES
