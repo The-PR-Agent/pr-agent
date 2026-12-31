@@ -1322,6 +1322,28 @@ class GiteaProvider(GitProvider):
                 return ""
             raise
 
+    def list_repo_directory(self, dir_path: str, from_default_branch: bool = False) -> list[str] | None:
+        """Return the repository-relative paths of the files directly inside `dir_path`.
+
+        Repo context uses this to expand single-directory glob entries such as `agent-docs/*.md`.
+        Reads the same ref as `get_repo_file_content`. A missing directory gives an empty list;
+        other errors propagate so a failed listing is not cached.
+        """
+        if not self.owner or not self.repo:
+            return None
+        if from_default_branch:
+            ref = self.repo_api.repo_get(self.owner, self.repo).default_branch
+        else:
+            ref = self.base_sha or self.base_ref
+        if not ref:
+            return None
+        try:
+            return self.repo_api.list_directory_files(self.owner, self.repo, ref, dir_path)
+        except ApiException as e:
+            if getattr(e, "status", None) == 404:
+                return []
+            raise
+
     def get_repo_context_ref(self, from_default_branch: bool = False) -> str | None:
         if from_default_branch:
             return self.repo_api.repo_get(self.owner, self.repo).default_branch
@@ -1570,6 +1592,29 @@ class RepoApi(giteapy.RepositoryApi):
                     raise ValueError("Gitea changed-files count does not match X-Total-Count")
                 return files
             page += 1
+
+    def list_directory_files(self, owner: str, repo: str, ref: str, dir_path: str) -> list[str]:
+        """Return the paths of the regular files directly inside a directory at `ref`.
+
+        Uses the contents API, which answers a directory with a JSON array. Entries of type
+        `dir`, `submodule` and `symlink` are left out. Errors propagate (a 404 means no directory).
+        """
+        encoded = quote(dir_path.strip("/"), safe="/")
+        response = self.api_client.call_api(
+            f"/repos/{owner}/{repo}/contents/{encoded}",
+            "GET",
+            path_params={},
+            query_params=[("ref", ref)],
+            response_type=None,
+            _return_http_data_only=False,
+            _preload_content=False,
+            auth_settings=["AuthorizationHeaderToken"],
+        )
+        raw = response.data.read() if hasattr(response, "data") else response[0].read()
+        entries = json.loads(raw.decode("utf-8"))
+        if not isinstance(entries, list):
+            return []
+        return [entry["path"] for entry in entries if entry.get("type") == "file" and entry.get("path")]
 
     def get_languages(self, owner: str, repo: str):
         """Get programming languages used in the repository"""
