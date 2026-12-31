@@ -51,6 +51,14 @@ def test_reformat_quote_ask_command_behavior(comment_body):
         assert reformatted == "/ask" + after + " \n" + before.strip().lstrip(">")
 
 
+def test_reformat_quote_ask_command_accepts_pasted_html_image():
+    image = '<img width="800" height="400" alt="image" src="https://github.com/user-attachments/assets/1234" />'
+
+    reformatted = github_common._reformat_quote_ask_command(f"> {image}\n\n/ask what does this do?")
+
+    assert reformatted == f"/ask what does this do? \n {image}"
+
+
 def test_import_action_runner_without_github_app():
     """The Action runner must import without github_app's side effects.
 

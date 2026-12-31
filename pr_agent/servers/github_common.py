@@ -97,7 +97,7 @@ def _reformat_quote_ask_command(comment_body: str) -> str | None:
     """Move a /ask command buried in a quoted Golf/mobile reply to the front so it
     is dispatched, preserving the whole question text. Returns None when the
     comment is not an image-quote reply carrying a /ask."""
-    if '/ask' not in comment_body or not comment_body.strip().startswith('> ![image]'):
+    if '/ask' not in comment_body or not comment_body.strip().startswith(('> ![image]', '> <img ')):
         return None
     before, _, after = comment_body.partition('/ask')
     return '/ask' + after + ' \n' + before.strip().lstrip('>')

@@ -181,6 +181,23 @@ async def test_raw_command_preserves_positional_arguments(raw_question_commands,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tag_end", ['" />', '"/>', '">'])
+async def test_raw_ask_reads_pasted_html_image(raw_question_commands, tag_end):
+    url = "https://github.com/user-attachments/assets/1234"
+
+    # GitHub inserts this tag for a pasted image; the dispatcher removes its double quotes.
+    handled = await pr_agent_module.PRAgent(ai_handler=SimpleNamespace).handle_request(
+        "https://example.com/org/repo/pull/1",
+        f'/ask What is wrong here?\n\n<img width="800" height="400" alt="image" src="{url}{tag_end}',
+    )
+
+    assert handled is True
+    command, = raw_question_commands
+    assert command.identify_image_in_comment() == url
+    assert command.vars["img_path"] == url
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("command_request", ['/ask "unfinished', "/ask trailing\\"])
 async def test_raw_ask_rejects_unfinished_quotes_and_escapes(raw_question_commands, command_request):
     notify = MagicMock()
@@ -216,6 +233,21 @@ class TestIdentifyImageInComment:
         )
         assert pr.identify_image_in_comment() == "https://github.com/user-attachments/assets/1234"
         assert pr.vars["img_path"] == "https://github.com/user-attachments/assets/1234"
+
+    @pytest.mark.parametrize("quote", ['"', "'"])
+    def test_html_image_keeps_quoted_url(self, quote):
+        pr = _make_pr_questions(question_str=f"Review <IMG alt=x src={quote}https://example.com/a/{quote}> please")
+        assert pr.identify_image_in_comment() == "https://example.com/a/"
+
+    @pytest.mark.parametrize("question", [
+        "see <img data-src=https://example.com/1234 >",
+        "see <img src=http://example.com/1234 > and https://example.com/docs",
+        "see <a href=https://example.com/1234 >",
+    ])
+    def test_other_html_is_not_an_image(self, question):
+        pr = _make_pr_questions(question_str=question)
+        assert pr.identify_image_in_comment() == ""
+        assert "img_path" not in pr.vars
 
     def test_direct_image_url_png(self):
         pr = _make_pr_questions(

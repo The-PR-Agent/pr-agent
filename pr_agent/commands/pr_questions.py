@@ -258,6 +258,12 @@ class PRQuestions:
         if markdown_image:
             img_path = markdown_image.group(1)
             self.vars['img_path'] = img_path
+        elif html_image := re.search(
+            # GitHub inserts pasted images as <img> tags; the command parser may have removed the quotes.
+            r'<img\b[^<>]*?\ssrc=["\']?(https://[^\s"\'<>]+?)(?=["\'\s]|/?>)', self.question_str, re.IGNORECASE
+        ):
+            img_path = html_image.group(1)
+            self.vars['img_path'] = img_path
         elif 'https://' in self.question_str:
             # direct image link
             # pick the first http(s) URL that actually looks like an image, so that
