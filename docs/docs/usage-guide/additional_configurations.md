@@ -613,7 +613,7 @@ repo_context_files = ["AGENTS.md", "CLAUDE.md", "docs/conventions.md"]
 
 Set the option to an empty list (`repo_context_files = []`) to disable the feature entirely.
 
-To include architecture decision records (ADRs) or other rule files without listing each one, an entry may use a glob in its file name. On GitHub and GitLab the directory is listed and up to `repo_context_max_glob_matches` matches (default 20, at most 100) are included in name order; other providers skip glob entries with a warning. Wildcards are only allowed in the last path segment, so `docs/**/*.md` is not supported.
+To include architecture decision records (ADRs) or other rule files without listing each one, an entry may use a glob in its file name. On GitHub, GitLab and Gitea the directory is listed and up to `repo_context_max_glob_matches` matches (default 20, at most 100) are included in name order; other providers skip glob entries with a warning. Wildcards are only allowed in the last path segment, so `docs/**/*.md` is not supported.
 
 ```toml
 [config]
