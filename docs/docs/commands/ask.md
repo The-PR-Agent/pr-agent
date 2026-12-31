@@ -122,10 +122,11 @@ The basic syntax is:
 [Image](https://real_link_to_image)
 ```
 
-where `https://real_link_to_image` is the direct link to the image.
+where `https://real_link_to_image` is the direct link to the image. An HTML tag with the link in its `src` attribute, such
+as `<img src="https://real_link_to_image" />`, which GitHub inserts when you paste an image, is also supported.
 
-Note that GitHub has a built-in mechanism of pasting images in comments. However, pasted image does not provide a direct link.
-To get a direct link to an image, we recommend using the following scheme:
+On GitHub, you can paste the image into the `/ask` comment. The model must be able to open the link without signing in, which
+may not be possible for images pasted in a private repository. To ask about an image that is already in a comment:
 
 1. First, post a comment that contains **only** the image:
 
