@@ -79,6 +79,9 @@ def normalize_finding(finding: Finding | Mapping[str, Any]) -> dict[str, Any] | 
 
     normalized = {
         "finding_id": finding_id,
+        # The finding's inline comment carries the fingerprint of the exact body in its dedup
+        # marker, so this is the value that joins a record to its comment thread.
+        "comment_fingerprint": key_issue_fingerprint(path, body),
         "state": "ACTIVE",
         "body": body,
         "path": path,
@@ -262,6 +265,8 @@ def reconcile_review_findings(
         record = copy.deepcopy(previous)
         if record.get("state") == "ACTIVE" and resolution_allowed:
             record["state"] = "RESOLVED"
+            # A record stored before comment_fingerprint existed gets it when it resolves.
+            record.setdefault("comment_fingerprint", key_issue_fingerprint(record["path"], record["body"]))
             record["resolved_at"] = now
             if head_sha:
                 record["resolved_head_sha"] = head_sha

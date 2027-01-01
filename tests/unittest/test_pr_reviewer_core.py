@@ -23,6 +23,7 @@ from pr_agent.algo.inline_comment_dedup import (
     key_issue_location_fingerprint,
     marker_fingerprints,
 )
+from pr_agent.algo.review_finding_state import normalize_findings
 from pr_agent.algo.review_json_output import review_json_output_path
 from pr_agent.algo.run_details import command_failed
 from pr_agent.algo.token_budget import FallbackEligibleError
@@ -1390,6 +1391,18 @@ def test_key_issues_are_published_on_their_lines_and_leave_the_summary():
     assert "```suggestion" not in comment["body"]
     assert "key_issues_to_review" not in result["review"]
     assert len(data["review"]["key_issues_to_review"]) == 1
+
+
+def test_finding_state_record_carries_the_fingerprint_of_its_inline_comment():
+    reviewer, data = _reviewer_with_findings(_key_issue(issue_content="The new branch never\n\nreleases the Lock."))
+
+    reviewer._publish_key_issues_as_inline_comments(data)
+
+    markers = marker_fingerprints(_published_comment(reviewer.git_provider)["body"])
+    [record] = normalize_findings(reviewer._review_findings_from_data(data))
+    # The normalised id differs from the comment's marker for this body, so the join below can fail.
+    assert record["finding_id"] not in markers
+    assert record["comment_fingerprint"] in markers
 
 
 def test_github_key_issue_is_published_inline_and_removed_from_summary():
