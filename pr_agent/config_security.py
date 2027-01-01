@@ -50,7 +50,7 @@ REPO_HOST_ONLY_KEYS_BY_SECTION = {
     # agent_identity decides which Azure DevOps comments PR-Agent treats as its own and may edit,
     # so the reviewed repository must not choose it.
     "azure_devops_server": frozenset({"agent_identity"}),
-    "bitbucket": frozenset({"auth_type"}),
+    "bitbucket": frozenset({"auth_type", "enable_review_finding_state", "auto_resolve_fixed_inline_threads"}),
     "databricks": frozenset({"api_base"}),
     "gerrit": frozenset({"command_timeout_seconds", "webhook_password", "webhook_username"}),
     "gitea": frozenset({"skip_ssl_verification", "ssl_ca_cert"}),

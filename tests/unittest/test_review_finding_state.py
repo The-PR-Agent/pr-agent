@@ -3,6 +3,7 @@ import json
 import pytest
 
 from pr_agent.algo import review_finding_state as state_module
+from pr_agent.algo.comment_identity import PRReviewIdentity, add_pr_review_identity
 from pr_agent.algo.findings import Finding
 from pr_agent.algo.review_finding_state import (
     append_review_state,
@@ -370,7 +371,8 @@ def test_unknown_finding_state_fails_closed():
     assert parsed.state is None
 
 
-def test_resolved_render_is_collapsed_and_state_marker_is_hidden():
+@pytest.mark.parametrize("gfm_markdown", [True, False])
+def test_resolved_render_matches_provider_markdown_and_preserves_state(gfm_markdown):
     previous = reconcile_review_findings(
         None,
         [_finding()],
@@ -386,9 +388,15 @@ def test_resolved_render_is_collapsed_and_state_marker_is_hidden():
         timestamp="2026-01-01T00:01:00Z",
     ).state
 
-    body = append_review_state("## PR Reviewer Guide\n\nCurrent review", resolved)
+    body = append_review_state("## PR Reviewer Guide\n\nCurrent review", resolved, gfm_markdown=gfm_markdown)
 
-    assert "<details>" in body
+    if gfm_markdown:
+        assert "<details>\n<summary>✅ Resolved findings</summary>" in body
+        assert "</details>" in body
+    else:
+        assert "## ✅ Resolved findings\n\n### `app.py:10`" in body
+        assert "<details" not in body and "<summary" not in body and "</details>" not in body
+    assert parse_review_state(body).state == resolved
     assert "Resolved findings" in body
     assert "The lock is never released." in body
     assert "<!-- pr-agent-review-state:v1" in body
@@ -590,3 +598,55 @@ def test_resolved_finding_body_preserves_state_marker_integrity():
     assert "Preserve this explanation." in visible
     assert parsed.state["findings"][0]["body"] == prose
     assert parsed.state["findings"][0]["finding_id"] == active["findings"][0]["finding_id"]
+
+
+def test_link_marker_roundtrip_and_confirmed_resolution_only():
+
+    previous = reconcile_review_findings(None, [{"path": "a.py", "body": "issue"}],
+                                         allow_resolution=True, head_sha="a").state
+    body = append_review_state("review", previous, link_marker=True)
+    assert "<!--" not in body
+    assert parse_review_state(body, link_marker=True).state == previous
+    assert not parse_review_state(body + body, link_marker=True).valid
+    assert not parse_review_state(body.rstrip() + "!", link_marker=True).valid
+    result = reconcile_review_findings(previous, [], allow_resolution=True, head_sha="b", confirmed_ids=set())
+    assert result.state["findings"][0]["state"] == "ACTIVE"
+    key = previous["findings"][0]["finding_id"]
+    result = reconcile_review_findings(previous, [], allow_resolution=True, head_sha="b", confirmed_ids={key})
+    assert result.resolved_ids == (key,)
+
+
+def test_state_only_link_with_appended_review_identity():
+    from types import SimpleNamespace
+
+    state = reconcile_review_findings(None, [_finding()], allow_resolution=True, head_sha="a").state
+    body = append_review_state("", state, link_marker=True)
+    provider = SimpleNamespace(supports_html_comment_markers=lambda: False)
+    published = add_pr_review_identity(body, PRReviewIdentity.REGULAR.value, provider)
+    assert parse_review_state(published, link_marker=True).state == state
+    assert not parse_review_state(published + "\nUnexpected prose", link_marker=True).valid
+    assert not parse_review_state(body + "\nArbitrary suffix", link_marker=True).valid
+    assert not parse_review_state(published + "\n" + published, link_marker=True).valid
+
+
+def test_link_state_rejects_budget_that_removes_entire_review_body():
+    state = reconcile_review_findings(None, [_finding()], allow_resolution=True, head_sha="a").state
+    marker_only = append_review_state("", state, link_marker=True)
+    with pytest.raises(ValueError, match="review heading and state link"):
+        append_review_state("## Review", state, len(marker_only), link_marker=True)
+
+
+def test_confirmed_resolution_after_summary_already_advanced():
+    initial = reconcile_review_findings(None, [_finding()], allow_resolution=True, head_sha="old").state
+    key = initial["findings"][0]["finding_id"]
+    pending = reconcile_review_findings(initial, [], allow_resolution=True, head_sha="new", confirmed_ids=set()).state
+    for ids, complete in ((None, True), (set(), True), ({key}, False)):
+        result = reconcile_review_findings(pending, [], allow_resolution=complete, head_sha="new", confirmed_ids=ids)
+        assert result.resolved_ids == ()
+    result = reconcile_review_findings(pending, [], allow_resolution=True, head_sha="new", confirmed_ids={key})
+    assert result.resolved_ids == (key,)
+    assert result.state["findings"][0]["resolved_head_sha"] == "new"
+    for baseline in ("new", "", None):
+        pending["findings"][0]["last_seen_head_sha"] = baseline
+        result = reconcile_review_findings(pending, [], allow_resolution=True, head_sha="new", confirmed_ids={key})
+        assert result.resolved_ids == ()

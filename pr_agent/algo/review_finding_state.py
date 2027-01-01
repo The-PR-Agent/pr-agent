@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 import re
@@ -10,6 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from pr_agent.algo.comment_identity import PRReviewIdentity, hidden_marker_forms
 from pr_agent.algo.findings import Finding
 from pr_agent.algo.i18n import t
 from pr_agent.algo.inline_comment_dedup import key_issue_fingerprint
@@ -18,6 +20,7 @@ from pr_agent.algo.utils import _as_line
 
 STATE_SCHEMA_VERSION = 1
 DEFAULT_MAX_RESOLVED_FINDINGS = 20
+_LINK_PREFIX = "[pr-agent-review-state]: #v1-"
 _STATE_MARKER_RE = re.compile(
     r"<!-- pr-agent-review-state:v(?P<version>\d+)\n(?P<payload>.*?)\n-->",
     re.DOTALL,
@@ -126,9 +129,28 @@ def _is_valid_state(state: Any) -> bool:
     return True
 
 
-def parse_review_state(comment_body: str) -> ParsedReviewState:
+def parse_review_state(comment_body: str, *, link_marker: bool = False) -> ParsedReviewState:
     """Parse the versioned state marker, treating malformed state as unsafe."""
     body = comment_body or ""
+    if link_marker and _LINK_PREFIX in body:
+        if body.count(_LINK_PREFIX) != 1 or _STATE_MARKER_NAMESPACE in body:
+            return ParsedReviewState(None, present=True, valid=False)
+        lines = body.rstrip().splitlines()
+        marker = lines[-1]
+        # A state-only review can have its full-review identity appended by the
+        # persistent publisher. Accept exactly that form, not arbitrary trailing prose.
+        if (len(lines) == 3 and lines[1] == ""
+                and marker in hidden_marker_forms(PRReviewIdentity.REGULAR.value)):
+            marker = lines[0]
+        if not marker.startswith(_LINK_PREFIX):
+            return ParsedReviewState(None, present=True, valid=False)
+        try:
+            encoded = marker.removeprefix(_LINK_PREFIX)
+            body = base64.b64decode(encoded, altchars=b"-_", validate=True).decode()
+        except (ValueError, UnicodeError):
+            return ParsedReviewState(None, present=True, valid=False)
+        if not body.startswith(_STATE_MARKER_NAMESPACE):
+            return ParsedReviewState(None, present=True, valid=False)
     namespace_count = body.count(_STATE_MARKER_NAMESPACE)
     if namespace_count == 0:
         return ParsedReviewState(None, present=False, valid=True)
@@ -203,12 +225,14 @@ def reconcile_review_findings(
     run_id: str = "",
     timestamp: str | None = None,
     max_resolved_findings: int = DEFAULT_MAX_RESOLVED_FINDINGS,
+    confirmed_ids: set[str] | None = None,
 ) -> ReconciliationResult:
     """Reconcile current structured findings against the previous state.
 
     Resolution is deliberately conservative. The caller must only pass
     allow_resolution=True for a successful, complete full review, and the
-    previous and current reviewed HEADs must both be known and different.
+    baseline and current HEADs must both be known and different. For a
+    confirmed thread, the baseline is the last revision with that finding.
     """
     now = _timestamp(timestamp)
     current = normalize_findings(current_findings)
@@ -225,7 +249,6 @@ def reconcile_review_findings(
         and bool(previous_head_sha.strip())
         and isinstance(head_sha, str)
         and bool(head_sha.strip())
-        and previous_head_sha != head_sha
     )
     previous_by_id = {finding["finding_id"]: finding for finding in previous_findings}
     current_by_id = {finding["finding_id"]: finding for finding in current}
@@ -260,7 +283,12 @@ def reconcile_review_findings(
         if finding_id in current_by_id:
             continue
         record = copy.deepcopy(previous)
-        if record.get("state") == "ACTIVE" and resolution_allowed:
+        confirmed = confirmed_ids is None or finding_id in confirmed_ids
+        # The review summary is written before native resolution. A later read
+        # can confirm that write on the same HEAD as the preceding summary.
+        baseline = previous_head_sha if confirmed_ids is None else record.get("last_seen_head_sha")
+        different_head = isinstance(baseline, str) and bool(baseline.strip()) and baseline != head_sha
+        if record.get("state") == "ACTIVE" and resolution_allowed and confirmed and different_head:
             record["state"] = "RESOLVED"
             record["resolved_at"] = now
             if head_sha:
@@ -350,7 +378,7 @@ def render_previous_findings(
     return json.dumps(entries, ensure_ascii=False, indent=2) if entries else ""
 
 
-def _render_resolved_section(state: Mapping[str, Any]) -> str:
+def _render_resolved_section(state: Mapping[str, Any], *, gfm_markdown: bool = True) -> str:
     resolved = [finding for finding in state.get("findings", []) if finding.get("state") == "RESOLVED"]
     if not resolved:
         return ""
@@ -361,18 +389,16 @@ def _render_resolved_section(state: Mapping[str, Any]) -> str:
         ),
         reverse=True,
     )
-    lines = [
-        "<details>",
-        f"<summary>✅ {t('review.resolved_findings')}</summary>",
-        "",
-    ]
+    title = f"✅ {t('review.resolved_findings')}"
+    lines = ["<details>", f"<summary>{title}</summary>", ""] if gfm_markdown else [f"## {title}", ""]
     for finding in resolved:
         location = _location_code_span(_finding_location(finding))
         body = finding["body"]
         if body.startswith(_STORED_POSSIBLE_ISSUE_HEADER):
             body = f"**{t('review.possible_issue')}**\n\n{body.removeprefix(_STORED_POSSIBLE_ISSUE_HEADER)}"
         lines.extend([f"### {location}", "", body, ""])
-    lines.extend(["</details>", ""])
+    if gfm_markdown:
+        lines.append("</details>")
     return "\n".join(lines).rstrip()
 
 
@@ -462,6 +488,9 @@ def append_review_state(
     review_body: str,
     state: Mapping[str, Any],
     max_chars: int | None = None,
+    *,
+    link_marker: bool = False,
+    gfm_markdown: bool = True,
 ) -> str:
     """Append the resolved section and hidden marker within an optional limit.
 
@@ -478,7 +507,7 @@ def append_review_state(
     else:
         body = raw_body.rstrip()
     # Resolved finding prose may quote the marker after the incoming body was cleaned.
-    resolved_section = _render_resolved_section(state).replace(
+    resolved_section = _render_resolved_section(state, gfm_markdown=gfm_markdown).replace(
         _STATE_MARKER_NAMESPACE, _STATE_MARKER_NAMESPACE.replace("<!--", r"<\!--", 1)
     )
     human_body = "\n\n".join(
@@ -487,6 +516,10 @@ def append_review_state(
         if section
     )
     marker = serialize_review_state(state)
+    if link_marker:
+        if _LINK_PREFIX in human_body:
+            raise ValueError("Ambiguous review state link")
+        marker = _LINK_PREFIX + base64.urlsafe_b64encode(marker.encode()).decode()
     if max_chars is not None:
         if not isinstance(max_chars, int) or max_chars < len(marker) + 1:
             raise ValueError(
@@ -494,6 +527,8 @@ def append_review_state(
                 "review state marker"
             )
         human_budget = max_chars - len(marker) - 3
+        if link_marker and human_body and human_budget <= 0:
+            raise ValueError("Comment limit is too small for the review heading and state link")
         if len(human_body) > human_budget:
             if human_budget <= 0:
                 human_body = ""

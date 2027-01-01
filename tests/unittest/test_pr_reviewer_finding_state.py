@@ -172,6 +172,7 @@ def test_prepare_review_reconciles_previous_state_and_renders_resolved_section(m
         f"{serialize_review_state(previous)}"
     )
     provider = MagicMock()
+    provider.review_state_link_marker = True
     provider.last_commit_id = "head-2"
     provider.get_issue_comments.return_value = [SimpleNamespace(body=old_body)]
     provider.get_diff_files.return_value = []
@@ -185,7 +186,9 @@ def test_prepare_review_reconciles_previous_state_and_renders_resolved_section(m
     ):
         review = reviewer._prepare_pr_review()
 
-    assert "<summary>✅ Resolved findings</summary>" in review
+    assert parse_review_state(review, link_marker=True).state == reviewer._review_state_result.state
+    assert "## ✅ Resolved findings" in review
+    assert "<details>" not in review and "<summary>" not in review
     assert "The lock is never released." in review
     assert reviewer._review_state_result.resolved_ids == (previous["findings"][0]["finding_id"],)
     assert reviewer._review_state_result.state["last_run"]["complete"] is True
@@ -240,7 +243,7 @@ async def test_prepare_review_pushes_final_markdown_with_lifecycle_state(monkeyp
         SimpleNamespace(body=f"{header}\n\nold review\n\n{serialize_review_state(previous)}")
     ]
     provider.get_diff_files.return_value = []
-    provider.is_supported.side_effect = lambda capability: capability == "get_issue_comments"
+    provider.is_supported.side_effect = lambda capability: capability in {"get_issue_comments", "gfm_markdown"}
     reviewer = _reviewer(provider)
 
     with (
@@ -1872,3 +1875,16 @@ def test_low_confidence_filtering_prevents_resolution(monkeypatch, threshold, ex
 
     assert reviewer.low_confidence_filtered_count == (0 if expect_resolution else 1)
     assert bool(reviewer._review_state_result.resolved_ids) is expect_resolution
+
+
+def test_bitbucket_state_only_review_keeps_identity_before_marker():
+    provider = MagicMock()
+    provider.review_state_link_marker = True
+    provider.supports_html_comment_markers.return_value = False
+    reviewer = _reviewer(provider)
+    state = reconcile_review_findings(None, [_finding()], allow_resolution=True, head_sha="a").state
+    body = reviewer._append_review_state_with_footer("", state)
+    published = add_pr_review_identity(body, PRReviewIdentity.REGULAR.value, provider)
+    assert published.startswith(PRReviewHeader.REGULAR.value)
+    assert comment_matches_identity(published, PRReviewIdentity.REGULAR.value)
+    assert parse_review_state(published, link_marker=True).state == state

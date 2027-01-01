@@ -1150,6 +1150,10 @@ class GitProvider(ABC):
     def supports_review_comment_identity(self) -> bool:
         return False
 
+    # Providers that opt in must never infer a resolution from a missing finding.
+    requires_confirmed_review_resolution = False
+    review_state_link_marker = False
+
     def supports_review_finding_state(self) -> bool:
         """Return whether this provider can verify PR-Agent-authored review comments."""
         return False

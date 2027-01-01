@@ -23,6 +23,7 @@ from pr_agent.algo.comment_identity import (
     comment_authorship_available,
     comment_matches_identity,
     format_failed_commit_marker,
+    format_pr_review_header,
     format_reviewed_commit_marker,
     get_pr_review_comment_identifiers,
     hidden_marker_forms,
@@ -498,9 +499,17 @@ class PRReviewer:
         if guard is not None and await asyncio.to_thread(guard.should_skip):
             return
         run_clean = False
+        self._published_resolution_state = None
         try:
             await self._run_review()
             run_clean = self._review_done and not self._review_degraded and not command_failed()
+            if run_clean and self._published_resolution_state is not None:
+                try:
+                    await asyncio.to_thread(self.git_provider.resolve_review_findings, self._published_resolution_state)
+                except Exception as error:
+                    run_clean = False
+                    self._review_degraded = True
+                    get_logger().warning(f"Could not verify review thread resolution: {type(error).__name__}")
         finally:
             if guard is not None:
                 if run_clean:
@@ -949,7 +958,9 @@ class PRReviewer:
                 raise ValueError("Failed to prepare review output")
 
             state_result = getattr(self, "_review_state_result", None)
-            state_changed = bool(state_result and state_result.changed)
+            state_changed = bool(state_result and (
+                state_result.changed or getattr(self, "_can_resolve_review_threads", False)
+            ))
             state_blocked = getattr(self, "_review_state_blocked", False)
             should_publish = get_settings().config.publish_output and (
                 self._should_publish_review_no_suggestions(pr_review)
@@ -1052,6 +1063,8 @@ class PRReviewer:
                     persistent_write_failed = not self._persistent_publish_succeeded(result)
                     if persistent_write_failed:
                         review_failed = True
+                    elif getattr(self, "_can_resolve_review_threads", False) and not state_blocked:
+                        self._published_resolution_state = state_result.state
                 elif self._publish_review_check_run(pr_review):
                     pass
                 elif self._review_comment_authorship_available():
@@ -1252,6 +1265,8 @@ class PRReviewer:
         provider = getattr(self, "git_provider", None)
         if provider is None:
             return False
+        if getattr(provider, "requires_confirmed_review_resolution", False) is True:
+            return provider.supports_review_finding_state() is True
         capability = getattr(provider, "supports_review_finding_state", None)
         implementation = getattr(capability, "__func__", capability)
         return (
@@ -1293,7 +1308,9 @@ class PRReviewer:
                 identity_marker=PRReviewIdentity.REGULAR.value,
                 require_agent_authorship=True,
             ):
-                parsed = parse_review_state(body)
+                parsed = parse_review_state(
+                    body, link_marker=getattr(self.git_provider, "review_state_link_marker", None) is True,
+                )
                 if parsed.valid and parsed.present:
                     self._review_state_blocked = False
                     self._review_state_block_reason = None
@@ -1417,17 +1434,25 @@ class PRReviewer:
         Raises ValueError, like append_review_state, when the state does not fit even without the footer.
         """
         max_chars = self._review_comment_max_chars()
+        link = getattr(self.git_provider, "review_state_link_marker", None) is True
+        if link and not review_body.strip():
+            # Inline publication may remove every visible review field. Keep a
+            # heading so the shared publisher inserts identity before the state.
+            review_body = format_pr_review_header()
+        render = partial(
+            append_review_state, link_marker=link, gfm_markdown=self.git_provider.is_supported("gfm_markdown")
+        )
         footer = show_custom_comment_footer()
         if footer:
             try:
-                with_footer = append_review_state(review_body + footer, state, max_chars=max_chars)
+                with_footer = render(review_body + footer, state, max_chars)
                 # append_review_state truncates the body to fit; keep the footer only if nothing was cut.
-                if with_footer == append_review_state(review_body + footer, state):
+                if with_footer == render(review_body + footer, state):
                     return with_footer
             except ValueError:
                 pass
             get_logger().warning("Custom comment footer omitted so the review comment fits the comment limit")
-        return append_review_state(review_body, state, max_chars=max_chars)
+        return render(review_body, state, max_chars)
 
     def _review_comment_max_chars(self) -> int | None:
         for attribute in ("max_comment_chars", "max_comment_length"):
@@ -1442,6 +1467,8 @@ class PRReviewer:
         return None
 
     def _prepare_review_finding_state(self, data: dict) -> None:
+        self._can_resolve_review_threads = False
+        self._review_fix_findings = None
         self._review_state_result = None
         self._review_state_blocked = False
         self._review_state_block_reason = None
@@ -1512,10 +1539,25 @@ class PRReviewer:
                 else not self.review_chunk_hit_limit
             )
         )
+        require_confirmation = getattr(self.git_provider, "requires_confirmed_review_resolution", False) is True
+        confirmed = set() if require_confirmation else None
+        if (require_confirmation and allow_resolution and self._review_commit is None
+                and self.review_all_issues is None and getattr(self, "_review_response_complete", False)
+                and getattr(self, "_review_schema_valid", False) and self.git_provider.auto_resolve_review_findings()):
+            try:
+                confirmed = self.git_provider.confirmed_review_findings(parsed.state)
+                self._review_fix_findings = current_findings
+                # A reworded or moved finding may have a different ID. Require a clean report.
+                self._can_resolve_review_threads = (
+                    not current_findings and self.git_provider.has_review_resolution_candidates(parsed.state)
+                )
+            except Exception as error:
+                get_logger().warning(f"Could not verify earlier review threads: {type(error).__name__}")
         result = reconcile_review_findings(
             parsed.state,
             current_findings,
             allow_resolution=allow_resolution,
+            confirmed_ids=confirmed,
             excluded_files=incomplete_files,
             head_sha=self._review_head_sha(),
             run_id=self._review_run_id(),
@@ -1553,6 +1595,8 @@ class PRReviewer:
         # leave state that can be mistaken for a successful fallback response.
         self.prediction = None
         self.prediction_data = None
+        self._review_response_complete = False
+        self._review_schema_valid = False
         self.review_chunk_count = 1
         self.review_failed_chunk_count = 0
         self.review_all_issues = None
@@ -2003,6 +2047,7 @@ class PRReviewer:
             system=fitted.system_prompt,
             user=fitted.user_prompt,
         )
+        self._review_response_complete = finish_reason in ("stop", "end_turn")
         if finish_reason == "length":
             raise FallbackEligibleError(f"Review response was truncated by {model}")
 
@@ -2101,7 +2146,7 @@ class PRReviewer:
                         or _is_merge_recommendation_checks_key(k)]:
                 data["review"].pop(key)
         if self.prediction_data is None:
-            self._validate_review_schema(data)
+            self._review_schema_valid = self._validate_review_schema(data)
             self._filter_low_confidence_findings(data)
         if isinstance(data, dict) and isinstance(data.get("review"), dict) and "failure_modes" in data["review"]:
             data["review"]["failure_modes"] = parse_failure_modes(data["review"]["failure_modes"])
@@ -2261,6 +2306,11 @@ class PRReviewer:
             return ""
         if get_settings().config.publish_output and get_settings().pr_reviewer.get('inline_key_issues', True):
             data = self._publish_key_issues_as_inline_comments(data)
+            if getattr(self, "_review_fix_findings", None) and self._review_state_result:
+                try:
+                    self.git_provider.bind_review_fixes(self._review_state_result.state, self._review_fix_findings)
+                except Exception as error:
+                    get_logger().warning(f"Could not bind published review fixes: {type(error).__name__}")
         if self._prepare_cancelled():
             return ""
         issues = data['review'].get('key_issues_to_review')

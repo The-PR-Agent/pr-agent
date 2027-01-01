@@ -28,10 +28,32 @@ You can use the Bitbucket Pipeline system to run PR-Agent on every pull request 
    - BITBUCKET__BEARER_TOKEN: `<your token>` (required when auth_type is bearer)
    - BITBUCKET__BASIC_TOKEN: `<your token>` (required when auth_type is basic)
 
-   You can get a Bitbucket token for your repository by following Repository Settings -> Security -> Access Tokens.
-   For basic auth, you can generate a base64 encoded token from your username:password combination.
+   For bearer authentication, create a repository access token under Repository settings > Security > Access tokens.
+   For basic authentication, follow the [API token instructions](#bitbucket-cloud-api-token-scopes) below.
 
-Note that comments on a PR are not supported in Bitbucket Pipeline.
+The pipeline above runs on pull request events. Posting a command in a PR comment does not trigger this pipeline.
+
+## Bitbucket Cloud API token scopes
+
+For the CLI or Pipelines, create a [scoped Bitbucket API token](https://support.atlassian.com/bitbucket-cloud/docs/api-token-permissions/)
+for the account that will publish reviews. Select these five scopes for
+[finding tracking and automatic resolution](../commands/review.md#bitbucket-cloud-finding-state).
+
+| Scope | Why PR-Agent needs it |
+| --- | --- |
+| `read:user:bitbucket` | Identify the authenticated account and verify comment authorship. |
+| `read:workspace:bitbucket` | Load the workspace before looking up the repository. |
+| `read:repository:bitbucket` | Read source files and compare revisions. |
+| `read:pullrequest:bitbucket` | Read the pull request, its diff, comments and resolution status. |
+| `write:pullrequest:bitbucket` | Publish and update reviews, post inline findings and resolve eligible threads. |
+
+Set `BITBUCKET__AUTH_TYPE=basic`. For `BITBUCKET__BASIC_TOKEN`, encode the Atlassian account email,
+a colon and the API token together as a single Base64 string, without a trailing newline or a `Basic ` prefix.
+Store the encoded value as a secret. See [Atlassian's API token guide](https://support.atlassian.com/bitbucket-cloud/docs/using-api-tokens/).
+
+A successful `GET /2.0/user` only verifies account access. If workspace lookup fails with HTTP 403,
+check `read:workspace:bitbucket`. Reviews do not require `write:repository:bitbucket`.
+Use separate Git credentials to push changes.
 
 ## Bitbucket Cloud behavior
 

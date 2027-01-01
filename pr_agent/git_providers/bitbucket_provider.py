@@ -3,6 +3,7 @@ import difflib
 import json
 import math
 import re
+from collections import Counter
 from types import SimpleNamespace
 from urllib.parse import quote, urlparse
 
@@ -12,9 +13,18 @@ from starlette_context import context
 
 from pr_agent.agent.request_policy import policy_metadata, policy_value
 
+from ..algo.bitbucket_review import digest, eligible_thread, expected_file, resolve_thread, review_threads, revision
 from ..algo.file_filter import filter_ignored
 from ..algo.git_patch_processing import count_patch_lines, decode_if_bytes, split_diff_lines
+from ..algo.inline_comment_dedup import (
+    KEY_ISSUE_LOCATION_MARKER_RE,
+    get_inline_comment_store,
+    key_issue_fingerprint,
+    key_issue_location_fingerprint,
+    marker_fingerprints,
+)
 from ..algo.language_handler import is_valid_file
+from ..algo.review_finding_state import normalize_finding
 from ..algo.types import EDIT_TYPE, FilePatchInfo
 from ..algo.utils import find_line_number_of_relevant_line_in_file, replace_suggestion_blocks
 from ..config_loader import get_settings, get_verbosity_level
@@ -22,6 +32,7 @@ from ..log import get_logger
 from .diff_parsing import to_hunk_only_patch
 from .git_provider import (
     MAX_FILES_ALLOWED_FULL,
+    CodeSuggestionThread,
     FileContentSnapshot,
     GitProvider,
     IncompleteBitbucketPullRequestFilesError,
@@ -451,7 +462,8 @@ class BitbucketProvider(GitProvider):
         if diffs_original is None:
             diffs_original = list(self.pr.diffstat())
         diffs = filter_ignored(diffs_original, 'bitbucket')
-        if diffs != diffs_original:
+        self._review_files_ignored = diffs != diffs_original
+        if self._review_files_ignored:
             try:
                 names_original = [d.new.path for d in diffs_original]
                 names_kept = [d.new.path for d in diffs]
@@ -732,6 +744,13 @@ class BitbucketProvider(GitProvider):
             get_logger().error(
                 f"Failed to publish inline comment to '{relevant_file}' at {location}, error: {e}")
             return False
+        if self.auto_resolve_review_findings() and KEY_ISSUE_LOCATION_MARKER_RE.search(body):
+            try:
+                key = response.json()["id"]
+                if type(key) is int and key > 0:
+                    self.__dict__.setdefault("_published_review_threads", {})[key] = body
+            except (TypeError, ValueError, KeyError):
+                get_logger().warning("Missing Bitbucket comment ID; leaving this finding untracked for resolution")
         recent_bodies = getattr(self, "_published_inline_comment_bodies", None)
         if recent_bodies is None:
             recent_bodies = []
@@ -846,6 +865,193 @@ class BitbucketProvider(GitProvider):
         agent_account_id = self._get_authenticated_account_id()
         return comment_account_id.casefold() == agent_account_id.casefold()
 
+    requires_confirmed_review_resolution = True
+    review_state_link_marker = True
+
+    def supports_review_finding_state(self) -> bool:
+        return get_settings().get("bitbucket.enable_review_finding_state", False) is True
+
+    def auto_resolve_review_findings(self) -> bool:
+        if get_settings().get("bitbucket.auto_resolve_fixed_inline_threads", False) is not True:
+            return False
+        if not self.supports_review_finding_state():
+            get_logger().warning("Bitbucket automatic resolution requires enable_review_finding_state")
+            return False
+        return all(get_settings().get(f"pr_reviewer.{key}", True) is True
+                   for key in ("inline_key_issues", "persistent_comment", "persistent_finding_state"))
+
+    def _review_files(self):
+        files = self.get_diff_files()
+        if getattr(self, "_review_files_ignored", False) or getattr(self, "filtered_diff_file_names", None):
+            return {}
+        for file in files:
+            if file.content_fetch_failed or not file.head_file_is_complete or not file.patch:
+                return {}
+            added, removed = count_patch_lines(file.patch)
+            if file.num_plus_lines != added or file.num_minus_lines != removed:
+                return {}
+        if len({file.filename for file in files}) != len(files):
+            return {}
+        return {file.filename: file.head_file for file in files
+                if file.edit_type in (EDIT_TYPE.MODIFIED, EDIT_TYPE.ADDED) and not file.old_filename}
+
+    def bind_review_fixes(self, state, findings):
+        """Only the POST receipt for a newly published finding may establish its native identity."""
+        receipts = self.__dict__.pop("_published_review_threads", {})
+        records = {item["finding_id"]: item for item in state["findings"]}
+        counts = Counter(normalize_finding(f)["finding_id"] for f in findings)
+        files = self._review_files()
+        head, base = revision(self.pr.data)
+        for finding in findings:
+            key = normalize_finding(finding)["finding_id"]
+            record = records.get(key)
+            if not record:
+                continue
+            previous = record.pop("bitbucket_fix", None)
+            if counts[key] != 1:
+                continue
+            start, end = finding.line_start, finding.line_end
+            expected = expected_file(files.get(finding.path), start, end, finding.existing_code, finding.improved_code)
+            if not expected:
+                continue
+            fingerprint = key_issue_fingerprint(finding.path, finding.rendered_body)
+            location = key_issue_location_fingerprint(fingerprint, start, end)
+            matches = [(key, body) for key, body in receipts.items()
+                       if f"[pr-agent-key-issue-location: {location}]" in body]
+            if (not matches and isinstance(previous, dict) and previous.get("expected") == expected
+                    and previous.get("base") == base):
+                # Deduplication kept the same suggestion open. Preserve its original comment ID.
+                record["bitbucket_fix"] = dict(previous, head=head)
+            if len(matches) == 1:
+                comment_id, body = matches[0]
+                record["bitbucket_fix"] = {
+                    "id": comment_id, "body": digest(body), "head": head, "base": base, "expected": expected,
+                }
+
+    @staticmethod
+    def has_review_resolution_candidates(state):
+        return any(item.get("bitbucket_fix") and item["state"] == "ACTIVE"
+                   for item in (state or {}).get("findings", []))
+
+    def confirmed_review_findings(self, state):
+        if not self.has_review_resolution_candidates(state) or not self.auto_resolve_review_findings():
+            return set()
+        threads = self._cloud_review_threads()
+        confirmed = set()
+        for record in state["findings"]:
+            evidence = record.get("bitbucket_fix")
+            if not isinstance(evidence, dict):
+                continue
+            thread = threads.get(evidence.get("id"))
+            if (thread and thread.status == "auto_resolved" and not thread.replies
+                    and digest(thread.body) == evidence.get("body")):
+                confirmed.add(record["finding_id"])
+        return confirmed
+
+    def resolve_review_findings(self, state):
+        if not self.auto_resolve_review_findings():
+            return
+        head, base = revision(self.pr.data)
+        if state["last_run"]["head_sha"] != head or not state["last_run"]["complete"]:
+            return
+        files = self._review_files()
+        threads = self._cloud_review_threads()
+        open_bodies = Counter(t.body for t in threads.values() if t.status == "open")
+        for record in state["findings"]:
+            evidence = record.get("bitbucket_fix")
+            if not isinstance(evidence, dict):
+                continue
+            key = evidence.get("id")
+            thread = threads.get(key)
+            if thread and open_bodies[thread.body] != 1:
+                continue
+            if not eligible_thread(record, thread, head, base, files.get(record["path"])):
+                continue
+            if not self.resolve_comment_thread(key, expected_body=thread.body):
+                get_logger().warning(f"Stopped automatic resolution at Bitbucket comment {key}; verify its status")
+                raise RuntimeError("Bitbucket resolution not confirmed")
+            get_inline_comment_store(self).release(marker_fingerprints(thread.body))
+            get_logger().info(f"Confirmed Bitbucket resolution for comment {key}")
+
+    def _cloud_review_threads(self):
+        # The SDK iterator follows pagination. Never act on a partially consumed result.
+        comments = [comment.data for comment in self.pr.comments()]
+        return self._review_threads_with_resolvers(comments)
+
+    def _review_threads_with_resolvers(self, comments):
+        bot = self._get_authenticated_account_id()
+        threads = review_threads(comments, bot)
+        # The SDK's paginated list can return resolution={} and has no fields
+        # parameter. Verify only ambiguous bot threads against the detail endpoint.
+        for key, thread in threads.items():
+            if thread.status != "unknown":
+                continue
+            response = requests.request("GET", f"{self.bitbucket_comment_api_url}/{key}",
+                                        headers=self.headers, timeout=get_http_request_timeout(), allow_redirects=False)
+            response.raise_for_status()
+            detail = response.json()
+            if (response.status_code != 200 or detail.get("id") != key or not detail.get("resolution")
+                    or detail.get("content", {}).get("raw") != thread.body):
+                raise RuntimeError("Unverified Bitbucket comment detail")
+            verified = review_threads([detail, *thread.replies], bot).get(key)
+            if not verified or verified.status not in ("auto_resolved", "resolved"):
+                raise RuntimeError("Unverified Bitbucket comment resolver")
+            threads[key] = verified
+        return threads
+
+    def _iter_review_threads(self):
+        if not self.supports_review_finding_state():
+            return
+        for key, thread in reversed(self._cloud_review_threads().items()):
+            inline = thread.opener["inline"]
+            end = inline.get("to")
+            if not inline.get("path") or type(end) is not int or end < 1:
+                continue
+            replies = [
+                ((reply.get("user") or {}).get("display_name", ""), reply["content"]["raw"])
+                for reply in thread.replies if not reply.get("deleted") and not reply.get("pending")
+            ]
+            yield CodeSuggestionThread(
+                thread_id=key, status=thread.status, file=inline["path"], start_line=inline.get("start_to") or end,
+                end_line=end, suggestion=thread.body, replies=replies, authored_by_agent=True,
+            )
+
+    def _fresh_review_revision(self):
+        response = requests.request("GET", self.bitbucket_pull_request_api_url, headers=self.headers,
+                                    timeout=get_http_request_timeout())
+        response.raise_for_status()
+        return revision(response.json())
+
+    def resolve_comment_thread(self, comment_id, *, expected_body=None) -> bool:
+        # Keep supports_thread_resolution() false: /ask_line is a separate contract.
+        if not self.supports_review_finding_state():
+            return False
+
+        def read_thread(key):
+            thread = self._cloud_review_threads().get(key)
+            if thread and expected_body is not None and thread.body != expected_body:
+                raise RuntimeError("Review comment changed")
+            return thread
+
+        def post(key):
+            # The resolve endpoint is bodyless. Do not inherit the JSON content
+            # type used to create and edit comments.
+            headers = requests.structures.CaseInsensitiveDict(self.headers)
+            headers.pop("Content-Type", None)
+            headers["Accept"] = "application/json"
+            return requests.request("POST", f"{self.bitbucket_comment_api_url}/{key}/resolve",
+                                    headers=headers, timeout=get_http_request_timeout(), allow_redirects=False)
+
+        try:
+            return resolve_thread(comment_id, revision(self.pr.data), self._fresh_review_revision,
+                                  read_thread, post, self._get_authenticated_account_id())
+        except Exception as error:
+            reason = str(error) if type(error) is RuntimeError else type(error).__name__
+            if isinstance(error, requests.HTTPError) and error.response is not None:
+                reason = f"HTTP {error.response.status_code}"
+            get_logger().warning(f"Bitbucket thread {comment_id} resolution failed: {reason}")
+            return False
+
     def get_issue_comments(self):
         comments = []
 
@@ -866,7 +1072,15 @@ class BitbucketProvider(GitProvider):
     def get_persistent_comment_bodies(self) -> list[str]:
         """Return existing Bitbucket Cloud comment bodies for inline deduplication."""
         bodies = list(getattr(self, "_published_inline_comment_bodies", []))
-        for comment in self.get_issue_comments():
+        comments = self.get_issue_comments()
+        released = set()
+        if self.auto_resolve_review_findings():
+            threads = self._review_threads_with_resolvers([c._cloud_comment.data for c in comments])
+            released = {key for key, thread in threads.items()
+                        if thread.status == "auto_resolved" and KEY_ISSUE_LOCATION_MARKER_RE.search(thread.body)}
+        for comment in comments:
+            if released and comment._cloud_comment.data.get("id") in released:
+                continue
             body = getattr(comment, "body", "")
             if body and body not in bodies:
                 bodies.append(body)

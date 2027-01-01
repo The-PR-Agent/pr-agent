@@ -818,3 +818,53 @@ request author according to the project's approval settings. Other git providers
    dismissed on push/base changes, and monitor outcomes.
 4. Expand gradually once the behavior matches your repository's review policy. Keep PR-Agent's account permissions
    and stale-approval settings in place.
+
+## Bitbucket Cloud finding state
+
+Enable tracking in the host configuration (off by default). Keep
+`pr_reviewer.persistent_comment`, `pr_reviewer.persistent_finding_state` and
+`pr_reviewer.inline_key_issues` enabled.
+
+```toml
+[bitbucket]
+enable_review_finding_state = true
+```
+
+Use a dedicated bot account with the [Bitbucket Cloud API token scopes](../installation/bitbucket.md#bitbucket-cloud-api-token-scopes).
+PR-Agent identifies the resolver by account ID. If a person uses the bot account to resolve a thread,
+PR-Agent cannot distinguish that action from an automatic resolution.
+The persistent review stores versioned state in a Markdown link definition. This is
+encoding, not encryption. Anyone who can read the comment source can read the state.
+Omission from a later review leaves an active finding open. Threads closed by a
+verified different account provide dismissal context to the model. Unknown identities
+are never treated as dismissals. Tracking alone does not close or reopen threads.
+
+### Automatic resolution on Bitbucket Cloud
+
+To opt in, also set `auto_resolve_fixed_inline_threads = true` in the host's
+`[bitbucket]` section. Both options default to false and cannot be enabled by
+repository files or PR comments. This applies to full `/review` runs only.
+
+1. The bot records a newly published inline finding's comment ID, revision and
+   fingerprints of its body and the expected file after the suggested edit.
+   This requires a unique exact match for the original code and a concrete replacement.
+2. A later successful, single-response review must report no key issues and publish
+   its persistent summary. The entire current file must match the expected result.
+   An alternative fix, a moved line, extra edits in that file, a changed base,
+   incomplete coverage or a reply to the thread prevents automatic closure.
+3. PR-Agent verifies the opener and source and destination commits before calling
+   [resolve](https://developer.atlassian.com/cloud/bitbucket/rest/api-group-pullrequests/#api-repositories-workspace-repo-slug-pullrequests-pull-request-id-comments-comment-id-resolve-post).
+   It checks the commits again and reads back the resolution. No additional model
+   call is made. The next complete review can show the confirmed closure under
+   **Resolved findings** on the same commit as the fix. Bitbucket Cloud displays
+   this section as a Markdown heading. A reintroduced finding can get a new inline comment.
+   Human dismissals remain intact.
+
+The comparison checks whether the suggested edit was applied exactly. It cannot verify
+that the edit fixes the underlying problem. Earlier comments without a recorded fix remain open.
+To suppress separate update notices on repeated reviews, set `pr_reviewer.final_update_message = false`.
+
+Bitbucket does not provide an atomic revision condition for this request. A push
+or reply during the write can race the checks. On an unconfirmed write PR-Agent
+logs a warning and stops. Inspect the thread manually. It never deletes comments
+or automatically reopens a discussion that a human may have resolved.
