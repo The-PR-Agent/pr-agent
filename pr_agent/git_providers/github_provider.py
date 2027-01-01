@@ -34,7 +34,7 @@ from ..algo.comment_identity import (
     render_hidden_marker,
 )
 from ..algo.file_filter import filter_ignored
-from ..algo.git_patch_processing import count_patch_lines, extract_hunk_headers, split_diff_lines
+from ..algo.git_patch_processing import RE_HUNK_HEADER, count_patch_lines, extract_hunk_headers, split_diff_lines
 from ..algo.inline_comment_dedup import (
     KEY_ISSUE_LOCATION_MARKER_RE,
     TEXT_FIX_INFO,
@@ -3271,9 +3271,6 @@ class GithubProvider(GitProvider):
         """
         code_suggestions_copy = copy.deepcopy(code_suggestions)
         diff_files = self.get_diff_files()
-        RE_HUNK_HEADER = re.compile(
-            r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@[ ]?(.*)")
-
         diff_files = set_file_languages(diff_files)
 
         for suggestion in code_suggestions_copy:
@@ -3286,13 +3283,12 @@ class GithubProvider(GitProvider):
                         patch_str = file.patch
                         if not hasattr(file, 'patches_range'):
                             file.patches_range = []
-                            patch_lines = patch_str.splitlines()
-                            for line in patch_lines:
-                                if line.startswith('@@'):
-                                    match = RE_HUNK_HEADER.match(line)
-                                    # identify hunk header
-                                    if match:
-                                        section_header, size1, size2, start1, start2 = extract_hunk_headers(match)
+                            for line in split_diff_lines(patch_str):
+                                match = RE_HUNK_HEADER.match(line)
+                                if match:
+                                    _, _, size2, _, start2 = extract_hunk_headers(match)
+                                    # A zero-length head range marks a deletion between lines.
+                                    if size2:
                                         file.patches_range.append({'start': start2, 'end': start2 + size2 - 1})
 
                         patches_range = file.patches_range

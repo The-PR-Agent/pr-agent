@@ -1355,6 +1355,31 @@ def test_comment_near_a_hunk_is_moved_into_it_without_a_suggestion_block(
     assert published[0]["body"].startswith(body)
 
 
+@pytest.mark.parametrize(
+    "patch",
+    [
+        "@@ -4 +3,0 @@\n-removed\n@@ -10 +9 @@\n-old\n+new\n",
+        "@@ -9 +9 @@\n-old\n+new\u2028@@ -4 +4 @@\n",
+    ],
+    ids=["empty-head-range", "unicode-separator-in-content"],
+)
+def test_comment_is_moved_only_to_an_actual_head_line(monkeypatch, patch):
+    provider = _make_provider()
+    provider.max_comment_chars = 65000
+    provider.get_diff_files = lambda: [SimpleNamespace(filename="example.txt", patch=patch, language="text")]
+    published = []
+    monkeypatch.setattr(provider, "publish_inline_comments", lambda comments: published.extend(comments) or True)
+
+    assert provider.publish_code_suggestions([{
+        "body": "The value is out of date.",
+        "relevant_file": "example.txt",
+        "relevant_lines_start": 4,
+        "relevant_lines_end": 4,
+    }]) is True
+
+    assert [comment["line"] for comment in published] == [9]
+
+
 def test_committable_block_without_diff_code_is_not_moved(monkeypatch):
     """A suggestion block carries its own line, so moving it would apply it elsewhere."""
     provider = _make_provider()
