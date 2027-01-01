@@ -80,6 +80,49 @@ def test_complete_full_review_marks_absent_active_finding_resolved():
     assert result.resolved_ids == (finding["finding_id"],)
 
 
+def _state_stored_without_comment_fingerprint():
+    state = reconcile_review_findings(
+        None,
+        [_finding("**Possible Issue**\n\nThe lock is never released.")],
+        allow_resolution=True,
+        head_sha="head-1",
+        timestamp="2026-01-01T00:00:00Z",
+    ).state
+    comment_fingerprint = state["findings"][0].pop("comment_fingerprint")
+    return state, comment_fingerprint
+
+
+def test_finding_stored_without_comment_fingerprint_gets_it_when_resolved():
+    previous, comment_fingerprint = _state_stored_without_comment_fingerprint()
+
+    result = reconcile_review_findings(
+        previous,
+        [],
+        allow_resolution=True,
+        head_sha="head-2",
+        timestamp="2026-01-01T00:01:00Z",
+    )
+
+    finding = result.state["findings"][0]
+    assert finding["state"] == "RESOLVED"
+    assert finding["comment_fingerprint"] == comment_fingerprint
+
+
+def test_untouched_finding_stored_without_comment_fingerprint_is_kept_as_stored():
+    previous, _ = _state_stored_without_comment_fingerprint()
+
+    result = reconcile_review_findings(
+        previous,
+        [],
+        allow_resolution=False,
+        head_sha="head-2",
+        timestamp="2026-01-01T00:01:00Z",
+    )
+
+    assert result.state["findings"] == previous["findings"]
+    assert result.changed is False
+
+
 def test_same_head_absence_does_not_resolve_active_finding():
     previous = reconcile_review_findings(
         None,
