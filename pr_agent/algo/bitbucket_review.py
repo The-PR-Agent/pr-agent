@@ -105,10 +105,11 @@ def expected_file(content: str, start: int, end: int, existing: str, improved: s
     return digest("\n".join([*lines[:start - 1], new, *lines[end:]]))
 
 
-def eligible_thread(record: dict, thread: ReviewThread | None, head: str, base: str, content: str) -> bool:
+def eligible_thread(record: dict, thread: ReviewThread | None, head: str, base: str, content: str,
+                    *, status: str = "open") -> bool:
     """Check the stored publication against the live opener and complete reviewed file."""
     evidence = record.get("bitbucket_fix")
-    if (not isinstance(evidence, dict) or not thread or thread.status != "open" or thread.replies
+    if (not isinstance(evidence, dict) or not thread or thread.status != status or thread.replies
             or record.get("state") != "ACTIVE" or not content or not head or not base):
         return False
     inline = thread.opener["inline"]

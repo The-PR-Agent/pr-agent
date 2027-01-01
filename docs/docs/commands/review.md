@@ -835,7 +835,10 @@ PR-Agent identifies the resolver by account ID. If a person uses the bot account
 PR-Agent cannot distinguish that action from an automatic resolution.
 The persistent review stores versioned state in a Markdown link definition. This is
 encoding, not encryption. Anyone who can read the comment source can read the state.
-Omission from a later review leaves an active finding open. Threads closed by a
+A missing finding alone never closes a thread. After a complete review, PR-Agent retains
+up to 20 previously reported, still unconfirmed findings absent from the current report.
+It drops the oldest first if the encoded state would exceed the comment budget.
+Dropping an entry leaves its Bitbucket conversation untouched. Threads closed by a
 verified different account provide dismissal context to the model. Unknown identities
 are never treated as dismissals. Tracking alone does not close or reopen threads.
 
@@ -850,6 +853,8 @@ repository files or PR comments. This applies to full `/review` runs only.
    This requires a unique exact match for the original code and a concrete replacement.
 2. A later successful, single-response review must report no key issues and publish
    its persistent summary. The entire current file must match the expected result.
+   If the edit restores the file to its base contents and removes it from the diff,
+   PR-Agent checks the file at the reviewed commit for same-repository PRs.
    An alternative fix, a moved line, extra edits in that file, a changed base,
    incomplete coverage or a reply to the thread prevents automatic closure.
 3. PR-Agent verifies the opener and source and destination commits before calling

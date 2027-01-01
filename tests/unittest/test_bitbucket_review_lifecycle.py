@@ -250,3 +250,152 @@ def test_sparse_resolution_uses_verified_detail(cloud, monkeypatch, resolver, st
     response.json.return_value = item
     with pytest.raises(RuntimeError):
         cloud._cloud_review_threads()
+
+
+@pytest.mark.parametrize("summary", ["", "## PR Reviewer Guide 🔍\n\nNo major issues detected"])
+def test_persistent_update_keeps_bitbucket_state_readable(cloud, summary):
+    from pr_agent.algo.comment_identity import PRReviewIdentity, format_pr_review_header
+
+    state = reconcile_review_findings(None, [FINDING], allow_resolution=True, head_sha="a").state
+    reviewer = review(cloud, state)
+    identity = PRReviewIdentity.REGULAR.value
+    header = format_pr_review_header()
+    initial = reviewer._append_review_state_with_footer(header, state)
+    cloud.publish_persistent_comment_full(initial, header, identity_marker=identity)
+    comment = Mock(data={"user": {"account_id": "bot"}, "links": {"html": {"href": "https://example.test/c"}}})
+    comment.raw = cloud.pr.comment.call_args.args[0]
+    cloud.pr.comments.return_value = [comment]
+
+    updated = reconcile_review_findings(state, [], allow_resolution=False, head_sha="b").state
+    body = reviewer._append_review_state_with_footer(summary, updated)
+    cloud.publish_persistent_comment_full(
+        body, header, identity_marker=identity, final_update_message=False,
+        require_agent_authorship=True, fallback_on_error=False,
+    )
+    comment.update.assert_called_once()
+    comment.raw = comment.update.call_args.kwargs["content"]["raw"]
+    assert cloud.get_latest_commit_url() in comment.raw
+    assert comment.raw.rstrip().splitlines()[-1].startswith("[pr-agent-review-state]: #v1-")
+    assert PRReviewer._load_review_finding_state(reviewer).state == updated
+
+
+@pytest.mark.parametrize("value,expected", [("true", True), ("yes", True), (1, True), ("false", False),
+                                            (0, False), ("invalid", False)])
+def test_lifecycle_settings_accept_boolean_forms(cloud, monkeypatch, value, expected):
+    settings = get_settings()
+    for section, key in [(settings.bitbucket, "enable_review_finding_state"),
+                         (settings.bitbucket, "auto_resolve_fixed_inline_threads"),
+                         *((settings.pr_reviewer, k) for k in ("inline_key_issues", "persistent_comment",
+                                                              "persistent_finding_state"))]:
+        monkeypatch.setitem(section, key, value)
+        assert cloud.auto_resolve_review_findings() is expected
+        monkeypatch.setitem(section, key, True)
+
+
+@pytest.mark.parametrize("change", ["stale", "base", "content", "partial", "moved", "filtered", "same_head"])
+def test_confirmation_requires_current_fix_evidence(cloud, monkeypatch, change):
+    item, state = publish(cloud, monkeypatch)
+    item["resolution"] = {"user": {"account_id": "bot"}}
+    file = cloud.get_diff_files.return_value[0]
+    if change == "stale":
+        state["findings"][0]["last_seen_head_sha"] = "other"
+    elif change == "base":
+        cloud.pr.data["destination"]["commit"]["hash"] = "other"
+    elif change == "content":
+        file.head_file = OLD
+    elif change == "partial":
+        file.content_fetch_failed = True
+    elif change == "moved":
+        item["inline"]["to"] = 3
+    elif change == "filtered":
+        cloud.filtered_diff_file_names = ["skipped"]
+    else:
+        cloud.pr.data["source"]["commit"]["hash"] = "a"
+    assert not cloud.confirmed_review_findings(state)
+
+
+def test_failed_republication_cannot_reuse_a_resolved_receipt(cloud, monkeypatch):
+    item, state = publish(cloud, monkeypatch)
+    item["resolution"] = {"user": {"account_id": "bot"}}
+    cloud.get_diff_files.return_value[0].head_file = OLD
+    repeated = reconcile_review_findings(state, [FINDING], allow_resolution=True, head_sha="b").state
+    cloud.bind_review_fixes(repeated, [FINDING])
+    assert "bitbucket_fix" not in repeated["findings"][0]
+    state["findings"][0]["state"] = "RESOLVED"
+    reopened = reconcile_review_findings(state, [FINDING], allow_resolution=True, head_sha="b").state
+    assert "bitbucket_fix" not in reopened["findings"][0]
+
+
+@pytest.mark.parametrize("change", ["none", "edited", "reply", "head", "base"])
+def test_missing_fix_fields_preserve_only_verified_same_revision(cloud, monkeypatch, change):
+    item, state = publish(cloud, monkeypatch)
+    cloud.pr.data["source"]["commit"]["hash"] = "b" if change == "head" else "a"
+    cloud.get_diff_files.return_value[0].head_file = OLD
+    if change == "edited":
+        item["content"]["raw"] = "changed"
+    if change == "reply":
+        cloud.pr.comments.return_value.append(SimpleNamespace(data={"id": 14, "parent": {"id": 13}}))
+    if change == "base":
+        cloud.pr.data["destination"]["commit"]["hash"] = "moved"
+    cloud.bind_review_fixes(state, [Finding("app.py", "Missing default", 2, 2)])
+    assert ("bitbucket_fix" in state["findings"][0]) == (change == "none")
+
+
+@pytest.mark.parametrize("revision,exists,expected", [("b", True, True), ("b", False, False), ("other", True, False)])
+def test_reverted_file_uses_pinned_snapshot(cloud, monkeypatch, revision, exists, expected):
+    item, state = publish(cloud, monkeypatch)
+    cloud.get_diff_files.return_value = []
+    cloud._pr_head_in_base_repo = Mock(return_value=True)
+    cloud.get_pr_file_content_snapshot = Mock(return_value=SimpleNamespace(
+        contents=NEW, exists=exists, revision=revision))
+    state["last_run"]["head_sha"] = "b"
+    cloud.resolve_comment_thread = Mock(return_value=True)
+    cloud.resolve_review_findings(state)
+    assert cloud.resolve_comment_thread.called is expected
+    item["resolution"] = {"user": {"account_id": "bot"}}
+    assert bool(cloud.confirmed_review_findings(state)) is expected
+    cloud._review_files_ignored = True
+    assert not cloud.confirmed_review_findings(state)
+    assert cloud.get_pr_file_content_snapshot.call_count == 2
+
+
+def test_unrelated_sparse_threads_need_no_detail_for_confirmation(cloud, monkeypatch):
+    item, state = publish(cloud, monkeypatch)
+    item["resolution"] = {"user": {"account_id": "bot"}}
+    cloud.pr.comments.return_value.append(SimpleNamespace(data=dict(item, id=14, resolution={})))
+    request = Mock(side_effect=AssertionError("unrelated detail request"))
+    monkeypatch.setattr("pr_agent.git_providers.bitbucket_provider.requests.request", request)
+    assert cloud.confirmed_review_findings(state)
+    request.assert_not_called()
+
+
+@pytest.mark.parametrize("generated", [True, False])
+def test_dismissal_preserves_quoted_diffs(cloud, monkeypatch, generated):
+    item, state = publish(cloud, monkeypatch)
+    item["resolution"] = {"user": {"account_id": "human"}}
+    prose = "Missing default\n\n```diff\n-quoted\n+example\n```"
+    fp = key_issue_fingerprint("app.py", prose)
+    text = prose + ("\n\n```suggestion\nreturn 1\n```" if generated else "")
+    body = key_issue_body_with_markers(text, fp, key_issue_location_fingerprint(fp, 2, 2), git_provider=cloud)
+    if generated:
+        body = cloud._prepare_code_suggestion({
+            "body": body, "original_suggestion": {"existing_code": "return 0", "improved_code": "return 1"},
+        })["body"]
+    item["content"]["raw"] = body
+    assert review(cloud, state)._load_dismissed_key_issues()[0].body == prose
+
+
+def test_capped_review_tracks_aligned_publication_without_resolving(cloud, monkeypatch):
+    monkeypatch.setitem(get_settings().pr_reviewer, "num_max_findings", 1)
+    monkeypatch.setattr("pr_agent.commands.pr_reviewer.get_committable_code_suggestions", lambda: True)
+    reviewer = review(cloud, None)
+    data = {"review": {"key_issues_to_review": [{
+        "relevant_file": "app.py", "issue_content": FINDING.body, "start_line": 2, "end_line": 2,
+        "existing_code": FINDING.existing_code.strip(), "improved_code": FINDING.improved_code.strip(),
+    }]}}
+    reviewer._prepare_review_finding_state(data)
+    assert not reviewer._can_resolve_review_threads
+    assert reviewer._review_fix_findings
+    cloud.publish_code_suggestions = Mock(return_value=True)
+    reviewer._publish_key_issues_as_inline_comments(data)
+    assert reviewer._review_fix_findings == [FINDING]

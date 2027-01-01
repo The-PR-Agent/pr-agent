@@ -650,3 +650,45 @@ def test_confirmed_resolution_after_summary_already_advanced():
         pending["findings"][0]["last_seen_head_sha"] = baseline
         result = reconcile_review_findings(pending, [], allow_resolution=True, head_sha="new", confirmed_ids={key})
         assert result.resolved_ids == ()
+
+
+@pytest.mark.parametrize("version", ["#v2-", "#vx-", "", "#v1-!"])
+def test_unknown_bitbucket_link_is_not_a_cold_start(version):
+    parsed = parse_review_state(f"[pr-agent-review-state]: {version}", link_marker=True)
+    assert parsed.present and not parsed.valid
+
+
+def test_bitbucket_quoted_links_remain_prose():
+    quote = "Example: [pr-agent-review-state]: #v1-quoted"
+    active = reconcile_review_findings(None, [_finding(quote)], allow_resolution=True, head_sha="a").state
+    resolved = reconcile_review_findings(active, [], allow_resolution=True, head_sha="b").state
+    body = append_review_state(quote, resolved, link_marker=True, gfm_markdown=False)
+    assert body.count("[pr-agent-review-state]:") == 1
+    assert body.count("#v1-quoted") == 2
+    assert parse_review_state(body, link_marker=True).state == resolved
+
+
+def test_only_complete_confirmed_mode_reviews_retire_stale_findings():
+    issues = [_finding(str(i)) for i in range(25)]
+    state = reconcile_review_findings(None, issues, allow_resolution=True, head_sha="a").state
+    for i, record in enumerate(state["findings"]):
+        record["last_seen"] = f"2026-01-{i + 1:02d}"
+    current = [state["findings"][0]]
+    partial = reconcile_review_findings(state, current, allow_resolution=False, head_sha="b", confirmed_ids=set())
+    assert len(partial.state["findings"]) == 25
+    result = reconcile_review_findings(state, current, allow_resolution=True, head_sha="b", confirmed_ids=set())
+    assert not result.resolved_ids
+    assert {f["finding_id"] for f in result.state["findings"]} == {
+        f["finding_id"] for f in current + state["findings"][-20:]
+    }
+    assert all(f["state"] == "ACTIVE" for f in result.state["findings"])
+
+
+def test_link_budget_retires_large_absent_findings_before_current_ones():
+    previous = reconcile_review_findings(None, [_finding("x" * 5000)], allow_resolution=True, head_sha="a").state
+    result = reconcile_review_findings(previous, [_finding()], allow_resolution=True, head_sha="b",
+                                       confirmed_ids=set(), link_budget=1200)
+    assert [item["body"] for item in result.state["findings"]] == [_finding()["body"]]
+    assert not result.resolved_ids
+    body = append_review_state("## Review", result.state, max_chars=1250, link_marker=True)
+    assert parse_review_state(body, link_marker=True).state == result.state

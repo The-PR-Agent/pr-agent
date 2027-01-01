@@ -20,7 +20,9 @@ from pr_agent.algo.utils import _as_line
 
 STATE_SCHEMA_VERSION = 1
 DEFAULT_MAX_RESOLVED_FINDINGS = 20
-_LINK_PREFIX = "[pr-agent-review-state]: #v1-"
+_MAX_UNCONFIRMED_FINDINGS = 20
+_LINK_NAMESPACE = "[pr-agent-review-state]:"
+_LINK_PREFIX = _LINK_NAMESPACE + " #v1-"
 _STATE_MARKER_RE = re.compile(
     r"<!-- pr-agent-review-state:v(?P<version>\d+)\n(?P<payload>.*?)\n-->",
     re.DOTALL,
@@ -132,8 +134,8 @@ def _is_valid_state(state: Any) -> bool:
 def parse_review_state(comment_body: str, *, link_marker: bool = False) -> ParsedReviewState:
     """Parse the versioned state marker, treating malformed state as unsafe."""
     body = comment_body or ""
-    if link_marker and _LINK_PREFIX in body:
-        if body.count(_LINK_PREFIX) != 1 or _STATE_MARKER_NAMESPACE in body:
+    if link_marker and _LINK_NAMESPACE in body:
+        if body.count(_LINK_NAMESPACE) != 1 or _STATE_MARKER_NAMESPACE in body:
             return ParsedReviewState(None, present=True, valid=False)
         lines = body.rstrip().splitlines()
         marker = lines[-1]
@@ -226,6 +228,7 @@ def reconcile_review_findings(
     timestamp: str | None = None,
     max_resolved_findings: int = DEFAULT_MAX_RESOLVED_FINDINGS,
     confirmed_ids: set[str] | None = None,
+    link_budget: int | None = None,
 ) -> ReconciliationResult:
     """Reconcile current structured findings against the previous state.
 
@@ -270,6 +273,7 @@ def reconcile_review_findings(
             record["state"] = "ACTIVE"
             record["last_seen"] = now
             if old_state == "RESOLVED":
+                record.pop("bitbucket_fix", None)
                 record["reopened_at"] = now
                 record["reopened_count"] = int(record.get("reopened_count", 0)) + 1
                 reopened_ids.append(finding_id)
@@ -299,6 +303,14 @@ def reconcile_review_findings(
             changed = True
         reconciled[finding_id] = record
 
+    stale = []
+    if confirmed_ids is not None and allow_resolution:
+        # Retire old, unconfirmed observations without marking their threads resolved.
+        stale = [item for key, item in reconciled.items() if key not in current_by_id and item["state"] == "ACTIVE"]
+        stale.sort(key=lambda item: str(item.get("last_seen", "")), reverse=True)
+        for item in stale[_MAX_UNCONFIRMED_FINDINGS:]:
+            del reconciled[item["finding_id"]]
+
     excluded = sorted({str(path) for path in (excluded_files or []) if path})
     state = {
         "schema_version": STATE_SCHEMA_VERSION,
@@ -311,6 +323,12 @@ def reconcile_review_findings(
             "run_id": run_id,
         },
     }
+    if stale and link_budget is not None:
+        # Keep room for the review heading even when a few older observations are very large.
+        for item in reversed(stale[:_MAX_UNCONFIRMED_FINDINGS]):
+            if len(_state_link(serialize_review_state(state))) <= link_budget:
+                break
+            state["findings"].remove(item)
     if previous_state is not None and state["findings"] != previous_state.get("findings", []):
         changed = True
     return ReconciliationResult(
@@ -484,6 +502,10 @@ def render_lifecycle_summary(
     return "\n".join(lines)
 
 
+def _state_link(marker: str) -> str:
+    return _LINK_PREFIX + base64.urlsafe_b64encode(marker.encode()).decode()
+
+
 def append_review_state(
     review_body: str,
     state: Mapping[str, Any],
@@ -517,9 +539,8 @@ def append_review_state(
     )
     marker = serialize_review_state(state)
     if link_marker:
-        if _LINK_PREFIX in human_body:
-            raise ValueError("Ambiguous review state link")
-        marker = _LINK_PREFIX + base64.urlsafe_b64encode(marker.encode()).decode()
+        human_body = human_body.replace(_LINK_NAMESPACE, r"[pr-agent-review-state\]:")
+        marker = _state_link(marker)
     if max_chars is not None:
         if not isinstance(max_chars, int) or max_chars < len(marker) + 1:
             raise ValueError(

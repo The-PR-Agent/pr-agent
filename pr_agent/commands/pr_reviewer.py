@@ -1541,23 +1541,31 @@ class PRReviewer:
         )
         require_confirmation = getattr(self.git_provider, "requires_confirmed_review_resolution", False) is True
         confirmed = set() if require_confirmation else None
-        if (require_confirmation and allow_resolution and self._review_commit is None
+        if require_confirmation and self._review_commit is None and self.git_provider.auto_resolve_review_findings():
+            # Even a capped report may publish a new thread that later reviews will deduplicate.
+            self._review_fix_findings = list(current_findings)
+        if (self._review_fix_findings is not None and allow_resolution
                 and self.review_all_issues is None and getattr(self, "_review_response_complete", False)
-                and getattr(self, "_review_schema_valid", False) and self.git_provider.auto_resolve_review_findings()):
+                and getattr(self, "_review_schema_valid", False)):
             try:
                 confirmed = self.git_provider.confirmed_review_findings(parsed.state)
-                self._review_fix_findings = current_findings
                 # A reworded or moved finding may have a different ID. Require a clean report.
                 self._can_resolve_review_threads = (
                     not current_findings and self.git_provider.has_review_resolution_candidates(parsed.state)
                 )
             except Exception as error:
                 get_logger().warning(f"Could not verify earlier review threads: {type(error).__name__}")
+        link_budget = None
+        if require_confirmation and allow_resolution:
+            limit = self._review_comment_max_chars()
+            if limit is not None:
+                link_budget = limit - len(format_pr_review_header()) - 3
         result = reconcile_review_findings(
             parsed.state,
             current_findings,
             allow_resolution=allow_resolution,
             confirmed_ids=confirmed,
+            link_budget=link_budget,
             excluded_files=incomplete_files,
             head_sha=self._review_head_sha(),
             run_id=self._review_run_id(),
@@ -2699,6 +2707,13 @@ class PRReviewer:
                 if comment is None:
                     remaining_issues.append(issue)
                     continue
+                suggestion = comment.get("original_suggestion")
+                tracked = getattr(self, "_review_fix_findings", None)
+                if suggestion and tracked:
+                    for index, candidate in enumerate(tracked):
+                        if candidate == finding:
+                            tracked[index] = replace(candidate, existing_code=suggestion["existing_code"],
+                                                     improved_code=suggestion["improved_code"])
                 fingerprint = key_issue_fingerprint(comment["relevant_file"], finding.rendered_body)
                 if store.seen(fingerprint):
                     published += 1
