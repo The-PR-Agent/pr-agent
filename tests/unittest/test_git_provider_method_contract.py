@@ -257,6 +257,9 @@ PREDICATE_CONTRACTS = (
         name="supports_thread_resolution",
         evidence=("resolve_comment_thread",),
         deliberate_mismatches={
+            "bitbucket": DeliberateMismatch(
+                "Bitbucket Cloud resolves verified review openers only. /ask_line must not resolve arbitrary comments."
+            ),
             "gitlab": DeliberateMismatch(
                 "GitLab resolves note IDs while /ask_line addresses discussion IDs, so thread resolution "
                 "must remain disabled."

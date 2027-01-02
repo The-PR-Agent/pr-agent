@@ -442,6 +442,8 @@ See [Bitbucket](../usage-guide/automations_and_usage.md#bitbucket-app).
 
 | Key | Default | Description |
 | --- | --- | --- |
+| `auto_resolve_fixed_inline_threads` | false | Resolve verified inline fixes after full reviews. Requires enable_review_finding_state. |
+| `enable_review_finding_state` | false | Track inline review findings and human dismissals on Bitbucket Cloud. |
 | `identity_request_timeout` | 30 | positive seconds for authenticated-account verification requests |
 
 

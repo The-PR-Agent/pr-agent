@@ -818,3 +818,77 @@ request author according to the project's approval settings. Other git providers
    dismissed on push/base changes, and monitor outcomes.
 4. Expand gradually once the behavior matches your repository's review policy. Keep PR-Agent's account permissions
    and stale-approval settings in place.
+
+## Bitbucket Cloud finding state
+
+Enable tracking in the host configuration (off by default). Keep
+`pr_reviewer.persistent_comment`, `pr_reviewer.persistent_finding_state` and
+`pr_reviewer.inline_key_issues` enabled.
+
+```toml
+[bitbucket]
+enable_review_finding_state = true
+```
+
+Use a dedicated bot account with the [Bitbucket Cloud API token scopes](../installation/bitbucket.md#bitbucket-cloud-api-token-scopes).
+PR-Agent identifies the resolver by account ID. If a person uses the bot account to resolve a thread,
+PR-Agent cannot distinguish that action from an automatic resolution.
+The persistent review stores versioned state in a Markdown link definition. This is
+encoding, not encryption. Anyone who can read the comment source can read the state.
+A missing finding alone never closes a thread. After a complete review, PR-Agent retains
+up to 20 previously reported, still unconfirmed findings absent from the current report.
+It drops the oldest first if the encoded state would exceed the comment budget.
+When reserving space for a resolution attempt, it drops unrelated observations first.
+Dropping an entry leaves its Bitbucket conversation untouched. Threads closed by a
+verified different account provide dismissal context to the model. Unknown identities
+are never treated as dismissals. Tracking alone does not close or reopen threads.
+
+### Automatic resolution on Bitbucket Cloud
+
+To opt in, also set `auto_resolve_fixed_inline_threads = true` in the host's
+`[bitbucket]` section. Both options default to false and cannot be enabled by
+repository files or PR comments. This applies to full `/review` runs only.
+
+Workers serialize reviews of the same PR using a file lock in Python's temporary
+directory. This includes `/review -i` requests that fall back to a full review.
+Each review reads previous findings and human dismissals after acquiring the lock.
+Workers on separate hosts or in separate containers must share a directory
+that supports file locking (set `TMPDIR` before starting each worker), or route all
+reviews of a given PR to one worker. Independent local directories cannot coordinate
+resolution attempts. Reviews of different PRs use separate locks.
+
+1. The bot records a newly published inline finding's comment ID, revision and
+   fingerprints of its body and the expected file after the suggested edit.
+   This requires a unique exact match for the original code and a concrete replacement.
+2. A later successful, single-response review must report no key issues and publish
+   its persistent summary. The entire current file must match the expected result.
+   If the edit restores the file to its base contents and removes it from the diff,
+   PR-Agent checks the file at the reviewed commit for same-repository PRs.
+   If the entire diff is empty, PR-Agent verifies the empty diff and the live
+   revisions, then updates the persistent summary without calling the model.
+   For a fork with an empty diff, PR-Agent skips this check and leaves threads open.
+   An alternative fix, a moved line, extra edits in that file, a changed base,
+   incomplete coverage or a reply to the thread prevents automatic closure.
+3. The summary records a single resolution attempt for each eligible thread
+   before any resolution request is sent. If a read fails while preparing these attempts,
+   the review can still publish without reserving or closing threads. Only attempts
+   that fit in the published summary can run. This prevents a later review from closing a thread
+   that a person reopened. If the run stops after publishing the summary, check
+   the affected threads manually, including any requests that never started.
+4. PR-Agent verifies the opener and source and destination commits before calling
+   [resolve](https://developer.atlassian.com/cloud/bitbucket/rest/api-group-pullrequests/#api-repositories-workspace-repo-slug-pullrequests-pull-request-id-comments-comment-id-resolve-post).
+   It checks the commits again and reads back the resolution. No additional model
+   call is made. The next complete review checks both live revisions before
+   confirming the closure and can show it under
+   **Resolved findings** on the same commit as the fix. Bitbucket Cloud displays
+   this section as a Markdown heading. A reintroduced finding can get a new inline comment.
+   Human dismissals remain intact.
+
+The comparison checks whether the suggested edit was applied exactly. It cannot verify
+that the edit fixes the underlying problem. Earlier comments without a recorded fix remain open.
+To suppress separate update notices on repeated reviews, set `pr_reviewer.final_update_message = false`.
+
+Bitbucket does not provide an atomic revision condition for this request. A push
+or reply during the write can race the checks. On an unconfirmed write PR-Agent
+logs a warning and stops. Inspect the thread manually. It never deletes comments
+or automatically reopens a discussion that a human may have resolved.
