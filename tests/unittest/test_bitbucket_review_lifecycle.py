@@ -1,10 +1,11 @@
 import asyncio
 import copy
+import json
 import subprocess
 import sys
 import threading
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from requests.structures import CaseInsensitiveDict
@@ -657,10 +658,80 @@ except Timeout:
     assert await probe() == "free"
 
 
-async def test_concurrent_review_waits_for_resolution_and_reloads_reservation(cloud, monkeypatch):
+@pytest.mark.parametrize(("incremental", "per_commit"), [(False, False), (True, False), (True, True)])
+async def test_queued_review_loads_prompt_after_acquiring_lock(cloud, monkeypatch, incremental, per_commit):
+    _, state = publish(cloud, monkeypatch)
+    monkeypatch.setitem(get_settings().pr_reviewer, "per_commit_review", per_commit)
+    monkeypatch.setitem(get_settings().config, "is_auto_command", True)
+    monkeypatch.setattr("pr_agent.commands.pr_reviewer.skip_unchanged_diff_configured", lambda: False)
+    monkeypatch.setattr("pr_agent.commands.pr_reviewer.get_git_provider_with_context", lambda url: cloud)
+    monkeypatch.setattr("pr_agent.commands.pr_reviewer.build_repo_context", lambda provider: "")
+    monkeypatch.setattr("pr_agent.commands.pr_reviewer.extract_and_cache_pr_tickets", AsyncMock())
+    predict = AsyncMock()
+    monkeypatch.setattr("pr_agent.commands.pr_reviewer.retry_with_fallback_models", predict)
+    cloud.pr.title = "Review"
+    cloud.get_languages = Mock(return_value={})
+    cloud.get_files = Mock(return_value=["app.py"])
+    cloud.get_pr_description = Mock(return_value=("", []))
+    cloud.get_pr_branch = Mock(return_value="feature")
+    cloud.get_num_of_files = Mock(return_value=1)
+    cloud.get_commit_messages = Mock(return_value="fix")
+    cloud.get_pr_commits = Mock(return_value=None)
+    load = Mock(return_value=ParsedReviewState(state, True, True))
+    dismissed = Mock(return_value=[])
+    monkeypatch.setattr(PRReviewer, "_load_review_finding_state", load)
+    monkeypatch.setattr(PRReviewer, "_load_dismissed_key_issues", dismissed)
+
+    async with cloud.review_finding_lock():
+        cloud.review_finding_lock = Mock(wraps=cloud.review_finding_lock)
+        reviewer = PRReviewer("https://example.test/pr", args=["-i"] if incremental else [], ai_handler=Mock)
+        reviewer.auto_approve_logic = Mock()
+        task = asyncio.create_task(reviewer.run())
+        await asyncio.sleep(0)
+        waited = cloud.review_finding_lock.called and not task.done()
+        read_early = load.called or dismissed.called
+        # A human dismissed the original issue and another review added a new one while queued.
+        dismissed.return_value = [FINDING]
+        updated = reconcile_review_findings(None, [Finding("app.py", "New issue", 1, 1)], allow_resolution=True)
+        load.return_value = ParsedReviewState(updated.state, True, True)
+    await asyncio.wait_for(task, 5)
+    assert waited
+    assert not read_early
+    load.assert_called_once()
+    dismissed.assert_called_once()
+    predict.assert_awaited_once()
+    findings = json.loads(reviewer._raw_prompt_vars["previous_findings"])
+    assert [(entry["state"], entry["issue_content"]) for entry in findings] == [
+        ("active", "New issue"), ("dismissed", FINDING.body),
+    ]
+
+
+@pytest.mark.parametrize("tracking", [False, True])
+async def test_incremental_request_does_not_enable_tracking_on_its_own(cloud, monkeypatch, tracking):
+    _, state = publish(cloud, monkeypatch)
+    reviewer = empty_review(cloud, state, monkeypatch)
+    reviewer.incremental = reviewer.parse_incremental(["-i"])
+    monkeypatch.setitem(get_settings().bitbucket, "enable_review_finding_state", tracking)
+    cloud.review_finding_lock = Mock(wraps=cloud.review_finding_lock)
+    if tracking:
+        # An initialized incremental review must not reconcile a full PR's findings.
+        reviewer.incremental.commits_range = ["b"]
+        monkeypatch.setitem(get_settings().pr_reviewer, "minimal_commits_for_incremental_review", 1)
+    await reviewer.run()
+    assert reviewer._review_done
+    assert reviewer.incremental.is_incremental is tracking
+    assert cloud.review_finding_lock.called is tracking
+    reviewer._load_review_finding_state.assert_not_called()
+    cloud.publish_persistent_comment_full.assert_not_called()
+    cloud.resolve_comment_thread.assert_not_called()
+
+
+@pytest.mark.parametrize("incremental", [False, True])
+async def test_concurrent_review_waits_for_resolution_and_reloads_reservation(cloud, monkeypatch, incremental):
     _, state = publish(cloud, monkeypatch)
     first = empty_review(cloud, state, monkeypatch)
     second = empty_review(cloud, state, monkeypatch)
+    second.incremental = second.parse_incremental(["-i"] if incremental else [])
     started, release = threading.Event(), threading.Event()
 
     def resolve(*args, **kwargs):
@@ -687,6 +758,7 @@ async def test_concurrent_review_waits_for_resolution_and_reloads_reservation(cl
     with pytest.raises(asyncio.CancelledError):
         await one
     await asyncio.wait_for(two, 5)
+    assert not second.incremental.is_incremental
     second._load_review_finding_state.assert_called_once()
     assert not second._resolution_plan
     cloud.resolve_comment_thread.assert_called_once()
@@ -721,9 +793,11 @@ async def test_cancel_empty_review_drains_worker_before_unlocking(cloud, monkeyp
     cloud.resolve_comment_thread.assert_not_called()
 
 
-async def test_reverted_only_file_uses_empty_inventory_and_pinned_snapshot(cloud, monkeypatch):
+@pytest.mark.parametrize("incremental", [False, True])
+async def test_reverted_only_file_uses_empty_inventory_and_pinned_snapshot(cloud, monkeypatch, incremental):
     item, state = publish(cloud, monkeypatch)
     reviewer = empty_review(cloud, state, monkeypatch)
+    reviewer.incremental = reviewer.parse_incremental(["-i"] if incremental else [])
     del cloud.get_files, cloud.get_diff_files, cloud.get_pr_file_content_snapshot
     cloud.git_files = cloud.diff_files = None
     cloud.workspace_slug, cloud.repo_slug = "workspace", "repo"

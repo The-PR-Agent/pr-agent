@@ -400,7 +400,8 @@ class PRReviewer:
         self._review_state_preserved = False
         self._pending_sink_output = None
         defer_pr_context = _as_bool_setting(get_settings().pr_reviewer.get("per_commit_review", False))
-        self._deferred_previous_findings = defer_pr_context
+        # A queued review must see findings and human dismissals as of lock acquisition.
+        self._deferred_previous_findings = defer_pr_context or self._requires_confirmed_review_resolution
         self._deferred_commit_messages = defer_pr_context or self.incremental.is_incremental
         previous_findings = (
             "" if self._deferred_previous_findings else self._load_previous_findings_context()
@@ -512,12 +513,17 @@ class PRReviewer:
                 elif self._review_output_touched:
                     await asyncio.to_thread(guard.invalidate)
 
-    async def _run_full_review(self) -> bool:
+    @property
+    def _requires_confirmed_review_resolution(self) -> bool:
         provider = getattr(self, "git_provider", None)
+        return getattr(provider, "requires_confirmed_review_resolution", False) is True
+
+    async def _run_full_review(self) -> bool:
         lock = nullcontext()
-        if (getattr(provider, "requires_confirmed_review_resolution", False) is True
-                and self._review_finding_state_enabled()):
-            lock = provider.review_finding_lock()
+        # An incremental request can fall back to a full review after we enter the lock.
+        if self._requires_confirmed_review_resolution and self._review_finding_state_configured():
+            lock = self.git_provider.review_finding_lock()
+            self._deferred_previous_findings = True
         # Re-read the persistent state inside the lock and hold it through the last native write.
         async with lock:
             return await self._review_and_resolve()
@@ -922,17 +928,10 @@ class PRReviewer:
         if self._auto_approval_enabled():
             self._withdraw_auto_approval("a new review started")
         try:
-            verify_empty = getattr(self.git_provider, "requires_confirmed_review_resolution", False) is True
-            files = (await self._run_review_worker(self.git_provider.get_files) if verify_empty
+            require_confirmation = self._requires_confirmed_review_resolution
+            files = (await self._run_review_worker(self.git_provider.get_files) if require_confirmation
                      else self.git_provider.get_files())
-            if not files:
-                get_logger().info(f"PR has no files: {self.pr_url}, skipping model review")
-                self._review_done = not verify_empty or await self._run_review_worker(self._review_empty_diff)
-                self._review_degraded = not self._review_done
-                review_failed = not self._review_done
-                return None
-
-            if self.incremental.is_incremental and self._review_commit is None:
+            if (files or require_confirmation) and self.incremental.is_incremental and self._review_commit is None:
                 can_run = self._can_run_incremental_review()
                 # If the gate disabled incremental (e.g., commits_range is None), fall through to full review.
                 if not can_run and self.incremental.is_incremental:
@@ -941,9 +940,19 @@ class PRReviewer:
                     self._deferred_previous_findings = True
                     self._deferred_commit_messages = True
 
+            if not files:
+                get_logger().info(f"PR has no files: {self.pr_url}, skipping model review")
+                self._review_done = not require_confirmation or await self._run_review_worker(self._review_empty_diff)
+                self._review_degraded = not self._review_done
+                review_failed = not self._review_done
+                return None
+
             if self._review_commit is None:
                 if getattr(self, "_deferred_previous_findings", False):
-                    self.vars["previous_findings"] = self._load_previous_findings_context()
+                    self.vars["previous_findings"] = (
+                        await self._run_review_worker(self._load_previous_findings_context) if require_confirmation
+                        else self._load_previous_findings_context()
+                    )
                     self._deferred_previous_findings = False
                 if not self.incremental.is_incremental and getattr(self, "_deferred_commit_messages", False):
                     self.vars["commit_messages_str"] = self.git_provider.get_commit_messages()
@@ -1227,6 +1236,11 @@ class PRReviewer:
                 write_review_json_output(self._structured_review_data)
 
     def _review_finding_state_enabled(self) -> bool:
+        if getattr(getattr(self, "incremental", None), "is_incremental", False):
+            return False
+        return self._review_finding_state_configured()
+
+    def _review_finding_state_configured(self) -> bool:
         settings = get_settings()
         if not settings.config.publish_output:
             return False
@@ -1241,8 +1255,6 @@ class PRReviewer:
             getattr(getattr(settings, "github", None), "publish_as_check_run", False)
             and callable(getattr(provider, "_publish_check_run", None))
         ):
-            return False
-        if getattr(getattr(self, "incremental", None), "is_incremental", False):
             return False
         try:
             if provider.supports_review_finding_state() is not True:
@@ -1322,7 +1334,7 @@ class PRReviewer:
         provider = getattr(self, "git_provider", None)
         if provider is None:
             return False
-        if getattr(provider, "requires_confirmed_review_resolution", False) is True:
+        if self._requires_confirmed_review_resolution:
             return provider.supports_review_finding_state() is True
         capability = getattr(provider, "supports_review_finding_state", None)
         implementation = getattr(capability, "__func__", capability)
@@ -1600,7 +1612,7 @@ class PRReviewer:
                 else not self.review_chunk_hit_limit
             )
         )
-        require_confirmation = getattr(self.git_provider, "requires_confirmed_review_resolution", False) is True
+        require_confirmation = self._requires_confirmed_review_resolution
         if require_confirmation and self.review_all_issues is None and empty_review is None:
             allow_resolution = (allow_resolution and getattr(self, "_review_response_complete", False)
                                 and getattr(self, "_review_schema_valid", False))

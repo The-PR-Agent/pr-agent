@@ -849,8 +849,10 @@ To opt in, also set `auto_resolve_fixed_inline_threads = true` in the host's
 `[bitbucket]` section. Both options default to false and cannot be enabled by
 repository files or PR comments. This applies to full `/review` runs only.
 
-Workers serialize full reviews of the same PR using a file lock in Python's temporary
-directory. Workers on separate hosts or in separate containers must share a directory
+Workers serialize reviews of the same PR using a file lock in Python's temporary
+directory. This includes `/review -i` requests that fall back to a full review.
+Each review reads previous findings and human dismissals after acquiring the lock.
+Workers on separate hosts or in separate containers must share a directory
 that supports file locking (set `TMPDIR` before starting each worker), or route all
 reviews of a given PR to one worker. Independent local directories cannot coordinate
 resolution attempts. Reviews of different PRs use separate locks.
