@@ -935,8 +935,9 @@ class BitbucketProvider(GitProvider):
             if counts[key] != 1:
                 continue
             start, end = finding.line_start, finding.line_end
-            expected = expected_file(files.get(finding.path), start, end, finding.existing_code, finding.improved_code)
-            fingerprint = key_issue_fingerprint(finding.path, finding.rendered_body)
+            path = record["path"]
+            expected = expected_file(files.get(path), start, end, finding.existing_code, finding.improved_code)
+            fingerprint = key_issue_fingerprint(path, finding.rendered_body)
             location = key_issue_location_fingerprint(fingerprint, start, end)
             matches = [(key, body) for key, body in receipts.items()
                        if f"[pr-agent-key-issue-location: {location}]" in body]
@@ -981,22 +982,34 @@ class BitbucketProvider(GitProvider):
             content = self._review_content(files, record["path"], head)
             if eligible_thread(record, thread, head, base, content, status="auto_resolved"):
                 confirmed.add(record["finding_id"])
+        if confirmed and self._fresh_review_revision() != (head, base):
+            get_logger().warning("Bitbucket pull request changed during resolution confirmation")
+            return set()
         return confirmed
 
-    def resolve_review_findings(self, state):
+    def verified_empty_review_diff(self) -> bool:
+        """Distinguish an exact revert from filtered files or incomplete diff metadata."""
+        return (self._pr_head_in_base_repo() and self.pr.diff() == ""
+                and self._review_files() == {} and self._fresh_review_revision() == revision(self.pr.data))
+
+    def prepare_review_resolutions(self, state) -> dict[int, str]:
+        """Reserve one attempt per eligible thread in the state about to be published."""
+        plan = {}
         if not self.auto_resolve_review_findings():
-            return
+            return plan
         head, base = revision(self.pr.data)
         if state["last_run"]["head_sha"] != head or not state["last_run"]["complete"]:
-            return
+            return plan
         files = self._review_files()
         if files is None:
-            return
+            return plan
         threads = self._cloud_review_threads(detail_ids=set())
         open_bodies = Counter(t.body for t in threads.values() if t.status == "open")
         for record in state["findings"]:
             evidence = record.get("bitbucket_fix")
             if record["state"] != "ACTIVE" or not isinstance(evidence, dict):
+                continue
+            if evidence.get("attempted"):
                 continue
             key = evidence.get("id")
             thread = threads.get(key)
@@ -1005,10 +1018,20 @@ class BitbucketProvider(GitProvider):
             content = self._review_content(files, record["path"], head)
             if not eligible_thread(record, thread, head, base, content):
                 continue
-            if not self.resolve_comment_thread(key, expected_body=thread.body):
+            # Write ahead of the POST. A later open thread may have been reopened by a human.
+            evidence["attempted"] = True
+            plan[key] = thread.body
+        return plan
+
+    def resolve_review_findings(self, plan: dict[int, str]):
+        """Execute only this review's reservations after successful summary publication."""
+        if not self.auto_resolve_review_findings():
+            return
+        for key, body in plan.items():
+            if not self.resolve_comment_thread(key, expected_body=body):
                 get_logger().warning(f"Stopped automatic resolution at Bitbucket comment {key}; verify its status")
                 raise RuntimeError("Bitbucket resolution not confirmed")
-            get_inline_comment_store(self).release(marker_fingerprints(thread.body))
+            get_inline_comment_store(self).release(marker_fingerprints(body))
             get_logger().info(f"Confirmed Bitbucket resolution for comment {key}")
 
     def _cloud_review_threads(self, *, detail_ids=None):
@@ -1022,7 +1045,12 @@ class BitbucketProvider(GitProvider):
         # The SDK's paginated list can return resolution={} and has no fields
         # parameter. Verify only ambiguous bot threads against the detail endpoint.
         for key, thread in threads.items():
-            if thread.status != "unknown" or (detail_ids is not None and key not in detail_ids):
+            if thread.status != "unknown":
+                continue
+            if detail_ids is None:
+                if not KEY_ISSUE_LOCATION_MARKER_RE.search(thread.body):
+                    continue
+            elif key not in detail_ids:
                 continue
             response = requests.request("GET", f"{self.bitbucket_comment_api_url}/{key}",
                                         headers=self.headers, timeout=get_http_request_timeout(), allow_redirects=False)

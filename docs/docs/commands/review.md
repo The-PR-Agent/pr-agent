@@ -855,12 +855,19 @@ repository files or PR comments. This applies to full `/review` runs only.
    its persistent summary. The entire current file must match the expected result.
    If the edit restores the file to its base contents and removes it from the diff,
    PR-Agent checks the file at the reviewed commit for same-repository PRs.
+   If the entire diff is empty, PR-Agent verifies the empty diff and the live
+   revisions, then updates the persistent summary without calling the model.
    An alternative fix, a moved line, extra edits in that file, a changed base,
    incomplete coverage or a reply to the thread prevents automatic closure.
-3. PR-Agent verifies the opener and source and destination commits before calling
+3. The summary records a single resolution attempt for each eligible thread
+   before any request is sent. This prevents a later review from closing a thread
+   that a person reopened. If the run stops after publishing the summary, check
+   the affected threads manually, including any requests that never started.
+4. PR-Agent verifies the opener and source and destination commits before calling
    [resolve](https://developer.atlassian.com/cloud/bitbucket/rest/api-group-pullrequests/#api-repositories-workspace-repo-slug-pullrequests-pull-request-id-comments-comment-id-resolve-post).
    It checks the commits again and reads back the resolution. No additional model
-   call is made. The next complete review can show the confirmed closure under
+   call is made. The next complete review checks both live revisions before
+   confirming the closure and can show it under
    **Resolved findings** on the same commit as the fix. Bitbucket Cloud displays
    this section as a Markdown heading. A reintroduced finding can get a new inline comment.
    Human dismissals remain intact.

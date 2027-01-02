@@ -110,8 +110,10 @@ def test_bitbucket_review_lifecycle(sandbox, monkeypatch):
 
     fixed = provider.get_pr_head_sha()
     pending = reconcile_review_findings(state, [], allow_resolution=True, head_sha=fixed, confirmed_ids=set()).state
+    plan = provider.prepare_review_resolutions(pending)
+    assert plan
     _publish(provider, pending)
-    provider.resolve_review_findings(pending)
+    provider.resolve_review_findings(plan)
     confirmed = provider.confirmed_review_findings(pending)
     assert confirmed == {state["findings"][0]["finding_id"]}
     result = reconcile_review_findings(pending, [], allow_resolution=True, head_sha=fixed, confirmed_ids=confirmed)

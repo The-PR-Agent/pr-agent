@@ -98,11 +98,18 @@ def expected_file(content: str, start: int, end: int, existing: str, improved: s
     if not content or not existing or not improved or type(start) is not int or type(end) is not int:
         return None
     lines = content.split("\n")
-    old, new = existing.rstrip("\n"), improved.rstrip("\n")
+    old = existing.replace("\r\n", "\n").rstrip("\n")
+    new = improved.replace("\r\n", "\n").rstrip("\n")
     if (not old.strip() or not new.strip() or old == new or not 1 <= start <= end <= len(lines)
-            or "\n".join(lines[start - 1:end]) != old or content.count(old) != 1 or new in content):
+            or "\n".join(line.removesuffix("\r") for line in lines[start - 1:end]) != old
+            or content.replace("\r\n", "\n").count(old) != 1):
         return None
-    return digest("\n".join([*lines[:start - 1], new, *lines[end:]]))
+    # Preserve the last replaced line's terminator and every byte outside the edit.
+    separator = "\r\n" if lines[start - 1].endswith("\r") else "\n"
+    replacement = new.replace("\n", separator)
+    if lines[end - 1].endswith("\r"):
+        replacement += "\r"
+    return digest("\n".join([*lines[:start - 1], replacement, *lines[end:]]))
 
 
 def eligible_thread(record: dict, thread: ReviewThread | None, head: str, base: str, content: str,

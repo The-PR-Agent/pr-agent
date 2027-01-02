@@ -72,6 +72,7 @@ from pr_agent.algo.pr_processing import (
 from pr_agent.algo.prompt_fragments import render_diff_hunk_format
 from pr_agent.algo.repo_context import build_repo_context
 from pr_agent.algo.review_finding_state import (
+    ParsedReviewState,
     append_review_state,
     normalize_findings,
     parse_review_state,
@@ -499,17 +500,8 @@ class PRReviewer:
         if guard is not None and await asyncio.to_thread(guard.should_skip):
             return
         run_clean = False
-        self._published_resolution_state = None
         try:
-            await self._run_review()
-            run_clean = self._review_done and not self._review_degraded and not command_failed()
-            if run_clean and self._published_resolution_state is not None:
-                try:
-                    await asyncio.to_thread(self.git_provider.resolve_review_findings, self._published_resolution_state)
-                except Exception as error:
-                    run_clean = False
-                    self._review_degraded = True
-                    get_logger().warning(f"Could not verify review thread resolution: {type(error).__name__}")
+            run_clean = await self._run_full_review()
         finally:
             if guard is not None:
                 if run_clean:
@@ -519,6 +511,20 @@ class PRReviewer:
                 elif self._review_output_touched:
                     await asyncio.to_thread(guard.invalidate)
 
+    async def _run_full_review(self) -> bool:
+        self._published_resolution_plan = None
+        await self._run_review()
+        if not self._review_done or self._review_degraded or command_failed():
+            return False
+        if self._published_resolution_plan:
+            try:
+                await asyncio.to_thread(self.git_provider.resolve_review_findings, self._published_resolution_plan)
+            except Exception as error:
+                self._review_degraded = True
+                get_logger().warning(f"Could not verify review thread resolution: {type(error).__name__}")
+                return False
+        return True
+
     async def _review_as_one(self, reason: str, notice: str) -> None:
         get_logger().warning(f"{reason}, skipping per commit review")
         if get_settings().config.publish_output and not get_settings().config.get("is_auto_command", False):
@@ -526,7 +532,7 @@ class PRReviewer:
                 self.git_provider.publish_comment(notice)
             except Exception as e:
                 get_logger().exception(f"Failed to publish the per commit review notice, error: {e}")
-        await self._run_review()
+        await self._run_full_review()
 
     def _publish_per_commit_failure(self, error: Exception, detail: str = "") -> None:
         record_command_failure()
@@ -843,6 +849,36 @@ class PRReviewer:
         except Exception as e:
             get_logger().exception(f"Failed to record the commits reviewed by per commit review, error: {e}")
 
+    def _review_empty_diff(self) -> bool:
+        """Publish lifecycle state for a verified revert without asking a model to review an empty diff."""
+        provider = self.git_provider
+        if (self._review_commit is not None
+                or getattr(provider, "requires_confirmed_review_resolution", False) is not True
+                or not self._review_finding_state_enabled() or not provider.auto_resolve_review_findings()):
+            return True
+        parsed = self._load_review_finding_state()
+        if not parsed or not parsed.valid or not provider.has_review_resolution_candidates(parsed.state):
+            return True
+        if not provider.verified_empty_review_diff():
+            get_logger().warning("Could not verify an empty review diff at the current revision")
+            return False
+        self._prepare_review_finding_state({"review": {"key_issues_to_review": []}}, empty_review=parsed)
+        result = self._review_state_result
+        if not result or not (self._resolution_plan or result.resolved_ids):
+            return True
+        header = format_pr_review_header()
+        body = self._append_review_state_with_footer(header, result.state)
+        self._review_output_touched = True
+        published = provider.publish_persistent_comment_full(
+            body, initial_header=header, update_header=True, final_update_message=False,
+            identity_marker=PRReviewIdentity.REGULAR.value, legacy_initial_header=f"{PRReviewHeader.REGULAR.value} 🔍",
+            require_agent_authorship=True, fallback_on_error=False,
+        )
+        if not self._persistent_publish_succeeded(published):
+            return False
+        self._published_resolution_plan = self._resolution_plan
+        return True
+
     async def _run_review(self) -> None:
         init_run_details()
         self.remaining_files_list = []
@@ -871,8 +907,10 @@ class PRReviewer:
             self._withdraw_auto_approval("a new review started")
         try:
             if not self.git_provider.get_files():
-                get_logger().info(f"PR has no files: {self.pr_url}, skipping review")
-                self._review_done = True
+                get_logger().info(f"PR has no files: {self.pr_url}, skipping model review")
+                self._review_done = self._review_empty_diff()
+                self._review_degraded = not self._review_done
+                review_failed = not self._review_done
                 return None
 
             if self.incremental.is_incremental and self._review_commit is None:
@@ -959,7 +997,7 @@ class PRReviewer:
 
             state_result = getattr(self, "_review_state_result", None)
             state_changed = bool(state_result and (
-                state_result.changed or getattr(self, "_can_resolve_review_threads", False)
+                state_result.changed or getattr(self, "_resolution_plan", None)
             ))
             state_blocked = getattr(self, "_review_state_blocked", False)
             should_publish = get_settings().config.publish_output and (
@@ -1063,8 +1101,8 @@ class PRReviewer:
                     persistent_write_failed = not self._persistent_publish_succeeded(result)
                     if persistent_write_failed:
                         review_failed = True
-                    elif getattr(self, "_can_resolve_review_threads", False) and not state_blocked:
-                        self._published_resolution_state = state_result.state
+                    elif getattr(self, "_resolution_plan", None) and not state_blocked:
+                        self._published_resolution_plan = self._resolution_plan
                 elif self._publish_review_check_run(pr_review):
                     pass
                 elif self._review_comment_authorship_available():
@@ -1466,8 +1504,9 @@ class PRReviewer:
                 return value - len(update_suffix) - identity_overhead
         return None
 
-    def _prepare_review_finding_state(self, data: dict) -> None:
-        self._can_resolve_review_threads = False
+    def _prepare_review_finding_state(self, data: dict, *, empty_review: ParsedReviewState | None = None) -> None:
+        self._resolution_plan = {}
+        can_resolve = False
         self._review_fix_findings = None
         self._review_state_result = None
         self._review_state_blocked = False
@@ -1482,7 +1521,7 @@ class PRReviewer:
             get_logger().warning("Review data is invalid; preserving persistent finding state")
             return
 
-        parsed = self._load_review_finding_state()
+        parsed = empty_review or self._load_review_finding_state()
         if self._prepare_cancelled():
             return
         if parsed is not None and parsed.valid:
@@ -1516,11 +1555,14 @@ class PRReviewer:
             isinstance(reported_issues, list)
             and len(current_findings) < len(reported_issues)
         )
+        # Chunk reconciliation includes normalized, unpublished entries. Only the original
+        # published Finding objects carry the snippets needed for native comment binding.
+        published_findings = current_findings
         if self.review_all_issues is not None:
             current_findings, dropped_findings = self._chunked_findings_for_state(
                 current_findings, parsed.state)
         allow_resolution = (
-            bool(self.prediction)
+            (empty_review is not None or bool(self.prediction))
             and not bool(getattr(self.incremental, "is_incremental", False))
             # A merged result with failed chunks is still partial, even when chunking left
             # no additional token-budget files to report.
@@ -1540,17 +1582,18 @@ class PRReviewer:
             )
         )
         require_confirmation = getattr(self.git_provider, "requires_confirmed_review_resolution", False) is True
+        if require_confirmation and self.review_all_issues is None and empty_review is None:
+            allow_resolution = (allow_resolution and getattr(self, "_review_response_complete", False)
+                                and getattr(self, "_review_schema_valid", False))
         confirmed = set() if require_confirmation else None
         if require_confirmation and self._review_commit is None and self.git_provider.auto_resolve_review_findings():
             # Even a capped report may publish a new thread that later reviews will deduplicate.
-            self._review_fix_findings = list(current_findings)
-        if (self._review_fix_findings is not None and allow_resolution
-                and self.review_all_issues is None and getattr(self, "_review_response_complete", False)
-                and getattr(self, "_review_schema_valid", False)):
+            self._review_fix_findings = list(published_findings)
+        if self._review_fix_findings is not None and allow_resolution and self.review_all_issues is None:
             try:
                 confirmed = self.git_provider.confirmed_review_findings(parsed.state)
                 # A reworded or moved finding may have a different ID. Require a clean report.
-                self._can_resolve_review_threads = (
+                can_resolve = (
                     not current_findings and self.git_provider.has_review_resolution_candidates(parsed.state)
                 )
             except Exception as error:
@@ -1570,12 +1613,14 @@ class PRReviewer:
             head_sha=self._review_head_sha(),
             run_id=self._review_run_id(),
         )
+        if can_resolve:
+            self._resolution_plan = self.git_provider.prepare_review_resolutions(result.state)
         if parsed.state is not None or result.changed:
             self._review_state_result = result
 
     def _chunked_findings_for_state(
         self, published: list[Finding], previous_state: dict | None
-    ) -> tuple[list[Finding], bool]:
+    ) -> tuple[list[dict], bool]:
         """Pick the findings of a chunked review that the state is reconciled against.
 
         The merge cuts the findings to `num_max_findings`, but a cut finding is a known one, so
