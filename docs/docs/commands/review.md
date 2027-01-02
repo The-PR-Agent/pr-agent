@@ -838,6 +838,7 @@ encoding, not encryption. Anyone who can read the comment source can read the st
 A missing finding alone never closes a thread. After a complete review, PR-Agent retains
 up to 20 previously reported, still unconfirmed findings absent from the current report.
 It drops the oldest first if the encoded state would exceed the comment budget.
+When reserving space for a resolution attempt, it drops unrelated observations first.
 Dropping an entry leaves its Bitbucket conversation untouched. Threads closed by a
 verified different account provide dismissal context to the model. Unknown identities
 are never treated as dismissals. Tracking alone does not close or reopen threads.
@@ -848,6 +849,12 @@ To opt in, also set `auto_resolve_fixed_inline_threads = true` in the host's
 `[bitbucket]` section. Both options default to false and cannot be enabled by
 repository files or PR comments. This applies to full `/review` runs only.
 
+Workers serialize full reviews of the same PR using a file lock in Python's temporary
+directory. Workers on separate hosts or in separate containers must share a directory
+that supports file locking (set `TMPDIR` before starting each worker), or route all
+reviews of a given PR to one worker. Independent local directories cannot coordinate
+resolution attempts. Reviews of different PRs use separate locks.
+
 1. The bot records a newly published inline finding's comment ID, revision and
    fingerprints of its body and the expected file after the suggested edit.
    This requires a unique exact match for the original code and a concrete replacement.
@@ -857,10 +864,13 @@ repository files or PR comments. This applies to full `/review` runs only.
    PR-Agent checks the file at the reviewed commit for same-repository PRs.
    If the entire diff is empty, PR-Agent verifies the empty diff and the live
    revisions, then updates the persistent summary without calling the model.
+   For a fork with an empty diff, PR-Agent skips this check and leaves threads open.
    An alternative fix, a moved line, extra edits in that file, a changed base,
    incomplete coverage or a reply to the thread prevents automatic closure.
 3. The summary records a single resolution attempt for each eligible thread
-   before any request is sent. This prevents a later review from closing a thread
+   before any resolution request is sent. If a read fails while preparing these attempts,
+   the review can still publish without reserving or closing threads. Only attempts
+   that fit in the published summary can run. This prevents a later review from closing a thread
    that a person reopened. If the run stops after publishing the summary, check
    the affected threads manually, including any requests that never started.
 4. PR-Agent verifies the opener and source and destination commits before calling

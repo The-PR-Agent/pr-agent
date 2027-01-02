@@ -3,12 +3,15 @@ import difflib
 import json
 import math
 import re
+import tempfile
 from collections import Counter
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote, urlparse
 
 import requests
 from atlassian.bitbucket import Cloud
+from filelock import AsyncFileLock
 from starlette_context import context
 
 from pr_agent.agent.request_policy import policy_metadata, policy_value
@@ -25,7 +28,7 @@ from ..algo.inline_comment_dedup import (
     strip_markers,
 )
 from ..algo.language_handler import is_valid_file
-from ..algo.review_finding_state import normalize_finding
+from ..algo.review_finding_state import normalize_finding, trim_review_state_link
 from ..algo.setting_utils import _as_bool_setting
 from ..algo.types import EDIT_TYPE, FilePatchInfo
 from ..algo.utils import find_line_number_of_relevant_line_in_file, replace_suggestion_blocks
@@ -401,17 +404,21 @@ class BitbucketProvider(GitProvider):
 
     def _pr_head_in_base_repo(self) -> bool:
         """Check that the source branch belongs to the repository used by the write API."""
+        return self._same_review_repository() is True
+
+    def _same_review_repository(self) -> bool | None:
+        """Distinguish a known fork from missing repository identity."""
         data = getattr(self.pr, "data", None)
         if not isinstance(data, dict):
-            return False
+            return None
         source = data.get("source")
         destination = data.get("destination")
         if not isinstance(source, dict) or not isinstance(destination, dict):
-            return False
+            return None
         source_repo = source.get("repository")
         destination_repo = destination.get("repository")
         if not isinstance(source_repo, dict) or not isinstance(destination_repo, dict):
-            return False
+            return None
 
         source_uuid = source_repo.get("uuid")
         destination_uuid = destination_repo.get("uuid")
@@ -419,9 +426,9 @@ class BitbucketProvider(GitProvider):
             return source_uuid.casefold() == destination_uuid.casefold()
         source_name = source_repo.get("full_name")
         destination_name = destination_repo.get("full_name")
-        return (isinstance(source_name, str) and bool(source_name)
-                and isinstance(destination_name, str) and bool(destination_name)
-                and source_name.casefold() == destination_name.casefold())
+        if isinstance(source_name, str) and source_name and isinstance(destination_name, str) and destination_name:
+            return source_name.casefold() == destination_name.casefold()
+        return None
 
     def set_pr(self, pr_url: str):
         self.workspace_slug, self.repo_slug, self.pr_num = self._parse_pr_url(pr_url)
@@ -987,12 +994,21 @@ class BitbucketProvider(GitProvider):
             return set()
         return confirmed
 
-    def verified_empty_review_diff(self) -> bool:
-        """Distinguish an exact revert from filtered files or incomplete diff metadata."""
-        return (self._pr_head_in_base_repo() and self.pr.diff() == ""
-                and self._review_files() == {} and self._fresh_review_revision() == revision(self.pr.data))
+    def review_finding_lock(self) -> AsyncFileLock:
+        """Coordinate writers for the same canonical PR across workers sharing the temp directory."""
+        key = digest(self.bitbucket_pull_request_api_url.rstrip("/").casefold())
+        return AsyncFileLock(Path(tempfile.gettempdir()) / f"pr-agent-bitbucket-{key}.lock")
 
-    def prepare_review_resolutions(self, state) -> dict[int, str]:
+    def verified_empty_review_diff(self) -> bool | None:
+        """Distinguish an exact revert from filtered files or incomplete diff metadata."""
+        same_repo = self._same_review_repository()
+        if same_repo is False:
+            # The snapshot API only supports a branch in the destination repository.
+            return None
+        return (same_repo is True and self.pr.diff() == "" and self._review_files() == {}
+                and self._fresh_review_revision() == revision(self.pr.data))
+
+    def prepare_review_resolutions(self, state, *, link_budget: int | None = None) -> dict[int, str]:
         """Reserve one attempt per eligible thread in the state about to be published."""
         plan = {}
         if not self.auto_resolve_review_findings():
@@ -1004,6 +1020,7 @@ class BitbucketProvider(GitProvider):
         if files is None:
             return plan
         threads = self._cloud_review_threads(detail_ids=set())
+        reserved = {}
         open_bodies = Counter(t.body for t in threads.values() if t.status == "open")
         for record in state["findings"]:
             evidence = record.get("bitbucket_fix")
@@ -1020,7 +1037,17 @@ class BitbucketProvider(GitProvider):
                 continue
             # Write ahead of the POST. A later open thread may have been reopened by a human.
             evidence["attempted"] = True
+            reserved[record["finding_id"]] = key
             plan[key] = thread.body
+        if plan and link_budget is not None:
+            # All active entries are absent on a clean review. Recheck the encoded size
+            # after reserving attempts, and never act on an evicted reservation.
+            active = [item for item in state["findings"] if item["state"] == "ACTIVE"]
+            # Drop unrelated entries first so an older eligible thread can still be closed.
+            active.sort(key=lambda item: (item["finding_id"] in reserved, str(item.get("last_seen", ""))))
+            trim_review_state_link(state, active, link_budget)
+            retained = {reserved.get(item["finding_id"]) for item in state["findings"]}
+            plan = {key: body for key, body in plan.items() if key in retained}
         return plan
 
     def resolve_review_findings(self, plan: dict[int, str]):

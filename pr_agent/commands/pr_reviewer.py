@@ -3,6 +3,7 @@ import copy
 import datetime
 import re
 import threading
+from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
 
@@ -512,13 +513,24 @@ class PRReviewer:
                     await asyncio.to_thread(guard.invalidate)
 
     async def _run_full_review(self) -> bool:
+        provider = getattr(self, "git_provider", None)
+        lock = nullcontext()
+        if (getattr(provider, "requires_confirmed_review_resolution", False) is True
+                and self._review_finding_state_enabled()):
+            lock = provider.review_finding_lock()
+        # Re-read the persistent state inside the lock and hold it through the last native write.
+        async with lock:
+            return await self._review_and_resolve()
+
+    async def _review_and_resolve(self) -> bool:
         self._published_resolution_plan = None
         await self._run_review()
         if not self._review_done or self._review_degraded or command_failed():
             return False
         if self._published_resolution_plan:
             try:
-                await asyncio.to_thread(self.git_provider.resolve_review_findings, self._published_resolution_plan)
+                resolve = partial(self.git_provider.resolve_review_findings, self._published_resolution_plan)
+                await self._run_review_worker(resolve)
             except Exception as error:
                 self._review_degraded = True
                 get_logger().warning(f"Could not verify review thread resolution: {type(error).__name__}")
@@ -852,14 +864,16 @@ class PRReviewer:
     def _review_empty_diff(self) -> bool:
         """Publish lifecycle state for a verified revert without asking a model to review an empty diff."""
         provider = self.git_provider
-        if (self._review_commit is not None
-                or getattr(provider, "requires_confirmed_review_resolution", False) is not True
-                or not self._review_finding_state_enabled() or not provider.auto_resolve_review_findings()):
+        if (self._review_commit is not None or not self._review_finding_state_enabled()
+                or not provider.auto_resolve_review_findings()):
             return True
         parsed = self._load_review_finding_state()
         if not parsed or not parsed.valid or not provider.has_review_resolution_candidates(parsed.state):
             return True
-        if not provider.verified_empty_review_diff():
+        verified = provider.verified_empty_review_diff()
+        if verified is None:
+            return True
+        if not verified:
             get_logger().warning("Could not verify an empty review diff at the current revision")
             return False
         self._prepare_review_finding_state({"review": {"key_issues_to_review": []}}, empty_review=parsed)
@@ -868,6 +882,8 @@ class PRReviewer:
             return True
         header = format_pr_review_header()
         body = self._append_review_state_with_footer(header, result.state)
+        if self._prepare_cancelled():
+            return False
         self._review_output_touched = True
         published = provider.publish_persistent_comment_full(
             body, initial_header=header, update_header=True, final_update_message=False,
@@ -906,9 +922,12 @@ class PRReviewer:
         if self._auto_approval_enabled():
             self._withdraw_auto_approval("a new review started")
         try:
-            if not self.git_provider.get_files():
+            verify_empty = getattr(self.git_provider, "requires_confirmed_review_resolution", False) is True
+            files = (await self._run_review_worker(self.git_provider.get_files) if verify_empty
+                     else self.git_provider.get_files())
+            if not files:
                 get_logger().info(f"PR has no files: {self.pr_url}, skipping model review")
-                self._review_done = self._review_empty_diff()
+                self._review_done = not verify_empty or await self._run_review_worker(self._review_empty_diff)
                 self._review_degraded = not self._review_done
                 review_failed = not self._review_done
                 return None
@@ -1614,7 +1633,15 @@ class PRReviewer:
             run_id=self._review_run_id(),
         )
         if can_resolve:
-            self._resolution_plan = self.git_provider.prepare_review_resolutions(result.state)
+            # Planning is optional. Never publish a partial reservation if a later read fails.
+            planned = copy.deepcopy(result.state)
+            try:
+                plan = self.git_provider.prepare_review_resolutions(planned, link_budget=link_budget)
+                if plan:
+                    self._resolution_plan = plan
+                    result = replace(result, state=planned, changed=True)
+            except Exception as error:
+                get_logger().warning(f"Skipping review resolution planning: {type(error).__name__}")
         if parsed.state is not None or result.changed:
             self._review_state_result = result
 
@@ -2519,6 +2546,10 @@ class PRReviewer:
         """Offload post-prediction preparation while draining the worker before cleanup on cancel."""
         if get_settings() is get_settings(use_context=False):
             return self._prepare_pr_review()
+        return await self._run_review_worker(self._prepare_pr_review)
+
+    async def _run_review_worker(self, operation):
+        """Drain synchronous review work on cancellation before releasing the PR lock."""
         loop = asyncio.get_running_loop()
         cancel_event = threading.Event()
         state_lock = threading.Lock()
@@ -2529,14 +2560,14 @@ class PRReviewer:
             if not worker_done.done():
                 worker_done.set_result(None)
 
-        def _run_prepare_sync() -> str:
+        def _run_prepare_sync():
             nonlocal worker_started
             with state_lock:
                 if cancel_event.is_set():
                     return ""
                 worker_started = True
             try:
-                return self._prepare_pr_review()
+                return operation()
             finally:
                 try:
                     loop.call_soon_threadsafe(_mark_worker_done)
@@ -2544,7 +2575,7 @@ class PRReviewer:
                     pass
 
         self._prepare_cancel_event = cancel_event
-        task = asyncio.create_task(run_diff_preparation(_run_prepare_sync))
+        task = asyncio.create_task(asyncio.to_thread(_run_prepare_sync))
         cancelled = None
         try:
             while True:

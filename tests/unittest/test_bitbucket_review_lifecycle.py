@@ -1,3 +1,8 @@
+import asyncio
+import copy
+import subprocess
+import sys
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -15,7 +20,7 @@ from pr_agent.algo.inline_comment_dedup import (
 from pr_agent.algo.review_finding_state import ParsedReviewState, parse_review_state, reconcile_review_findings
 from pr_agent.algo.types import EDIT_TYPE, FilePatchInfo
 from pr_agent.commands.pr_reviewer import PRReviewer
-from pr_agent.config_loader import get_settings
+from pr_agent.config_loader import get_settings, safe_request_cycle_context
 from pr_agent.git_providers.bitbucket_provider import BitbucketProvider
 
 OLD = "def load():\n    return lookup()\n"
@@ -488,31 +493,59 @@ def test_binding_uses_published_path_and_aligned_snippets(cloud, monkeypatch, ch
     assert record["path"] == "app.py"
     assert record["bitbucket_fix"]["id"] == 42
     assert record["bitbucket_fix"]["expected"] == digest(NEW)
-    assert "```diff" in cloud.get_recent_inline_comment_bodies()[0]
+    body = cloud.get_recent_inline_comment_bodies()[0]
+    assert "```diff" in body
+    assert f"-{FINDING.existing_code}" in body
+    assert f"+{FINDING.improved_code}" in body
+    cloud.pr.comments.return_value = [SimpleNamespace(data={
+        "id": 42, "inline": {"path": "app.py", "to": 2}, "user": {"account_id": "bot"}, "content": {"raw": body},
+    })]
+    cloud.pr.data["source"]["commit"]["hash"] = "b"
+    cloud.get_diff_files.return_value[0].head_file = NEW
+    later = review(cloud, reviewer._review_state_result.state)
+    later._prepare_review_finding_state({"review": {"key_issues_to_review": []}})
+    assert later._resolution_plan == {42: body}
 
 
-@pytest.mark.parametrize("case", ["success", "failed_write", "filtered", "nonempty", "changed", "fork", "disabled"])
-async def test_empty_review_requires_verified_revert_and_published_summary(cloud, monkeypatch, case):
-    item, state = publish(cloud, monkeypatch)
+def empty_review(cloud, state, monkeypatch):
     reviewer = review(cloud, state)
     reviewer.pr_url = "https://example.test/pr"
     reviewer.prediction = None
-    monkeypatch.setitem(get_settings().config, "is_auto_command", True)
     reviewer.auto_approve_logic = Mock()
+    monkeypatch.setitem(get_settings().config, "is_auto_command", True)
+    monkeypatch.setattr("pr_agent.commands.pr_reviewer.skip_unchanged_diff_configured", lambda: False)
+    cloud.pr.data["source"]["repository"] = {"uuid": "repo"}
+    cloud.pr.data["destination"]["repository"] = {"uuid": "repo"}
     cloud.get_files = Mock(return_value=[])
     cloud.get_diff_files.return_value = []
+    cloud.pr.diff.return_value = ""
+    cloud.get_pr_file_content_snapshot = Mock(return_value=SimpleNamespace(contents=NEW, exists=True, revision="b"))
+    cloud.publish_persistent_comment_full = Mock(return_value=True)
+    cloud.resolve_comment_thread = Mock(return_value=True)
+    return reviewer
+
+
+@pytest.mark.parametrize("case", ["success", "failed_write", "filtered", "nonempty", "changed", "fork", "disabled",
+                                  "missing_identity"])
+async def test_empty_review_requires_verified_revert_and_published_summary(cloud, monkeypatch, case):
+    item, state = publish(cloud, monkeypatch)
+    reviewer = empty_review(cloud, state, monkeypatch)
     cloud._review_files_ignored = case == "filtered"
-    cloud._pr_head_in_base_repo = Mock(return_value=case != "fork")
+    if case == "fork":
+        cloud.pr.data["source"]["repository"]["uuid"] = "fork"
+    if case == "missing_identity":
+        del cloud.pr.data["source"]["repository"]
     cloud.pr.diff.return_value = "diff" if case == "nonempty" else ""
     if case == "changed":
         cloud._fresh_review_revision.return_value = ("c", "base")
     if case == "disabled":
         monkeypatch.setitem(get_settings().bitbucket, "auto_resolve_fixed_inline_threads", False)
-    cloud.get_pr_file_content_snapshot = Mock(return_value=SimpleNamespace(contents=NEW, exists=True, revision="b"))
-    cloud.publish_persistent_comment_full = Mock(return_value=case != "failed_write")
-    cloud.resolve_comment_thread = Mock(return_value=True)
-    monkeypatch.setattr("pr_agent.commands.pr_reviewer.skip_unchanged_diff_configured", lambda: False)
+    cloud.publish_persistent_comment_full.return_value = case != "failed_write"
     await reviewer.run()
+    assert reviewer._review_done == (case in ("success", "disabled", "fork"))
+    if case == "fork":
+        cloud.pr.diff.assert_not_called()
+        cloud.get_pr_file_content_snapshot.assert_not_called()
     assert cloud.publish_persistent_comment_full.called == (case in ("success", "failed_write"))
     if case == "success":
         cloud.resolve_comment_thread.assert_called_once_with(13, expected_body=item["content"]["raw"])
@@ -541,3 +574,166 @@ def test_unmarked_sparse_thread_skips_detail_unless_explicitly_requested(cloud, 
     request.return_value.json.return_value = dict(item, resolution={"user": {"account_id": "human"}})
     assert cloud._cloud_review_threads(detail_ids={13})[13].status == "resolved"
     request.assert_called_once()
+
+
+def two_open_findings(cloud, monkeypatch):
+    item, state = publish(cloud, monkeypatch)
+    other = copy.deepcopy(item)
+    other["id"] = 14
+    other["content"]["raw"] += " second"
+    cloud.pr.comments.return_value.append(SimpleNamespace(data=other))
+    record = copy.deepcopy(state["findings"][0])
+    record["finding_id"] = "second"
+    record["last_seen"] = "9999"
+    record["bitbucket_fix"].update(id=14, body=digest(other["content"]["raw"]))
+    state["findings"].append(record)
+    return state
+
+
+def test_plan_read_failure_keeps_all_receipts_and_summary(cloud, monkeypatch):
+    state = two_open_findings(cloud, monkeypatch)
+    cloud._review_content = Mock(side_effect=[NEW, RuntimeError("second file unavailable")])
+    reviewer = review(cloud, state)
+    reviewer._prepare_review_finding_state({"review": {"key_issues_to_review": []}})
+    assert cloud._review_content.call_count == 2
+    assert not reviewer._resolution_plan
+    body = reviewer._append_review_state_with_footer("review", reviewer._review_state_result.state)
+    saved = parse_review_state(body, link_marker=True).state
+    assert saved["last_run"]["head_sha"] == "b"
+    assert saved["findings"] == state["findings"]
+    assert all("attempted" not in entry["bitbucket_fix"] for entry in saved["findings"])
+
+
+@pytest.mark.parametrize("both_eligible", [True, False])
+def test_resolution_plan_only_uses_reservations_that_fit(cloud, monkeypatch, both_eligible):
+    from pr_agent.algo.comment_identity import format_pr_review_header
+
+    state = two_open_findings(cloud, monkeypatch)
+    reviewer = review(cloud, state)
+    header = format_pr_review_header()
+    if not both_eligible:
+        cloud.pr.comments.return_value.pop()
+    clean = {"review": {"key_issues_to_review": []}}
+    reviewer._prepare_review_finding_state(clean)
+    assert set(reviewer._resolution_plan) == ({13, 14} if both_eligible else {13})
+    unreserved = copy.deepcopy(reviewer._review_state_result.state)
+    for entry in unreserved["findings"]:
+        entry["bitbucket_fix"].pop("attempted", None)
+    size = len(reviewer._append_review_state_with_footer(header, unreserved))
+    reviewer._review_comment_max_chars = Mock(return_value=size)
+    reviewer._prepare_review_finding_state(clean)
+    body = reviewer._append_review_state_with_footer(header, reviewer._review_state_result.state)
+    assert len(body) <= size
+    assert body.startswith(header)
+    saved = parse_review_state(body, link_marker=True).state
+    retained, = saved["findings"]
+    assert retained["bitbucket_fix"]["attempted"]
+    assert set(reviewer._resolution_plan) == {retained["bitbucket_fix"]["id"]}
+    assert retained["bitbucket_fix"]["id"] == (14 if both_eligible else 13)
+
+
+async def test_pr_lock_excludes_other_processes_but_not_other_prs(cloud):
+    lock = cloud.review_finding_lock()
+    script = """
+import sys
+from filelock import FileLock, Timeout
+try:
+    with FileLock(sys.argv[1], timeout=0):
+        print("free")
+except Timeout:
+    print("busy")
+"""
+
+    async def probe():
+        result = await asyncio.to_thread(subprocess.run, [sys.executable, "-c", script, lock.lock_file],
+                                         capture_output=True, text=True, check=True, timeout=10)
+        return result.stdout.strip()
+
+    async with lock:
+        assert await probe() == "busy"
+        cloud.bitbucket_pull_request_api_url += "-other"
+        async with asyncio.timeout(5), cloud.review_finding_lock():
+            assert await probe() == "busy"
+    assert await probe() == "free"
+
+
+async def test_concurrent_review_waits_for_resolution_and_reloads_reservation(cloud, monkeypatch):
+    _, state = publish(cloud, monkeypatch)
+    first = empty_review(cloud, state, monkeypatch)
+    second = empty_review(cloud, state, monkeypatch)
+    started, release = threading.Event(), threading.Event()
+
+    def resolve(*args, **kwargs):
+        started.set()
+        assert release.wait(timeout=5)
+        return True
+
+    def reload():
+        body = cloud.publish_persistent_comment_full.call_args.args[0]
+        return parse_review_state(body, link_marker=True)
+
+    cloud.resolve_comment_thread.side_effect = resolve
+    second._load_review_finding_state.side_effect = reload
+    one = asyncio.create_task(first.run())
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        one.cancel()
+        two = asyncio.create_task(second.run())
+        await asyncio.sleep(0.1)
+        second._load_review_finding_state.assert_not_called()
+        assert not one.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await one
+    await asyncio.wait_for(two, 5)
+    second._load_review_finding_state.assert_called_once()
+    assert not second._resolution_plan
+    cloud.resolve_comment_thread.assert_called_once()
+    cloud.publish_persistent_comment_full.assert_called_once()
+
+
+async def test_cancel_empty_review_drains_worker_before_unlocking(cloud, monkeypatch):
+    _, state = publish(cloud, monkeypatch)
+    reviewer = empty_review(cloud, state, monkeypatch)
+    started, release = threading.Event(), threading.Event()
+    loop_thread = threading.get_ident()
+
+    def snapshot(*args):
+        assert threading.get_ident() != loop_thread
+        started.set()
+        assert release.wait(timeout=5)
+        return SimpleNamespace(contents=NEW, exists=True, revision="b")
+
+    cloud.get_pr_file_content_snapshot.side_effect = snapshot
+    with safe_request_cycle_context({"settings": copy.deepcopy(get_settings())}):
+        task = asyncio.create_task(reviewer.run())
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    cloud.publish_persistent_comment_full.assert_not_called()
+    cloud.resolve_comment_thread.assert_not_called()
+
+
+async def test_reverted_only_file_uses_empty_inventory_and_pinned_snapshot(cloud, monkeypatch):
+    item, state = publish(cloud, monkeypatch)
+    reviewer = empty_review(cloud, state, monkeypatch)
+    del cloud.get_files, cloud.get_diff_files, cloud.get_pr_file_content_snapshot
+    cloud.git_files = cloud.diff_files = None
+    cloud.workspace_slug, cloud.repo_slug = "workspace", "repo"
+    cloud.pr.diffstat.return_value = []
+    cloud.pr.source_branch = "feature"
+    request = Mock(return_value=Mock(status_code=200, content=NEW.encode()))
+    monkeypatch.setattr("pr_agent.git_providers.bitbucket_provider.requests.request", request)
+    await reviewer.run()
+    assert reviewer._review_done
+    assert cloud.diff_files == []
+    assert request.call_args.args == ("GET", "https://api.bitbucket.org/2.0/repositories/workspace/repo/src/b/app.py")
+    cloud.publish_persistent_comment_full.assert_called_once()
+    cloud.resolve_comment_thread.assert_called_once_with(13, expected_body=item["content"]["raw"])

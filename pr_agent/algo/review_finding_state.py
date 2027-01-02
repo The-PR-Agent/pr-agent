@@ -324,11 +324,7 @@ def reconcile_review_findings(
         },
     }
     if stale and link_budget is not None:
-        # Keep room for the review heading even when a few older observations are very large.
-        for item in reversed(stale[:_MAX_UNCONFIRMED_FINDINGS]):
-            if len(_state_link(serialize_review_state(state))) <= link_budget:
-                break
-            state["findings"].remove(item)
+        trim_review_state_link(state, reversed(stale[:_MAX_UNCONFIRMED_FINDINGS]), link_budget)
     if previous_state is not None and state["findings"] != previous_state.get("findings", []):
         changed = True
     return ReconciliationResult(
@@ -500,6 +496,14 @@ def render_lifecycle_summary(
     if new_ids:
         lines.append(t("review.lifecycle_new", count=len(new_ids)))
     return "\n".join(lines)
+
+
+def trim_review_state_link(state: dict, removable: Iterable[dict], budget: int) -> None:
+    """Drop absent observations in priority order until the encoded marker fits."""
+    for item in removable:
+        if len(_state_link(serialize_review_state(state))) <= budget:
+            break
+        state["findings"].remove(item)
 
 
 def _state_link(marker: str) -> str:
